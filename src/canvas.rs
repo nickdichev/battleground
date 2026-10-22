@@ -490,3 +490,57 @@ impl Render for CanvasView {
             )
     }
 }
+
+/// Scripted demo steps used by the `screenshot` feature to exercise the canvas headlessly.
+#[cfg(feature = "screenshot")]
+impl CanvasView {
+    fn synth_key(key: &str, ch: Option<&str>, control: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                key: key.into(),
+                key_char: ch.map(Into::into),
+                modifiers: gpui::Modifiers { control, ..Default::default() },
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    pub fn demo_step(&mut self, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) {
+        let center = point(viewport.width / 2., viewport.height / 2.);
+        match step {
+            // Save the starting view to F1, type a command, move the sticky, zoom out.
+            1 => {
+                self.handle_camera_key(&Self::synth_key("f1", None, true), cx);
+                if let Some(s) = self.focused_terminal() {
+                    let cmd = "printf '\\033[1;32mhello\\033[0m from \\033[35mlibghostty\\033[0m in %s\\n' $TERM";
+                    for c in cmd.chars() {
+                        let (k, t) = match c {
+                            ' ' => ("space".to_string(), " ".to_string()),
+                            c => (c.to_ascii_lowercase().to_string(), c.to_string()),
+                        };
+                        let shift = !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != ' ';
+                        let mut ev = Self::synth_key(&k, Some(&t), false);
+                        ev.keystroke.modifiers.shift = shift && c.is_ascii_uppercase();
+                        self.terminals[s].key_down(&ev.keystroke);
+                    }
+                    self.terminals[s].key_down(&Self::synth_key("enter", Some("\n"), false).keystroke);
+                }
+                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == 1) {
+                    n.pos = point(900., 160.);
+                }
+                self.camera.zoom_at(center, 0.55);
+            }
+            // Jump back to F1 (animated).
+            2 => {
+                self.handle_camera_key(&Self::synth_key("f1", None, false), cx);
+            }
+            // Zoom way in on the terminal.
+            3 => {
+                self.camera.zoom_at(point(200., 420.), 2.2);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+}

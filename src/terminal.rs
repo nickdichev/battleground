@@ -557,3 +557,4 @@ mod tests {
         assert!(rgba.r > 0.5 && rgba.g < 0.5, "expected red, got {rgba:?}");
     }
 }
+
