@@ -710,9 +710,13 @@ Tests:
 5. **Selecting nodes on the canvas** to address mail ("lasso 4 nodes, then
    send") and marking a whole region as blocked are not built yet. The
    address types are ready for a `Nodes(Vec<SessionId>)` variant.
-6. **`bgr spawn` and remote hosts.** `--host` works, but `--cwd` is dropped
+6. **Hooks never start a daemon.** Found while cleaning up: an exiting Claude
+   session's SessionEnd hook ran `bgr`, found no socket, and its fallback
+   (`battleground-daemon proxy`) started a fresh daemon. `bgr hook` now only
+   connects to a running one.
+7. 6. **`bgr spawn` and remote hosts.** `--host` works, but `--cwd` is dropped
    for remote hosts, and there's no remote PATH guarantee for `claude`.
-7. **Debounce.** In the title + screen path the tracker can briefly compute
+8. **Debounce.** In the title + screen path the tracker can briefly compute
    "done" before the screen rule says "blocked". Publishing once per output
    chunk hides it in practice, but herdr's 700 ms idle confirmation is the
    safer design if that path becomes primary.

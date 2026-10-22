@@ -43,6 +43,18 @@ fn host_command(name: &str) -> Vec<String> {
 }
 
 impl Conn {
+    /// Connect to a daemon that is already running; never start one. For hooks,
+    /// which may fire after their daemon is gone (e.g. SessionEnd on shutdown).
+    pub fn open_existing() -> Result<Self> {
+        let s = UnixStream::connect(socket_path()).context("daemon not running")?;
+        let mut conn = Self { r: BufReader::new(Box::new(s.try_clone()?)), w: BufWriter::new(Box::new(s)), _child: None, nonce: 0 };
+        conn.send(ClientMsg::Hello { version: PROTOCOL_VERSION })?;
+        match conn.recv()? {
+            DaemonMsg::Hello { .. } => Ok(conn),
+            m => bail!("unexpected greeting {m:?}"),
+        }
+    }
+
     pub fn open(host: Option<&str>) -> Result<Self> {
         let mut conn = match host {
             None | Some("local") => match UnixStream::connect(socket_path()) {

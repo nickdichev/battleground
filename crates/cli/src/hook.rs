@@ -86,7 +86,12 @@ pub fn run(harness: &str, print_settings: bool, host: Option<&str>) -> Result<()
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let (Some(id), Ok(v)) = (self_id(), serde_json::from_str::<Value>(&input)) else { return Ok(()) };
-    let Ok(mut c) = Conn::open(host) else { return Ok(()) };
+    // Only an existing daemon: a hook must never start one.
+    let conn = match host {
+        None => Conn::open_existing(),
+        Some(_) => Conn::open(host),
+    };
+    let Ok(mut c) = conn else { return Ok(()) };
     let mut report = claude_state(&v);
     // Mail delivery: hand unread mail to the agent at points where Claude Code
     // accepts extra context from hooks.
