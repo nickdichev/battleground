@@ -76,10 +76,11 @@ fn hsla(c: RgbColor) -> Hsla {
 }
 
 impl TerminalSession {
-    /// Spawn `shell` in a new PTY. Returns the session and a channel of PTY output
+    /// Spawn `program args...` in a new PTY. Returns the session and a channel of PTY output
     /// (an empty chunk means the child exited).
     pub fn spawn(
-        shell: &str,
+        program: &str,
+        args: &[&str],
         cols: u16,
         rows: u16,
         cell_w: f32,
@@ -95,8 +96,8 @@ impl TerminalSession {
             })
             .context("openpty")?;
 
-        let mut cmd = CommandBuilder::new(shell);
-        cmd.arg("-l");
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
         if let Some(home) = std::env::var_os("HOME") {
             cmd.cwd(home);
         }
@@ -526,7 +527,7 @@ mod tests {
     #[test]
     fn zsh_round_trip_through_libghostty() {
         // Override the prompt so the test does not depend on the user's zsh config.
-        let (mut s, rx) = TerminalSession::spawn("/bin/zsh", 80, 24, 8., 17.).unwrap();
+        let (mut s, rx) = TerminalSession::spawn("/bin/zsh", &["-l"], 80, 24, 8., 17.).unwrap();
         s.write_pty(b"PS1='READY> '; unsetopt zle\r");
         pump_until(&mut s, &rx, |t| t.contains("READY> "));
 
@@ -558,3 +559,40 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// cargo test --release bench_frame -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_frame() {
+        let (cols, rows) = (200u16, 60u16);
+        let (mut s, _rx) = TerminalSession::spawn("/bin/sh", &[], cols, rows, 8., 17.).unwrap();
+        // A screenful of colored text: worst case for run building.
+        let mut screen = Vec::new();
+        for r in 0..rows as usize {
+            for c in 0..cols as usize {
+                screen.extend_from_slice(format!("\x1b[38;5;{}m{}", (r * 7 + c) % 256, (b'a' + (c % 26) as u8) as char).as_bytes());
+            }
+            screen.extend_from_slice(b"\r\n");
+        }
+        let bytes = screen.len() * 50;
+        let t = Instant::now();
+        for _ in 0..50 {
+            s.feed(&screen);
+        }
+        let parse = t.elapsed();
+        eprintln!("vt_write: {} MB in {:?} = {:.0} MB/s", bytes / 1_000_000, parse, bytes as f64 / 1e6 / parse.as_secs_f64());
+
+        let n = 200;
+        let t = Instant::now();
+        for _ in 0..n {
+            s.dirty = true;
+            let _ = s.frame();
+        }
+        eprintln!("build_frame {cols}x{rows}: {:?} per frame", t.elapsed() / n);
+    }
+}

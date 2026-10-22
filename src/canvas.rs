@@ -56,6 +56,46 @@ pub struct CanvasView {
     focused_node: Option<usize>,
     /// Fractional scroll lines not yet applied to a terminal.
     scroll_accum: f32,
+    next_id: usize,
+    pub frame_stats: FrameStats,
+}
+
+/// Rough frame timing: intervals between renders, and time spent building the element tree.
+#[derive(Default)]
+pub struct FrameStats {
+    last: Option<std::time::Instant>,
+    pub intervals_ms: Vec<f32>,
+    pub render_ms: Vec<f32>,
+    /// Terminal paint time (shaping + quads) of the previous frame, summed across terminals.
+    pub paint_ms: Vec<f32>,
+    paint_acc: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+impl FrameStats {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn summary(&self) -> String {
+        fn pct(v: &[f32], p: f32) -> f32 {
+            if v.is_empty() {
+                return 0.;
+            }
+            let mut s = v.to_vec();
+            s.sort_by(|a, b| a.total_cmp(b));
+            s[((s.len() - 1) as f32 * p) as usize]
+        }
+        format!(
+            "frames={} interval p50={:.1}ms p95={:.1}ms | render() p50={:.2}ms p95={:.2}ms | terminal paint p50={:.2}ms p95={:.2}ms",
+            self.intervals_ms.len(),
+            pct(&self.intervals_ms, 0.5),
+            pct(&self.intervals_ms, 0.95),
+            pct(&self.render_ms, 0.5),
+            pct(&self.render_ms, 0.95),
+            pct(&self.paint_ms, 0.5),
+            pct(&self.paint_ms, 0.95)
+        )
+    }
 }
 
 fn to_f32(p: Point<gpui::Pixels>) -> Point<f32> {
@@ -64,7 +104,7 @@ fn to_f32(p: Point<gpui::Pixels>) -> Point<f32> {
 
 impl CanvasView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let mut nodes = vec![
+        let nodes = vec![
             Node {
                 id: 0,
                 title: "Todo".into(),
@@ -91,53 +131,7 @@ impl CanvasView {
             color: rgb(0x89b4fa).into(),
         }];
 
-        // One live terminal running the user's shell.
-        let mut terminals = Vec::new();
-        let (cols, rows) = (90u16, 26u16);
-        let (cell_w, cell_h) = terminal_cell_size(cx);
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        match TerminalSession::spawn(&shell, cols, rows, cell_w, cell_h) {
-            Ok((session, rx)) => {
-                terminals.push(session);
-                nodes.push(Node {
-                    id: 2,
-                    title: format!("zsh · local · {shell}"),
-                    kind: NodeKind::Terminal { session: 0 },
-                    pos: point(80., 260.),
-                    size: size(
-                        cols as f32 * cell_w + 2. * terminal::PADDING,
-                        rows as f32 * cell_h + 2. * terminal::PADDING + HEADER_H,
-                    ),
-                    accent: rgb(0xa6e3a1).into(),
-                });
-                // Feed PTY output into the terminal on the main thread, batching
-                // whatever has queued up so a burst becomes one redraw.
-                cx.spawn(async move |this, cx| {
-                    while let Ok(mut chunk) = rx.recv().await {
-                        let mut eof = chunk.is_empty();
-                        while !eof && let Ok(more) = rx.try_recv() {
-                            eof = more.is_empty();
-                            chunk.extend_from_slice(&more);
-                        }
-                        let ok = this.update(cx, |view, cx| {
-                            let t = &mut view.terminals[0];
-                            t.feed(&chunk);
-                            if eof {
-                                t.feed(&[]);
-                            }
-                            cx.notify();
-                        });
-                        if ok.is_err() || eof {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-            Err(e) => eprintln!("failed to start terminal: {e:#}"),
-        }
-
-        Self {
+        let mut view = Self {
             camera: Camera::default(),
             flight: None,
             slots: [None; SLOT_COUNT],
@@ -146,10 +140,87 @@ impl CanvasView {
             drag: None,
             focus: cx.focus_handle(),
             status: "F1–F4 recall camera · Ctrl+F1–F4 save · scroll/drag to pan · pinch or ⌘-scroll to zoom · click a terminal to type".into(),
-            terminals,
+            terminals: Vec::new(),
             focused_node: Some(2),
             scroll_accum: 0.,
+            next_id: 3,
+            frame_stats: FrameStats::default(),
+        };
+
+        // One live terminal running the user's shell.
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let title = format!("zsh · local · {shell}");
+        view.add_terminal(2, title, point(80., 260.), (90, 26), &shell, &["-l"], cx);
+
+        // Stress test: BG_STRESS=N adds N terminals with constant colored output.
+        let stress: usize =
+            std::env::var("BG_STRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let script = r#"i=0; while :; do i=$((i+1)); printf '\033[3%dm%06d \033[1mbusy agent output\033[0m \033[4%dm  \033[0m %s\n' $((i%7+1)) $i $((i%7+1)) "$(date +%T)"; done"#;
+        for k in 0..stress {
+            let id = view.next_id;
+            view.next_id += 1;
+            let pos = point(1200. + (k % 6) as f32 * 780., (k / 6) as f32 * 520.);
+            view.add_terminal(id, format!("stress {k}"), pos, (90, 26), "/bin/sh", &["-c", script], cx);
         }
+        view
+    }
+
+    /// Spawn `program` in a PTY and add it to the canvas as a terminal node.
+    #[allow(clippy::too_many_arguments)]
+    fn add_terminal(
+        &mut self,
+        id: usize,
+        title: String,
+        pos: Point<f32>,
+        (cols, rows): (u16, u16),
+        program: &str,
+        args: &[&str],
+        cx: &mut Context<Self>,
+    ) {
+        let (cell_w, cell_h) = terminal_cell_size(cx);
+        let (session, rx) = match TerminalSession::spawn(program, args, cols, rows, cell_w, cell_h) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("failed to start terminal: {e:#}");
+                return;
+            }
+        };
+        let index = self.terminals.len();
+        self.terminals.push(session);
+        self.nodes.push(Node {
+            id,
+            title,
+            kind: NodeKind::Terminal { session: index },
+            pos,
+            size: size(
+                cols as f32 * cell_w + 2. * terminal::PADDING,
+                rows as f32 * cell_h + 2. * terminal::PADDING + HEADER_H,
+            ),
+            accent: rgb(0xa6e3a1).into(),
+        });
+        // Feed PTY output into the terminal on the main thread, batching
+        // whatever has queued up so a burst becomes one redraw.
+        cx.spawn(async move |this, cx| {
+            while let Ok(mut chunk) = rx.recv().await {
+                let mut eof = chunk.is_empty();
+                while !eof && let Ok(more) = rx.try_recv() {
+                    eof = more.is_empty();
+                    chunk.extend_from_slice(&more);
+                }
+                let ok = this.update(cx, |view, cx| {
+                    let t = &mut view.terminals[index];
+                    t.feed(&chunk);
+                    if eof {
+                        t.feed(&[]);
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() || eof {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn focused_terminal(&self) -> Option<usize> {
@@ -350,10 +421,13 @@ impl CanvasView {
                 .into_any_element(),
             NodeKind::Terminal { session } => {
                 let frame = self.terminals[session].frame();
+                let paint_acc = self.frame_stats.paint_acc.clone();
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, cx| {
-                        terminal::paint_frame(&frame, bounds, z, focused, window, cx)
+                        let t = std::time::Instant::now();
+                        terminal::paint_frame(&frame, bounds, z, focused, window, cx);
+                        paint_acc.set(paint_acc.get() + t.elapsed().as_secs_f32() * 1000.);
                     },
                 )
                 .flex_1()
@@ -439,6 +513,13 @@ fn paint_grid(bounds: Bounds<gpui::Pixels>, cam: Camera, window: &mut Window) {
 
 impl Render for CanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let render_start = std::time::Instant::now();
+        if let Some(last) = self.frame_stats.last {
+            self.frame_stats.intervals_ms.push(last.elapsed().as_secs_f32() * 1000.);
+            let painted = self.frame_stats.paint_acc.replace(0.);
+            self.frame_stats.paint_ms.push(painted);
+        }
+        self.frame_stats.last = Some(render_start);
         if let Some(flight) = &self.flight {
             let (cam, done) = flight.sample();
             self.camera = cam;
@@ -450,9 +531,19 @@ impl Render for CanvasView {
         }
         let cam = self.camera;
         let mut node_elements = Vec::with_capacity(self.nodes.len());
+        let vp = window.viewport_size();
+        let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
         for i in 0..self.nodes.len() {
+            // Cull nodes that are entirely off screen.
+            let n = &self.nodes[i];
+            let p = cam.world_to_screen(n.pos);
+            let (w, h) = (n.size.width * cam.zoom, n.size.height * cam.zoom);
+            if p.x > vw || p.y > vh || p.x + w < 0. || p.y + h < 0. {
+                continue;
+            }
             node_elements.push(self.render_node(i));
         }
+        self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
         div()
             .size_full()
             .relative()
@@ -542,5 +633,25 @@ impl CanvasView {
             _ => {}
         }
         cx.notify();
+    }
+}
+
+#[cfg(feature = "screenshot")]
+impl CanvasView {
+    /// Point the camera so every node fits in the viewport.
+    pub fn demo_fit_all(&mut self, viewport: Size<f32>) {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for n in &self.nodes {
+            x0 = x0.min(n.pos.x);
+            y0 = y0.min(n.pos.y);
+            x1 = x1.max(n.pos.x + n.size.width);
+            y1 = y1.max(n.pos.y + n.size.height);
+        }
+        let zoom = (viewport.width / (x1 - x0)).min(viewport.height / (y1 - y0)) * 0.95;
+        self.camera = Camera { pos: point(x0 - 20., y0 - 20.), zoom };
+    }
+
+    pub fn demo_set_camera(&mut self, pos: Point<f32>, zoom: f32) {
+        self.camera = Camera { pos, zoom };
     }
 }

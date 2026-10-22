@@ -26,7 +26,11 @@ fn main() {
 
         #[cfg(feature = "screenshot")]
         if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
-            screenshot::run_demo(window, dir.into(), cx);
+            if std::env::var("BG_STRESS").is_ok() {
+                screenshot::run_stress(window, dir.into(), cx);
+            } else {
+                screenshot::run_demo(window, dir.into(), cx);
+            }
         }
         let _ = window;
     });
@@ -61,6 +65,43 @@ mod screenshot {
                         let path = dir.join(format!("{name}.png"));
                         img.save(&path).unwrap();
                         eprintln!("saved {}", path.display());
+                    })
+                    .unwrap();
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// BG_STRESS=N: measure frame timing with N busy terminals at a few camera positions.
+    pub fn run_stress(window: WindowHandle<CanvasView>, dir: PathBuf, cx: &mut App) {
+        std::fs::create_dir_all(&dir).unwrap();
+        cx.spawn(async move |cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(Duration::from_millis(2500)).await;
+            for (name, fit, pos, zoom) in [
+                ("stress-fit-all", true, gpui::point(0., 0.), 1.0),
+                ("stress-zoom-1x", false, gpui::point(1150., -20.), 1.0),
+                ("stress-zoom-0.5x", false, gpui::point(1150., -20.), 0.5),
+            ] {
+                window
+                    .update(cx, |view, window, cx| {
+                        let vp = window.viewport_size();
+                        if fit {
+                            view.demo_fit_all(size(vp.width.into(), vp.height.into()));
+                        } else {
+                            view.demo_set_camera(pos, zoom);
+                        }
+                        view.frame_stats.reset();
+                        cx.notify();
+                    })
+                    .unwrap();
+                executor.timer(Duration::from_secs(5)).await;
+                window
+                    .update(cx, |view, window, _| {
+                        eprintln!("{name}: {}", view.frame_stats.summary());
+                        let img = window.render_to_image().expect("render_to_image");
+                        img.save(dir.join(format!("{name}.png"))).unwrap();
                     })
                     .unwrap();
             }
