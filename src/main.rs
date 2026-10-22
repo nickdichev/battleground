@@ -1,20 +1,9 @@
-use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size};
+mod camera;
+mod canvas;
 
-struct Root;
+use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 
-impl Render for Root {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(rgb(0x1e1e2e))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(0xcdd6f4))
-            .text_xl()
-            .child("Battleground")
-    }
-}
+use canvas::CanvasView;
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
@@ -24,7 +13,11 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Root),
+            |window, cx| {
+                let view = cx.new(CanvasView::new);
+                window.focus(&view.focus_handle(cx), cx);
+                view
+            },
         )
         .unwrap();
         cx.activate(true);
