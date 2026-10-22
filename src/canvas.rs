@@ -1,15 +1,21 @@
-//! The infinite canvas: camera, nodes, dragging, and camera hotkeys.
+//! The infinite canvas: camera, nodes, dragging, camera hotkeys, and routing
+//! mouse/keyboard/IME input into terminal nodes.
+
+use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PinchEvent, Point, ScrollDelta, ScrollWheelEvent, Size, Window,
-    canvas, div, fill, point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla,
+    InputHandler, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, UTF16Selection,
+    Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
 
 const HEADER_H: f32 = 28.0;
+/// Size of the resize grip in a terminal's bottom-right corner, in world units.
+const GRIP: f32 = 16.0;
 const SLOT_COUNT: usize = 4;
 
 pub enum NodeKind {
@@ -40,6 +46,10 @@ enum Drag {
     Node { index: usize, grab: Point<f32> },
     /// Panning by dragging empty canvas.
     Pan { last: Point<f32> },
+    /// A button held inside a terminal's grid (selection, or mouse events for the app).
+    Terminal { index: usize, button: MouseButton },
+    /// Resizing a terminal by its corner grip.
+    Resize { index: usize },
 }
 
 pub struct CanvasView {
@@ -52,10 +62,17 @@ pub struct CanvasView {
     focus: FocusHandle,
     status: String,
     terminals: Vec<TerminalSession>,
+    /// Terminal cell size in world units.
+    cell: (f32, f32),
     /// Node id that receives keyboard input (if it's a terminal).
     focused_node: Option<usize>,
     /// Fractional scroll lines not yet applied to a terminal.
     scroll_accum: f32,
+    /// A printable keystroke we declined in key_down; the text input handler
+    /// usually delivers its text right after.
+    pending_keystroke: Option<Keystroke>,
+    /// Uncommitted IME composition text.
+    marked_text: Option<String>,
     next_id: usize,
     pub frame_stats: FrameStats,
 }
@@ -99,8 +116,16 @@ impl FrameStats {
     }
 }
 
-fn to_f32(p: Point<gpui::Pixels>) -> Point<f32> {
+fn to_f32(p: Point<Pixels>) -> Point<f32> {
     point(p.x.into(), p.y.into())
+}
+
+/// Where in a node a world point falls.
+#[derive(PartialEq)]
+enum Zone {
+    Header,
+    Grip,
+    Body,
 }
 
 impl CanvasView {
@@ -142,8 +167,11 @@ impl CanvasView {
             focus: cx.focus_handle(),
             status: "F1–F4 recall camera · Ctrl+F1–F4 save · scroll/drag to pan · pinch or ⌘-scroll to zoom · click a terminal to type".into(),
             terminals: Vec::new(),
-            focused_node: Some(2),
+            cell: terminal_cell_size(cx),
+            focused_node: None,
             scroll_accum: 0.,
+            pending_keystroke: None,
+            marked_text: None,
             next_id: 3,
             frame_stats: FrameStats::default(),
         };
@@ -152,6 +180,7 @@ impl CanvasView {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
         let title = format!("zsh · local · {shell}");
         view.add_terminal(2, title, point(80., 260.), (90, 26), &shell, &["-l"], cx);
+        view.set_focused_node(Some(2));
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize =
@@ -166,6 +195,14 @@ impl CanvasView {
         view
     }
 
+    /// Node size that exactly fits a terminal grid.
+    fn terminal_node_size(&self, cols: u16, rows: u16) -> Size<f32> {
+        size(
+            cols as f32 * self.cell.0 + 2. * terminal::PADDING,
+            rows as f32 * self.cell.1 + 2. * terminal::PADDING + HEADER_H,
+        )
+    }
+
     /// Spawn `program` in a PTY and add it to the canvas as a terminal node.
     #[allow(clippy::too_many_arguments)]
     fn add_terminal(
@@ -178,14 +215,15 @@ impl CanvasView {
         args: &[&str],
         cx: &mut Context<Self>,
     ) {
-        let (cell_w, cell_h) = terminal_cell_size(cx);
-        let (session, rx) = match TerminalSession::spawn(program, args, cols, rows, cell_w, cell_h) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("failed to start terminal: {e:#}");
-                return;
-            }
-        };
+        let (cell_w, cell_h) = self.cell;
+        let (session, rx) =
+            match TerminalSession::spawn_local(program, args, cols, rows, cell_w, cell_h) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("failed to start terminal: {e:#}");
+                    return;
+                }
+            };
         let index = self.terminals.len();
         self.terminals.push(session);
         self.nodes.push(Node {
@@ -193,10 +231,7 @@ impl CanvasView {
             title,
             kind: NodeKind::Terminal { session: index },
             pos,
-            size: size(
-                cols as f32 * cell_w + 2. * terminal::PADDING,
-                rows as f32 * cell_h + 2. * terminal::PADDING + HEADER_H,
-            ),
+            size: self.terminal_node_size(cols, rows),
             accent: rgb(0xa6e3a1).into(),
         });
         // Feed PTY output into the terminal on the main thread, batching
@@ -224,12 +259,34 @@ impl CanvasView {
         .detach();
     }
 
-    fn focused_terminal(&self) -> Option<usize> {
-        let id = self.focused_node?;
-        self.nodes.iter().find(|n| n.id == id).and_then(|n| match n.kind {
+    fn session_of(&self, node_index: usize) -> Option<usize> {
+        match self.nodes[node_index].kind {
             NodeKind::Terminal { session } => Some(session),
             _ => None,
-        })
+        }
+    }
+
+    fn node_index(&self, id: usize) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id)
+    }
+
+    fn focused_terminal(&self) -> Option<usize> {
+        self.node_index(self.focused_node?).and_then(|i| self.session_of(i))
+    }
+
+    /// Change keyboard focus, telling terminals that care (focus reporting, mode 1004).
+    fn set_focused_node(&mut self, id: Option<usize>) {
+        if self.focused_node == id {
+            return;
+        }
+        if let Some(s) = self.focused_terminal() {
+            self.terminals[s].set_focus(false);
+        }
+        self.focused_node = id;
+        self.marked_text = None;
+        if let Some(s) = self.focused_terminal() {
+            self.terminals[s].set_focus(true);
+        }
     }
 
     fn node_at(&self, world: Point<f32>) -> Option<usize> {
@@ -242,47 +299,143 @@ impl CanvasView {
         })
     }
 
+    fn zone(&self, index: usize, world: Point<f32>) -> Zone {
+        let n = &self.nodes[index];
+        let (lx, ly) = (world.x - n.pos.x, world.y - n.pos.y);
+        if ly <= HEADER_H {
+            Zone::Header
+        } else if self.session_of(index).is_some()
+            && lx >= n.size.width - GRIP
+            && ly >= n.size.height - GRIP
+        {
+            Zone::Grip
+        } else {
+            Zone::Body
+        }
+    }
+
+    /// World point → terminal-grid-local coordinates (world units, origin at cell 0,0).
+    fn grid_local(&self, index: usize, world: Point<f32>) -> (f32, f32) {
+        let n = &self.nodes[index];
+        (world.x - n.pos.x - terminal::PADDING, world.y - n.pos.y - HEADER_H - terminal::PADDING)
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.flight = None;
         let screen = to_f32(ev.position);
         let world = self.camera.screen_to_world(screen);
-        match self.node_at(world) {
-            Some(i) => {
-                // Bring to front.
-                let node = self.nodes.remove(i);
-                self.nodes.push(node);
-                let i = self.nodes.len() - 1;
-                let n = &self.nodes[i];
-                self.focused_node = Some(n.id);
-                let in_header = world.y - n.pos.y <= HEADER_H;
-                if in_header {
-                    self.drag = Some(Drag::Node {
-                        index: i,
-                        grab: point(world.x - n.pos.x, world.y - n.pos.y),
-                    });
-                }
-            }
-            None => {
-                self.focused_node = None;
+        let Some(i) = self.node_at(world) else {
+            if ev.button != MouseButton::Right {
+                self.set_focused_node(None);
                 self.drag = Some(Drag::Pan { last: screen });
             }
+            cx.notify();
+            return;
+        };
+
+        // Bring to front.
+        let node = self.nodes.remove(i);
+        self.nodes.push(node);
+        let i = self.nodes.len() - 1;
+        let n = &self.nodes[i];
+        let id = n.id;
+        let grab = point(world.x - n.pos.x, world.y - n.pos.y);
+        self.set_focused_node(Some(id));
+
+        match (self.zone(i, world), ev.button) {
+            (Zone::Header, MouseButton::Left) => self.drag = Some(Drag::Node { index: i, grab }),
+            (Zone::Grip, MouseButton::Left) => self.drag = Some(Drag::Resize { index: i }),
+            (Zone::Body, button) => {
+                if let Some(s) = self.session_of(i) {
+                    let local = self.grid_local(i, world);
+                    self.terminals[s].mouse_down(local, button, &ev.modifiers);
+                    self.drag = Some(Drag::Terminal { index: i, button });
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }
 
-    /// If the cursor is over the focused terminal, scroll its scrollback instead of the canvas.
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let screen = to_f32(ev.position);
+        let world = self.camera.screen_to_world(screen);
+        match self.drag {
+            Some(Drag::Node { index, grab }) => {
+                self.nodes[index].pos = point(world.x - grab.x, world.y - grab.y);
+                cx.notify();
+            }
+            Some(Drag::Pan { ref mut last }) => {
+                let (dx, dy) = (screen.x - last.x, screen.y - last.y);
+                *last = screen;
+                self.camera.pan_screen(dx, dy);
+                cx.notify();
+            }
+            Some(Drag::Terminal { index, .. }) => {
+                if let Some(s) = self.session_of(index) {
+                    let local = self.grid_local(index, world);
+                    self.terminals[s].mouse_move(local, &ev.modifiers);
+                    cx.notify();
+                }
+            }
+            Some(Drag::Resize { index }) => {
+                let Some(s) = self.session_of(index) else { return };
+                let n = &self.nodes[index];
+                let (w, h) = (world.x - n.pos.x, world.y - n.pos.y - HEADER_H);
+                let cols = ((w - 2. * terminal::PADDING) / self.cell.0).floor().max(10.) as u16;
+                let rows = ((h - 2. * terminal::PADDING) / self.cell.1).floor().max(3.) as u16;
+                self.terminals[s].resize(cols, rows);
+                let (cols, rows) = self.terminals[s].grid_size();
+                self.nodes[index].size = self.terminal_node_size(cols, rows);
+                self.status = format!("{cols}×{rows}");
+                cx.notify();
+            }
+            None => {
+                // Hover motion for apps that track all mouse movement.
+                if let Some(id) = self.focused_node
+                    && let Some(i) = self.node_index(id)
+                    && self.node_at(world) == Some(i)
+                    && self.zone(i, world) == Zone::Body
+                    && let Some(s) = self.session_of(i)
+                {
+                    let local = self.grid_local(i, world);
+                    self.terminals[s].mouse_move(local, &ev.modifiers);
+                }
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let world = self.camera.screen_to_world(to_f32(ev.position));
+        match self.drag {
+            Some(Drag::Terminal { index, button }) if button == ev.button => {
+                if let Some(s) = self.session_of(index) {
+                    let local = self.grid_local(index, world);
+                    self.terminals[s].mouse_up(local, button, &ev.modifiers);
+                }
+                self.drag = None;
+            }
+            Some(Drag::Terminal { .. }) => return,
+            Some(_) => self.drag = None,
+            None => return,
+        }
+        cx.notify();
+    }
+
+    /// Scroll over the focused terminal goes to the terminal (scrollback, or the app).
     fn scroll_terminal(&mut self, ev: &ScrollWheelEvent) -> bool {
         if ev.modifiers.platform || ev.modifiers.control {
             return false;
         }
-        let Some(session) = self.focused_terminal() else { return false };
         let world = self.camera.screen_to_world(to_f32(ev.position));
-        let over = self.node_at(world).map(|i| self.nodes[i].id) == self.focused_node;
-        if !over {
+        let Some(id) = self.focused_node else { return false };
+        let Some(i) = self.node_index(id) else { return false };
+        let Some(s) = self.session_of(i) else { return false };
+        if self.node_at(world) != Some(i) {
             return false;
         }
-        let line_h = terminal::BASE_FONT_SIZE * terminal::LINE_HEIGHT_FACTOR * self.camera.zoom;
+        let line_h = self.cell.1 * self.camera.zoom;
         let lines = match ev.delta {
             ScrollDelta::Pixels(d) => f32::from(d.y) / line_h,
             ScrollDelta::Lines(d) => d.y * 3.,
@@ -290,35 +443,9 @@ impl CanvasView {
         self.scroll_accum += lines;
         let whole = self.scroll_accum.trunc();
         self.scroll_accum -= whole;
-        if whole != 0. {
-            // Scrolling content down (positive delta) means moving the viewport up.
-            self.terminals[session].scroll(-(whole as isize));
-        }
+        let local = self.grid_local(i, world);
+        self.terminals[s].wheel(whole as isize, local, &ev.modifiers);
         true
-    }
-
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let screen = to_f32(ev.position);
-        match &mut self.drag {
-            Some(Drag::Node { index, grab }) => {
-                let world = self.camera.screen_to_world(screen);
-                self.nodes[*index].pos = point(world.x - grab.x, world.y - grab.y);
-                cx.notify();
-            }
-            Some(Drag::Pan { last }) => {
-                let (dx, dy) = (screen.x - last.x, screen.y - last.y);
-                *last = screen;
-                self.camera.pan_screen(dx, dy);
-                cx.notify();
-            }
-            None => {}
-        }
-    }
-
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() {
-            cx.notify();
-        }
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -378,18 +505,70 @@ impl CanvasView {
         true
     }
 
+    /// ⌘C / ⌘V / ⌘A on the focused terminal.
+    fn handle_clipboard_key(&mut self, ks: &Keystroke, s: usize, cx: &mut Context<Self>) -> bool {
+        let m = &ks.modifiers;
+        if !m.platform || m.control || m.alt {
+            return false;
+        }
+        match ks.key.as_str() {
+            "c" => {
+                if let Some(text) = self.terminals[s].selection_text() {
+                    self.status = format!("Copied {} chars", text.chars().count());
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            "v" => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    self.terminals[s].paste(&text);
+                }
+            }
+            "a" => self.terminals[s].select_all(),
+            _ => return false,
+        }
+        true
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pending_keystroke = None;
         if self.handle_camera_key(ev, cx) {
             cx.stop_propagation();
             return;
         }
-        if let Some(session) = self.focused_terminal()
-            && self.terminals[session].key_down(&ev.keystroke)
-        {
+        let Some(s) = self.focused_terminal() else { return };
+        if self.handle_clipboard_key(&ev.keystroke, s, cx) {
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if self.terminals[s].key_down(&ev.keystroke) {
+            self.terminals[s].clear_selection();
+            cx.stop_propagation();
+            cx.notify();
+        } else {
+            // Plain text: the platform's text input will deliver it to `commit_text`.
+            self.pending_keystroke = Some(ev.keystroke.clone());
         }
     }
+
+    // ----- IME / text input -----
+
+    fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.marked_text = None;
+        let ks = self.pending_keystroke.take();
+        if let Some(s) = self.focused_terminal() {
+            self.terminals[s].clear_selection();
+            self.terminals[s].commit_text(text, ks.as_ref());
+        }
+        cx.notify();
+    }
+
+    fn set_marked_text(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.marked_text = text.filter(|t| !t.is_empty());
+        cx.notify();
+    }
+
+    // ----- rendering -----
 
     fn render_region(&self, r: &Region) -> impl IntoElement {
         let z = self.camera.zoom;
@@ -410,9 +589,10 @@ impl CanvasView {
             .child(r.label.clone())
     }
 
-    fn render_node(&mut self, i: usize) -> gpui::AnyElement {
+    fn render_node(&mut self, i: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let z = self.camera.zoom;
         let focused = self.focused_node == Some(self.nodes[i].id);
+        let mut title = self.nodes[i].title.clone();
         let body = match self.nodes[i].kind {
             NodeKind::Card { ref body } => div()
                 .p(px(10. * z))
@@ -421,19 +601,94 @@ impl CanvasView {
                 .children(body.lines().map(|l| div().child(l.to_string())))
                 .into_any_element(),
             NodeKind::Terminal { session } => {
-                let frame = self.terminals[session].frame();
+                let t = &mut self.terminals[session];
+                if let Some(t) = t.title() {
+                    title = t;
+                }
+                let frame = t.frame();
                 let paint_acc = self.frame_stats.paint_acc.clone();
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let t = std::time::Instant::now();
-                        terminal::paint_frame(&frame, bounds, z, focused, window, cx);
-                        paint_acc.set(paint_acc.get() + t.elapsed().as_secs_f32() * 1000.);
-                    },
-                )
-                .flex_1()
-                .w_full()
-                .into_any_element()
+                let preedit = if focused { self.marked_text.clone() } else { None };
+                let input = focused.then(|| (cx.entity(), self.focus.clone()));
+                let app_mouse = t.wants_mouse(&Modifiers::default());
+                div()
+                    .flex_1()
+                    .w_full()
+                    .relative()
+                    .cursor(if app_mouse { CursorStyle::Arrow } else { CursorStyle::IBeam })
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                let t0 = std::time::Instant::now();
+                                terminal::paint_frame(
+                                    &frame,
+                                    bounds,
+                                    z,
+                                    focused,
+                                    preedit.as_deref(),
+                                    window,
+                                    cx,
+                                );
+                                if let Some((view, focus)) = input {
+                                    // Register for text input (typing, IME, dead keys) while focused.
+                                    let m = terminal::cell_metrics(z, window);
+                                    let cursor_bounds = frame.cursor.map(|(cx_, cy)| {
+                                        let o = bounds.origin
+                                            + point(
+                                                px(terminal::PADDING * z) + m.cell_w * cx_ as f32,
+                                                px(terminal::PADDING * z) + m.line_h * cy as f32,
+                                            );
+                                        Bounds::new(o, size(m.cell_w, m.line_h))
+                                    });
+                                    window.handle_input(
+                                        &focus,
+                                        TerminalInput { view, cursor_bounds, cell_w: m.cell_w },
+                                        cx,
+                                    );
+                                }
+                                paint_acc
+                                    .set(paint_acc.get() + t0.elapsed().as_secs_f32() * 1000.);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .child(
+                        // Resize grip.
+                        div()
+                            .absolute()
+                            .right_0()
+                            .bottom_0()
+                            .size(px(GRIP * z))
+                            .cursor(CursorStyle::ResizeUpLeftDownRight)
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |b, _, window, _| {
+                                        let c: Hsla = rgb(0x6c7086).into();
+                                        for k in 1..=3 {
+                                            let d = px(4. * k as f32 * z);
+                                            let s = px((2. * z).max(1.));
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(b.right() - d, b.bottom() - s * 2.),
+                                                    size(s, s),
+                                                ),
+                                                c,
+                                            ));
+                                            window.paint_quad(fill(
+                                                Bounds::new(
+                                                    point(b.right() - s * 2., b.bottom() - d),
+                                                    size(s, s),
+                                                ),
+                                                c,
+                                            ));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                    )
+                    .into_any_element()
             }
         };
         let n = &self.nodes[i];
@@ -458,14 +713,86 @@ impl CanvasView {
             .child(
                 div()
                     .h(px(HEADER_H * z))
+                    .flex_none()
                     .px(px(10. * z))
                     .flex()
                     .items_center()
                     .bg(n.accent.opacity(0.25))
-                    .child(n.title.clone()),
+                    .cursor(CursorStyle::OpenHand)
+                    .overflow_hidden()
+                    .child(title),
             )
             .child(body)
             .into_any_element()
+    }
+}
+
+/// gpui text input handler for the focused terminal: receives typed text,
+/// IME composition, and dead-key results from the platform.
+struct TerminalInput {
+    view: Entity<CanvasView>,
+    cursor_bounds: Option<Bounds<Pixels>>,
+    cell_w: Pixels,
+}
+
+impl InputHandler for TerminalInput {
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        let len = self.view.read(cx).marked_text.as_ref()?.encode_utf16().count();
+        Some(0..len)
+    }
+
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut App) {
+        self.view.update(cx, |v, cx| v.commit_text(text, cx));
+        window.invalidate_character_coordinates();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        new_text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut App,
+    ) {
+        self.view.update(cx, |v, cx| v.set_marked_text(Some(new_text.to_string()), cx));
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut App) {
+        self.view.update(cx, |v, cx| v.set_marked_text(None, cx));
+    }
+
+    fn bounds_for_range(&mut self, range: Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> {
+        let mut b = self.cursor_bounds?;
+        b.origin.x += self.cell_w * range.start as f32;
+        Some(b)
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> {
+        None
+    }
+
+    /// Holding a key repeats it (terminal behavior) instead of opening the accent picker.
+    fn apple_press_and_hold_enabled(&mut self) -> bool {
+        false
+    }
+
+    /// With a CJK input source active, printable keys go to the IME first.
+    fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, _: &mut App) -> bool {
+        true
     }
 }
 
@@ -485,7 +812,7 @@ fn terminal_cell_size(cx: &App) -> (f32, f32) {
 }
 
 /// Paint a dot grid that thins out as you zoom out.
-fn paint_grid(bounds: Bounds<gpui::Pixels>, cam: Camera, window: &mut Window) {
+fn paint_grid(bounds: Bounds<Pixels>, cam: Camera, window: &mut Window) {
     let mut step = 40.0;
     while step * cam.zoom < 18.0 {
         step *= 2.0;
@@ -542,7 +869,7 @@ impl Render for CanvasView {
             if p.x > vw || p.y > vh || p.x + w < 0. || p.y + h < 0. {
                 continue;
             }
-            node_elements.push(self.render_node(i));
+            node_elements.push(self.render_node(i, cx));
         }
         self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
         div()
@@ -552,9 +879,11 @@ impl Render for CanvasView {
             .bg(rgb(0x1e1e2e))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_any_mouse_down(cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_pinch(cx.listener(Self::on_pinch))
             .child(
@@ -614,9 +943,23 @@ impl CanvasView {
                         let shift = !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != ' ';
                         let mut ev = Self::synth_key(&k, Some(&t), false);
                         ev.keystroke.modifiers.shift = shift && c.is_ascii_uppercase();
-                        self.terminals[s].key_down(&ev.keystroke);
+                        if !self.terminals[s].key_down(&ev.keystroke) {
+                            self.terminals[s].commit_text(&t, Some(&ev.keystroke));
+                        }
                     }
-                    self.terminals[s].key_down(&Self::synth_key("enter", Some("\n"), false).keystroke);
+                    let enter = Self::synth_key("enter", Some("\n"), false).keystroke;
+                    self.terminals[s].key_down(&enter);
+                    // Through the text-input (IME) path: CJK, then switch to a bar cursor.
+                    self.terminals[s].commit_text(
+                        "printf '日本語 wide ✓ | \\033[7mreverse\\033[0m | done\\n'; printf '\\033[5 q'",
+                        None,
+                    );
+                    self.terminals[s].key_down(&enter);
+                    // Grow the terminal as if dragged by its corner grip.
+                    self.terminals[s].resize(110, 28);
+                    if let Some(i) = self.node_index(2) {
+                        self.nodes[i].size = self.terminal_node_size(110, 28);
+                    }
                 }
                 if let Some(n) = self.nodes.iter_mut().find(|n| n.id == 1) {
                     n.pos = point(900., 160.);
@@ -626,10 +969,33 @@ impl CanvasView {
             // Jump back to F1 (animated).
             2 => {
                 self.handle_camera_key(&Self::synth_key("f1", None, false), cx);
+                // Triple-click the "hello from libghostty" output line to select it.
+                if let Some(s) = self.focused_terminal() {
+                    let frame = self.terminals[s].frame();
+                    let row = frame.lines.iter().position(|l| {
+                        let t: String = l.segments.iter().map(|s| s.text.as_str()).collect();
+                        t.starts_with("hello from")
+                    });
+                    if let Some(row) = row {
+                        let at = (2.5 * self.cell.0, (row as f32 + 0.5) * self.cell.1);
+                        let m = gpui::Modifiers::default();
+                        for _ in 0..3 {
+                            self.terminals[s].mouse_down(at, MouseButton::Left, &m);
+                            self.terminals[s].mouse_up(at, MouseButton::Left, &m);
+                        }
+                        if let Some(text) = self.terminals[s].selection_text() {
+                            self.status = format!("Selected: {text:?}");
+                        }
+                    }
+                }
             }
             // Zoom way in on the terminal.
             3 => {
                 self.camera.zoom_at(point(200., 420.), 2.2);
+            }
+            // Far out: terminals switch to colored blocks.
+            4 => {
+                self.camera = Camera { pos: point(-150., -100.), zoom: 0.4 };
             }
             _ => {}
         }

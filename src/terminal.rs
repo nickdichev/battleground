@@ -1,36 +1,52 @@
-//! A live terminal: a PTY running a shell, parsed by libghostty-vt,
+//! A live terminal: bytes from a [`PtyBackend`], parsed by libghostty-vt,
 //! and painted by gpui at any zoom level.
 //!
 //! Threading: libghostty-vt objects are `!Send`, so the `Terminal` lives on
-//! gpui's main thread inside the canvas view. A background thread reads the
-//! PTY and sends byte chunks over a channel; a foreground task feeds them
-//! into the terminal and asks gpui to redraw.
+//! gpui's main thread inside the canvas view. PTY output arrives over a
+//! channel and is fed in by a foreground task.
+//!
+//! Coordinates: mouse positions passed in here are in *grid-local world
+//! units* (unzoomed pixels, origin at the top-left of the cell grid). They are
+//! converted to a virtual pixel space with integer cell sizes (`VCW`×`VCH`)
+//! because libghostty's mouse and selection APIs take integer cell metrics.
 
-use std::io::{Read, Write};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{
-    App, Bounds, Font, Hsla, Keystroke, Pixels, TextAlign, TextRun, Window, fill, font, point, px,
-    rgb, size,
+    App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun,
+    UnderlineStyle, Window, fill, font, point, px, rgb, size,
 };
 use libghostty_vt::{
-    Terminal, TerminalOptions,
-    key::{self, Key},
-    render::{CellIterator, RenderState, RowIterator},
+    Terminal, TerminalOptions, focus,
+    fmt::Format,
+    key::{self, Key, OptionAsAlt},
+    mouse, paste,
+    render::{CellIterator, CursorVisualStyle, RenderState, RowIterator},
+    screen::CellWide,
+    selection::{
+        FormatOptions,
+        gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
+    },
     style::RgbColor,
     terminal::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
-        PrimaryDeviceAttributes, ScrollViewport, SecondaryDeviceAttributes,
+        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, Mode, Point,
+        PointCoordinate, PrimaryDeviceAttributes, ScrollViewport, SecondaryDeviceAttributes,
     },
 };
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::pty::{LocalPty, PtyBackend};
 
 /// Font size at zoom 1.0. The terminal grid is laid out in these units.
 pub const BASE_FONT_SIZE: f32 = 13.0;
 pub const LINE_HEIGHT_FACTOR: f32 = 1.3;
 pub const PADDING: f32 = 6.0;
+/// Below this on-screen font size, draw colored blocks instead of glyphs.
+const MIN_GLYPH_FONT_PX: f32 = 6.0;
+/// Virtual integer cell size used when talking to libghostty's mouse/selection APIs.
+const VCW: f32 = 10.0;
+const VCH: f32 = 20.0;
 
 pub fn term_font() -> Font {
     font("Menlo")
@@ -45,15 +61,53 @@ pub struct TermFrame {
     /// (row, first col, number of cols, color) background spans.
     pub bg_spans: Vec<(u16, u16, u16, Hsla)>,
     pub cursor: Option<(u16, u16)>,
+    pub cursor_style: CursorShape,
     pub cursor_color: Hsla,
     pub exited: bool,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    BlockHollow,
+    Bar,
+    Underline,
+}
+
 #[derive(Default)]
 pub struct FrameLine {
+    /// Runs of text that start at a given column. A new segment starts after
+    /// each wide character so wide glyphs can't push later text out of the grid.
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Default)]
+pub struct Segment {
+    pub col: u16,
+    /// Column just past the segment (wide glyphs cover two columns).
+    pub end_col: u16,
     pub text: String,
     /// (byte length, color, bold) runs covering `text`.
     pub runs: Vec<(usize, Hsla, bool)>,
+}
+
+impl FrameLine {
+    /// Plain text of the line with columns preserved (wide spacers dropped).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        let mut col = 0u16;
+        for seg in &self.segments {
+            while col < seg.col {
+                out.push(' ');
+                col += 1;
+            }
+            out.push_str(&seg.text);
+            col = seg.end_col;
+        }
+        out
+    }
 }
 
 pub struct TerminalSession {
@@ -63,22 +117,66 @@ pub struct TerminalSession {
     cell_it: CellIterator<'static>,
     key_encoder: key::Encoder<'static>,
     key_event: key::Event<'static>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    _master: Box<dyn MasterPty + Send>,
-    _child: Box<dyn Child + Send + Sync>,
+    mouse_encoder: mouse::Encoder<'static>,
+    mouse_event: mouse::Event<'static>,
+    gesture: Gesture<'static>,
+    press_event: PressEvent<'static>,
+    release_event: ReleaseEvent<'static>,
+    drag_event: DragEvent<'static>,
+    epoch: Instant,
+    backend: Rc<dyn PtyBackend>,
+    cols: u16,
+    rows: u16,
+    /// Cell size in world units (zoom 1.0).
+    cell_w: f32,
+    cell_h: f32,
     frame: Rc<TermFrame>,
     dirty: bool,
     exited: bool,
+    /// A left-button selection gesture is in progress.
+    selecting: bool,
+    /// Mouse buttons currently pressed and reported to the app.
+    app_buttons: u8,
+    focused: bool,
 }
 
 fn hsla(c: RgbColor) -> Hsla {
     gpui::Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: 1.0 }.into()
 }
 
+fn selection_bg() -> Hsla {
+    rgb(0x3d5a99).into()
+}
+
+fn key_mods(m: &Modifiers) -> key::Mods {
+    let mut mods = key::Mods::empty();
+    if m.shift {
+        mods |= key::Mods::SHIFT;
+    }
+    if m.alt {
+        mods |= key::Mods::ALT;
+    }
+    if m.control {
+        mods |= key::Mods::CTRL;
+    }
+    if m.platform {
+        mods |= key::Mods::SUPER;
+    }
+    mods
+}
+
+fn mouse_button(b: MouseButton) -> Option<(mouse::Button, u8)> {
+    match b {
+        MouseButton::Left => Some((mouse::Button::Left, 1)),
+        MouseButton::Right => Some((mouse::Button::Right, 2)),
+        MouseButton::Middle => Some((mouse::Button::Middle, 4)),
+        _ => None,
+    }
+}
+
 impl TerminalSession {
-    /// Spawn `program args...` in a new PTY. Returns the session and a channel of PTY output
-    /// (an empty chunk means the child exited).
-    pub fn spawn(
+    /// Spawn a local process in a PTY and wrap it in a session.
+    pub fn spawn_local(
         program: &str,
         args: &[&str],
         cols: u16,
@@ -86,95 +184,78 @@ impl TerminalSession {
         cell_w: f32,
         cell_h: f32,
     ) -> Result<(Self, async_channel::Receiver<Vec<u8>>)> {
-        let pty = native_pty_system();
-        let pair = pty
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: (cols as f32 * cell_w) as u16,
-                pixel_height: (rows as f32 * cell_h) as u16,
-            })
-            .context("openpty")?;
+        let (pty, rx) = LocalPty::spawn(program, args, cols, rows)?;
+        let session = Self::new(Rc::new(pty), cols, rows, cell_w, cell_h)?;
+        Ok((session, rx))
+    }
 
-        let mut cmd = CommandBuilder::new(program);
-        cmd.args(args);
-        if let Some(home) = std::env::var_os("HOME") {
-            cmd.cwd(home);
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "battleground");
-        let child = pair.slave.spawn_command(cmd).context("spawn shell")?;
-        drop(pair.slave);
-
-        let mut reader = pair.master.try_clone_reader().context("pty reader")?;
-        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-            Arc::new(Mutex::new(pair.master.take_writer().context("pty writer")?));
-
-        let (tx, rx) = async_channel::unbounded::<Vec<u8>>();
-        std::thread::Builder::new()
-            .name("pty-reader".into())
-            .spawn(move || {
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send_blocking(Vec::new());
-                            break;
-                        }
-                        Ok(n) => {
-                            if tx.send_blocking(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })?;
-
+    pub fn new(
+        backend: Rc<dyn PtyBackend>,
+        cols: u16,
+        rows: u16,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> Result<Self> {
         let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: 10_000 })?;
         term.resize(cols, rows, cell_w as u32, cell_h as u32)?;
+        backend.resize(cols, rows, (cols as f32 * cell_w) as u16, (rows as f32 * cell_h) as u16);
         {
             // Replies to VT queries (cursor position, device attributes, ...) go back to the PTY.
-            let w = writer.clone();
-            term.on_pty_write(move |_t, data| {
-                let _ = w.lock().unwrap().write_all(data);
-            })?
-            .on_device_attributes(|_t| {
-                Some(DeviceAttributes {
-                    primary: PrimaryDeviceAttributes::new(
-                        ConformanceLevel::VT220,
-                        &[
-                            DeviceAttributeFeature::COLUMNS_132,
-                            DeviceAttributeFeature::SELECTIVE_ERASE,
-                            DeviceAttributeFeature::ANSI_COLOR,
-                        ],
-                    ),
-                    secondary: SecondaryDeviceAttributes {
-                        device_type: DeviceType::VT220,
-                        firmware_version: 1,
-                        rom_cartridge: 0,
-                    },
-                    tertiary: Default::default(),
-                })
-            })?
-            .on_xtversion(|_t| Some("battleground"))?;
+            let b = backend.clone();
+            term.on_pty_write(move |_t, data| b.write(data))?
+                .on_device_attributes(|_t| {
+                    Some(DeviceAttributes {
+                        primary: PrimaryDeviceAttributes::new(
+                            ConformanceLevel::VT220,
+                            &[
+                                DeviceAttributeFeature::COLUMNS_132,
+                                DeviceAttributeFeature::SELECTIVE_ERASE,
+                                DeviceAttributeFeature::ANSI_COLOR,
+                            ],
+                        ),
+                        secondary: SecondaryDeviceAttributes {
+                            device_type: DeviceType::VT220,
+                            firmware_version: 1,
+                            rom_cartridge: 0,
+                        },
+                        tertiary: Default::default(),
+                    })
+                })?
+                .on_xtversion(|_t| Some("battleground"))?;
         }
 
-        let session = Self {
+        let mut key_encoder = key::Encoder::new()?;
+        // Terminal users expect Option to act as Alt (Meta) for readline/emacs bindings.
+        key_encoder.set_macos_option_as_alt(OptionAsAlt::True);
+        let mut press_event = PressEvent::new()?;
+        press_event.set_repeat_interval(std::time::Duration::from_millis(500))?;
+
+        Ok(Self {
             term,
             render_state: RenderState::new()?,
             row_it: RowIterator::new()?,
             cell_it: CellIterator::new()?,
-            key_encoder: key::Encoder::new()?,
+            key_encoder,
             key_event: key::Event::new()?,
-            writer,
-            _master: pair.master,
-            _child: child,
+            mouse_encoder: mouse::Encoder::new()?,
+            mouse_event: mouse::Event::new()?,
+            gesture: Gesture::new()?,
+            press_event,
+            release_event: ReleaseEvent::new()?,
+            drag_event: DragEvent::new()?,
+            epoch: Instant::now(),
+            backend,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
             frame: Rc::new(TermFrame::default()),
             dirty: true,
             exited: false,
-        };
-        Ok((session, rx))
+            selecting: false,
+            app_buttons: 0,
+            focused: false,
+        })
     }
 
     /// Feed PTY output into the terminal. An empty chunk marks child exit.
@@ -188,8 +269,50 @@ impl TerminalSession {
     }
 
     fn write_pty(&self, bytes: &[u8]) {
-        if !self.exited {
-            let _ = self.writer.lock().unwrap().write_all(bytes);
+        if !self.exited && !bytes.is_empty() {
+            self.backend.write(bytes);
+        }
+    }
+
+    pub fn grid_size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    /// Title set by the running program (OSC 0/2), if any.
+    pub fn title(&self) -> Option<String> {
+        self.term.title().ok().filter(|t| !t.is_empty()).map(str::to_string)
+    }
+
+    /// Resize the grid. libghostty reflows; the PTY gets SIGWINCH.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = (cols.max(10), rows.max(3));
+        if (cols, rows) == (self.cols, self.rows) {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        let _ = self.term.resize(cols, rows, self.cell_w as u32, self.cell_h as u32);
+        self.backend.resize(
+            cols,
+            rows,
+            (cols as f32 * self.cell_w) as u16,
+            (rows as f32 * self.cell_h) as u16,
+        );
+        self.dirty = true;
+    }
+
+    /// Report focus changes to the app if it asked for them (mode 1004).
+    pub fn set_focus(&mut self, focused: bool) {
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        if self.term.mode(Mode::FOCUS_EVENT).unwrap_or(false) {
+            let mut buf = [0u8; 8];
+            let ev = if focused { focus::Event::Gained } else { focus::Event::Lost };
+            if let Ok(n) = ev.encode(&mut buf) {
+                self.write_pty(&buf[..n]);
+            }
         }
     }
 
@@ -198,8 +321,18 @@ impl TerminalSession {
         self.dirty = true;
     }
 
-    /// Encode a gpui keystroke with Ghostty's key encoder and send it to the PTY.
-    /// Returns false for keys we leave to the app (e.g. Cmd shortcuts).
+    fn snap_to_bottom(&mut self) {
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        self.dirty = true;
+    }
+
+    // ----- keyboard -----
+
+    /// Handle a key press that isn't plain text: Enter, arrows, Ctrl/Alt combos, etc.
+    ///
+    /// Returns false for keys left to someone else: Cmd shortcuts, and plain
+    /// printable characters, which arrive through gpui's text input handler
+    /// (see [`Self::commit_text`]) so dead keys and IME composition work.
     pub fn key_down(&mut self, ks: &Keystroke) -> bool {
         if ks.modifiers.platform {
             return false;
@@ -207,23 +340,40 @@ impl TerminalSession {
         let Some((key, unshifted)) = map_key(&ks.key) else {
             return false;
         };
-        let mut mods = key::Mods::empty();
-        if ks.modifiers.shift {
-            mods |= key::Mods::SHIFT;
-        }
-        if ks.modifiers.alt {
-            mods |= key::Mods::ALT;
-        }
-        if ks.modifiers.control {
-            mods |= key::Mods::CTRL;
-        }
-        // gpui reports "\n"/"\t" as key_char for Enter/Tab; let the encoder handle those keys.
-        let text = ks
+        let printable = ks
             .key_char
             .as_deref()
-            .filter(|t| !t.is_empty() && !t.chars().any(|c| c.is_control()));
+            .is_some_and(|t| !t.is_empty() && !t.chars().any(|c| c.is_control()));
+        if printable && !ks.modifiers.control && !ks.modifiers.alt {
+            return false;
+        }
+        // Ctrl/Alt combos: let the encoder build the sequence from key + mods, no text.
+        self.encode_key(key, unshifted, &ks.modifiers, None);
+        true
+    }
+
+    /// Text delivered by the platform text input (typed characters, IME commits, dead keys).
+    /// If it is exactly what `keystroke` would type, encode it as that key, so
+    /// keyboard protocols like Kitty's see a real key event.
+    pub fn commit_text(&mut self, text: &str, keystroke: Option<&Keystroke>) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(ks) = keystroke
+            && ks.key_char.as_deref() == Some(text)
+            && let Some((key, unshifted)) = map_key(&ks.key)
+        {
+            self.encode_key(key, unshifted, &ks.modifiers, Some(text));
+            return;
+        }
+        self.write_pty(text.as_bytes());
+        self.snap_to_bottom();
+    }
+
+    fn encode_key(&mut self, key: Key, unshifted: char, m: &Modifiers, text: Option<&str>) {
+        let mods = key_mods(m);
         let mut consumed = key::Mods::empty();
-        if text.is_some() && ks.modifiers.shift {
+        if text.is_some() && m.shift {
             consumed |= key::Mods::SHIFT;
         }
         self.key_event
@@ -234,26 +384,187 @@ impl TerminalSession {
             .set_unshifted_codepoint(unshifted)
             .set_utf8(text);
         let mut out = Vec::with_capacity(16);
-        if self
+        let ok = self
             .key_encoder
             .set_options_from_terminal(&self.term)
             .encode_to_vec(&self.key_event, &mut out)
-            .is_err()
-        {
-            return false;
-        }
-        if out.is_empty()
+            .is_ok();
+        if ok && out.is_empty()
             && let Some(t) = text
         {
             out.extend_from_slice(t.as_bytes());
         }
-        // Typing jumps back to the live screen.
-        self.term.scroll_viewport(ScrollViewport::Bottom);
         self.write_pty(&out);
-        true
+        self.snap_to_bottom();
     }
 
-    /// Current frame, rebuilt from libghostty's render state only when output arrived.
+    // ----- clipboard -----
+
+    /// Paste text, using bracketed paste if the app enabled it (mode 2004).
+    /// libghostty strips control sequences that could escape the bracket.
+    pub fn paste(&mut self, text: &str) {
+        let bracketed = self.term.mode(Mode::BRACKETED_PASTE).unwrap_or(false);
+        let mut data = text.as_bytes().to_vec();
+        let mut buf = vec![0u8; data.len() * 2 + 32];
+        if let Ok(n) = paste::encode(&mut data, bracketed, &mut buf) {
+            self.write_pty(&buf[..n]);
+        }
+        self.snap_to_bottom();
+    }
+
+    /// The current selection as plain text, if any.
+    pub fn selection_text(&self) -> Option<String> {
+        let opts = FormatOptions::new().with_emit_format(Format::Plain).with_trim(true).with_unwrap(true);
+        let bytes = self.term.format_selection_alloc(None, opts).ok()??;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn select_all(&mut self) {
+        if let Ok(sel) = self.term.select_all() {
+            let _ = self.term.set_selection(sel.as_ref());
+        }
+        self.dirty = true;
+    }
+
+    pub fn clear_selection(&mut self) {
+        let _ = self.term.set_selection(None);
+        self.dirty = true;
+    }
+
+    // ----- mouse -----
+
+    /// Whether the app wants mouse events. Shift overrides it, so you can still select.
+    pub fn wants_mouse(&self, m: &Modifiers) -> bool {
+        self.term.is_mouse_tracking().unwrap_or(false) && !m.shift
+    }
+
+    fn virtual_pos(&self, local: (f32, f32)) -> (f32, f32) {
+        (local.0 / self.cell_w * VCW, local.1 / self.cell_h * VCH)
+    }
+
+    fn viewport_point(&self, local: (f32, f32)) -> Point {
+        let x = (local.0 / self.cell_w).clamp(0., (self.cols - 1) as f32) as u16;
+        let y = (local.1 / self.cell_h).clamp(0., (self.rows - 1) as f32) as u32;
+        Point::Viewport(PointCoordinate { x, y })
+    }
+
+    fn send_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, local: (f32, f32), m: &Modifiers) {
+        let (vx, vy) = self.virtual_pos(local);
+        self.mouse_event
+            .set_action(action)
+            .set_button(button)
+            .set_mods(key_mods(m))
+            .set_position(mouse::Position { x: vx, y: vy });
+        let mut out = Vec::new();
+        let _ = self
+            .mouse_encoder
+            .set_options_from_terminal(&self.term)
+            .set_size(mouse::EncoderSize {
+                screen_width: (self.cols as f32 * VCW) as u32,
+                screen_height: (self.rows as f32 * VCH) as u32,
+                cell_width: VCW as u32,
+                cell_height: VCH as u32,
+                padding_top: 0,
+                padding_bottom: 0,
+                padding_left: 0,
+                padding_right: 0,
+            })
+            .set_any_button_pressed(self.app_buttons != 0)
+            .set_track_last_cell(true)
+            .encode_to_vec(&self.mouse_event, &mut out);
+        self.write_pty(&out);
+    }
+
+    pub fn mouse_down(&mut self, local: (f32, f32), button: MouseButton, m: &Modifiers) {
+        let Some((btn, bit)) = mouse_button(button) else { return };
+        if self.wants_mouse(m) {
+            self.app_buttons |= bit;
+            self.send_mouse(mouse::Action::Press, Some(btn), local, m);
+            return;
+        }
+        if button != MouseButton::Left {
+            return;
+        }
+        let (vx, vy) = self.virtual_pos(local);
+        let point = self.viewport_point(local);
+        let Ok(grid_ref) = self.term.grid_ref(point) else { return };
+        let sel = self
+            .press_event
+            .set_repeat_distance(VCW as f64)
+            .and_then(|e| e.set_time(self.epoch.elapsed()))
+            .and_then(|e| e.set_position(vx as f64, vy as f64))
+            .and_then(|e| e.apply(&mut self.gesture, &self.term, grid_ref));
+        if let Ok(sel) = sel {
+            let _ = self.term.set_selection(sel.as_ref());
+        }
+        self.selecting = true;
+        self.dirty = true;
+    }
+
+    /// Mouse moved with or without buttons held.
+    pub fn mouse_move(&mut self, local: (f32, f32), m: &Modifiers) {
+        if self.selecting {
+            let (vx, vy) = self.virtual_pos(local);
+            let point = self.viewport_point(local);
+            let Ok(grid_ref) = self.term.grid_ref(point) else { return };
+            let geometry = Geometry {
+                columns: self.cols as u32,
+                cell_width: VCW as u32,
+                padding_left: 0,
+                screen_height: (self.rows as f32 * VCH) as u32,
+            };
+            let sel = self
+                .drag_event
+                .set_rectangle(m.alt)
+                .and_then(|e| e.set_position(vx as f64, vy as f64))
+                .and_then(|e| e.apply(&mut self.gesture, &self.term, grid_ref, geometry));
+            if let Ok(sel) = sel {
+                let _ = self.term.set_selection(sel.as_ref());
+            }
+            self.dirty = true;
+        } else if self.term.is_mouse_tracking().unwrap_or(false) {
+            let held = [(1u8, mouse::Button::Left), (2, mouse::Button::Right), (4, mouse::Button::Middle)]
+                .into_iter()
+                .find(|(bit, _)| self.app_buttons & bit != 0)
+                .map(|(_, b)| b);
+            self.send_mouse(mouse::Action::Motion, held, local, m);
+        }
+    }
+
+    pub fn mouse_up(&mut self, local: (f32, f32), button: MouseButton, m: &Modifiers) {
+        let Some((btn, bit)) = mouse_button(button) else { return };
+        if self.selecting && button == MouseButton::Left {
+            let point = self.viewport_point(local);
+            let grid_ref = self.term.grid_ref(point).ok();
+            let _ = self.release_event.apply(&mut self.gesture, &self.term, grid_ref);
+            self.selecting = false;
+            self.dirty = true;
+        } else if self.app_buttons & bit != 0 {
+            self.app_buttons &= !bit;
+            self.send_mouse(mouse::Action::Release, Some(btn), local, m);
+        }
+    }
+
+    /// Scroll wheel over the terminal: wheel buttons to the app if it tracks the
+    /// mouse, otherwise scroll the scrollback. `lines` > 0 means scroll up into history.
+    pub fn wheel(&mut self, lines: isize, local: (f32, f32), m: &Modifiers) {
+        if lines == 0 {
+            return;
+        }
+        if self.term.is_mouse_tracking().unwrap_or(false) {
+            let btn = if lines > 0 { mouse::Button::Four } else { mouse::Button::Five };
+            for _ in 0..lines.unsigned_abs().min(10) {
+                self.send_mouse(mouse::Action::Press, Some(btn), local, m);
+                self.send_mouse(mouse::Action::Release, Some(btn), local, m);
+            }
+        } else {
+            self.scroll(-lines);
+        }
+    }
+
+    // ----- rendering -----
+
+    /// Current frame, rebuilt from libghostty's render state only when something changed.
     pub fn frame(&mut self) -> Rc<TermFrame> {
         if self.dirty {
             match self.build_frame() {
@@ -273,6 +584,13 @@ impl TerminalSession {
         let mut frame = TermFrame {
             background: hsla(default_bg),
             cursor_color: snapshot.cursor_color()?.map(hsla).unwrap_or(hsla(default_fg)),
+            cursor_style: match snapshot.cursor_visual_style()? {
+                CursorVisualStyle::Block => CursorShape::Block,
+                CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
+                CursorVisualStyle::Bar => CursorShape::Bar,
+                CursorVisualStyle::Underline => CursorShape::Underline,
+                _ => CursorShape::Block,
+            },
             exited: self.exited,
             ..Default::default()
         };
@@ -290,7 +608,9 @@ impl TerminalSession {
             let mut cells = self.cell_it.update(row)?;
             let mut col: u16 = 0;
             let mut span: Option<(u16, u16, Hsla)> = None; // (start, len, color)
+            let mut new_segment = true;
             while let Some(cell) = cells.next() {
+                let wide = cell.raw_cell().and_then(|c| c.wide()).unwrap_or(CellWide::Narrow);
                 let mut fg = cell.fg_color()?.unwrap_or(default_fg);
                 let mut bg = cell.bg_color()?;
                 let mut bold = false;
@@ -303,9 +623,12 @@ impl TerminalSession {
                     }
                     bold = style.bold;
                 }
+                let mut bg = bg.map(hsla);
+                if cell.is_selected()? {
+                    bg = Some(selection_bg());
+                }
 
                 // Background spans, merged across adjacent cells of the same color.
-                let bg = bg.map(hsla);
                 match (&mut span, bg) {
                     (Some((_, len, c)), Some(b)) if *c == b => *len += 1,
                     (_, b) => {
@@ -316,6 +639,13 @@ impl TerminalSession {
                     }
                 }
 
+                if matches!(wide, CellWide::SpacerTail | CellWide::SpacerHead) {
+                    // The wide glyph before this already covers the cell.
+                    new_segment = true;
+                    col += 1;
+                    continue;
+                }
+
                 grapheme.clear();
                 if cell.graphemes_len()? > 0 {
                     cell.graphemes_utf8(&mut grapheme)?;
@@ -323,12 +653,21 @@ impl TerminalSession {
                 if grapheme.is_empty() {
                     grapheme.push(' ');
                 }
-                let color = hsla(fg);
-                match line.runs.last_mut() {
-                    Some((len, c, b)) if *c == color && *b == bold => *len += grapheme.len(),
-                    _ => line.runs.push((grapheme.len(), color, bold)),
+                if new_segment {
+                    line.segments.push(Segment { col, ..Default::default() });
+                    new_segment = false;
                 }
-                line.text.push_str(&grapheme);
+                let seg = line.segments.last_mut().unwrap();
+                let color = hsla(fg);
+                match seg.runs.last_mut() {
+                    Some((len, c, b)) if *c == color && *b == bold => *len += grapheme.len(),
+                    _ => seg.runs.push((grapheme.len(), color, bold)),
+                }
+                seg.text.push_str(&grapheme);
+                seg.end_col = col + if wide == CellWide::Wide { 2 } else { 1 };
+                if wide == CellWide::Wide {
+                    new_segment = true;
+                }
                 col += 1;
             }
             if let Some((s, l, c)) = span.take() {
@@ -341,80 +680,116 @@ impl TerminalSession {
     }
 }
 
-/// Paint a terminal frame into `bounds` at the given zoom.
-pub fn paint_frame(
-    frame: &TermFrame,
-    bounds: Bounds<Pixels>,
-    zoom: f32,
-    focused: bool,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.paint_quad(fill(bounds, frame.background));
+/// Cell geometry for painting at a given zoom.
+pub struct CellMetrics {
+    pub font_size: Pixels,
+    pub cell_w: Pixels,
+    pub line_h: Pixels,
+}
 
+pub fn cell_metrics(zoom: f32, window: &Window) -> CellMetrics {
     let font_size = px(BASE_FONT_SIZE * zoom);
-    let base = term_font();
-    let font_id = window.text_system().resolve_font(&base);
+    let font_id = window.text_system().resolve_font(&term_font());
     let cell_w = window
         .text_system()
         .advance(font_id, font_size, 'M')
         .map(|s| s.width)
         .unwrap_or(font_size * 0.6);
-    let line_h = font_size * LINE_HEIGHT_FACTOR;
+    CellMetrics { font_size, cell_w, line_h: font_size * LINE_HEIGHT_FACTOR }
+}
+
+/// Paint a terminal frame into `bounds` at the given zoom.
+/// `preedit` is uncommitted IME text, drawn at the cursor.
+pub fn paint_frame(
+    frame: &TermFrame,
+    bounds: Bounds<Pixels>,
+    zoom: f32,
+    focused: bool,
+    preedit: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.paint_quad(fill(bounds, frame.background));
+
+    let CellMetrics { font_size, cell_w, line_h } = cell_metrics(zoom, window);
+    let base = term_font();
     let origin = bounds.origin + point(px(PADDING * zoom), px(PADDING * zoom));
+    let cell_origin = |col: u16, row: usize| origin + point(cell_w * col as f32, line_h * row as f32);
 
     for &(row, col, len, color) in &frame.bg_spans {
         window.paint_quad(fill(
-            Bounds::new(
-                origin + point(cell_w * col as f32, line_h * row as f32),
-                size(cell_w * len as f32, line_h),
-            ),
+            Bounds::new(cell_origin(col, row as usize), size(cell_w * len as f32, line_h)),
             color,
         ));
     }
 
-    // Below ~4px text is unreadable; skip shaping and just show the background.
-    let draw_text = font_size > px(4.0);
-    if draw_text {
+    if font_size < px(MIN_GLYPH_FONT_PX) {
+        // Zoomed far out: one colored block per word. Much cheaper than shaping,
+        // and reads like a minimap of the output.
+        for (i, line) in frame.lines.iter().enumerate() {
+            for seg in &line.segments {
+                paint_blocks(seg, cell_origin(seg.col, i), cell_w, line_h, window);
+            }
+        }
+    } else {
         let bold = base.clone().bold();
         for (i, line) in frame.lines.iter().enumerate() {
-            if line.text.trim_end().is_empty() {
-                continue;
+            for seg in &line.segments {
+                if seg.text.trim_end().is_empty() {
+                    continue;
+                }
+                let runs: Vec<TextRun> = seg
+                    .runs
+                    .iter()
+                    .map(|&(len, color, is_bold)| TextRun {
+                        len,
+                        font: if is_bold { bold.clone() } else { base.clone() },
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    })
+                    .collect();
+                let shaped = window.text_system().shape_line(
+                    seg.text.clone().into(),
+                    font_size,
+                    &runs,
+                    Some(cell_w),
+                );
+                let _ = shaped.paint(cell_origin(seg.col, i), line_h, TextAlign::Left, None, window, cx);
             }
-            let runs: Vec<TextRun> = line
-                .runs
-                .iter()
-                .map(|&(len, color, is_bold)| TextRun {
-                    len,
-                    font: if is_bold { bold.clone() } else { base.clone() },
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                })
-                .collect();
-            let shaped =
-                window.text_system().shape_line(line.text.clone().into(), font_size, &runs, Some(cell_w));
-            let _ = shaped.paint(
-                origin + point(px(0.), line_h * i as f32),
-                line_h,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
         }
     }
 
     if let Some((cx_, cy)) = frame.cursor {
-        let r = Bounds::new(
-            origin + point(cell_w * cx_ as f32, line_h * cy as f32),
-            size(cell_w, line_h),
-        );
-        if focused {
-            window.paint_quad(fill(r, frame.cursor_color.opacity(0.6)));
-        } else {
-            window.paint_quad(gpui::outline(r, frame.cursor_color, gpui::BorderStyle::Solid));
+        let at = cell_origin(cx_, cy as usize);
+        let full = Bounds::new(at, size(cell_w, line_h));
+        let thick = px((1.5 * zoom).max(1.0));
+        let shape = if focused { frame.cursor_style } else { CursorShape::BlockHollow };
+        let c = frame.cursor_color;
+        match shape {
+            CursorShape::Block => window.paint_quad(fill(full, c.opacity(0.6))),
+            CursorShape::BlockHollow => {
+                window.paint_quad(gpui::outline(full, c, gpui::BorderStyle::Solid))
+            }
+            CursorShape::Bar => window.paint_quad(fill(Bounds::new(at, size(thick * 1.5, line_h)), c)),
+            CursorShape::Underline => window.paint_quad(fill(
+                Bounds::new(at + point(px(0.), line_h - thick * 1.5), size(cell_w, thick * 1.5)),
+                c,
+            )),
+        }
+
+        if let Some(text) = preedit.filter(|t| !t.is_empty()) {
+            let run = TextRun {
+                len: text.len(),
+                font: base.clone(),
+                color: rgb(0xffffff).into(),
+                background_color: Some(rgb(0x313244).into()),
+                underline: Some(UnderlineStyle { thickness: thick, color: Some(c), wavy: false }),
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(text.to_string().into(), font_size, &[run], None);
+            let _ = shaped.paint(at, line_h, TextAlign::Left, None, window, cx);
         }
     }
 
@@ -429,9 +804,52 @@ pub fn paint_frame(
             strikethrough: None,
         };
         let shaped = window.text_system().shape_line(text.into(), font_size, &[run], None);
-        let y = line_h * frame.lines.len().saturating_sub(1) as f32;
-        let _ = shaped.paint(origin + point(px(0.), y), line_h, TextAlign::Left, None, window, cx);
+        let row = frame.lines.len().saturating_sub(1);
+        let _ = shaped.paint(cell_origin(0, row), line_h, TextAlign::Left, None, window, cx);
     }
+}
+
+fn paint_blocks(seg: &Segment, origin: gpui::Point<Pixels>, cell_w: Pixels, line_h: Pixels, window: &mut Window) {
+    let mut col = 0usize;
+    let mut run_iter = seg.runs.iter();
+    let mut run_left = 0usize;
+    let mut color = Hsla::default();
+    let mut word: Option<(usize, Hsla)> = None; // (start col, color)
+    let h = line_h * 0.55;
+    let y = origin.y + (line_h - h) / 2.;
+    let flush = |word: &mut Option<(usize, Hsla)>, end: usize, window: &mut Window| {
+        if let Some((start, c)) = word.take() {
+            window.paint_quad(fill(
+                Bounds::new(point(origin.x + cell_w * start as f32, y), size(cell_w * (end - start) as f32, h)),
+                c.opacity(0.7),
+            ));
+        }
+    };
+    for ch in seg.text.chars() {
+        while run_left == 0 {
+            match run_iter.next() {
+                Some(&(len, c, _)) => {
+                    run_left = len;
+                    color = c;
+                }
+                None => break,
+            }
+        }
+        run_left = run_left.saturating_sub(ch.len_utf8());
+        if ch.is_whitespace() {
+            flush(&mut word, col, window);
+        } else {
+            match word {
+                Some((_, c)) if c == color => {}
+                _ => {
+                    flush(&mut word, col, window);
+                    word = Some((col, color));
+                }
+            }
+        }
+        col += 1;
+    }
+    flush(&mut word, col, window);
 }
 
 /// Map a gpui key name to a Ghostty key and its unshifted codepoint.
@@ -452,6 +870,14 @@ fn map_key(name: &str) -> Option<(Key, char)> {
         "pagedown" => (Key::PageDown, '\0'),
         "delete" => (Key::Delete, '\0'),
         "insert" => (Key::Insert, '\0'),
+        "f5" => (Key::F5, '\0'),
+        "f6" => (Key::F6, '\0'),
+        "f7" => (Key::F7, '\0'),
+        "f8" => (Key::F8, '\0'),
+        "f9" => (Key::F9, '\0'),
+        "f10" => (Key::F10, '\0'),
+        "f11" => (Key::F11, '\0'),
+        "f12" => (Key::F12, '\0'),
         "-" => (Key::Minus, '-'),
         "=" => (Key::Equal, '='),
         "[" => (Key::BracketLeft, '['),
@@ -463,7 +889,7 @@ fn map_key(name: &str) -> Option<(Key, char)> {
         "." => (Key::Period, '.'),
         "/" => (Key::Slash, '/'),
         "`" => (Key::Backquote, '`'),
-        s if s.len() == 1 => {
+        s if s.chars().count() == 1 => {
             let c = s.chars().next()?;
             let key = match c {
                 'a'..='z' => {
@@ -496,13 +922,13 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn screen_text(s: &mut TerminalSession) -> String {
+    pub(crate) fn screen_text(s: &mut TerminalSession) -> String {
         s.dirty = true;
-        s.frame().lines.iter().map(|l| l.text.trim_end().to_string()).collect::<Vec<_>>().join("\n")
+        s.frame().lines.iter().map(|l| l.text().trim_end().to_string()).collect::<Vec<_>>().join("\n")
     }
 
     /// Pump PTY output into the terminal until `pred` holds on the screen text.
-    fn pump_until(
+    pub(crate) fn pump_until(
         s: &mut TerminalSession,
         rx: &async_channel::Receiver<Vec<u8>>,
         pred: impl Fn(&str) -> bool,
@@ -524,26 +950,42 @@ mod tests {
         Keystroke { key: key.into(), key_char: ch.map(Into::into), ..Default::default() }
     }
 
+    /// Simulate the platform: key_down first, then the text input handler if declined.
+    fn type_key(s: &mut TerminalSession, k: Keystroke) {
+        if !s.key_down(&k)
+            && let Some(t) = k.key_char.clone()
+        {
+            s.commit_text(&t, Some(&k));
+        }
+    }
+
+    fn shifted(key: &str, ch: &str) -> Keystroke {
+        Keystroke { modifiers: Modifiers::shift(), ..keystroke(key, Some(ch)) }
+    }
+
+    /// A clean zsh with a known prompt.
+    fn zsh() -> (TerminalSession, async_channel::Receiver<Vec<u8>>) {
+        let (mut s, rx) = TerminalSession::spawn_local("/bin/zsh", &["-f"], 80, 24, 8., 17.).unwrap();
+        s.write_pty(b"PS1='READY> '\r");
+        pump_until(&mut s, &rx, |t| t.contains("READY> "));
+        (s, rx)
+    }
+
     #[test]
     fn zsh_round_trip_through_libghostty() {
-        // Override the prompt so the test does not depend on the user's zsh config.
-        let (mut s, rx) = TerminalSession::spawn("/bin/zsh", &["-l"], 80, 24, 8., 17.).unwrap();
-        s.write_pty(b"PS1='READY> '; unsetopt zle\r");
-        pump_until(&mut s, &rx, |t| t.contains("READY> "));
-
-        // Type through the gpui -> Ghostty key encoder path.
+        let (mut s, rx) = zsh();
         for c in "echo $((6*7))".chars() {
             let k = match c {
                 ' ' => keystroke("space", Some(" ")),
-                '$' => Keystroke { modifiers: gpui::Modifiers::shift(), ..keystroke("4", Some("$")) },
-                '(' => Keystroke { modifiers: gpui::Modifiers::shift(), ..keystroke("9", Some("(")) },
-                ')' => Keystroke { modifiers: gpui::Modifiers::shift(), ..keystroke("0", Some(")")) },
-                '*' => Keystroke { modifiers: gpui::Modifiers::shift(), ..keystroke("8", Some("*")) },
+                '$' => shifted("4", "$"),
+                '(' => shifted("9", "("),
+                ')' => shifted("0", ")"),
+                '*' => shifted("8", "*"),
                 c => keystroke(&c.to_string(), Some(&c.to_string())),
             };
-            assert!(s.key_down(&k), "key {c:?} not handled");
+            type_key(&mut s, k);
         }
-        assert!(s.key_down(&keystroke("enter", Some("\n"))));
+        type_key(&mut s, keystroke("enter", Some("\n")));
 
         let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "42"));
         assert!(text.lines().any(|l| l.trim() == "42"), "screen was:\n{text}");
@@ -552,13 +994,107 @@ mod tests {
         s.write_pty(b"printf '\\033[31mRED\\033[0m\\n'\r");
         pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "RED"));
         let frame = s.frame();
-        let red_line = frame.lines.iter().find(|l| l.text.trim() == "RED").expect("RED line");
-        let (_, color, _) = red_line.runs[0];
+        let red_line = frame.lines.iter().find(|l| l.text().trim() == "RED").expect("RED line");
+        let (_, color, _) = red_line.segments[0].runs[0];
         let rgba = gpui::Rgba::from(color);
         assert!(rgba.r > 0.5 && rgba.g < 0.5, "expected red, got {rgba:?}");
     }
-}
 
+    #[test]
+    fn ctrl_c_and_ime_commit() {
+        let (mut s, rx) = zsh();
+        // An IME commit (no matching keystroke) is written as raw UTF-8.
+        s.commit_text("echo 日本", None);
+        type_key(&mut s, keystroke("enter", Some("\n")));
+        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "日本"));
+        assert!(text.lines().any(|l| l.trim() == "日本"), "screen was:\n{text}");
+
+        // Ctrl-C goes through the encoder and interrupts a running command.
+        s.commit_text("sleep 30", None);
+        type_key(&mut s, keystroke("enter", Some("\n")));
+        std::thread::sleep(Duration::from_millis(200));
+        let ctrl_c = Keystroke { modifiers: Modifiers::control(), ..keystroke("c", None) };
+        assert!(s.key_down(&ctrl_c));
+        s.commit_text("echo after", None);
+        type_key(&mut s, keystroke("enter", Some("\n")));
+        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "after"));
+        assert!(text.lines().any(|l| l.trim() == "after"), "screen was:\n{text}");
+    }
+
+    #[test]
+    fn wide_chars_keep_columns() {
+        let (mut s, rx) = zsh();
+        s.write_pty("printf '日本X\\n'\r".as_bytes());
+        pump_until(&mut s, &rx, |t| t.lines().any(|l| l.contains("日本X") && !l.contains("printf")));
+        let frame = s.frame();
+        let line = frame.lines.iter().find(|l| l.text().starts_with("日本X")).expect("line");
+        // Each wide char is its own segment; X lands in column 4.
+        let x = line.segments.iter().find(|seg| seg.text.starts_with('X')).expect("X segment");
+        assert_eq!(x.col, 4);
+    }
+
+    #[test]
+    fn app_mouse_focus_and_bracketed_paste() {
+        let (mut s, rx) = zsh();
+        // Turn on SGR mouse tracking, focus reporting and bracketed paste, then echo raw input.
+        s.write_pty(b"printf '\\033[?1000h\\033[?1006h\\033[?1004h\\033[?2004h'; stty -echo; cat -v\r");
+        std::thread::sleep(Duration::from_millis(300));
+        pump_until(&mut s, &rx, |_| true);
+        let none = Modifiers::default();
+        assert!(s.wants_mouse(&none));
+        assert!(!s.wants_mouse(&Modifiers::shift()), "shift should override app mouse");
+
+        // Click at column 4, row 2 (0-based) -> SGR press `ESC[<0;5;3M`.
+        s.mouse_down((4.5 * 8., 2.5 * 17.), MouseButton::Left, &none);
+        s.mouse_up((4.5 * 8., 2.5 * 17.), MouseButton::Left, &none);
+        s.set_focus(true);
+        s.set_focus(false);
+        s.paste("hi");
+        s.write_pty(b"\r");
+        let t = pump_until(&mut s, &rx, |t| t.contains("^[[201~"));
+        assert!(t.contains("^[[<0;5;3M") && t.contains("^[[<0;5;3m"), "mouse:\n{t}");
+        assert!(t.contains("^[[I^[[O"), "focus:\n{t}");
+        assert!(t.contains("^[[200~hi^[[201~"), "paste:\n{t}");
+    }
+
+    #[test]
+    fn selection_paste_and_resize() {
+        let (mut s, rx) = zsh();
+        s.write_pty(b"echo hello-world foo\r");
+        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "hello-world foo"));
+        let row = text.lines().position(|l| l.trim() == "hello-world foo").unwrap() as f32;
+
+        // Double-click on "world" selects the word under the cursor.
+        let at = (7.5 * 8., (row + 0.5) * 17.);
+        let none = Modifiers::default();
+        s.mouse_down(at, MouseButton::Left, &none);
+        s.mouse_up(at, MouseButton::Left, &none);
+        s.mouse_down(at, MouseButton::Left, &none);
+        s.mouse_up(at, MouseButton::Left, &none);
+        let word = s.selection_text().unwrap_or_default();
+        assert!(word == "hello-world" || word == "world", "double-click selected {word:?}");
+
+        // Drag selects a range.
+        s.clear_selection();
+        std::thread::sleep(Duration::from_millis(600)); // past the double-click interval
+        s.mouse_down((0.5 * 8., (row + 0.5) * 17.), MouseButton::Left, &none);
+        s.mouse_move((4.9 * 8., (row + 0.5) * 17.), &none);
+        s.mouse_up((4.9 * 8., (row + 0.5) * 17.), MouseButton::Left, &none);
+        assert_eq!(s.selection_text().as_deref(), Some("hello"));
+
+        // Paste goes through bracketed-paste encoding.
+        s.paste("echo pasted");
+        type_key(&mut s, keystroke("enter", Some("\n")));
+        let t = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "pasted"));
+        assert!(t.lines().any(|l| l.trim() == "pasted"), "screen was:\n{t}");
+
+        // Resize reaches the shell.
+        s.resize(100, 30);
+        s.write_pty(b"stty size\r");
+        let t = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "30 100"));
+        assert!(t.lines().any(|l| l.trim() == "30 100"), "screen was:\n{t}");
+    }
+}
 
 #[cfg(test)]
 mod bench {
@@ -570,12 +1106,14 @@ mod bench {
     #[ignore]
     fn bench_frame() {
         let (cols, rows) = (200u16, 60u16);
-        let (mut s, _rx) = TerminalSession::spawn("/bin/sh", &[], cols, rows, 8., 17.).unwrap();
+        let (mut s, _rx) = TerminalSession::spawn_local("/bin/sh", &[], cols, rows, 8., 17.).unwrap();
         // A screenful of colored text: worst case for run building.
         let mut screen = Vec::new();
         for r in 0..rows as usize {
             for c in 0..cols as usize {
-                screen.extend_from_slice(format!("\x1b[38;5;{}m{}", (r * 7 + c) % 256, (b'a' + (c % 26) as u8) as char).as_bytes());
+                screen.extend_from_slice(
+                    format!("\x1b[38;5;{}m{}", (r * 7 + c) % 256, (b'a' + (c % 26) as u8) as char).as_bytes(),
+                );
             }
             screen.extend_from_slice(b"\r\n");
         }
@@ -585,7 +1123,12 @@ mod bench {
             s.feed(&screen);
         }
         let parse = t.elapsed();
-        eprintln!("vt_write: {} MB in {:?} = {:.0} MB/s", bytes / 1_000_000, parse, bytes as f64 / 1e6 / parse.as_secs_f64());
+        eprintln!(
+            "vt_write: {} MB in {:?} = {:.0} MB/s",
+            bytes / 1_000_000,
+            parse,
+            bytes as f64 / 1e6 / parse.as_secs_f64()
+        );
 
         let n = 200;
         let t = Instant::now();
@@ -596,3 +1139,4 @@ mod bench {
         eprintln!("build_frame {cols}x{rows}: {:?} per frame", t.elapsed() / n);
     }
 }
+

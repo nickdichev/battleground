@@ -1,5 +1,6 @@
 mod camera;
 mod canvas;
+mod pty;
 mod terminal;
 
 use gpui::{
@@ -62,7 +63,7 @@ mod screenshot {
         std::fs::create_dir_all(&dir).unwrap();
         cx.spawn(async move |cx| {
             let executor = cx.background_executor().clone();
-            let shots = [(2500, "01-initial"), (1200, "02-typed-moved-zoomed-out"), (600, "03-recalled-f1"), (600, "04-zoomed-in")];
+            let shots = [(2500, "01-initial"), (1200, "02-typed-moved-zoomed-out"), (600, "03-recalled-f1"), (600, "04-zoomed-in"), (600, "05-blocks-zoomed-out")];
             for (step, (delay, name)) in shots.into_iter().enumerate() {
                 if step > 0 {
                     window
