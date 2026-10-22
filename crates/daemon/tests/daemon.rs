@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use battleground_proto::{ClientMsg, DaemonMsg, PROTOCOL_VERSION, read_frame, write_frame};
+use battleground_proto::{ClientMsg, CreateSpec, DaemonMsg, PROTOCOL_VERSION, read_frame, write_frame};
 use libghostty_vt::{Terminal, TerminalOptions, render::{CellIterator, RenderState, RowIterator}};
 
 struct Daemon {
@@ -100,7 +100,7 @@ fn pump(c: &mut Client, term: &mut Terminal<'_, '_>, pred: impl Fn(&str) -> bool
 fn create_detach_reattach_snapshot() {
     let d = start_daemon("reattach");
     let mut c = Client::connect(&d);
-    c.send(ClientMsg::Create { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 80, rows: 24, meta: "{\"x\":1}".into() });
+    c.send(ClientMsg::Create(CreateSpec { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 80, rows: 24, meta: "{\"x\":1}".into(), ..Default::default() }));
     let id = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
     c.send(ClientMsg::Attach { id });
 
@@ -139,7 +139,7 @@ fn create_detach_reattach_snapshot() {
 fn alt_screen_reattach() {
     let d = start_daemon("alt");
     let mut c = Client::connect(&d);
-    c.send(ClientMsg::Create { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 80, rows: 24, meta: String::new() });
+    c.send(ClientMsg::Create(CreateSpec { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 80, rows: 24, meta: String::new(), ..Default::default() }));
     let id = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
     c.send(ClientMsg::Attach { id });
     let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 1000 }).unwrap();
@@ -172,7 +172,7 @@ fn alt_screen_reattach() {
 fn latency_round_trip() {
     let d = start_daemon("latency");
     let mut c = Client::connect(&d);
-    c.send(ClientMsg::Create { program: "/bin/cat".into(), args: vec![], cols: 80, rows: 24, meta: String::new() });
+    c.send(ClientMsg::Create(CreateSpec { program: "/bin/cat".into(), args: vec![], cols: 80, rows: 24, meta: String::new(), ..Default::default() }));
     let id = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
     c.send(ClientMsg::Attach { id });
     assert!(matches!(c.recv(), DaemonMsg::Snapshot { .. }));

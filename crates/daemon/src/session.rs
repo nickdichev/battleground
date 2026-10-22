@@ -5,11 +5,11 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result};
-use battleground_proto::{DaemonMsg, SessionId, SessionInfo};
+use battleground_proto::{CreateSpec, DaemonMsg, ENV_SESSION_ID, ENV_SOCKET, SessionId, SessionInfo, socket_path};
 use libghostty_vt::{
     Terminal, TerminalOptions,
     fmt::{Format, Formatter, FormatterOptions},
-    render::{CursorVisualStyle, RenderState},
+    render::{CellIterator, CursorVisualStyle, RenderState, RowIterator},
     terminal::{
         ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
         PrimaryDeviceAttributes, SecondaryDeviceAttributes, SizeReportSize,
@@ -27,6 +27,7 @@ pub enum SessionCmd {
     Input(Vec<u8>),
     Resize { cols: u16, rows: u16, cell_width: u16, cell_height: u16 },
     Kill,
+    ReadScreen { scrollback: bool, reply: mpsc::Sender<DaemonMsg> },
 }
 
 pub struct SessionHandle {
@@ -34,26 +35,37 @@ pub struct SessionHandle {
     pub info: Arc<Mutex<SessionInfo>>,
 }
 
-pub fn spawn(
-    id: SessionId,
-    program: &str,
-    args: &[String],
-    cols: u16,
-    rows: u16,
-    meta: String,
-    shared: Shared,
-) -> Result<SessionHandle> {
+pub fn spawn(id: SessionId, spec: CreateSpec, shared: Shared) -> Result<SessionHandle> {
+    let CreateSpec { program, args, cols, rows, meta, name, role, tags, parent, cwd, env } = spec;
     let pair = native_pty_system()
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .context("openpty")?;
-    let mut cmd = CommandBuilder::new(program);
-    cmd.args(args);
-    if let Some(home) = std::env::var_os("HOME") {
-        cmd.cwd(home);
+    let mut cmd = CommandBuilder::new(&program);
+    cmd.args(&args);
+    match cwd {
+        Some(dir) => cmd.cwd(dir),
+        None => {
+            if let Some(home) = std::env::var_os("HOME") {
+                cmd.cwd(home);
+            }
+        }
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "battleground");
+    // So agents (and their hooks) can run `bgr` against this daemon, as themselves.
+    cmd.env(ENV_SESSION_ID, id.to_string());
+    let sock = socket_path();
+    let sock = std::fs::canonicalize(&sock).unwrap_or(sock);
+    cmd.env(ENV_SOCKET, sock);
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        // `bgr` is built next to battleground-daemon.
+        let path = std::env::var("PATH").unwrap_or_default();
+        cmd.env("PATH", format!("{}:{path}", dir.display()));
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     let child = pair.slave.spawn_command(cmd).context("spawn")?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader()?;
@@ -78,11 +90,16 @@ pub fn spawn(
         }
     })?;
 
-    let command = std::iter::once(program.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
+    let command = std::iter::once(program.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ");
     let info = Arc::new(Mutex::new(SessionInfo {
         id,
+        name,
+        role: role.filter(|r| !r.is_empty()),
+        tags,
+        parent,
         command,
         title: String::new(),
+        pwd: String::new(),
         cols,
         rows,
         alive: true,
@@ -155,17 +172,32 @@ fn run(
         match cmd {
             SessionCmd::Output(data) => {
                 term.vt_write(&data);
-                if let Ok(t) = term.title() {
+                let changed = {
                     let mut i = info.lock().unwrap();
-                    if i.title != t {
+                    let mut changed = false;
+                    if let Ok(t) = term.title()
+                        && i.title != t
+                    {
                         i.title = t.to_string();
+                        changed = true;
                     }
+                    if let Ok(p) = term.pwd()
+                        && i.pwd != p
+                    {
+                        i.pwd = p.to_string();
+                        changed = true;
+                    }
+                    changed
+                };
+                if changed {
+                    shared.lock().unwrap().session_changed(id);
                 }
                 clients.retain(|(_, tx)| tx.send(DaemonMsg::Output { id, data: data.clone() }).is_ok());
             }
             SessionCmd::Eof => {
                 info.lock().unwrap().alive = false;
                 let _ = child.wait();
+                shared.lock().unwrap().session_changed(id);
                 clients.retain(|(_, tx)| tx.send(DaemonMsg::Exited { id }).is_ok());
             }
             SessionCmd::Attach { client, tx } => {
@@ -203,9 +235,13 @@ fn run(
                 let _ = child.kill();
                 break;
             }
+            SessionCmd::ReadScreen { scrollback, reply } => {
+                let text = screen_text(&term, scrollback).unwrap_or_default();
+                let _ = reply.send(DaemonMsg::Screen { id, text });
+            }
         }
     }
-    shared.lock().unwrap().sessions.remove(&id);
+    shared.lock().unwrap().session_removed(id);
     Ok(())
 }
 
@@ -252,3 +288,37 @@ pub fn snapshot(term: &Terminal<'_, '_>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+
+/// The screen as plain text: the visible rows (trailing blank lines dropped),
+/// or with `scrollback`, all history plus the screen.
+pub fn screen_text(term: &Terminal<'_, '_>, scrollback: bool) -> Result<String> {
+    if scrollback {
+        let opts = FormatterOptions::new().with_format(Format::Plain).with_unwrap(true).with_trim(true);
+        let mut f = Formatter::new(term, opts)?;
+        let out = String::from_utf8_lossy(&f.format_alloc(None)?.to_vec()).trim_end().to_string();
+        return Ok(out + "\n");
+    }
+    let mut rs = RenderState::new()?;
+    let mut ri = RowIterator::new()?;
+    let mut ci = CellIterator::new()?;
+    let snap = rs.update(term)?;
+    let mut rows = ri.update(&snap)?;
+    let mut lines = Vec::new();
+    while let Some(row) = rows.next() {
+        let mut cells = ci.update(row)?;
+        let mut line = String::new();
+        while let Some(cell) = cells.next() {
+            let g = cell.graphemes()?;
+            if g.is_empty() {
+                line.push(' ');
+            } else {
+                line.extend(g);
+            }
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    Ok(lines.join("\n") + "\n")
+}

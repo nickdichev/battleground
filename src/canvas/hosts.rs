@@ -1,20 +1,24 @@
 //! Terminal nodes backed by battleground-daemon sessions, on this machine
 //! and on remote hosts. Sessions outlive the app: on launch we list what
 //! each daemon has and reattach, restoring screens from VT snapshots.
+//!
+//! The app also subscribes to each daemon's change events, so sessions and
+//! cards created by agents through `bgr` appear on the canvas live.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use battleground_proto::{ClientMsg, DaemonMsg, SessionId};
+use battleground_proto::{Card, CardColor, CardId, ClientMsg, CreateSpec, DaemonMsg, SessionId, SessionInfo};
 use gpui::{Context, Hsla, Keystroke, Point, point, rgb, size};
 
-use super::{CanvasView, Node, NodeKind, Region};
+use super::{CanvasView, Node, NodeKind, Pin, Region};
 use crate::remote::{Connection, HostEvent, HostSpec, RemotePty, decode_meta, encode_meta};
 use crate::terminal::TerminalSession;
 
 const DEFAULT_GRID: (u16, u16) = (90, 26);
 const RECONNECT_AFTER: Duration = Duration::from_secs(2);
+pub const CARD_SIZE: (f32, f32) = (200., 84.);
 
 /// Run the host user's own login shell, whatever it is.
 const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"];
@@ -22,6 +26,39 @@ const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"
 fn host_color(i: usize) -> Hsla {
     const COLORS: [u32; 5] = [0x89b4fa, 0xcba6f7, 0xfab387, 0x94e2d5, 0xf5c2e7];
     rgb(COLORS[i % COLORS.len()]).into()
+}
+
+pub fn card_color(c: CardColor) -> Hsla {
+    rgb(match c {
+        CardColor::Red => 0xf38ba8,
+        CardColor::Yellow => 0xf9e2af,
+        CardColor::Green => 0xa6e3a1,
+        CardColor::Blue => 0x89b4fa,
+    })
+    .into()
+}
+
+fn card_title(c: CardColor) -> &'static str {
+    match c {
+        CardColor::Red => "Blocked",
+        CardColor::Yellow => "Note",
+        CardColor::Green => "Done",
+        CardColor::Blue => "Card",
+    }
+}
+
+/// Color for a role chip. Known roles get fixed colors; others are hashed.
+pub fn role_color(role: &str) -> Hsla {
+    let c = match role {
+        "orchestrator" => 0xf9e2af,
+        "worker" => 0x94e2d5,
+        "reviewer" => 0xcba6f7,
+        _ => {
+            const OTHER: [u32; 4] = [0xfab387, 0xf5c2e7, 0x89dceb, 0xb4befe];
+            OTHER[role.bytes().map(|b| b as usize).sum::<usize>() % OTHER.len()]
+        }
+    };
+    rgb(c).into()
 }
 
 pub struct Host {
@@ -32,10 +69,18 @@ pub struct Host {
     region: usize,
     /// Daemon session id → node id.
     nodes: HashMap<SessionId, usize>,
+    /// Latest info for every session the daemon has told us about.
+    infos: HashMap<SessionId, SessionInfo>,
+    /// Sessions we sent `Attach` for and haven't got a snapshot from yet.
+    attaching: HashSet<SessionId>,
     /// Positions for sessions we asked to create (`Created` replies arrive in order).
     pending_creates: VecDeque<Point<f32>>,
     /// Positions for sessions not yet attached (from saved meta or creation).
     pending_pos: HashMap<SessionId, Point<f32>>,
+    /// Daemon card id → (node id, session it's pinned to).
+    cards: HashMap<CardId, (usize, Option<SessionId>)>,
+    /// Nodes waiting for their parent's node before they can be placed.
+    unplaced: HashSet<SessionId>,
     created_default: bool,
 }
 
@@ -60,8 +105,12 @@ impl CanvasView {
                 generation: 0,
                 region,
                 nodes: HashMap::new(),
+                infos: HashMap::new(),
+                attaching: HashSet::new(),
                 pending_creates: VecDeque::new(),
                 pending_pos: HashMap::new(),
+                cards: HashMap::new(),
+                unplaced: HashSet::new(),
                 created_default: false,
             });
             self.connect_host(i, cx);
@@ -74,7 +123,9 @@ impl CanvasView {
         let generation = h.generation;
         match Connection::open(&h.spec) {
             Ok((conn, rx)) => {
+                conn.send(ClientMsg::Subscribe);
                 h.conn = Some(conn);
+                h.attaching.clear();
                 self.regions[h.region].label = format!("{} · connecting…", h.spec.name);
                 cx.spawn(async move |this, cx| {
                     while let Ok(ev) = rx.recv().await {
@@ -104,7 +155,7 @@ impl CanvasView {
         .detach();
     }
 
-    fn send(&self, host: usize, msg: ClientMsg) {
+    pub(super) fn send(&self, host: usize, msg: ClientMsg) {
         if let Some(c) = &self.hosts[host].conn {
             c.send(msg);
         }
@@ -115,6 +166,17 @@ impl CanvasView {
         let ni = self.node_index(node_id)?;
         let ti = self.session_of(ni)?;
         self.terminals.get_mut(ti)
+    }
+
+    fn attach(&mut self, i: usize, id: SessionId) {
+        if self.hosts[i].attaching.insert(id) {
+            self.send(i, ClientMsg::Attach { id });
+        }
+    }
+
+    /// Node id of a session's terminal node, if it's on the canvas.
+    pub(super) fn session_node(&self, host: usize, id: SessionId) -> Option<usize> {
+        self.hosts.get(host)?.nodes.get(&id).copied()
     }
 
     fn on_host_event(&mut self, i: usize, generation: u64, ev: HostEvent, cx: &mut Context<Self>) {
@@ -148,18 +210,14 @@ impl CanvasView {
                     {
                         self.hosts[i].pending_pos.insert(info.id, point(x, y));
                     }
-                    self.send(i, ClientMsg::Attach { id: info.id });
+                    self.hosts[i].infos.insert(info.id, info.clone());
+                    self.attach(i, info.id);
                 }
                 // Sessions that ended while we were disconnected.
-                let gone: Vec<(SessionId, usize)> = self.hosts[i]
-                    .nodes
-                    .iter()
-                    .filter(|(id, _)| !live.contains(id))
-                    .map(|(id, nid)| (*id, *nid))
-                    .collect();
-                for (id, nid) in gone {
-                    self.hosts[i].nodes.remove(&id);
-                    self.remove_node(nid);
+                let gone: Vec<SessionId> =
+                    self.hosts[i].nodes.keys().filter(|id| !live.contains(id)).copied().collect();
+                for id in gone {
+                    self.forget_session(i, id);
                 }
                 // First run on this machine: start a shell.
                 if list.is_empty() && i == 0 && !self.hosts[i].created_default {
@@ -173,9 +231,26 @@ impl CanvasView {
                 if let Some(pos) = self.hosts[i].pending_creates.pop_front() {
                     self.hosts[i].pending_pos.insert(id, pos);
                 }
-                self.send(i, ClientMsg::Attach { id });
+                self.attach(i, id);
             }
+            HostEvent::Msg(DaemonMsg::SessionChanged(info)) => {
+                let id = info.id;
+                if let Some(ni) = self.hosts[i].nodes.get(&id).and_then(|nid| self.node_index(*nid)) {
+                    self.nodes[ni].info = Some(info.clone());
+                } else if !self.hosts[i].pending_pos.contains_key(&id)
+                    && let Some((x, y)) = decode_meta(&info.meta)
+                {
+                    self.hosts[i].pending_pos.insert(id, point(x, y));
+                }
+                self.hosts[i].infos.insert(id, info);
+                // A session someone else (an agent, via `bg spawn`) created.
+                if !self.hosts[i].nodes.contains_key(&id) {
+                    self.attach(i, id);
+                }
+            }
+            HostEvent::Msg(DaemonMsg::SessionRemoved { id }) => self.forget_session(i, id),
             HostEvent::Msg(DaemonMsg::Snapshot { id, cols, rows, data }) => {
+                self.hosts[i].attaching.remove(&id);
                 self.install_snapshot(i, id, cols, rows, &data);
             }
             HostEvent::Msg(DaemonMsg::Output { id, data }) => {
@@ -188,12 +263,64 @@ impl CanvasView {
                     t.feed(&[]);
                 }
             }
+            HostEvent::Msg(DaemonMsg::Cards(cards)) => self.sync_cards(i, cards),
             HostEvent::Msg(DaemonMsg::Error { message }) => {
                 self.status = format!("{name}: {message}");
             }
-            HostEvent::Msg(DaemonMsg::Pong { .. }) => {}
+            HostEvent::Msg(
+                DaemonMsg::Pong { .. } | DaemonMsg::Screen { .. } | DaemonMsg::CardCreated { .. },
+            ) => {}
         }
         cx.notify();
+    }
+
+    fn forget_session(&mut self, i: usize, id: SessionId) {
+        self.hosts[i].unplaced.remove(&id);
+        self.hosts[i].infos.remove(&id);
+        self.hosts[i].attaching.remove(&id);
+        if let Some(nid) = self.hosts[i].nodes.remove(&id) {
+            self.remove_node(nid);
+        }
+    }
+
+    /// Where a new session's node goes when it has no saved position: to the
+    /// right of the session that spawned it, below its siblings. `None` while
+    /// the parent's node hasn't arrived yet (snapshots come in any order).
+    fn default_pos(&self, i: usize, id: SessionId) -> Option<Point<f32>> {
+        let info = self.hosts[i].infos.get(&id);
+        if let Some(parent) = info.and_then(|s| s.parent)
+            && self.hosts[i].infos.contains_key(&parent)
+        {
+            let pi = self.session_node(i, parent).and_then(|nid| self.node_index(nid))?;
+            let p = &self.nodes[pi];
+            let y = self
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.remote.is_some_and(|(h, s)| h == i && s != id)
+                        && n.info.as_ref().and_then(|s| s.parent) == Some(parent)
+                        && !self.hosts[i].unplaced.contains(&n.remote.unwrap().1)
+                })
+                .map(|n| n.pos.y + n.size.height + 40.)
+                .fold(p.pos.y, f32::max);
+            return Some(point(p.pos.x + p.size.width + 80., y));
+        }
+        let region = &self.regions[self.hosts[i].region];
+        let k = self.hosts[i].nodes.len() as f32;
+        Some(point(region.pos.x + 40. + 30. * k, region.pos.y + 60. + 30. * k))
+    }
+
+    /// Place nodes that were waiting for their parent's node.
+    fn place_unplaced(&mut self, i: usize) {
+        loop {
+            let ready = self.hosts[i].unplaced.iter().copied().find_map(|id| Some((id, self.default_pos(i, id)?)));
+            let Some((id, pos)) = ready else { break };
+            self.hosts[i].unplaced.remove(&id);
+            if let Some(ni) = self.session_node(i, id).and_then(|nid| self.node_index(nid)) {
+                self.nodes[ni].pos = pos;
+                self.save_layout(ni);
+            }
+        }
     }
 
     /// (Re)build a node's terminal from a daemon snapshot. A fresh libghostty
@@ -211,6 +338,7 @@ impl CanvasView {
         };
         session.feed(data);
         let name = self.hosts[i].spec.name.clone();
+        let info = self.hosts[i].infos.get(&id).cloned();
         let existing = self.hosts[i].nodes.get(&id).and_then(|nid| self.node_index(*nid));
         let node_size = self.terminal_node_size(cols, rows);
         match existing {
@@ -220,36 +348,40 @@ impl CanvasView {
                 }
                 self.nodes[ni].size = node_size;
                 self.nodes[ni].badge = Some(name);
+                self.nodes[ni].info = info;
             }
             None => {
                 let ti = self.terminals.len();
                 self.terminals.push(session);
-                let pos = self.hosts[i].pending_pos.remove(&id).unwrap_or_else(|| {
-                    let region = &self.regions[self.hosts[i].region];
-                    let k = self.hosts[i].nodes.len() as f32;
-                    point(region.pos.x + 40. + 30. * k, region.pos.y + 60. + 30. * k)
-                });
+                let saved = self.hosts[i].pending_pos.remove(&id);
+                let placed = saved.or_else(|| self.default_pos(i, id));
+                if placed.is_none() {
+                    self.hosts[i].unplaced.insert(id);
+                }
+                let pos = placed.unwrap_or_else(|| point(self.regions[self.hosts[i].region].pos.x + 40., self.regions[self.hosts[i].region].pos.y + 60.));
                 let nid = self.next_id;
                 self.next_id += 1;
-                self.nodes.push(Node {
-                    id: nid,
-                    title: format!("session {id}"),
-                    kind: NodeKind::Terminal { session: ti },
-                    pos,
-                    size: node_size,
-                    accent: rgb(0xa6e3a1).into(),
-                    badge: Some(name),
-                    remote: Some((i, id)),
-                });
+                let mut node =
+                    Node::new(nid, format!("session {id}"), NodeKind::Terminal { session: ti }, pos, node_size, rgb(0xa6e3a1).into());
+                node.badge = Some(name);
+                node.remote = Some((i, id));
+                node.info = info;
+                self.nodes.push(node);
                 self.hosts[i].nodes.insert(id, nid);
+                if saved.is_none() && placed.is_some() {
+                    let ni = self.nodes.len() - 1;
+                    self.save_layout(ni);
+                }
+                self.place_unplaced(i);
                 if self.focused_node.is_none() {
                     self.set_focused_node(Some(nid));
                 }
+                self.repin_cards(i);
             }
         }
     }
 
-    fn create_session(&mut self, host: usize, pos: Point<f32>) {
+    pub(super) fn create_session(&mut self, host: usize, pos: Point<f32>) {
         if self.hosts[host].conn.is_none() {
             self.status = format!("{} is offline", self.hosts[host].spec.name);
             return;
@@ -258,25 +390,117 @@ impl CanvasView {
         self.hosts[host].pending_creates.push_back(pos);
         self.send(
             host,
-            ClientMsg::Create {
+            ClientMsg::Create(CreateSpec {
                 program: LOGIN_SHELL[0].into(),
                 args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
                 cols,
                 rows,
                 meta: encode_meta(pos.x, pos.y),
-            },
+                ..Default::default()
+            }),
         );
     }
 
     /// Persist a node's position in the daemon so it comes back on reattach.
+    /// Pinned cards store their offset from the node they follow.
     pub(super) fn save_layout(&mut self, node_index: usize) {
         let n = &self.nodes[node_index];
         if let Some((host, id)) = n.remote {
             self.send(host, ClientMsg::SetMeta { id, meta: encode_meta(n.pos.x, n.pos.y) });
         }
+        if let Some((host, id)) = n.card {
+            let anchor = n.pin.and_then(|p| self.node_index(p.anchor).map(|ai| (ai, p)));
+            let meta = match anchor {
+                Some((ai, mut pin)) => {
+                    let a = self.nodes[ai].pos;
+                    pin.offset = point(n.pos.x - a.x, n.pos.y - a.y);
+                    self.nodes[node_index].pin = Some(pin);
+                    encode_meta(pin.offset.x, pin.offset.y)
+                }
+                None => encode_meta(n.pos.x, n.pos.y),
+            };
+            self.send(host, ClientMsg::SetCardMeta { id, meta });
+        }
     }
 
-    fn remove_node(&mut self, node_id: usize) {
+    /// Make the canvas's cards for host `i` match the daemon's list.
+    fn sync_cards(&mut self, i: usize, cards: Vec<Card>) {
+        let live: HashSet<CardId> = cards.iter().map(|c| c.id).collect();
+        let gone: Vec<CardId> = self.hosts[i].cards.keys().filter(|id| !live.contains(id)).copied().collect();
+        for id in gone {
+            if let Some((nid, _)) = self.hosts[i].cards.remove(&id) {
+                self.remove_node(nid);
+            }
+        }
+        for card in cards {
+            let author = card
+                .author
+                .and_then(|a| self.hosts[i].infos.get(&a))
+                .map(|s| if s.name.is_empty() { format!("session {}", s.id) } else { s.name.clone() });
+            if let Some(ni) = self.hosts[i].cards.get(&card.id).and_then(|(nid, _)| self.node_index(*nid)) {
+                let n = &mut self.nodes[ni];
+                n.kind = NodeKind::Card { body: card.text };
+                n.accent = card_color(card.color);
+                n.title = card_title(card.color).into();
+                n.badge = author;
+                continue;
+            }
+            let nid = self.next_id;
+            self.next_id += 1;
+            let saved = decode_meta(&card.meta).map(|(x, y)| point(x, y));
+            let (w, h) = CARD_SIZE;
+            let pos = match (card.session, saved) {
+                (None, Some(p)) => p,
+                (None, None) => {
+                    let (vw, vh) = self.last_viewport;
+                    self.camera.screen_to_world(point(vw / 2. - w / 2., vh / 2. - h / 2.))
+                }
+                // Pinned: placed by `repin_cards`.
+                (Some(_), _) => point(0., 0.),
+            };
+            let mut node = Node::new(
+                nid,
+                card_title(card.color).into(),
+                NodeKind::Card { body: card.text },
+                pos,
+                size(w, h),
+                card_color(card.color),
+            );
+            node.badge = author;
+            node.card = Some((i, card.id));
+            if let (Some(_), Some(offset)) = (card.session, saved) {
+                node.pin = Some(Pin { anchor: usize::MAX, offset });
+            }
+            self.nodes.push(node);
+            self.hosts[i].cards.insert(card.id, (nid, card.session));
+        }
+        self.repin_cards(i);
+    }
+
+    /// Attach pinned cards to their session's node once it exists. New pins
+    /// fan out above the node's top-right corner.
+    fn repin_cards(&mut self, i: usize) {
+        let cards: Vec<(usize, SessionId)> =
+            self.hosts[i].cards.values().filter_map(|(nid, s)| Some((*nid, (*s)?))).collect();
+        let mut fanned: HashMap<usize, usize> = HashMap::new();
+        for (nid, sid) in cards {
+            let (Some(ci), Some(anchor)) = (self.node_index(nid), self.session_node(i, sid)) else { continue };
+            let Some(ai) = self.node_index(anchor) else { continue };
+            let k = fanned.entry(anchor).or_default();
+            match &mut self.nodes[ci].pin {
+                Some(p) if p.anchor == anchor => {}
+                Some(p) if p.anchor == usize::MAX => p.anchor = anchor,
+                _ => {
+                    let aw = self.nodes[ai].size.width;
+                    let offset = point(aw - CARD_SIZE.0 - 12. - *k as f32 * (CARD_SIZE.0 + 10.), -CARD_SIZE.1 + 8.);
+                    self.nodes[ci].pin = Some(Pin { anchor, offset });
+                    *k += 1;
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove_node(&mut self, node_id: usize) {
         if let Some(ni) = self.node_index(node_id) {
             if self.focused_node == Some(node_id) {
                 self.set_focused_node(None);
@@ -286,8 +510,26 @@ impl CanvasView {
         }
     }
 
+    /// The host a new thing should go on: the focused node's, else the one
+    /// whose region is under the view center, else this machine.
+    fn current_host(&self) -> usize {
+        let focused = self.focused_node.and_then(|id| self.node_index(id));
+        let (w, h) = self.last_viewport;
+        let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+        focused
+            .and_then(|ni| self.nodes[ni].remote.or(self.nodes[ni].card).map(|(h, _)| h))
+            .or_else(|| {
+                self.hosts.iter().position(|host| {
+                    let r = &self.regions[host.region];
+                    c.x >= r.pos.x && c.x <= r.pos.x + r.size.width && c.y >= r.pos.y && c.y <= r.pos.y + r.size.height
+                })
+            })
+            .unwrap_or(0)
+    }
+
     /// ⌘T: new terminal on the focused node's host (or this machine).
-    /// ⌘W: close the focused terminal (kills its session).
+    /// ⌘W: close the focused terminal (kills its session) or card.
+    /// ⌘B: drop a red "blocked" card on the focused terminal.
     pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
         if !m.platform || m.control || m.alt || m.shift || self.hosts.is_empty() {
@@ -298,31 +540,36 @@ impl CanvasView {
             "t" => {
                 let (w, h) = self.last_viewport;
                 let c = self.camera.screen_to_world(point(w / 2., h / 2.));
-                // The focused terminal's host, else the host whose region is under the view center.
-                let host = focused
-                    .and_then(|ni| self.nodes[ni].remote)
-                    .map(|(h, _)| h)
-                    .or_else(|| {
-                        self.hosts.iter().position(|host| {
-                            let r = &self.regions[host.region];
-                            c.x >= r.pos.x
-                                && c.x <= r.pos.x + r.size.width
-                                && c.y >= r.pos.y
-                                && c.y <= r.pos.y + r.size.height
-                        })
-                    })
-                    .unwrap_or(0);
-                let pos = point(c.x - 300., c.y - 200.);
-                self.create_session(host, pos);
+                let host = self.current_host();
+                self.create_session(host, point(c.x - 300., c.y - 200.));
             }
             "w" => {
                 let Some(ni) = focused else { return true };
                 let nid = self.nodes[ni].id;
+                if let Some((host, id)) = self.nodes[ni].card {
+                    // The daemon broadcasts the new card list, which removes the node.
+                    self.send(host, ClientMsg::RemoveCard { id });
+                    return true;
+                }
                 if let Some((host, id)) = self.nodes[ni].remote {
                     self.send(host, ClientMsg::Kill { id });
                     self.hosts[host].nodes.remove(&id);
                 }
                 self.remove_node(nid);
+            }
+            "b" => {
+                let target = focused.and_then(|ni| self.nodes[ni].remote);
+                let host = target.map(|(h, _)| h).unwrap_or_else(|| self.current_host());
+                self.send(
+                    host,
+                    ClientMsg::AddCard {
+                        text: "Blocked: don't touch".into(),
+                        color: CardColor::Red,
+                        session: target.map(|(_, id)| id),
+                        author: None,
+                        meta: String::new(),
+                    },
+                );
             }
             _ => return false,
         }

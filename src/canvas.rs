@@ -10,7 +10,7 @@ use gpui::{
     Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use battleground_proto::SessionId;
+use battleground_proto::{CardId, SessionId, SessionInfo};
 
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
@@ -39,6 +39,26 @@ pub struct Node {
     pub badge: Option<String>,
     /// Daemon session behind this node: (host index, session id).
     pub remote: Option<(usize, SessionId)>,
+    /// The daemon's view of that session (name, role, tags).
+    pub info: Option<SessionInfo>,
+    /// Daemon card behind this node: (host index, card id).
+    pub card: Option<(usize, CardId)>,
+    /// Follows another node around (cards pinned to a terminal).
+    pub pin: Option<Pin>,
+}
+
+impl Node {
+    fn new(id: usize, title: String, kind: NodeKind, pos: Point<f32>, size: Size<f32>, accent: Hsla) -> Self {
+        Self { id, title, kind, pos, size, accent, badge: None, remote: None, info: None, card: None, pin: None }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Pin {
+    /// Node id this one follows.
+    pub anchor: usize,
+    /// Offset from the anchor's origin, in world units.
+    pub offset: Point<f32>,
 }
 
 /// A colored background area that groups nodes (Kinopio-style box).
@@ -143,28 +163,22 @@ enum Zone {
 impl CanvasView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let nodes = vec![
-            Node {
-                id: 0,
-                title: "Todo".into(),
-                kind: NodeKind::Card {
-                    body: "☐ prove gpui canvas\n☐ embed libghostty\n☐ camera hotkeys".into(),
-                },
-                pos: point(80., 80.),
-                size: size(240., 140.),
-                accent: rgb(0xf9e2af).into(),
-                badge: None,
-                remote: None,
-            },
-            Node {
-                id: 1,
-                title: "Sticky".into(),
-                kind: NodeKind::Card { body: "drag me by the header".into() },
-                pos: point(380., 120.),
-                size: size(200., 120.),
-                accent: rgb(0xf38ba8).into(),
-                badge: None,
-                remote: None,
-            },
+            Node::new(
+                0,
+                "Todo".into(),
+                NodeKind::Card { body: "☐ prove gpui canvas\n☐ embed libghostty\n☐ camera hotkeys".into() },
+                point(80., 80.),
+                size(240., 140.),
+                rgb(0xf9e2af).into(),
+            ),
+            Node::new(
+                1,
+                "Sticky".into(),
+                NodeKind::Card { body: "drag me by the header".into() },
+                point(380., 120.),
+                size(200., 120.),
+                rgb(0xf38ba8).into(),
+            ),
         ];
         let regions = vec![Region {
             label: "local".into(),
@@ -249,16 +263,8 @@ impl CanvasView {
             };
         let index = self.terminals.len();
         self.terminals.push(session);
-        self.nodes.push(Node {
-            id,
-            title,
-            kind: NodeKind::Terminal { session: index },
-            pos,
-            size: self.terminal_node_size(cols, rows),
-            accent: rgb(0xa6e3a1).into(),
-            badge: None,
-            remote: None,
-        });
+        let node_size = self.terminal_node_size(cols, rows);
+        self.nodes.push(Node::new(id, title, NodeKind::Terminal { session: index }, pos, node_size, rgb(0xa6e3a1).into()));
         // Feed PTY output into the terminal on the main thread, batching
         // whatever has queued up so a burst becomes one redraw.
         cx.spawn(async move |this, cx| {
@@ -721,8 +727,31 @@ impl CanvasView {
             }
         };
         let n = &self.nodes[i];
+        if let Some(info) = &n.info
+            && !info.name.is_empty()
+        {
+            title = format!("{} · {title}", info.name);
+        }
+        let role = n.info.as_ref().and_then(|s| s.role.clone());
+        let tags = n.info.as_ref().map(|s| s.tags.clone()).unwrap_or_default();
+        let chip = move |text: String, color: Hsla, solid: bool| {
+            div()
+                .flex_none()
+                .px(px(6. * z))
+                .rounded(px(4. * z))
+                .bg(if solid { color.opacity(0.85) } else { Hsla::from(rgb(0x11111b)).opacity(0.6) })
+                .text_size(px(11. * z))
+                .text_color(if solid { Hsla::from(rgb(0x11111b)) } else { color })
+                .child(text)
+        };
         let p = self.camera.world_to_screen(n.pos);
         let border = if focused { n.accent } else { n.accent.opacity(0.6) };
+        let bg: Hsla = if n.card.is_some() {
+            // Daemon cards read as sticky notes: tinted by their color.
+            Hsla::from(rgb(0x313244)).blend(n.accent.opacity(0.22))
+        } else {
+            rgb(0x313244).into()
+        };
         div()
             .absolute()
             .left(px(p.x))
@@ -730,7 +759,7 @@ impl CanvasView {
             .w(px(n.size.width * z))
             .h(px(n.size.height * z))
             .rounded(px(8. * z))
-            .bg(rgb(0x313244))
+            .bg(bg)
             .border_1()
             .border_color(border)
             .shadow_md()
@@ -750,17 +779,10 @@ impl CanvasView {
                     .cursor(CursorStyle::OpenHand)
                     .overflow_hidden()
                     .gap(px(8. * z))
-                    .child(div().flex_1().overflow_hidden().child(title))
-                    .children(n.badge.clone().map(|b| {
-                        div()
-                            .flex_none()
-                            .px(px(6. * z))
-                            .rounded(px(4. * z))
-                            .bg(Hsla::from(rgb(0x11111b)).opacity(0.6))
-                            .text_size(px(11. * z))
-                            .text_color(n.accent)
-                            .child(b)
-                    })),
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(title))
+                    .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), true)))
+                    .children(tags.into_iter().map(|t| chip(format!("#{t}"), rgb(0xa6adc8).into(), false)))
+                    .children(n.badge.clone().map(|b| chip(b, n.accent, false))),
             )
             .child(body)
             .into_any_element()
@@ -851,6 +873,62 @@ fn terminal_cell_size(cx: &App) -> (f32, f32) {
     (w, terminal::BASE_FONT_SIZE * terminal::LINE_HEIGHT_FACTOR)
 }
 
+impl CanvasView {
+    /// Move pinned nodes (cards) to follow their anchor. The one being dragged stays put.
+    fn follow_pins(&mut self) {
+        let dragged = match self.drag {
+            Some(Drag::Node { index, .. }) => Some(index),
+            _ => None,
+        };
+        for i in 0..self.nodes.len() {
+            let Some(pin) = self.nodes[i].pin else { continue };
+            if Some(i) == dragged {
+                continue;
+            }
+            if let Some(a) = self.node_index(pin.anchor) {
+                let p = self.nodes[a].pos;
+                self.nodes[i].pos = point(p.x + pin.offset.x, p.y + pin.offset.y);
+            }
+        }
+    }
+
+    /// World-space lines from each spawning session to the sessions it spawned.
+    fn parent_links(&self) -> Vec<(Point<f32>, Point<f32>, Hsla)> {
+        let mut out = Vec::new();
+        for n in &self.nodes {
+            let (Some((host, _)), Some(parent)) = (n.remote, n.info.as_ref().and_then(|s| s.parent)) else {
+                continue;
+            };
+            let Some(pi) = self.session_node(host, parent).and_then(|nid| self.node_index(nid)) else { continue };
+            let p = &self.nodes[pi];
+            let color = n.info.as_ref().and_then(|s| s.role.as_deref()).map(hosts::role_color).unwrap_or(n.accent);
+            out.push((
+                point(p.pos.x + p.size.width, p.pos.y + HEADER_H / 2.),
+                point(n.pos.x, n.pos.y + HEADER_H / 2.),
+                color,
+            ));
+        }
+        out
+    }
+}
+
+fn paint_links(links: &[(Point<f32>, Point<f32>, Hsla)], cam: Camera, window: &mut Window) {
+    for &(a, b, color) in links {
+        let (sa, sb) = (cam.world_to_screen(a), cam.world_to_screen(b));
+        let dx = ((sb.x - sa.x).abs() / 2.).max(40. * cam.zoom);
+        let mut path = gpui::PathBuilder::stroke(px((2. * cam.zoom).max(1.)));
+        path.move_to(point(px(sa.x), px(sa.y)));
+        path.cubic_bezier_to(
+            point(px(sb.x), px(sb.y)),
+            point(px(sa.x + dx), px(sa.y)),
+            point(px(sb.x - dx), px(sb.y)),
+        );
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color.opacity(0.55));
+        }
+    }
+}
+
 /// Paint a dot grid that thins out as you zoom out.
 fn paint_grid(bounds: Bounds<Pixels>, cam: Camera, window: &mut Window) {
     let mut step = 40.0;
@@ -897,12 +975,19 @@ impl Render for CanvasView {
                 window.request_animation_frame();
             }
         }
+        self.follow_pins();
         let cam = self.camera;
         let mut node_elements = Vec::with_capacity(self.nodes.len());
         let vp = window.viewport_size();
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
         self.last_viewport = (vw, vh);
-        for i in 0..self.nodes.len() {
+        let links = self.parent_links();
+        // Pinned cards draw above everything, so they stay visible on their node.
+        let order: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].pin.is_none())
+            .chain((0..self.nodes.len()).filter(|&i| self.nodes[i].pin.is_some()))
+            .collect();
+        for i in order {
             // Cull nodes that are entirely off screen.
             let n = &self.nodes[i];
             let p = cam.world_to_screen(n.pos);
@@ -933,6 +1018,11 @@ impl Render for CanvasView {
                     .size_full(),
             )
             .children(self.regions.iter().map(|r| self.render_region(r)))
+            .child(
+                canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, window))
+                    .absolute()
+                    .size_full(),
+            )
             .children(node_elements)
             .child(
                 div()
@@ -1061,5 +1151,27 @@ impl CanvasView {
 
     pub fn demo_set_camera(&mut self, pos: Point<f32>, zoom: f32) {
         self.camera = Camera { pos, zoom };
+    }
+
+    pub fn status_line(&self) -> String {
+        self.status.clone()
+    }
+
+    /// Steps for `BG_SHOT_SCENE`. Returns (shot name, ms to wait before the shot).
+    pub fn scene_step(&mut self, scene: &str, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) -> Option<(&'static str, u64)> {
+        cx.notify();
+        match (scene, step) {
+            ("agents", 0) => {
+                self.demo_fit_all(viewport);
+                Some(("fit", 300))
+            }
+            ("agents", 1) => {
+                // Close-up on the orchestrator and its first worker.
+                let n = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
+                self.camera = Camera { pos: point(n.pos.x - 40., n.pos.y - 120.), zoom: 0.9 };
+                Some(("closeup", 300))
+            }
+            _ => None,
+        }
     }
 }

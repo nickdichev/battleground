@@ -42,7 +42,9 @@ fn main() {
 
         #[cfg(feature = "screenshot")]
         if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
-            if std::env::var("BG_STRESS").is_ok() {
+            if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
+                screenshot::run_scene(window, dir.into(), scene, cx);
+            } else if std::env::var("BG_STRESS").is_ok() {
                 screenshot::run_stress(window, dir.into(), cx);
             } else {
                 screenshot::run_demo(window, dir.into(), cx);
@@ -81,6 +83,37 @@ mod screenshot {
                         let path = dir.join(format!("{name}.png"));
                         img.save(&path).unwrap();
                         eprintln!("saved {}", path.display());
+                    })
+                    .unwrap();
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    }
+
+    /// BG_SHOT_SCENE=name: let the canvas settle, then run the scene's steps
+    /// (`CanvasView::scene_step`), saving a frame after each. Steps run until
+    /// `scene_step` returns None.
+    pub fn run_scene(window: WindowHandle<CanvasView>, dir: PathBuf, scene: String, cx: &mut App) {
+        std::fs::create_dir_all(&dir).unwrap();
+        cx.spawn(async move |cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(Duration::from_millis(2500)).await;
+            for step in 0.. {
+                let shot = window
+                    .update(cx, |view, window, cx| {
+                        let vp = window.viewport_size();
+                        view.scene_step(&scene, step, size(vp.width.into(), vp.height.into()), cx)
+                    })
+                    .unwrap();
+                let Some((name, wait_ms)) = shot else { break };
+                executor.timer(Duration::from_millis(wait_ms)).await;
+                window
+                    .update(cx, |view, window, _| {
+                        let img = window.render_to_image().expect("render_to_image");
+                        let path = dir.join(format!("{scene}-{step}-{name}.png"));
+                        img.save(&path).unwrap();
+                        eprintln!("saved {} ({})", path.display(), view.status_line());
                     })
                     .unwrap();
             }

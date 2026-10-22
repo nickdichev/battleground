@@ -1,0 +1,338 @@
+//! `bgr`: the Battleground CLI, for agents and humans.
+//!
+//! Talks to `battleground-daemon` with the same protocol the app uses, so
+//! anything done here shows up on the canvas live. Output is JSON where it's
+//! data (agents parse it) and plain text where it's text (screens).
+//!
+//! Inside a Battleground session, `BG_SESSION_ID` and `BATTLEGROUND_SOCKET`
+//! are set, so `bgr` talks to the right daemon and "self" means this session.
+
+mod conn;
+
+use std::io::Read as _;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use battleground_proto::{CardColor, ClientMsg, CreateSpec, DaemonMsg, ENV_SESSION_ID, SessionId, SessionInfo};
+use clap::{Parser, Subcommand};
+
+use conn::Conn;
+
+#[derive(Parser)]
+#[command(name = "bgr", about = "Control Battleground sessions, cards and mail", version)]
+struct Cli {
+    /// Host to talk to: a name from BG_HOSTS, or any name reachable as
+    /// `ssh <name> battleground-daemon proxy`. Default: this machine.
+    #[arg(long, global = true, env = "BG_HOST")]
+    host: Option<String>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start a session (an agent, by default `claude`). Prints {"id": N}.
+    Spawn {
+        /// Role tag, e.g. orchestrator or worker.
+        #[arg(long)]
+        role: Option<String>,
+        /// Name, e.g. worker-3. Must be unique to be used as an address.
+        #[arg(long)]
+        name: Option<String>,
+        /// Extra tags (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Initial prompt. Passed as the last argument (claude, codex and most
+        /// agent CLIs accept that), or typed in with --type.
+        #[arg(long, short)]
+        prompt: Option<String>,
+        /// Read the initial prompt from a file ("-" = stdin).
+        #[arg(long, conflicts_with = "prompt")]
+        prompt_file: Option<String>,
+        /// Type the prompt into the terminal once its output settles, instead
+        /// of passing it as an argument.
+        #[arg(long = "type")]
+        type_prompt: bool,
+        /// Working directory (default: the caller's current directory).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Terminal size, COLSxROWS.
+        #[arg(long, default_value = "100x30")]
+        size: String,
+        /// Canvas position, X,Y (default: next to the spawning session).
+        #[arg(long)]
+        at: Option<String>,
+        /// Don't record the calling session as the parent.
+        #[arg(long)]
+        no_parent: bool,
+        /// Command to run (default: claude).
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// List sessions as JSON.
+    List {
+        /// Only sessions with this role.
+        #[arg(long)]
+        role: Option<String>,
+        /// One line per session instead of JSON.
+        #[arg(long, short = 'H')]
+        human: bool,
+    },
+    /// Print a session's screen as plain text.
+    Read {
+        /// Session id, name, or "self".
+        target: String,
+        /// Include scrollback history.
+        #[arg(long, short = 's')]
+        scrollback: bool,
+        /// Only the last N lines.
+        #[arg(long, short = 'n')]
+        lines: Option<usize>,
+    },
+    /// Type text into a session (raw terminal input).
+    Type {
+        target: String,
+        text: String,
+        /// Press Enter afterwards.
+        #[arg(long, short = 'e')]
+        enter: bool,
+    },
+    /// Change a session's name, role or tags.
+    Set {
+        /// Session id, name, or "self" (default).
+        #[arg(default_value = "self")]
+        target: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, conflicts_with = "no_role")]
+        role: Option<String>,
+        #[arg(long)]
+        no_role: bool,
+        /// Add a tag (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Remove a tag (repeatable).
+        #[arg(long = "untag")]
+        untags: Vec<String>,
+    },
+    /// Cards on the canvas.
+    #[command(subcommand)]
+    Card(CardCmd),
+    /// End a session.
+    Kill { target: String },
+    /// Print this session's info as JSON.
+    Whoami,
+}
+
+#[derive(Subcommand)]
+enum CardCmd {
+    /// Drop a card. Prints {"id": N}.
+    Add {
+        text: String,
+        /// red (blocked), yellow (note), green (done), blue.
+        #[arg(long, short, default_value = "yellow")]
+        color: CardColor,
+        /// Pin to this session's node (default: the calling session, if any).
+        #[arg(long)]
+        on: Option<String>,
+        /// Free-floating, not pinned to any node.
+        #[arg(long, conflicts_with = "on")]
+        free: bool,
+    },
+    /// List cards as JSON.
+    List,
+    /// Remove a card.
+    Rm { id: u64 },
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("bgr: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn self_id() -> Option<SessionId> {
+    std::env::var(ENV_SESSION_ID).ok()?.parse().ok()
+}
+
+fn print_json(v: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+/// Resolve "self", an id, or a name to a session id.
+fn resolve(c: &mut Conn, target: &str) -> Result<SessionId> {
+    if target == "self" {
+        return self_id().context("not inside a Battleground session (BG_SESSION_ID unset)");
+    }
+    let list = c.sessions()?;
+    if let Ok(id) = target.parse::<SessionId>()
+        && list.iter().any(|s| s.id == id)
+    {
+        return Ok(id);
+    }
+    let named: Vec<&SessionInfo> = list.iter().filter(|s| s.name == target).collect();
+    match named.as_slice() {
+        [one] => Ok(one.id),
+        [] => bail!("no session {target:?}"),
+        _ => bail!("{} sessions are named {target:?}; use an id", named.len()),
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let mut c = Conn::open(cli.host.as_deref())?;
+    match cli.cmd {
+        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, at, no_parent, command } => {
+            let prompt = match prompt_file.as_deref() {
+                Some("-") => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    Some(s)
+                }
+                Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read {path}"))?),
+                None => prompt,
+            };
+            let (cols, rows) = size
+                .split_once('x')
+                .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
+                .context("--size must be COLSxROWS")?;
+            let mut command = if command.is_empty() { vec!["claude".to_string()] } else { command };
+            if let Some(p) = &prompt
+                && !type_prompt
+            {
+                command.push(p.clone());
+            }
+            // Run through the user's login shell so PATH (nvm, nix, ...) matches a
+            // normal terminal. `exec "$@"` keeps arguments exactly as given.
+            let mut args = vec!["-lc".to_string(), "exec \"$@\"".to_string(), "bg-spawn".to_string()];
+            args.extend(command);
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let cwd = cwd.or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
+            let spec = CreateSpec {
+                program: shell,
+                args,
+                cols,
+                rows,
+                meta: at.unwrap_or_default(),
+                name: name.unwrap_or_default(),
+                role,
+                tags,
+                parent: if no_parent { None } else { self_id() },
+                // A remote host may not have the same directories.
+                cwd: if cli.host.is_some() { None } else { cwd },
+                env: Vec::new(),
+            };
+            let id = match c.call(ClientMsg::Create(spec))? {
+                DaemonMsg::Created { id } => id,
+                m => bail!("unexpected reply {m:?}"),
+            };
+            if let (Some(p), true) = (prompt, type_prompt) {
+                wait_for_quiet(&mut c, id)?;
+                type_text(&mut c, id, &p, true)?;
+            }
+            print_json(&serde_json::json!({ "id": id }))
+        }
+        Cmd::List { role, human } => {
+            let mut list = c.sessions()?;
+            if let Some(r) = role {
+                list.retain(|s| s.role.as_deref() == Some(r.as_str()));
+            }
+            if human {
+                for s in list {
+                    println!(
+                        "{:>4}  {:<12} {:<13} {:<20} {}",
+                        s.id,
+                        if s.name.is_empty() { "-" } else { &s.name },
+                        s.role.as_deref().unwrap_or("-"),
+                        s.tags.join(","),
+                        if s.title.is_empty() { &s.command } else { &s.title }
+                    );
+                }
+                Ok(())
+            } else {
+                print_json(&list)
+            }
+        }
+        Cmd::Read { target, scrollback, lines } => {
+            let id = resolve(&mut c, &target)?;
+            let text = c.screen(id, scrollback)?;
+            match lines {
+                Some(n) => {
+                    let all: Vec<&str> = text.lines().collect();
+                    for l in &all[all.len().saturating_sub(n)..] {
+                        println!("{l}");
+                    }
+                }
+                None => print!("{text}"),
+            }
+            Ok(())
+        }
+        Cmd::Type { target, text, enter } => {
+            let id = resolve(&mut c, &target)?;
+            type_text(&mut c, id, &text, enter)
+        }
+        Cmd::Set { target, name, role, no_role, tags, untags } => {
+            let id = resolve(&mut c, &target)?;
+            let role = if no_role { Some(None) } else { role.map(Some) };
+            c.exec(ClientMsg::Update { id, name, role, add_tags: tags, remove_tags: untags })?;
+            let info = c.sessions()?.into_iter().find(|s| s.id == id).context("session vanished")?;
+            print_json(&info)
+        }
+        Cmd::Card(CardCmd::Add { text, color, on, free }) => {
+            let session = match (on, free) {
+                (_, true) => None,
+                (Some(t), _) => Some(resolve(&mut c, &t)?),
+                (None, false) => self_id(),
+            };
+            match c.call(ClientMsg::AddCard { text, color, session, author: self_id(), meta: String::new() })? {
+                DaemonMsg::CardCreated { id } => print_json(&serde_json::json!({ "id": id })),
+                m => bail!("unexpected reply {m:?}"),
+            }
+        }
+        Cmd::Card(CardCmd::List) => match c.call(ClientMsg::ListCards)? {
+            DaemonMsg::Cards(cards) => print_json(&cards),
+            m => bail!("unexpected reply {m:?}"),
+        },
+        Cmd::Card(CardCmd::Rm { id }) => c.exec(ClientMsg::RemoveCard { id }),
+        Cmd::Kill { target } => {
+            let id = resolve(&mut c, &target)?;
+            c.exec(ClientMsg::Kill { id })
+        }
+        Cmd::Whoami => {
+            let id = self_id().context("not inside a Battleground session (BG_SESSION_ID unset)")?;
+            let info = c.sessions()?.into_iter().find(|s| s.id == id).context("this session isn't in the daemon")?;
+            print_json(&info)
+        }
+    }
+}
+
+/// Type `text`, then Enter as a separate write. Agent TUIs treat a burst
+/// that ends in "\r" as a paste with a newline in it, not a submit.
+fn type_text(c: &mut Conn, id: SessionId, text: &str, enter: bool) -> Result<()> {
+    c.exec(ClientMsg::Input { id, data: text.as_bytes().to_vec() })?;
+    if enter {
+        std::thread::sleep(Duration::from_millis(150));
+        c.exec(ClientMsg::Input { id, data: b"\r".to_vec() })?;
+    }
+    Ok(())
+}
+
+/// Wait until a new session has drawn something and then stopped changing
+/// for a moment (an agent's input box is up). Gives up after 30 s.
+fn wait_for_quiet(c: &mut Conn, id: SessionId) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last = String::new();
+    let mut stable_since = Instant::now();
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        let s = c.screen(id, false)?;
+        if s != last {
+            last = s;
+            stable_since = Instant::now();
+        } else if !last.trim().is_empty() && stable_since.elapsed() > Duration::from_millis(1500) {
+            return Ok(());
+        }
+    }
+    Ok(())
+}

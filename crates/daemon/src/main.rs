@@ -19,19 +19,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use battleground_proto::{
-    ClientMsg, DaemonMsg, PROTOCOL_VERSION, SessionId, SessionInfo, read_frame, write_frame,
+    Card, CardId, ClientMsg, DaemonMsg, PROTOCOL_VERSION, SessionId, SessionInfo, read_frame,
+    socket_path, state_dir, write_frame,
 };
 
 use session::{SessionCmd, SessionHandle};
-
-fn state_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
-    home.join(".local/state/battleground")
-}
-
-fn socket_path() -> PathBuf {
-    std::env::var_os("BATTLEGROUND_SOCKET").map(PathBuf::from).unwrap_or_else(|| state_dir().join("daemon.sock"))
-}
 
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
@@ -61,6 +53,45 @@ fn main() -> Result<()> {
 
 pub struct Registry {
     pub sessions: HashMap<SessionId, SessionHandle>,
+    pub cards: Vec<Card>,
+    next_card: CardId,
+    /// Clients that asked for change events.
+    subscribers: Vec<(u64, mpsc::Sender<DaemonMsg>)>,
+}
+
+impl Registry {
+    pub fn broadcast(&mut self, msg: DaemonMsg) {
+        self.subscribers.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+    }
+
+    pub fn session_changed(&mut self, id: SessionId) {
+        if let Some(info) = self.sessions.get(&id).map(|h| h.info.lock().unwrap().clone()) {
+            self.broadcast(DaemonMsg::SessionChanged(info));
+        }
+    }
+
+    pub fn session_removed(&mut self, id: SessionId) {
+        self.sessions.remove(&id);
+        // Cards pinned to it go too.
+        let before = self.cards.len();
+        self.cards.retain(|c| c.session != Some(id));
+        self.broadcast(DaemonMsg::SessionRemoved { id });
+        if self.cards.len() != before {
+            self.cards_changed();
+        }
+    }
+
+    fn cards_changed(&mut self) {
+        let cards = self.cards.clone();
+        self.broadcast(DaemonMsg::Cards(cards));
+    }
+
+    fn list(&self) -> Vec<SessionInfo> {
+        let mut list: Vec<SessionInfo> =
+            self.sessions.values().map(|h| h.info.lock().unwrap().clone()).collect();
+        list.sort_by_key(|s| s.id);
+        list
+    }
 }
 
 pub type Shared = Arc<Mutex<Registry>>;
@@ -86,7 +117,12 @@ fn serve() -> Result<()> {
     eprintln!("battleground-daemon listening on {}", path.display());
     std::fs::write(pid_path(&path), std::process::id().to_string())?;
 
-    let shared: Shared = Arc::new(Mutex::new(Registry { sessions: HashMap::new() }));
+    let shared: Shared = Arc::new(Mutex::new(Registry {
+        sessions: HashMap::new(),
+        cards: Vec::new(),
+        next_card: 1,
+        subscribers: Vec::new(),
+    }));
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -135,43 +171,37 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                 None => false,
             }
         };
+        let err = |message: String| {
+            let _ = out_tx.send(DaemonMsg::Error { message });
+        };
         match msg {
             ClientMsg::Hello { version } => {
                 if version != PROTOCOL_VERSION {
-                    let _ = out_tx.send(DaemonMsg::Error {
-                        message: format!("protocol mismatch: daemon {PROTOCOL_VERSION}, client {version}"),
-                    });
+                    err(format!("protocol mismatch: daemon {PROTOCOL_VERSION}, client {version}"));
                 }
                 let _ = out_tx.send(DaemonMsg::Hello { version: PROTOCOL_VERSION, hostname: hostname() });
             }
             ClientMsg::List => {
-                let mut list: Vec<SessionInfo> = shared
-                    .lock()
-                    .unwrap()
-                    .sessions
-                    .values()
-                    .map(|h| h.info.lock().unwrap().clone())
-                    .collect();
-                list.sort_by_key(|s| s.id);
+                let list = shared.lock().unwrap().list();
                 let _ = out_tx.send(DaemonMsg::Sessions(list));
             }
-            ClientMsg::Create { program, args, cols, rows, meta } => {
+            ClientMsg::Create(spec) => {
                 let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-                match session::spawn(id, &program, &args, cols, rows, meta, shared.clone()) {
+                match session::spawn(id, spec, shared.clone()) {
                     Ok(handle) => {
-                        shared.lock().unwrap().sessions.insert(id, handle);
+                        let mut reg = shared.lock().unwrap();
+                        reg.sessions.insert(id, handle);
                         let _ = out_tx.send(DaemonMsg::Created { id });
+                        reg.session_changed(id);
                     }
-                    Err(e) => {
-                        let _ = out_tx.send(DaemonMsg::Error { message: format!("create: {e:#}") });
-                    }
+                    Err(e) => err(format!("create: {e:#}")),
                 }
             }
             ClientMsg::Attach { id } => {
                 if send_to(id, SessionCmd::Attach { client: client_id, tx: out_tx.clone() }) {
                     attached.push(id);
                 } else {
-                    let _ = out_tx.send(DaemonMsg::Error { message: format!("no session {id}") });
+                    err(format!("no session {id}"));
                 }
             }
             ClientMsg::Detach { id } => {
@@ -179,29 +209,102 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                 attached.retain(|&a| a != id);
             }
             ClientMsg::Input { id, data } => {
-                send_to(id, SessionCmd::Input(data));
+                if !send_to(id, SessionCmd::Input(data)) {
+                    err(format!("no session {id}"));
+                }
             }
             ClientMsg::Resize { id, cols, rows, cell_width, cell_height } => {
                 send_to(id, SessionCmd::Resize { cols, rows, cell_width, cell_height });
             }
             ClientMsg::SetMeta { id, meta } => {
+                // Layout only; not broadcast (it would echo every drag back to the app).
                 if let Some(h) = shared.lock().unwrap().sessions.get(&id) {
                     h.info.lock().unwrap().meta = meta;
                 }
             }
+            ClientMsg::Update { id, name, role, add_tags, remove_tags } => {
+                let mut reg = shared.lock().unwrap();
+                let Some(h) = reg.sessions.get(&id) else {
+                    err(format!("no session {id}"));
+                    continue;
+                };
+                {
+                    let mut i = h.info.lock().unwrap();
+                    if let Some(name) = name {
+                        i.name = name;
+                    }
+                    if let Some(role) = role {
+                        i.role = role.filter(|r| !r.is_empty());
+                    }
+                    i.tags.retain(|t| !remove_tags.contains(t));
+                    for t in add_tags {
+                        if !i.tags.contains(&t) {
+                            i.tags.push(t);
+                        }
+                    }
+                }
+                reg.session_changed(id);
+            }
             ClientMsg::Kill { id } => {
-                send_to(id, SessionCmd::Kill);
+                if !send_to(id, SessionCmd::Kill) {
+                    err(format!("no session {id}"));
+                }
+            }
+            ClientMsg::Subscribe => {
+                let mut reg = shared.lock().unwrap();
+                reg.subscribers.push((client_id, out_tx.clone()));
+                let _ = out_tx.send(DaemonMsg::Cards(reg.cards.clone()));
+            }
+            ClientMsg::ReadScreen { id, scrollback } => {
+                if !send_to(id, SessionCmd::ReadScreen { scrollback, reply: out_tx.clone() }) {
+                    err(format!("no session {id}"));
+                }
+            }
+            ClientMsg::ListCards => {
+                let cards = shared.lock().unwrap().cards.clone();
+                let _ = out_tx.send(DaemonMsg::Cards(cards));
+            }
+            ClientMsg::AddCard { text, color, session, author, meta } => {
+                let mut reg = shared.lock().unwrap();
+                if let Some(s) = session
+                    && !reg.sessions.contains_key(&s)
+                {
+                    err(format!("no session {s}"));
+                    continue;
+                }
+                let id = reg.next_card;
+                reg.next_card += 1;
+                reg.cards.push(Card { id, text, color, session, author, meta });
+                let _ = out_tx.send(DaemonMsg::CardCreated { id });
+                reg.cards_changed();
+            }
+            ClientMsg::RemoveCard { id } => {
+                let mut reg = shared.lock().unwrap();
+                let before = reg.cards.len();
+                reg.cards.retain(|c| c.id != id);
+                if reg.cards.len() == before {
+                    err(format!("no card {id}"));
+                } else {
+                    reg.cards_changed();
+                }
+            }
+            ClientMsg::SetCardMeta { id, meta } => {
+                if let Some(c) = shared.lock().unwrap().cards.iter_mut().find(|c| c.id == id) {
+                    c.meta = meta;
+                }
             }
             ClientMsg::Ping { nonce } => {
                 let _ = out_tx.send(DaemonMsg::Pong { nonce });
             }
         }
     };
+    let mut reg = shared.lock().unwrap();
     for id in attached {
-        if let Some(h) = shared.lock().unwrap().sessions.get(&id) {
+        if let Some(h) = reg.sessions.get(&id) {
             let _ = h.tx.send(SessionCmd::Detach { client: client_id });
         }
     }
+    reg.subscribers.retain(|(c, _)| *c != client_id);
     result
 }
 
@@ -287,11 +390,12 @@ fn list() -> Result<()> {
         DaemonMsg::Sessions(list) => {
             for s in list {
                 println!(
-                    "{:>4}  {}x{}  {}  {:<20} {}",
+                    "{:>4}  {}x{}  {}  {:<14} {:<20} {}",
                     s.id,
                     s.cols,
                     s.rows,
                     if s.alive { "alive " } else { "exited" },
+                    s.role.as_deref().unwrap_or("-"),
                     s.command,
                     s.title
                 );
