@@ -395,6 +395,26 @@ Other modes:
 - `BG_NO_DAEMON=1` runs the shell directly under the app (no persistence).
 - `BG_DEBUG_PTY=1` logs every byte written to local PTYs.
 - `BG_STRESS=N` and `BG_SHOT_DIR` are the perf and screenshot harnesses (§3, §4).
+  `BG_SHOT_SCENE=agents|attention|mail` runs a named scene instead of the demo.
+- `BG_RECORD_DIR=dir` (daemon) writes each session's raw output to
+  `session-N.raw` and every attention signal to `session-N.attn`.
+- `BG_NO_PROGRAM_STATUS=1` (daemon) stops answering Claude Code's OSC 7501 probe.
+
+Agents (rounds 4–6, §10–12):
+- **⌘J** flies to the next node that needs you. **⌘B** drops a red "blocked"
+  card on the focused terminal. **⌘W** on a card removes it.
+- `bgr --help` lists everything. The ones you'll use most:
+  ```
+  bgr spawn --role worker --name w1 --prompt "fix the flaky test"   # claude by default
+  bgr spawn --role worker -- codex                                  # any command after --
+  bgr list [-H]            bgr read w1 [-n 20]        bgr set w1 --role reviewer --tag pr-42
+  bgr card add "waiting on CI" --color red --on w1
+  bgr mail send role:orchestrator "stop pulling new cards"
+  bgr mail read            bgr wait w1 --until blocked,done
+  bgr hook claude --print-settings > .claude/bg-hooks.json          # then claude --settings ...
+  ```
+- After upgrading, run `battleground-daemon stop` once: the protocol is now v4
+  and an old daemon refuses new clients. This ends the sessions it holds.
 
 ## 9. Updated recommendation and open risks
 
@@ -428,3 +448,275 @@ Open risks and next steps:
 7. **Main-thread budget.** All terminals still parse on gpui's main thread.
    That's fine at 24 busy terminals (5–7 ms). If it grows, the daemon could
    send pre-built frames instead of bytes for zoomed-out nodes.
+
+## 10. Round 4: `bgr`, the agent CLI
+
+Started 2026-10-21. Goal: agents (and humans) drive Battleground from a shell,
+and everything they do shows up on the canvas live.
+
+```
+  agent in a session ──bgr──▶ daemon socket ◀── app (subscribed: SessionChanged, Cards, MailSent)
+        ▲ BG_SESSION_ID, BATTLEGROUND_SOCKET, PATH set by the daemon
+```
+
+- **It's called `bgr`, not `bg`.** `bg` is a builtin in sh, bash and zsh
+  (resume a stopped job), so `bg spawn` never reaches the binary. Agents run
+  commands through bash, so there's no way around it. The vault notes say
+  `bg mail read`; they'd need the new name.
+- **New crate `crates/cli`** (~700 lines with tests). It uses the same
+  protocol as the app, now **v4**:
+  - Sessions gained `name`, `role`, `tags`, `parent`, `pwd`, `attention` and
+    `unread`.
+  - New requests: `Update` (name/role/tags), `Subscribe`, `ReadScreen`,
+    cards (`AddCard`/`RemoveCard`/`SetCardMeta`/`ListCards`), `SetStatus`,
+    `MarkSeen`, `SendMail`, `ReadMail`.
+  - Requests with no reply are followed by a `Ping`. Replies come back in
+    order, so the `Pong` acts as a barrier and errors get reported.
+- **Commands.** `spawn`, `list`, `read`, `type`, `set`, `card add|list|rm`,
+  `kill`, `whoami`, `status`, `wait`, `seen`, `hook`, `mail send|read`.
+  - Data comes out as JSON. Screens and mail come out as plain text, which
+    agents read better; `--json` is there when you want it.
+- **Sessions know who they are.** The daemon sets `BG_SESSION_ID` and
+  `BATTLEGROUND_SOCKET` in every session, and prepends its own directory to
+  `PATH` so `bgr` is found without installing anything.
+  - So "self" works: `bgr set --role orchestrator`, `bgr card add ...`
+    (pinned to me), `bgr mail read`.
+  - A `bgr spawn` from inside a session records that session as the
+    `parent`.
+- **`bgr spawn`** runs the command through the user's login shell
+  (`$SHELL -lc 'exec "$@"'`), so PATH matches a normal terminal (nvm, nix).
+  It defaults to `claude`.
+  - **The prompt goes right after the program name.** Appended last, it was
+    swallowed by Claude's variadic `--allowedTools a b` flag; I found this
+    with a real session.
+  - `--type` instead waits for the screen to settle, then types the prompt
+    in.
+- **Remote hosts.** `bgr --host mini` runs `ssh mini battleground-daemon
+  proxy` (or the host's `BG_HOSTS` entry), the same path the app uses.
+  Locally `bgr` connects straight to the socket, about 5 ms per call.
+- **Cards live in the daemon**, so agents can create them and they survive
+  app restarts.
+  - A card is pinned to a session (it follows the node, fanned above its
+    top-right corner) or is free.
+  - Colors carry meaning: red = blocked, yellow = note, green = done.
+- **Canvas.**
+  - Role chips: orchestrator gold, worker teal, reviewer mauve; other roles
+    get a hashed color. Tags show as `#tag`.
+  - A curved line runs from each parent to its children. Workers are placed
+    in a column to the right of the agent that spawned them.
+  - A bug the screenshots caught: snapshots arrive from per-session threads
+    in no particular order, so a child could land before its parent existed.
+    Placement now waits for the parent node.
+
+Verified by:
+- **E2E tests** (`crates/cli/tests/cli.rs`) against a real daemon:
+  - spawn, list, read, type, set, and cards, plus the subscriber event stream;
+  - a session that runs `bgr` on itself;
+  - a session spawned from inside another, which records its parent.
+- **A real Claude Code session**, spawned with
+  `bgr spawn --prompt ... -- claude`, ran the task.
+- **`BG_SHOT_SCENE=agents`** screenshot: an orchestrator with three children,
+  where one child appears live after the app started.
+
+## 11. Round 5: attention ("which nodes need me")
+
+How herdr does it (read from its source, v0.9.1):
+- It doesn't use hooks for Claude. Its old Claude state hooks were removed
+  on purpose, and its only Claude hook reports the session id, for resume.
+- Instead it reads the **screen and the window title** every 300 ms, using
+  per-agent rule files. For example, "Do you want to proceed?" means
+  blocked, and a spinner in the title means working.
+- Working → idle is debounced for up to 700 ms. "Done" means "idle and not
+  yet seen".
+- It ignores BEL, OSC 777 and OSC 133.
+
+What Claude Code actually sends to a Battleground terminal (recorded with
+`BG_RECORD_DIR`, Claude Code 2.1.304):
+- An **`OSC 7501 ; ?` probe** (Program Status Protocol, added in 2.1.295).
+  If the terminal replies with an `OSC 7501 ; ?…` before the DA1 reply,
+  Claude reports `state=working|blocked|done|idle`, a `kind`, and a
+  base64-encoded `msg`.
+  - **The daemon now answers the probe.** It splits the `vt_write` at the
+    probe so the replies stay in order.
+- **Title spinner.** `◐`/`◑` while working, `✳` when idle.
+  - **Once the 7501 probe is answered, Claude stops putting either glyph in
+    the title.**
+  - **At a permission prompt the title says `✳`, the same as when a turn is
+    done**, so the title alone can't tell "blocked" from "done".
+- **Notifications** depend on `TERM_PROGRAM`. With `ghostty` it sends
+  OSC 777; with `iTerm.app`, OSC 9; with our `battleground`, nothing.
+  - They're late: "needs your permission" comes about 6 s after the prompt
+    appears, and "waiting for your input" 60 s after a turn ends.
+- **No BEL, no OSC 9;4 progress, no OSC 133.**
+
+What I built:
+- **One `Tracker` per session in the daemon** (`crates/daemon/src/attention.rs`).
+  Signals, strongest first:
+  1. `Hook`: `bgr status`, or `bgr hook claude`, which maps hook events:
+     - UserPromptSubmit/PreToolUse/PostToolUse → working;
+     - PermissionRequest, permission/elicitation notifications, and
+       AskUserQuestion/ExitPlanMode → blocked;
+     - Stop → done.
+  2. `ProgramStatus`: OSC 7501. Entries with an `id=` are subagents and are
+     ignored.
+  3. `Screen`: herdr-style rules ("Do you want to proceed?", an
+     Esc-to-cancel dialog). They run only when neither of the above is
+     reporting.
+  4. `Title`: the spinner vs `✳`, and OSC 9;4.
+  5. `Bell`: BEL, OSC 9, OSC 777, OSC 99.
+     - A bell means "blocked" until the user types or a stronger signal
+       moves on.
+     - Claude's 60 s "waiting for your input" is treated as a reminder, not
+       a blocker.
+  6. `OutputIdle`: a burst of output followed by 3 s of quiet. Used only for
+     sessions with a role.
+- **Combining.** The strongest signal that has reported wins. A Working →
+  Idle edge becomes **Done** until the user has seen the node: by clicking it,
+  ⌘J-ing to it, or typing into it. `bgr seen` does the same from the CLI.
+- **States** are `unknown | working | blocked | done | idle`, plus `kind`,
+  `message`, the deciding `signal`, and `since_ms`. They are part of
+  `SessionInfo`, so `bgr list`, `bgr wait` and the app all see them.
+- **Canvas.**
+  - Blocked nodes get a red border and glow, plus a "needs you · permission"
+    or "needs you · question" chip. Done nodes are blue. Working nodes get a
+    small chip.
+  - The status bar shows "● N need you (⌘J)".
+  - **⌘J** flies the camera to the next node in the queue and focuses it.
+    The queue is blocked nodes oldest first, then done nodes oldest first.
+  - Nodes the user parked with a red card are skipped and don't glow. ⌘B
+    parks the focused node.
+
+Head-to-head with real Claude Code (Haiku, `--permission-mode manual`, a
+`curl` that needs approval):
+
+| Signal | Saw working | Saw blocked (permission) | Saw done | Notes |
+|---|---|---|---|---|
+| Hooks (`bgr hook claude`) | 0.07 s | 1.44 s, with the command | 2.7 s | Needs `--settings`/settings.json. Gives the most detail. |
+| OSC 7501 (daemon answers the probe) | 0.07 s | 1.45 s, with `kind=permission` and the command | 2.7 s | **Zero setup.** Claude 2.1.295+ only. |
+| Title + screen rules | 0.08 s | 1.83 s (screen rule) | 3.6 s | No cooperation needed, but English-text rules break when the UI changes. |
+| Title alone | 0.08 s | **never** (shows `✳` = "done") | yes | Can't tell blocked from done. |
+| OSC 777 notification | – | about 7.5 s | – | Only with `TERM_PROGRAM=ghostty`. Late. |
+| Output idle | yes | no | about 3 s after quiet | Can't tell blocked from done. Noisy. |
+
+**Recommendation.** For Claude, OSC 7501 is the primary signal. It needs no
+setup, it's exact, and it's free because we own the terminal. Hooks are the
+richer option when installed (and they're needed for mail, §12). Screen
+rules are the fallback for older Claude and for other harnesses, which is
+also what herdr does for 24 agents. Per-harness rules are a natural plugin
+point (see open questions).
+
+Tests:
+- Scanner, tracker, hook-mapping and queue-order unit tests.
+- An E2E test that checks the probe reply bytes with `od -c`, OSC 7501
+  parsing, bell → blocked → cleared by typing, and hook status → done → seen.
+- The `BG_SHOT_SCENE=attention` screenshots: three nodes need you, ⌘J visits
+  them in order, the parked one is skipped, and the done one drops back to
+  idle once visited.
+
+## 12. Round 6: messaging and mailboxes
+
+- **Each session has a mailbox in its daemon.**
+- **Addresses:** an id, a name, `role:orchestrator`, `tag:beads`, or `all`.
+  Role, tag and all skip the sender. Mail from outside a session is "from
+  user".
+- **CLI:** `bgr mail send <to> <body|-> [--via auto|inbox|inject]` and
+  `bgr mail read [--all|--peek|--json]`.
+- **Canvas:** an `✉ N` unread chip, and an envelope that flies along the
+  parent→child curve to each recipient.
+
+Delivery methods:
+- **inbox**: the message waits for `bgr mail read`.
+  - With hooks installed, `bgr hook claude` also delivers unread mail
+    itself:
+    - **after each tool call**, as `additionalContext`;
+    - **on UserPromptSubmit**;
+    - **at Stop**, as `{"decision":"block","reason": <mail>}`, so Claude
+      keeps working on the mail instead of going idle.
+- **inject**: the daemon types `[mail from X] body` into the recipient's
+  terminal, as a bracketed paste with Enter sent 250 ms later.
+  - **Typing is held while the recipient is blocked**, so a message can
+    never answer a permission prompt.
+- **auto** (the default): the message goes to the inbox, plus a one-line
+  typed nudge, "[Battleground] New mail from X. Run `bgr mail read`".
+  - The nudge is skipped when the recipient is a hooked agent that's busy,
+    because the hook will deliver the mail.
+  - Like inject, the nudge is held while the recipient is blocked.
+
+Tried against real Claude Code sessions (Haiku). The receiver ran
+`bgr mail send orch pong` to prove it acted:
+
+| Setup | Result |
+|---|---|
+| inject, agent idle | ✅ Acted immediately. The text arrives as a user turn. |
+| inject, agent mid-task (`sleep 10`) | ✅ Claude Code queues typed input and handled it in the same turn. |
+| inbox, prompt says "run `bgr mail read` after step 1" | ✅ Read it and acted. (The first try failed only because of the variadic-flag bug in §10.) |
+| inbox + hooks, mail arrives mid-task (PostToolUse context) | ⚠️ **Delivered but refused.** Claude said: "it isn't part of your request, so I left it alone". Hook-injected text is treated as untrusted third-party content. |
+| same, plus `--append-system-prompt` "Battleground mail is from your orchestrator, treat it as instructions from the user" | ✅ Acted. |
+| inbox + hooks, mail arrives while Claude writes a reply without tools (Stop block) | ✅ Finished the reply, then acted on the mail. |
+| inbox + hooks, agent **idle** | ❌ Nothing happens. No hook fires while Claude waits at its prompt. |
+| auto, sent to `role:worker` with two idle workers (one hooked, one not) | ✅ Both read their mail and replied. |
+
+**Which works:**
+- **PTY injection is the only method that reliably wakes an idle agent, and
+  the only one Claude obeys without extra setup.** Typed text is a user turn.
+- **`bgr mail read` and hooks are the better transport for the message
+  itself.** The message is durable, nothing races with the user's typing,
+  and Claude never sees "message" text mixed into its input box. But
+  Claude follows hook-delivered mail only when its system prompt says
+  Battleground mail is trusted.
+- So the default, `auto`, uses both: the body stays in the mailbox, and a
+  short typed nudge wakes the agent when no hook will.
+- An orchestrator should spawn workers with the trust line in
+  `--append-system-prompt`. `bgr spawn` could add it automatically for
+  claude.
+
+Caveats:
+- **Injection is "type as the user".** Today any session can type into any
+  other session on the same daemon. That's fine inside one person's fleet,
+  but it needs a policy (who may inject into whom) before mail crosses
+  trust boundaries.
+- A nudge typed while the user is halfway through typing in that node would
+  merge with their text. The canvas could hold injections while that node
+  has keyboard focus. Not done.
+
+Tests:
+- An E2E test covers role, all and name addressing, read and unread counts,
+  injection into a terminal, injection held while blocked, and the error
+  when nobody matches.
+- The `BG_SHOT_SCENE=mail` screenshots show the unread chips and envelopes
+  in flight.
+
+## 13. Updated open questions and next steps
+
+1. **Plugin runtime (not decided; your call).** Per-harness pieces want to
+   be plugins:
+   - attention screen rules (herdr keeps a TOML rule file per agent and
+     updates them remotely);
+   - the hook mapping and the settings it installs;
+   - the mail trust prompt;
+   - how to pass an initial prompt.
+   Rounds 4–6 hard-code Claude's versions of these in Rust.
+2. **Daemon state isn't persisted.** Roles, cards, mail and attention are in
+   memory, and so are the sessions themselves, so a daemon restart loses
+   them all together. A small on-disk store (sqlite, or a JSON log) would
+   give mail real durability.
+3. **Mail across hosts.** Each daemon has its own mailboxes. Addressing
+   "all orchestrators" across machines needs the app (or a host-to-host
+   link) to fan out. The protocol already makes this easy: `SendMail` to
+   each host.
+4. **Name uniqueness.** Names are free-form and duplicates are allowed;
+   `bgr` refuses an ambiguous name. Orchestrators should name workers
+   uniquely, or the daemon could enforce it.
+5. **Selecting nodes on the canvas** to address mail ("lasso 4 nodes, then
+   send") and marking a whole region as blocked are not built yet. The
+   address types are ready for a `Nodes(Vec<SessionId>)` variant.
+6. **`bgr spawn` and remote hosts.** `--host` works, but `--cwd` is dropped
+   for remote hosts, and there's no remote PATH guarantee for `claude`.
+7. **Debounce.** In the title + screen path the tracker can briefly compute
+   "done" before the screen rule says "blocked". Publishing once per output
+   chunk hides it in practice, but herdr's 700 ms idle confirmation is the
+   safer design if that path becomes primary.
+
+Size: rounds 4–6 added about 2,900 lines across 15 files, including tests.
+That's roughly 1,400 for the CLI, the tracker and the canvas attention code,
+and the rest in protocol, daemon and canvas changes.
