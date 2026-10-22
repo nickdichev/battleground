@@ -399,8 +399,7 @@ Other modes:
 ## 9. Updated recommendation and open risks
 
 The recommendation is unchanged and stronger: **gpui + libghostty-vt, with a
-per-host daemon that also runs libghostty-vt.** The daemon split cost about
-600 lines. Reattach "just works" because libghostty can serialize its own
+per-host daemon that also runs libghostty-vt.** The daemon split cost about1,150 lines (protocol, daemon, app side). Reattach "just works" because libghostty can serialize its own
 state.
 
 Open risks and next steps:
