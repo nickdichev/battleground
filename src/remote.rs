@@ -156,12 +156,61 @@ impl PtyBackend for RemotePty {
     }
 }
 
-/// Node layout stored in the daemon as session metadata: "x,y".
-pub fn encode_meta(x: f32, y: f32) -> String {
-    format!("{x:.0},{y:.0}")
+/// Node layout the app stores in the daemon as session (or card) metadata:
+/// "x,y,flags". Flags: `m` minimized, `w` new workers start minimized, `-`
+/// none. A bare "x,y" (written by `bgr spawn --at`) means the app hasn't
+/// laid the node out yet, so defaults still apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Layout {
+    pub x: f32,
+    pub y: f32,
+    pub minimized: bool,
+    pub minimize_workers: bool,
+    /// Written by the app (has a flags field), as opposed to `bgr spawn --at`.
+    pub from_app: bool,
 }
 
-pub fn decode_meta(meta: &str) -> Option<(f32, f32)> {
-    let (x, y) = meta.split_once(',')?;
-    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+impl Layout {
+    pub fn at(x: f32, y: f32) -> Self {
+        Self { x, y, ..Default::default() }
+    }
+
+    pub fn encode(&self) -> String {
+        let mut flags = String::new();
+        if self.minimized {
+            flags.push('m');
+        }
+        if self.minimize_workers {
+            flags.push('w');
+        }
+        if flags.is_empty() {
+            flags.push('-');
+        }
+        format!("{:.0},{:.0},{flags}", self.x, self.y)
+    }
+
+    pub fn decode(meta: &str) -> Option<Self> {
+        let mut parts = meta.split(',');
+        let x = parts.next()?.trim().parse().ok()?;
+        let y = parts.next()?.trim().parse().ok()?;
+        let flags = parts.next();
+        let has = |c| flags.is_some_and(|f| f.contains(c));
+        Some(Self { x, y, minimized: has('m'), minimize_workers: has('w'), from_app: flags.is_some() })
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layout;
+
+    #[test]
+    fn layout_round_trips_and_reads_bare_positions() {
+        let l = Layout { x: 10., y: -20., minimized: true, minimize_workers: true, from_app: true };
+        assert_eq!(l.encode(), "10,-20,mw");
+        assert_eq!(Layout::decode(&l.encode()), Some(l));
+        assert_eq!(Layout::decode("5,6,-"), Some(Layout { from_app: true, ..Layout::at(5., 6.) }));
+        // `bgr spawn --at 5,6`: a position, but the app hasn't applied defaults yet.
+        assert_eq!(Layout::decode("5,6"), Some(Layout::at(5., 6.)));
+        assert_eq!(Layout::decode(""), None);
+    }
 }

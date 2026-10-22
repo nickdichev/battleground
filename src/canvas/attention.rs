@@ -91,7 +91,13 @@ impl CanvasView {
             self.status = "Nothing needs you".into();
             return;
         };
+        self.restore_maximized();
         let Some(ni) = self.node_index(nid) else { return };
+        // A minimized node that needs you opens up.
+        if self.nodes[ni].minimized {
+            self.nodes[ni].minimized = false;
+            self.save_layout(ni);
+        }
         let n = &self.nodes[ni];
         let target = Camera::framing(n.pos, (n.size.width, n.size.height), self.last_viewport, 1.0);
         self.flight = Some(CameraFlight::new(self.camera, target));

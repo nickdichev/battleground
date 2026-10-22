@@ -400,6 +400,21 @@ Other modes:
   `session-N.raw` and every attention signal to `session-N.attn`.
 - `BG_NO_PROGRAM_STATUS=1` (daemon) stops answering Claude Code's OSC 7501 probe.
 
+Windows:
+- **?** (when no terminal has focus) or **⌘/** shows every key.
+- **⌘M** or the header's **–** collapses a node to its header (**+** brings
+  it back). A minimized terminal keeps running but takes no typing.
+- **⌘↩**, the header's **□**, or double-clicking the header fills the window
+  with that terminal and resizes its grid to match. Press it again to restore
+  the size and the camera. Pan and zoom are off while a node is maximized,
+  and F-keys, ⌘J and ⌘T restore it first.
+- **▼ N workers** in an orchestrator's header (or **⌘⇧M**) switches on "minimize
+  workers": its current workers collapse, and new ones it spawns start
+  collapsed. ▶ shows the setting is on. ⌘J still opens a minimized node that
+  needs you.
+- Both flags are saved in the daemon with the node's position (session meta
+  `x,y,flags`), so they survive restarting the app.
+
 Agents (rounds 4–6, §10–12):
 - **⌘J** flies to the next node that needs you. **⌘B** drops a red "blocked"
   card on the focused terminal. **⌘W** on a card removes it.

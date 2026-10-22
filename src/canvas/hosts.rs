@@ -13,7 +13,7 @@ use battleground_proto::{AgentState, Card, CardColor, CardId, ClientMsg, CreateS
 use gpui::{Context, Hsla, Keystroke, Point, point, rgb, size};
 
 use super::{CanvasView, Node, NodeKind, Pin, Region};
-use crate::remote::{Connection, HostEvent, HostSpec, RemotePty, decode_meta, encode_meta};
+use crate::remote::{Connection, HostEvent, HostSpec, Layout, RemotePty};
 use crate::terminal::TerminalSession;
 
 const DEFAULT_GRID: (u16, u16) = (90, 26);
@@ -76,7 +76,7 @@ pub struct Host {
     /// Positions for sessions we asked to create (`Created` replies arrive in order).
     pending_creates: VecDeque<Point<f32>>,
     /// Positions for sessions not yet attached (from saved meta or creation).
-    pending_pos: HashMap<SessionId, Point<f32>>,
+    pending_pos: HashMap<SessionId, Layout>,
     /// Daemon card id → (node id, session it's pinned to).
     cards: HashMap<CardId, (usize, Option<SessionId>)>,
     /// Nodes waiting for their parent's node before they can be placed.
@@ -206,9 +206,9 @@ impl CanvasView {
                 let live: Vec<SessionId> = list.iter().map(|s| s.id).collect();
                 for info in &list {
                     if !self.hosts[i].nodes.contains_key(&info.id)
-                        && let Some((x, y)) = decode_meta(&info.meta)
+                        && let Some(layout) = Layout::decode(&info.meta)
                     {
-                        self.hosts[i].pending_pos.insert(info.id, point(x, y));
+                        self.hosts[i].pending_pos.insert(info.id, layout);
                     }
                     self.hosts[i].infos.insert(info.id, info.clone());
                     self.attach(i, info.id);
@@ -229,7 +229,7 @@ impl CanvasView {
             }
             HostEvent::Msg(DaemonMsg::Created { id }) => {
                 if let Some(pos) = self.hosts[i].pending_creates.pop_front() {
-                    self.hosts[i].pending_pos.insert(id, pos);
+                    self.hosts[i].pending_pos.insert(id, Layout { from_app: true, ..Layout::at(pos.x, pos.y) });
                 }
                 self.attach(i, id);
             }
@@ -242,9 +242,9 @@ impl CanvasView {
                         self.send(i, ClientMsg::MarkSeen { id });
                     }
                 } else if !self.hosts[i].pending_pos.contains_key(&id)
-                    && let Some((x, y)) = decode_meta(&info.meta)
+                    && let Some(layout) = Layout::decode(&info.meta)
                 {
-                    self.hosts[i].pending_pos.insert(id, point(x, y));
+                    self.hosts[i].pending_pos.insert(id, layout);
                 }
                 self.hosts[i].infos.insert(id, info);
                 // A session someone else (an agent, via `bg spawn`) created.
@@ -313,7 +313,7 @@ impl CanvasView {
                         && n.info.as_ref().and_then(|s| s.parent) == Some(parent)
                         && !self.hosts[i].unplaced.contains(&n.remote.unwrap().1)
                 })
-                .map(|n| n.pos.y + n.size.height + 40.)
+                .map(|n| n.pos.y + n.shown_size().height + 40.)
                 .fold(p.pos.y, f32::max);
             return Some(point(p.pos.x + p.size.width + 80., y));
         }
@@ -330,6 +330,7 @@ impl CanvasView {
             self.hosts[i].unplaced.remove(&id);
             if let Some(ni) = self.session_node(i, id).and_then(|nid| self.node_index(nid)) {
                 self.nodes[ni].pos = pos;
+                self.apply_worker_default(ni);
                 self.save_layout(ni);
             }
         }
@@ -366,7 +367,7 @@ impl CanvasView {
                 let ti = self.terminals.len();
                 self.terminals.push(session);
                 let saved = self.hosts[i].pending_pos.remove(&id);
-                let placed = saved.or_else(|| self.default_pos(i, id));
+                let placed = saved.map(|l| point(l.x, l.y)).or_else(|| self.default_pos(i, id));
                 if placed.is_none() {
                     self.hosts[i].unplaced.insert(id);
                 }
@@ -378,10 +379,18 @@ impl CanvasView {
                 node.badge = Some(name);
                 node.remote = Some((i, id));
                 node.info = info;
+                let laid_out = saved.filter(|l| l.from_app);
+                if let Some(l) = laid_out {
+                    node.minimized = l.minimized;
+                    node.minimize_workers = l.minimize_workers;
+                }
                 self.nodes.push(node);
                 self.hosts[i].nodes.insert(id, nid);
-                if saved.is_none() && placed.is_some() {
-                    let ni = self.nodes.len() - 1;
+                let ni = self.nodes.len() - 1;
+                if laid_out.is_none() {
+                    self.apply_worker_default(ni);
+                }
+                if laid_out.is_none() && placed.is_some() {
                     self.save_layout(ni);
                 }
                 self.place_unplaced(i);
@@ -407,7 +416,7 @@ impl CanvasView {
                 args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
                 cols,
                 rows,
-                meta: encode_meta(pos.x, pos.y),
+                meta: Layout { from_app: true, ..Layout::at(pos.x, pos.y) }.encode(),
                 ..Default::default()
             }),
         );
@@ -418,7 +427,8 @@ impl CanvasView {
     pub(super) fn save_layout(&mut self, node_index: usize) {
         let n = &self.nodes[node_index];
         if let Some((host, id)) = n.remote {
-            self.send(host, ClientMsg::SetMeta { id, meta: encode_meta(n.pos.x, n.pos.y) });
+            let layout = Layout { x: n.pos.x, y: n.pos.y, minimized: n.minimized, minimize_workers: n.minimize_workers, from_app: true };
+            self.send(host, ClientMsg::SetMeta { id, meta: layout.encode() });
         }
         if let Some((host, id)) = n.card {
             let anchor = n.pin.and_then(|p| self.node_index(p.anchor).map(|ai| (ai, p)));
@@ -427,9 +437,9 @@ impl CanvasView {
                     let a = self.nodes[ai].pos;
                     pin.offset = point(n.pos.x - a.x, n.pos.y - a.y);
                     self.nodes[node_index].pin = Some(pin);
-                    encode_meta(pin.offset.x, pin.offset.y)
+                    Layout::at(pin.offset.x, pin.offset.y).encode()
                 }
-                None => encode_meta(n.pos.x, n.pos.y),
+                None => Layout::at(n.pos.x, n.pos.y).encode(),
             };
             self.send(host, ClientMsg::SetCardMeta { id, meta });
         }
@@ -459,7 +469,7 @@ impl CanvasView {
             }
             let nid = self.next_id;
             self.next_id += 1;
-            let saved = decode_meta(&card.meta).map(|(x, y)| point(x, y));
+            let saved = Layout::decode(&card.meta).map(|l| point(l.x, l.y));
             let (w, h) = CARD_SIZE;
             let pos = match (card.session, saved) {
                 (None, Some(p)) => p,
@@ -517,6 +527,9 @@ impl CanvasView {
             if self.focused_node == Some(node_id) {
                 self.set_focused_node(None);
             }
+            if self.maximized.as_ref().is_some_and(|m| m.node == node_id) {
+                self.restore_maximized();
+            }
             self.drag = None;
             self.nodes.remove(ni);
         }
@@ -543,10 +556,44 @@ impl CanvasView {
     /// ⌘W: close the focused terminal (kills its session) or card.
     /// ⌘B: drop a red "blocked" card on the focused terminal.
     /// ⌘J: jump to the next node that needs you.
+    /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
+    /// ⌘/: keybindings.
     pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
-        if !m.platform || m.control || m.alt || m.shift || self.hosts.is_empty() {
+        if !m.platform || m.control || m.alt {
             return false;
+        }
+        let fid = self.focused_node;
+        match (ks.key.as_str(), m.shift) {
+            ("/", false) => self.show_help = !self.show_help,
+            ("m", false) => {
+                if let Some(id) = fid {
+                    self.toggle_minimize(id);
+                }
+            }
+            ("m", true) => {
+                if let Some(id) = fid {
+                    self.toggle_minimize_workers(id);
+                }
+            }
+            ("enter", false) => {
+                if let Some(id) = fid {
+                    self.toggle_maximize(id);
+                }
+            }
+            (_, true) => return false,
+            _ if self.hosts.is_empty() => return false,
+            _ => return self.handle_host_key(ks, cx),
+        }
+        cx.notify();
+        true
+    }
+
+    /// ⌘T, ⌘W, ⌘J, ⌘B: keys that need a daemon connection.
+    fn handle_host_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.maximized.is_some() {
+            // Leave the full-window view before acting on the canvas.
+            self.restore_maximized();
         }
         let focused = self.focused_node.and_then(|id| self.node_index(id));
         match ks.key.as_str() {

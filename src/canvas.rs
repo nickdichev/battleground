@@ -17,8 +17,11 @@ use crate::terminal::{self, TerminalSession};
 
 mod attention;
 mod hosts;
+mod windows;
 
 const HEADER_H: f32 = 28.0;
+/// Height of the status bar along the bottom of the window, in pixels.
+const STATUS_H: f32 = 24.0;
 /// Size of the resize grip in a terminal's bottom-right corner, in world units.
 const GRIP: f32 = 16.0;
 const SLOT_COUNT: usize = 4;
@@ -46,11 +49,21 @@ pub struct Node {
     pub card: Option<(usize, CardId)>,
     /// Follows another node around (cards pinned to a terminal).
     pub pin: Option<Pin>,
+    /// Collapsed to its header bar.
+    pub minimized: bool,
+    /// Sessions this one spawns start minimized (and toggling it applies to
+    /// its current workers).
+    pub minimize_workers: bool,
 }
 
 impl Node {
     fn new(id: usize, title: String, kind: NodeKind, pos: Point<f32>, size: Size<f32>, accent: Hsla) -> Self {
-        Self { id, title, kind, pos, size, accent, badge: None, remote: None, info: None, card: None, pin: None }
+        Self { id, title, kind, pos, size, accent, badge: None, remote: None, info: None, card: None, pin: None, minimized: false, minimize_workers: false }
+    }
+
+    /// Size on the canvas: just the header when minimized.
+    pub fn shown_size(&self) -> Size<f32> {
+        if self.minimized { size(self.size.width, HEADER_H) } else { self.size }
     }
 }
 
@@ -122,6 +135,10 @@ pub struct CanvasView {
     hosts: Vec<hosts::Host>,
     /// Window size at the last render, in pixels.
     last_viewport: (f32, f32),
+    /// The node filling the window, and what to restore.
+    maximized: Option<windows::Maximized>,
+    /// The keybinding overlay is open.
+    show_help: bool,
     pub frame_stats: FrameStats,
 }
 
@@ -211,7 +228,7 @@ impl CanvasView {
             regions,
             drag: None,
             focus: cx.focus_handle(),
-            status: "F1–F4 recall camera · Ctrl+F1–F4 save · scroll/drag to pan · pinch or ⌘-scroll to zoom · click a terminal to type".into(),
+            status: "Click a terminal to type · scroll or drag to pan · pinch to zoom · ⌘/ for all keys".into(),
             terminals: Vec::new(),
             cell: terminal_cell_size(cx),
             focused_node: None,
@@ -224,6 +241,8 @@ impl CanvasView {
             next_id: 3,
             hosts: Vec::new(),
             last_viewport: (1200., 800.),
+            maximized: None,
+            show_help: false,
             frame_stats: FrameStats::default(),
         };
 
@@ -324,6 +343,10 @@ impl CanvasView {
         self.node_index(self.focused_node?).and_then(|i| self.session_of(i))
     }
 
+    fn focused_node_minimized(&self) -> bool {
+        self.focused_node.and_then(|id| self.node_index(id)).is_some_and(|i| self.nodes[i].minimized)
+    }
+
     /// Change keyboard focus, telling terminals that care (focus reporting, mode 1004).
     fn set_focused_node(&mut self, id: Option<usize>) {
         if self.focused_node == id {
@@ -341,11 +364,19 @@ impl CanvasView {
 
     fn node_at(&self, world: Point<f32>) -> Option<usize> {
         // Topmost first.
+        if let Some(m) = &self.maximized {
+            // Only the maximized node is on screen.
+            let i = self.node_index(m.node)?;
+            let (n, s) = (&self.nodes[i], self.nodes[i].size);
+            let inside = world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height;
+            return inside.then_some(i);
+        }
         self.nodes.iter().rposition(|n| {
+            let s = n.shown_size();
             world.x >= n.pos.x
-                && world.x <= n.pos.x + n.size.width
+                && world.x <= n.pos.x + s.width
                 && world.y >= n.pos.y
-                && world.y <= n.pos.y + n.size.height
+                && world.y <= n.pos.y + s.height
         })
     }
 
@@ -372,11 +403,16 @@ impl CanvasView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.show_help {
+            self.show_help = false;
+            cx.notify();
+            return;
+        }
         self.flight = None;
         let screen = to_f32(ev.position);
         let world = self.camera.screen_to_world(screen);
         let Some(i) = self.node_at(world) else {
-            if ev.button != MouseButton::Right {
+            if ev.button != MouseButton::Right && self.maximized.is_none() {
                 self.set_focused_node(None);
                 self.drag = Some(Drag::Pan { last: screen });
             }
@@ -395,9 +431,13 @@ impl CanvasView {
         self.user_focused = true;
         self.mark_seen(id);
 
+        let maximized = self.maximized.is_some();
         match (self.zone(i, world), ev.button) {
-            (Zone::Header, MouseButton::Left) => self.drag = Some(Drag::Node { index: i, grab }),
-            (Zone::Grip, MouseButton::Left) => self.drag = Some(Drag::Resize { index: i }),
+            (Zone::Header, MouseButton::Left) if ev.click_count == 2 && self.session_of(i).is_some() => {
+                self.toggle_maximize(id);
+            }
+            (Zone::Header, MouseButton::Left) if !maximized => self.drag = Some(Drag::Node { index: i, grab }),
+            (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
             (Zone::Body, button) => {
                 if let Some(s) = self.session_of(i) {
                     let local = self.grid_local(i, world);
@@ -509,6 +549,9 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        if self.maximized.is_some() {
+            return;
+        }
         self.flight = None;
         let anchor = to_f32(ev.position);
         match ev.delta {
@@ -527,6 +570,9 @@ impl CanvasView {
     }
 
     fn on_pinch(&mut self, ev: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.maximized.is_some() {
+            return;
+        }
         self.flight = None;
         self.camera.zoom_at(to_f32(ev.position), 1.0 + ev.delta);
         cx.notify();
@@ -542,6 +588,8 @@ impl CanvasView {
             "f4" => 3,
             _ => return false,
         };
+        // Camera spots are on the canvas: leave the full-window view first.
+        self.restore_maximized();
         if ks.modifiers.control {
             self.slots[slot] = Some(self.camera);
             self.status = format!(
@@ -587,15 +635,31 @@ impl CanvasView {
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.pending_keystroke = None;
-        if self.handle_camera_key(ev, cx) || self.handle_node_key(&ev.keystroke, cx) {
+        let ks = &ev.keystroke;
+        let plain = !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
+        if self.show_help && plain && (ks.key == "escape" || ks.key_char.as_deref() == Some("?")) {
+            self.show_help = false;
             cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.handle_camera_key(ev, cx) || self.handle_node_key(ks, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // A minimized terminal is hidden, so it doesn't take typing.
+        let typing_target = self.focused_terminal().filter(|_| !self.focused_node_minimized());
+        if typing_target.is_none() && plain && (ks.key_char.as_deref() == Some("?") || ks.key == "?") {
+            self.show_help = !self.show_help;
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         // Typing into a node means you've seen it.
         if let Some(id) = self.focused_node {
             self.mark_seen(id);
         }
-        let Some(s) = self.focused_terminal() else { return };
+        let Some(s) = typing_target else { return };
         if self.handle_clipboard_key(&ev.keystroke, s, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -616,7 +680,7 @@ impl CanvasView {
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked_text = None;
         let ks = self.pending_keystroke.take();
-        if let Some(s) = self.focused_terminal() {
+        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized()) {
             self.terminals[s].clear_selection();
             self.terminals[s].commit_text(text, ks.as_ref());
         }
@@ -751,6 +815,7 @@ impl CanvasView {
                     .into_any_element()
             }
         };
+        let controls = self.header_controls(i, cx);
         let n = &self.nodes[i];
         if let Some(info) = &n.info
             && !info.name.is_empty()
@@ -770,6 +835,7 @@ impl CanvasView {
                 .text_color(if solid { Hsla::from(rgb(0x11111b)) } else { color })
                 .child(text)
         };
+        let minimized = n.minimized;
         let p = self.camera.world_to_screen(n.pos);
         let attn = n.info.as_ref().map(|s| (s.attention.state, s.attention.kind.clone()));
         let attn_color = attn.as_ref().and_then(|(s, _)| attention::state_color(*s));
@@ -805,8 +871,8 @@ impl CanvasView {
             .absolute()
             .left(px(p.x))
             .top(px(p.y))
-            .w(px(n.size.width * z))
-            .h(px(n.size.height * z))
+            .w(px(n.shown_size().width * z))
+            .h(px(n.shown_size().height * z))
             .rounded(px(8. * z))
             .bg(bg)
             .when(needs_user, |d| d.border_2())
@@ -834,9 +900,10 @@ impl CanvasView {
                     .children(attn_chip.map(|(t, c, solid)| chip(t, c, solid)))
                     .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), true)))
                     .children(tags.into_iter().map(|t| chip(format!("#{t}"), rgb(0xa6adc8).into(), false)))
-                    .children(n.badge.clone().map(|b| chip(b, n.accent, false))),
+                    .children(n.badge.clone().map(|b| chip(b, n.accent, false)))
+                    .children(controls),
             )
-            .child(body)
+            .when(!minimized, |d| d.child(body))
             .into_any_element()
     }
 }
@@ -1028,12 +1095,16 @@ impl Render for CanvasView {
             }
         }
         self.follow_pins();
-        let cam = self.camera;
-        let mut node_elements = Vec::with_capacity(self.nodes.len());
         let vp = window.viewport_size();
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
         self.last_viewport = (vw, vh);
-        let links = self.parent_links();
+        if self.maximized_viewport_changed() {
+            self.fit_maximized();
+        }
+        let maximized = self.maximized.as_ref().map(|m| m.node);
+        let cam = self.camera;
+        let mut node_elements = Vec::with_capacity(self.nodes.len());
+        let links = if maximized.is_some() { Vec::new() } else { self.parent_links() };
         let waiting = self.attention_queue().len();
         self.parked = self.parked_nodes();
         // Pinned cards draw above everything, so they stay visible on their node.
@@ -1044,8 +1115,12 @@ impl Render for CanvasView {
         for i in order {
             // Cull nodes that are entirely off screen.
             let n = &self.nodes[i];
+            if maximized.is_some_and(|m| m != n.id) {
+                continue;
+            }
             let p = cam.world_to_screen(n.pos);
-            let (w, h) = (n.size.width * cam.zoom, n.size.height * cam.zoom);
+            let s = n.shown_size();
+            let (w, h) = (s.width * cam.zoom, s.height * cam.zoom);
             if p.x > vw || p.y > vh || p.x + w < 0. || p.y + h < 0. {
                 continue;
             }
@@ -1071,22 +1146,24 @@ impl Render for CanvasView {
                     .absolute()
                     .size_full(),
             )
-            .children(self.regions.iter().map(|r| self.render_region(r)))
+            .children(self.regions.iter().filter(|_| maximized.is_none()).map(|r| self.render_region(r)))
             .child(
                 canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, window))
                     .absolute()
                     .size_full(),
             )
             .children(node_elements)
-            .children(self.render_envelopes(window))
+            .children(if maximized.is_some() { Vec::new() } else { self.render_envelopes(window) })
             .child(
                 div()
                     .absolute()
                     .bottom_0()
                     .left_0()
                     .right_0()
+                    .h(px(STATUS_H))
+                    .flex()
+                    .items_center()
                     .px_3()
-                    .py_1()
                     .bg(rgb(0x11111b))
                     .text_xs()
                     .text_color(rgb(0xa6adc8))
@@ -1096,6 +1173,7 @@ impl Render for CanvasView {
                         self.status, cam.pos.x, cam.pos.y, cam.zoom
                     )),
             )
+            .when(self.show_help, |d| d.child(self.render_help()))
     }
 }
 
@@ -1198,8 +1276,8 @@ impl CanvasView {
         for n in &self.nodes {
             x0 = x0.min(n.pos.x);
             y0 = y0.min(n.pos.y);
-            x1 = x1.max(n.pos.x + n.size.width);
-            y1 = y1.max(n.pos.y + n.size.height);
+            x1 = x1.max(n.pos.x + n.shown_size().width);
+            y1 = y1.max(n.pos.y + n.shown_size().height);
         }
         let zoom = (viewport.width / (x1 - x0)).min(viewport.height / (y1 - y0)) * 0.95;
         self.camera = Camera { pos: point(x0 - 20., y0 - 20.), zoom };
@@ -1243,6 +1321,36 @@ impl CanvasView {
                 Some(("flight", 60))
             }
             ("mail", 2..=8) => Some(("flight", 60)),
+            ("windows", 0) => {
+                self.demo_fit_all(viewport);
+                self.show_help = true;
+                Some(("help", 300))
+            }
+            ("windows", 1) => {
+                // The orchestrator minimizes its workers.
+                self.show_help = false;
+                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                self.toggle_minimize_workers(orch);
+                self.demo_fit_all(viewport);
+                Some(("workers-minimized", 300))
+            }
+            ("windows", 2) => {
+                // Close-up of the collapsed workers.
+                let n = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
+                self.camera = Camera { pos: point(n.pos.x + n.size.width - 200., n.pos.y - 60.), zoom: 1.0 };
+                Some(("workers-closeup", 300))
+            }
+            ("windows", 3) => {
+                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                self.toggle_maximize(orch);
+                Some(("maximized", 400))
+            }
+            ("windows", 4) => {
+                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                self.toggle_maximize(orch);
+                self.toggle_minimize(orch);
+                Some(("restored-orch-minimized", 400))
+            }
             ("attention", 0) => {
                 self.demo_fit_all(viewport);
                 Some(("fit", 300))
