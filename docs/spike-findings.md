@@ -97,7 +97,7 @@ All of it works, on the primary path (libghostty-vt). No fallback was needed.
 ```
 devenv shell
 cargo run                      # the canvas
-cargo test                     # camera math + headless zsh/libghostty round trip
+cargo test --workspace         # camera math, terminal interaction, daemon E2E
 BG_SHOT_DIR=/tmp/shots cargo run --features screenshot              # scripted demo → PNGs
 BG_STRESS=24 BG_SHOT_DIR=/tmp/s cargo run --release --features screenshot  # perf probe
 ```
@@ -172,7 +172,7 @@ text drawn. Measured over 5 s per scenario.
 | 6 | 1.0× (≈2 visible) | 1.1 / 1.3 ms | 0.39 ms |
 | 6 | 0.5× | 4.9 / 5.5 ms | 0.83 ms |
 | 24 | 1.0× (≈2 visible) | 2.4 / 2.7 ms | 1.24 ms |
-| 24 | 0.42× (fit all) | 6.0 / 6.7 ms | 3.53 ms |
+| 24 | 0.42× (fit all) | 6.0 / 6.7 ms (5.3 ms with round 2 block mode) | 3.53 ms |
 | 24 | 0.5× (all visible) | 9.7 / 10.8 ms | 4.17 ms |
 
 "Frame time" is the interval between successive `render()` calls while output
@@ -212,10 +212,8 @@ so this is a pessimistic case.
 - **crates.io `gpui` is a year stale.** Options are git deps (official, but
   heavy clones and manual `[patch]` copying) or third-party republishes
   (`gpui-unofficial`, longbridge's `gpui-pre`).
-- **Not yet handled in the spike**: wide-character spacer cells (rendered as a
-  space, so CJK and emoji can be slightly misaligned), mouse reporting to the
-  PTY, selection/copy, IME/dead keys (we use `on_key_down`, not gpui's
-  `InputHandler`), resizing a terminal node (fixed 90×26), cursor styles.
+- **Not handled in round 1**: wide characters, mouse reporting, selection/copy,
+  IME/dead keys, resizing, cursor styles. All done in round 2 (§6).
 
 ### Recommendation
 
@@ -226,14 +224,9 @@ to a daemon/client split. Keep **alacritty_terminal** as the fallback: it's the
 same integration shape, and Zed's `terminal_view` is a full reference
 implementation, so switching models later would only touch `terminal.rs`.
 
-Suggested next steps:
-1. Adopt `gpui-component` (longbridge) for UI chrome, or decide to stay
-   hand-rolled.
-2. Harden the terminal renderer: wide chars, selection, mouse, IME via
-   `InputHandler`, resize-to-node.
-3. Add per-row dirty tracking and cache shaped lines per row, keyed on
-   (row content, font size).
-4. Prototype the daemon protocol (below) before building more UI.
+Round 1's suggested next steps were: harden the terminal renderer, and
+prototype the daemon protocol. Both are done in rounds 2 and 3 (§6, §7). The
+updated list is in §9.
 
 ### Open risks
 
@@ -256,21 +249,183 @@ Suggested next steps:
   it behind our own `TermFrame` type (as the spike does) so churn stays
   contained.
 
-**Remote PTY streaming** (not built; design notes)
-- The natural split: each host runs a daemon that owns the PTYs **and a
-  libghostty-vt `Terminal` per session**, so sessions survive GUI disconnects
-  with full screen state, like tmux.
-- **Reattach**: libghostty-vt's `Formatter` can serialize a terminal as VT
-  sequences, including modes, cursor, palette, scroll region, tabstops,
-  charsets, and kitty keyboard state. The daemon sends that snapshot on
-  attach, then streams raw PTY bytes. The GUI-side code stays exactly what the
-  spike already has: bytes in, `vt_write`.
-- **Bandwidth/CPU at scale**: for zoomed-out or off-screen nodes the GUI
-  doesn't need every byte. The daemon could instead send throttled
-  render-state diffs (mosh-style), or just "activity + last N lines" for
-  minimap-level nodes. That's a protocol design question to settle early.
-- **Input latency**: keys go to the remote daemon, so latency is network RTT
-  (no local echo). Acceptable over Tailscale on a LAN; the coworker-house
-  Linux box needs measuring.
-- Transport, auth, and discovery (Tailscale, reusing herdr's protocol) are
-  still open; see the vault's Open Questions.
+**Remote PTY streaming**: built in round 3 (§7). Remaining risks are in §9.
+
+## 6. Round 2: terminal interaction
+
+Everything here goes through libghostty-vt's own APIs. Our code only maps
+gpui events to libghostty calls.
+
+| Feature | How |
+|---|---|
+| **Selection** | libghostty's selection *gesture* state machine: click-drag, double-click a word, triple-click a line, ⌥-drag for a rectangle. Selected cells come back flagged in the render state and are drawn with a highlight. |
+| **Copy / paste / select all** | ⌘C formats the selection as plain text (unwrapped, trimmed). ⌘V uses libghostty's paste encoder: bracketed paste when the app enabled mode 2004, with unsafe control bytes stripped. ⌘A selects all. |
+| **Mouse for TUI apps** | When an app enables mouse tracking (vim, htop, lazygit), clicks, drags, motion, and wheel go through libghostty's mouse encoder (X10/SGR/urxvt/SGR-pixels, whichever the app asked for). **Hold Shift to select text anyway.** |
+| **IME, dead keys, key repeat** | Plain typed characters come through gpui's platform `InputHandler`, the same pattern Zed's terminal uses, so composition (日本語), dead keys (´ + e → é), and key repeat work. Press-and-hold accent popup is off. When the text matches the keystroke, it is still encoded as a key event, so the Kitty keyboard protocol sees real keys. Ctrl/Alt combos and special keys go through the key encoder. ⌥ acts as Alt/Meta. |
+| **Resize** | Drag the grip in a terminal's bottom-right corner. The grid snaps to whole cells, libghostty reflows, and the PTY gets SIGWINCH. |
+| **Wide characters** | Rows are split into segments that start after each wide glyph, so CJK and emoji can't push later text out of its columns. |
+| **Cursor shapes** | Block, bar, underline, and hollow (DECSCUSR). Unfocused terminals show a hollow block. Not handled: blinking. |
+| **Focus reporting** | Apps that enable mode 1004 get focus-in/out events (vim/tmux use these). |
+| **Titles** | The program's OSC title (e.g. the cwd from your shell) replaces the node title. |
+| **Zoomed-out block mode** | Below a 6 px font size, each color run is drawn as a block instead of glyphs. It reads like a minimap. Perf effect at 24 busy terminals in view: frame time 6.0 → 5.3 ms. |
+
+Tests drive real `zsh -f` sessions through all of it:
+- typing via both input paths;
+- Ctrl-C interrupting `sleep`;
+- an IME commit of 日本;
+- double-click and drag selection, checking the exact selected text;
+- bracketed paste;
+- `stty size` after a resize;
+- wide-character columns;
+- the exact SGR mouse, focus, and bracketed-paste bytes, checked through `cat -v`.
+
+## 7. Round 3: daemon and remote hosts
+
+```
+  Battleground app ──stdio──▶ battleground-daemon proxy ──unix socket──▶ battleground-daemon serve
+   (gpui + libghostty                (local, or via                         ├─ session thread: PTY + libghostty Terminal
+    per node, renders)                `ssh host ...`)                       ├─ session thread: ...
+                                                                            └─ answers VT queries even when detached
+```
+
+- **`crates/proto`**: one byte stream carries many sessions. Messages are
+  length-prefixed postcard frames.
+  - Client → daemon: `Hello`, `List`, `Create`, `Attach`, `Detach`, `Input`,
+    `Resize`, `SetMeta`, `Kill`, `Ping`.
+  - Daemon → client: `Hello`, `Sessions`, `Created`, `Snapshot`, `Output`,
+    `Exited`, `Error`, `Pong`.
+- **`crates/daemon`** builds without gpui, so it can be built on a Linux box.
+  - `serve`: listens on `~/.local/state/battleground/daemon.sock` (mode 0600).
+    Each session has its own thread that owns its PTY and a libghostty
+    `Terminal`.
+  - `proxy`: bridges stdio to that socket, starting the daemon if needed. It
+    uses `setsid` so the daemon survives an ssh session or terminal closing.
+  - `list` and `stop` are for debugging and management.
+- **Reattach**: on `Attach`, the session thread serializes its terminal with
+  libghostty's `Formatter`, then streams live output from the same thread, so
+  nothing is missed or duplicated.
+  - The snapshot covers screen, scrollback, alternate screen, modes, palette,
+    and cursor. The daemon appends the title, cursor shape, and a final cursor
+    position.
+  - The app feeds the snapshot into a fresh libghostty terminal. To the app,
+    it's just more PTY bytes.
+- **VT queries**: the daemon's terminal answers them (device attributes, size,
+  cursor position). Programs get replies even when no app is attached, and
+  attached apps don't double-answer.
+- **App side** (`remote.rs`, `canvas/hosts.rs`):
+  - Every host is a command whose stdio speaks the protocol. On launch the app
+    lists sessions and reattaches each one at its saved position. Node x,y is
+    stored in the daemon as session metadata.
+  - Each host gets its own colored region, labeled with the hostname the
+    daemon reports.
+  - If a connection drops, nodes show "offline" and the app reconnects every
+    2 s, then reattaches from fresh snapshots.
+- **Remote hosts** use the same mechanism: `ssh host battleground-daemon proxy`.
+  ssh provides auth, encryption, and Tailscale-SSH compatibility, and the
+  daemon never opens a network port.
+
+Verified:
+- **E2E tests against the real daemon binary:**
+  - Create, type, disconnect, reconnect: the restored screen has all output,
+    including scrollback, and stays live.
+  - Reattach into a full-screen app: alt screen restored, cursor exactly where
+    it was, title and bar cursor restored.
+- **Two app runs against one daemon:** run 2 opened with run 1's terminal
+  exactly as it was.
+- **A second "host" simulated with another daemon socket** (the same code
+  path as ssh), plus killing the connection mid-run: the app went offline,
+  reconnected, and reattached.
+- **Latency:** the keystroke → daemon → PTY echo → app round trip is **0.03 ms
+  p50 / 0.06 ms p95 locally**. Over a network the RTT will dominate.
+
+Not tested: a real remote machine. I didn't touch your Mac Mini or Linux box.
+
+Bugs found along the way:
+- libghostty's formatter emits tabstops *after* the cursor position, and
+  setting tabstops moves the cursor. The daemon turns tabstops off and
+  re-sends the cursor position. Worth reporting upstream.
+- `proxy` first used Rust's line-buffered stdout, which held binary frames
+  until a newline appeared. It now uses raw file descriptors.
+- macOS caps unix socket paths at 104 bytes. The default path is short; a
+  custom `BATTLEGROUND_SOCKET` must be too.
+
+## 8. How to use it
+
+```
+devenv shell
+cargo build --workspace                 # builds the app and battleground-daemon side by side
+cargo run --release                     # first launch starts the daemon and a shell
+```
+
+Canvas:
+- **Pan:** two-finger scroll or drag empty canvas.
+- **Zoom:** pinch or ⌘-scroll.
+- **Move a node:** drag its title bar.
+- **Camera:** Ctrl+F1–F4 saves the view, F1–F4 flies back to it.
+
+Terminals:
+- **Focus:** click a terminal to focus it and type.
+- **Select:** drag, double-click, or triple-click. ⌥-drag selects a rectangle.
+- **Copy, paste, select all:** ⌘C / ⌘V / ⌘A.
+- **Scrollback:** scroll over the focused terminal.
+- **Resize:** drag the bottom-right grip.
+- **TUI apps** get the mouse; hold Shift to select instead.
+
+Sessions:
+- **New terminal:** ⌘T opens one on the focused terminal's host, or on the
+  host whose region is in view.
+- **Close:** ⌘W closes the focused terminal and ends its session.
+- **Quit:** ⌘Q quits the app. Shells keep running in the daemon; relaunch and
+  they come back where you left them.
+
+Daemon:
+- `target/debug/battleground-daemon list` shows sessions.
+- `battleground-daemon stop` stops the daemon and ends all sessions. Do this
+  after rebuilding, so the new daemon code runs.
+
+Remote hosts:
+- Install `battleground-daemon` on the host, then:
+  `BG_HOSTS="mini=ssh mini battleground-daemon proxy" cargo run --release`.
+  A bare name (`BG_HOSTS=mini`) means exactly that command. Separate several
+  hosts with `;`.
+- On Linux the daemon needs Rust plus Zig 0.15.2 to build (for libghostty-vt).
+  The devenv here works on Linux too.
+
+Other modes:
+- `BG_NO_DAEMON=1` runs the shell directly under the app (no persistence).
+- `BG_DEBUG_PTY=1` logs every byte written to local PTYs.
+- `BG_STRESS=N` and `BG_SHOT_DIR` are the perf and screenshot harnesses (§3, §4).
+
+## 9. Updated recommendation and open risks
+
+The recommendation is unchanged and stronger: **gpui + libghostty-vt, with a
+per-host daemon that also runs libghostty-vt.** The daemon split cost about
+600 lines. Reattach "just works" because libghostty can serialize its own
+state.
+
+Open risks and next steps:
+1. **Test on the real machines.** Build the daemon on the Mac Mini and the
+   Linux box, and measure keystroke latency over Tailscale. Cross-compiling
+   from the Mac with `cargo-zigbuild` is worth a try.
+2. **Bandwidth for zoomed-out or idle nodes.** Every session streams every
+   byte to the app today. For many busy remote agents, the daemon should send
+   throttled render-state diffs, or "activity + last N lines", for nodes in
+   block mode. The protocol already has per-session attach/detach to build on.
+3. **Snapshot gaps.**
+   - Primary-screen content is lost if you reattach while an app is in the
+     alternate screen (only the active screen is serialized).
+   - Kitty graphics aren't carried.
+   - Custom tabstops are dropped (default 8-column stops are restored).
+4. **Security.** The socket is 0600 and remote access is ssh only. Anything
+   wider, like Tailscale-native discovery or sharing with a teammate, needs
+   real auth design.
+5. **Daemon lifecycle and versioning.** There's a protocol version check, but
+   no upgrade path: a rebuilt daemon kills sessions. tmux has the same
+   limitation. Session handoff between machines (vault: Session Handoff) is
+   a separate design.
+6. **Renderer polish still to do.** Ligatures, underline styles, hyperlinks
+   (OSC 8, which libghostty tracks), blinking cursor, search, Kitty images,
+   and selection autoscroll (libghostty has an autoscroll gesture event).
+7. **Main-thread budget.** All terminals still parse on gpui's main thread.
+   That's fine at 24 busy terminals (5–7 ms). If it grows, the daemon could
+   send pre-built frames instead of bytes for zoomed-out nodes.
