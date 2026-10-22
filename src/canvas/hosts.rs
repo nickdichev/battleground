@@ -566,6 +566,10 @@ impl CanvasView {
         let fid = self.focused_node;
         match (ks.key.as_str(), m.shift) {
             ("/", false) => self.show_help = !self.show_help,
+            ("l", false) => {
+                self.layout_keys = true;
+                self.status = "Layout: V column · H row · G tidy grid · 1–9 that many columns · Esc cancel".into();
+            }
             ("m", false) => {
                 if let Some(id) = fid {
                     self.toggle_minimize(id);

@@ -35,6 +35,8 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("⌘M · – (+ restores)", "minimize to the header"),
             ("⌘↩ · □ · double-click header", "maximize to the window"),
             ("⌘⇧M · ▼ workers", "minimize this node's workers, now and new ones"),
+            ("⇧-click header · ⇧-drag box", "select several (drag a header to move them all)"),
+            ("⌘L then V · H · G · 1–9", "arrange: column · row · tidy grid · N columns"),
             ("⌘T", "new terminal"),
             ("⌘W", "close (ends the session)"),
             ("⌘B", "park: red \"don't touch\" card"),

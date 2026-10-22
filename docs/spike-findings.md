@@ -412,6 +412,16 @@ Windows:
   workers": its current workers collapse, and new ones it spawns start
   collapsed. ▶ shows the setting is on. ⌘J still opens a minimized node that
   needs you.
+- **Select several:** ⇧-click headers, or ⇧-drag a box on empty canvas.
+  Dragging any selected header moves them all, and Esc or a click on empty
+  canvas clears the selection.
+- **Arrange:** a bar above the selection offers Column, Row, Tidy (a grid as
+  close to square as possible), and 2, 3 or 4 columns. Or press **⌘L**, then
+  V (column), H (row), G (tidy) or 1–9 (that many columns). With nothing
+  selected, ⌘L arranges the focused orchestrator's workers next to it (or,
+  from a worker, it and its siblings). Order follows where the nodes
+  already are, so you can drag one to change its slot and re-run.
+  Minimized nodes take only their header's height.
 - Both flags are saved in the daemon with the node's position (session meta
   `x,y,flags`), so they survive restarting the app.
 

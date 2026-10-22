@@ -1,0 +1,322 @@
+//! Arranging groups of nodes: multi-select (⇧-click a header, ⇧-drag a box),
+//! moving a selection together, and snapping it to a column, a row, or a
+//! grid with N columns. With nothing selected, layouts apply to the focused
+//! node's workers.
+
+use std::time::{Duration, Instant};
+
+use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, Point, Size, div, point, prelude::*, px, rgb};
+
+use super::{CanvasView, Node};
+
+/// Space between arranged nodes, in world units.
+const GAP: f32 = 32.0;
+const GLIDE: Duration = Duration::from_millis(260);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Arrangement {
+    /// One column, top to bottom.
+    Column,
+    /// One row, left to right.
+    Row,
+    /// A grid as close to square as possible.
+    Tidy,
+    /// A grid with this many columns.
+    Columns(usize),
+}
+
+impl Arrangement {
+    fn columns(self, n: usize) -> usize {
+        match self {
+            Arrangement::Column => 1,
+            Arrangement::Row => n,
+            Arrangement::Tidy => (n as f32).sqrt().ceil() as usize,
+            Arrangement::Columns(c) => c,
+        }
+        .clamp(1, n.max(1))
+    }
+
+    fn label(self) -> String {
+        match self {
+            Arrangement::Column => "a column".into(),
+            Arrangement::Row => "a row".into(),
+            Arrangement::Tidy => "a grid".into(),
+            Arrangement::Columns(c) => format!("{c} columns"),
+        }
+    }
+}
+
+/// Offsets from the group's top-left corner for nodes of these sizes, filled
+/// row by row. Each column is as wide as its widest node and each row as tall
+/// as its tallest, so nothing overlaps.
+pub fn arrange(sizes: &[Size<f32>], a: Arrangement, gap: f32) -> Vec<Point<f32>> {
+    let cols = a.columns(sizes.len());
+    let rows = sizes.len().div_ceil(cols);
+    let mut col_w = vec![0f32; cols];
+    let mut row_h = vec![0f32; rows];
+    for (k, s) in sizes.iter().enumerate() {
+        col_w[k % cols] = col_w[k % cols].max(s.width);
+        row_h[k / cols] = row_h[k / cols].max(s.height);
+    }
+    let offset = |v: &[f32], upto: usize| v[..upto].iter().sum::<f32>() + gap * upto as f32;
+    (0..sizes.len()).map(|k| point(offset(&col_w, k % cols), offset(&row_h, k / cols))).collect()
+}
+
+/// A node moving to a new spot (animation).
+pub struct Glide {
+    node: usize,
+    from: Point<f32>,
+    to: Point<f32>,
+    start: Instant,
+}
+
+impl CanvasView {
+    pub(super) fn is_selected(&self, node_id: usize) -> bool {
+        self.selected.contains(&node_id)
+    }
+
+    pub(super) fn toggle_selected(&mut self, node_id: usize) {
+        if let Some(k) = self.selected.iter().position(|&id| id == node_id) {
+            self.selected.remove(k);
+        } else {
+            self.selected.push(node_id);
+        }
+    }
+
+    /// Select every node whose box touches the world rectangle a–b.
+    pub(super) fn select_in_box(&mut self, a: Point<f32>, b: Point<f32>) {
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        self.selected = self
+            .nodes
+            .iter()
+            .filter(|n| n.pin.is_none())
+            .filter(|n| {
+                let s = n.shown_size();
+                n.pos.x < x1 && n.pos.x + s.width > x0 && n.pos.y < y1 && n.pos.y + s.height > y0
+            })
+            .map(|n| n.id)
+            .collect();
+    }
+
+    /// What a layout applies to: the selection, else the focused node's
+    /// workers, else the focused worker and its siblings. Returns node ids,
+    /// and where the group's top-left corner goes.
+    fn layout_targets(&self) -> Option<(Vec<usize>, Point<f32>)> {
+        let ids: Vec<usize> = self.selected.iter().copied().filter(|&id| self.node_index(id).is_some()).collect();
+        if ids.len() >= 2 {
+            let (x, y) = ids
+                .iter()
+                .filter_map(|&id| self.node_index(id))
+                .map(|i| self.nodes[i].pos)
+                .fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
+            return Some((ids, point(x, y)));
+        }
+        let fi = self.node_index(self.focused_node?)?;
+        let workers = self.workers_of(fi);
+        // A worker: arrange it with its siblings, next to their parent.
+        let (parent, workers) = if workers.is_empty() {
+            let (host, _) = self.nodes[fi].remote?;
+            let parent = self.nodes[fi].info.as_ref()?.parent?;
+            let pi = self.node_index(self.session_node(host, parent)?)?;
+            (pi, self.workers_of(pi))
+        } else {
+            (fi, workers)
+        };
+        let p = &self.nodes[parent];
+        let anchor = point(p.pos.x + p.size.width + 80., p.pos.y);
+        Some((workers.into_iter().map(|i| self.nodes[i].id).collect(), anchor))
+    }
+
+    pub(super) fn apply_arrangement(&mut self, a: Arrangement) {
+        let Some((ids, anchor)) = self.layout_targets() else {
+            self.status = "Select nodes first (⇧-click headers or ⇧-drag a box), or focus an orchestrator".into();
+            return;
+        };
+        if self.maximized.is_some() {
+            self.restore_maximized();
+        }
+        // Keep the current reading order: rows for a row, columns for a column.
+        let mut order: Vec<(usize, Point<f32>, Size<f32>)> = ids
+            .iter()
+            .filter_map(|&id| self.node_index(id))
+            .map(|i| (self.nodes[i].id, self.nodes[i].pos, self.nodes[i].shown_size()))
+            .collect();
+        match a {
+            Arrangement::Row => order.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y))),
+            _ => order.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x))),
+        }
+        let sizes: Vec<Size<f32>> = order.iter().map(|o| o.2).collect();
+        let now = Instant::now();
+        for ((id, from, _), off) in order.iter().zip(arrange(&sizes, a, GAP)) {
+            self.glides.retain(|g| g.node != *id);
+            self.glides.push(Glide { node: *id, from: *from, to: point(anchor.x + off.x, anchor.y + off.y), start: now });
+        }
+        self.status = format!("Arranged {} nodes in {}", order.len(), a.label());
+        self.layout_keys = false;
+    }
+
+    /// Move gliding nodes along; save each one's spot when it lands.
+    /// Returns true while any are still moving.
+    pub(super) fn step_glides(&mut self) -> bool {
+        let mut landed = Vec::new();
+        for g in &self.glides {
+            let t = (g.start.elapsed().as_secs_f32() / GLIDE.as_secs_f32()).min(1.);
+            let t = 1. - (1. - t) * (1. - t) * (1. - t);
+            if let Some(i) = self.nodes.iter().position(|n| n.id == g.node) {
+                self.nodes[i].pos = point(g.from.x + (g.to.x - g.from.x) * t, g.from.y + (g.to.y - g.from.y) * t);
+            }
+            if t >= 1. {
+                landed.push(g.node);
+            }
+        }
+        self.glides.retain(|g| !landed.contains(&g.node));
+        for id in landed {
+            if let Some(i) = self.node_index(id) {
+                self.save_layout(i);
+            }
+        }
+        !self.glides.is_empty()
+    }
+
+    /// ⌘L, then a key. Returns true if the key was used.
+    pub(super) fn handle_layout_key(&mut self, key: &str) -> bool {
+        let a = match key {
+            "v" | "c" => Arrangement::Column,
+            "h" | "r" => Arrangement::Row,
+            "g" | "t" => Arrangement::Tidy,
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => Arrangement::Columns(d.parse().unwrap()),
+            _ => {
+                self.layout_keys = false;
+                self.status = "Layout cancelled".into();
+                return key == "escape";
+            }
+        };
+        self.apply_arrangement(a);
+        true
+    }
+
+    /// Screen-space box around the selection, if 2+ nodes are selected.
+    fn selection_bounds(&self) -> Option<(Point<f32>, Point<f32>)> {
+        let nodes: Vec<&Node> = self.selected.iter().filter_map(|&id| self.node_index(id)).map(|i| &self.nodes[i]).collect();
+        if nodes.len() < 2 {
+            return None;
+        }
+        let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
+        for n in nodes {
+            let s = n.shown_size();
+            a = point(a.x.min(n.pos.x), a.y.min(n.pos.y));
+            b = point(b.x.max(n.pos.x + s.width), b.y.max(n.pos.y + s.height));
+        }
+        Some((self.camera.world_to_screen(a), self.camera.world_to_screen(b)))
+    }
+
+    /// The layout bar floating above a selection.
+    pub(super) fn render_selection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (a, b) = self.selection_bounds()?;
+        let count = self.selected.iter().filter(|&&id| self.node_index(id).is_some()).count();
+        let button = |label: &'static str, arr: Arrangement| {
+            div()
+                .px_2()
+                .py(px(2.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|d| d.bg(Hsla::from(rgb(0x45475a))))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.apply_arrangement(arr);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+        };
+        let x = ((a.x + b.x) / 2. - 190.).max(8.);
+        // Above the selection; below it when that is off screen; else just above the status bar.
+        let vh = self.last_viewport.1;
+        let y = if a.y - 40. >= 8. {
+            a.y - 40.
+        } else if b.y + 40. <= vh - super::STATUS_H {
+            b.y + 8.
+        } else {
+            vh - super::STATUS_H - 40.
+        };
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded(px(8.))
+                .bg(rgb(0x181825))
+                .border_1()
+                .border_color(rgb(0xb4befe))
+                .shadow_md()
+                .text_size(px(12.))
+                .text_color(rgb(0xcdd6f4))
+                .child(div().px_1().text_color(rgb(0xb4befe)).child(format!("{count} selected")))
+                .child(button("↓ Column", Arrangement::Column))
+                .child(button("→ Row", Arrangement::Row))
+                .child(button("▦ Tidy", Arrangement::Tidy))
+                .child(button("2 cols", Arrangement::Columns(2)))
+                .child(button("3 cols", Arrangement::Columns(3)))
+                .child(button("4 cols", Arrangement::Columns(4)))
+                .into_any_element(),
+        )
+    }
+
+    /// The box being dragged out with ⇧-drag.
+    pub(super) fn render_marquee(&self, a: Point<f32>, b: Point<f32>) -> AnyElement {
+        let (a, b) = (self.camera.world_to_screen(a), self.camera.world_to_screen(b));
+        let c: Hsla = rgb(0xb4befe).into();
+        div()
+            .absolute()
+            .left(px(a.x.min(b.x)))
+            .top(px(a.y.min(b.y)))
+            .w(px((a.x - b.x).abs()))
+            .h(px((a.y - b.y).abs()))
+            .border_1()
+            .border_color(c)
+            .bg(c.opacity(0.08))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::size;
+
+    use super::*;
+
+    fn sizes() -> Vec<Size<f32>> {
+        vec![size(100., 50.), size(200., 30.), size(80., 70.), size(120., 40.), size(90., 20.)]
+    }
+
+    #[test]
+    fn column_and_row_stack_with_gaps() {
+        let col = arrange(&sizes(), Arrangement::Column, 10.);
+        assert_eq!(col.iter().map(|p| p.x).collect::<Vec<_>>(), vec![0.; 5]);
+        assert_eq!(col.iter().map(|p| p.y).collect::<Vec<_>>(), vec![0., 60., 100., 180., 230.]);
+        let row = arrange(&sizes(), Arrangement::Row, 10.);
+        assert_eq!(row.iter().map(|p| p.x).collect::<Vec<_>>(), vec![0., 110., 320., 410., 540.]);
+        assert!(row.iter().all(|p| p.y == 0.));
+    }
+
+    #[test]
+    fn grids_size_columns_and_rows_to_fit() {
+        // 5 nodes tidy → 3 columns, 2 rows.
+        let g = arrange(&sizes(), Arrangement::Tidy, 10.);
+        // Column widths: max(100,120)=120, max(200,90)=200, 80.
+        assert_eq!(g[0], point(0., 0.));
+        assert_eq!(g[1], point(130., 0.));
+        assert_eq!(g[2], point(340., 0.));
+        // Row 0 height is the tallest of the first three (70).
+        assert_eq!(g[3], point(0., 80.));
+        assert_eq!(g[4], point(130., 80.));
+        // More columns than nodes acts like a row.
+        assert_eq!(arrange(&sizes()[..2], Arrangement::Columns(9), 10.), arrange(&sizes()[..2], Arrangement::Row, 10.));
+        assert!(arrange(&[], Arrangement::Tidy, 10.).is_empty());
+    }
+}

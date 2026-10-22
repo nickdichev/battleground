@@ -15,6 +15,7 @@ use battleground_proto::{CardId, SessionId, SessionInfo};
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
 
+mod arrange;
 mod attention;
 mod hosts;
 mod windows;
@@ -102,6 +103,10 @@ enum Drag {
     Terminal { index: usize, button: MouseButton },
     /// Resizing a terminal by its corner grip.
     Resize { index: usize },
+    /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
+    Group { last: Point<f32> },
+    /// ⇧-dragging a selection box (world units).
+    Marquee { start: Point<f32>, current: Point<f32> },
 }
 
 pub struct CanvasView {
@@ -139,6 +144,12 @@ pub struct CanvasView {
     maximized: Option<windows::Maximized>,
     /// The keybinding overlay is open.
     show_help: bool,
+    /// Node ids picked with ⇧-click or ⇧-drag, for moving and arranging together.
+    selected: Vec<usize>,
+    /// Nodes on their way to a new spot after an arrangement.
+    glides: Vec<arrange::Glide>,
+    /// ⌘L was pressed: the next key picks a layout.
+    layout_keys: bool,
     pub frame_stats: FrameStats,
 }
 
@@ -243,6 +254,9 @@ impl CanvasView {
             last_viewport: (1200., 800.),
             maximized: None,
             show_help: false,
+            selected: Vec::new(),
+            glides: Vec::new(),
+            layout_keys: false,
             frame_stats: FrameStats::default(),
         };
 
@@ -412,13 +426,27 @@ impl CanvasView {
         let screen = to_f32(ev.position);
         let world = self.camera.screen_to_world(screen);
         let Some(i) = self.node_at(world) else {
-            if ev.button != MouseButton::Right && self.maximized.is_none() {
+            if ev.button == MouseButton::Left && ev.modifiers.shift && self.maximized.is_none() {
+                self.drag = Some(Drag::Marquee { start: world, current: world });
+            } else if ev.button != MouseButton::Right && self.maximized.is_none() {
                 self.set_focused_node(None);
+                self.selected.clear();
                 self.drag = Some(Drag::Pan { last: screen });
             }
             cx.notify();
             return;
         };
+        let in_header = self.zone(i, world) == Zone::Header;
+        // ⇧-click a header: add it to (or drop it from) the selection.
+        if ev.button == MouseButton::Left && ev.modifiers.shift && in_header && self.maximized.is_none() {
+            let id = self.nodes[i].id;
+            self.toggle_selected(id);
+            cx.notify();
+            return;
+        }
+        if !self.is_selected(self.nodes[i].id) {
+            self.selected.clear();
+        }
 
         // Bring to front.
         let node = self.nodes.remove(i);
@@ -435,6 +463,9 @@ impl CanvasView {
         match (self.zone(i, world), ev.button) {
             (Zone::Header, MouseButton::Left) if ev.click_count == 2 && self.session_of(i).is_some() => {
                 self.toggle_maximize(id);
+            }
+            (Zone::Header, MouseButton::Left) if !maximized && self.selected.len() > 1 => {
+                self.drag = Some(Drag::Group { last: world });
             }
             (Zone::Header, MouseButton::Left) if !maximized => self.drag = Some(Drag::Node { index: i, grab }),
             (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
@@ -470,6 +501,19 @@ impl CanvasView {
                     self.terminals[s].mouse_move(local, &ev.modifiers);
                     cx.notify();
                 }
+            }
+            Some(Drag::Group { ref mut last }) => {
+                let (dx, dy) = (world.x - last.x, world.y - last.y);
+                *last = world;
+                for n in self.nodes.iter_mut().filter(|n| self.selected.contains(&n.id) && n.pin.is_none()) {
+                    n.pos = point(n.pos.x + dx, n.pos.y + dy);
+                }
+                cx.notify();
+            }
+            Some(Drag::Marquee { start, ref mut current }) => {
+                *current = world;
+                self.select_in_box(start, world);
+                cx.notify();
             }
             Some(Drag::Resize { index }) => {
                 let Some(s) = self.session_of(index) else { return };
@@ -512,6 +556,13 @@ impl CanvasView {
             Some(Drag::Node { index, .. }) | Some(Drag::Resize { index }) => {
                 self.drag = None;
                 self.save_layout(index);
+            }
+            Some(Drag::Group { .. }) => {
+                self.drag = None;
+                let moved: Vec<usize> = self.selected.iter().filter_map(|&id| self.node_index(id)).collect();
+                for i in moved {
+                    self.save_layout(i);
+                }
             }
             Some(_) => self.drag = None,
             None => return,
@@ -637,6 +688,13 @@ impl CanvasView {
         self.pending_keystroke = None;
         let ks = &ev.keystroke;
         let plain = !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
+        if self.layout_keys {
+            self.handle_layout_key(ks.key.as_str());
+            self.layout_keys = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.show_help && plain && (ks.key == "escape" || ks.key_char.as_deref() == Some("?")) {
             self.show_help = false;
             cx.stop_propagation();
@@ -649,6 +707,11 @@ impl CanvasView {
         }
         // A minimized terminal is hidden, so it doesn't take typing.
         let typing_target = self.focused_terminal().filter(|_| !self.focused_node_minimized());
+        if typing_target.is_none() && ks.key == "escape" && !self.selected.is_empty() {
+            self.selected.clear();
+            cx.notify();
+            return;
+        }
         if typing_target.is_none() && plain && (ks.key_char.as_deref() == Some("?") || ks.key == "?") {
             self.show_help = !self.show_help;
             cx.stop_propagation();
@@ -840,7 +903,9 @@ impl CanvasView {
         let attn = n.info.as_ref().map(|s| (s.attention.state, s.attention.kind.clone()));
         let attn_color = attn.as_ref().and_then(|(s, _)| attention::state_color(*s));
         let needs_user = attn.as_ref().is_some_and(|(s, _)| s.needs_user()) && !self.parked.contains(&n.id);
+        let selected = self.selected.contains(&n.id);
         let border = match attn_color {
+            _ if selected => rgb(0xb4befe).into(),
             Some(c) if needs_user => c,
             _ if focused => n.accent,
             _ => n.accent.opacity(0.6),
@@ -875,8 +940,8 @@ impl CanvasView {
             .h(px(n.shown_size().height * z))
             .rounded(px(8. * z))
             .bg(bg)
-            .when(needs_user, |d| d.border_2())
-            .when(!needs_user, |d| d.border_1())
+            .when(needs_user || selected, |d| d.border_2())
+            .when(!needs_user && !selected, |d| d.border_1())
             .border_color(border)
             .shadow(shadow)
             .overflow_hidden()
@@ -1094,6 +1159,9 @@ impl Render for CanvasView {
                 window.request_animation_frame();
             }
         }
+        if self.step_glides() {
+            window.request_animation_frame();
+        }
         self.follow_pins();
         let vp = window.viewport_size();
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
@@ -1173,6 +1241,11 @@ impl Render for CanvasView {
                         self.status, cam.pos.x, cam.pos.y, cam.zoom
                     )),
             )
+            .children(match self.drag {
+                Some(Drag::Marquee { start, current }) => Some(self.render_marquee(start, current)),
+                _ => None,
+            })
+            .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
             .when(self.show_help, |d| d.child(self.render_help()))
     }
 }
@@ -1350,6 +1423,36 @@ impl CanvasView {
                 self.toggle_maximize(orch);
                 self.toggle_minimize(orch);
                 Some(("restored-orch-minimized", 400))
+            }
+            ("arrange", 0) => {
+                self.demo_fit_all(viewport);
+                Some(("scattered", 300))
+            }
+            ("arrange", 1) => {
+                // Select the workers as if ⇧-clicked.
+                self.selected = self.nodes.iter().filter(|n| n.info.as_ref().is_some_and(|s| s.role.as_deref() == Some("worker"))).map(|n| n.id).collect();
+                Some(("selected", 300))
+            }
+            ("arrange", 2) => {
+                self.apply_arrangement(arrange::Arrangement::Tidy);
+                Some(("gliding", 120))
+            }
+            ("arrange", 3) => {
+                self.demo_fit_all(viewport);
+                Some(("tidy", 500))
+            }
+            ("arrange", 4) => {
+                // Nothing selected, orchestrator focused: ⌘L 1 lines its workers up next to it.
+                self.selected.clear();
+                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                self.set_focused_node(Some(orch));
+                self.toggle_minimize_workers(orch);
+                self.apply_arrangement(arrange::Arrangement::Column);
+                Some(("settle", 500))
+            }
+            ("arrange", 5) => {
+                self.demo_fit_all(viewport);
+                Some(("workers-column", 300))
             }
             ("attention", 0) => {
                 self.demo_fit_all(viewport);
