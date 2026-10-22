@@ -9,6 +9,7 @@ use battleground_proto::{DaemonMsg, SessionId, SessionInfo};
 use libghostty_vt::{
     Terminal, TerminalOptions,
     fmt::{Format, Formatter, FormatterOptions},
+    render::{CursorVisualStyle, RenderState},
     terminal::{
         ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
         PrimaryDeviceAttributes, SecondaryDeviceAttributes, SizeReportSize,
@@ -217,7 +218,10 @@ pub fn snapshot(term: &Terminal<'_, '_>) -> Result<Vec<u8>> {
         .with_palette(true)
         .with_modes(true)
         .with_scrolling_region(true)
-        .with_tabstops(true)
+        // Tabstops are emitted after the cursor position and moving to each
+        // stop leaves the cursor at the last one. Default 8-column stops are
+        // almost always what's in use, so skip them.
+        .with_tabstops(false)
         .with_pwd(true)
         .with_keyboard(true)
         .with_cursor(true)
@@ -227,6 +231,24 @@ pub fn snapshot(term: &Terminal<'_, '_>) -> Result<Vec<u8>> {
         .with_kitty_keyboard(true)
         .with_charsets(true);
     let mut f = Formatter::new(term, opts)?;
-    Ok(f.format_alloc(None)?.to_vec())
+    let mut out = f.format_alloc(None)?.to_vec();
+
+    // State the formatter doesn't carry.
+    if let Ok(title) = term.title()
+        && !title.is_empty()
+    {
+        out.extend_from_slice(format!("\x1b]2;{title}\x1b\\").as_bytes());
+    }
+    let mut rs = RenderState::new()?;
+    let snap = rs.update(term)?;
+    let shape = match snap.cursor_visual_style()? {
+        CursorVisualStyle::Underline => 4,
+        CursorVisualStyle::Bar => 6,
+        _ => 2,
+    } - u8::from(snap.cursor_blinking()?);
+    out.extend_from_slice(format!("\x1b[{shape} q").as_bytes());
+    // Cursor position last, so nothing above can move it.
+    out.extend_from_slice(format!("\x1b[{};{}H", term.cursor_y()? + 1, term.cursor_x()? + 1).as_bytes());
+    Ok(out)
 }
 

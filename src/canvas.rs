@@ -10,8 +10,12 @@ use gpui::{
     Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
+use battleground_proto::SessionId;
+
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
+
+mod hosts;
 
 const HEADER_H: f32 = 28.0;
 /// Size of the resize grip in a terminal's bottom-right corner, in world units.
@@ -31,6 +35,10 @@ pub struct Node {
     pub pos: Point<f32>,
     pub size: Size<f32>,
     pub accent: Hsla,
+    /// Small label on the right of the header (which host, connection state).
+    pub badge: Option<String>,
+    /// Daemon session behind this node: (host index, session id).
+    pub remote: Option<(usize, SessionId)>,
 }
 
 /// A colored background area that groups nodes (Kinopio-style box).
@@ -74,6 +82,10 @@ pub struct CanvasView {
     /// Uncommitted IME composition text.
     marked_text: Option<String>,
     next_id: usize,
+    /// Daemon connections (local first, then `BG_HOSTS`).
+    hosts: Vec<hosts::Host>,
+    /// Window size at the last render, in pixels.
+    last_viewport: (f32, f32),
     pub frame_stats: FrameStats,
 }
 
@@ -140,6 +152,8 @@ impl CanvasView {
                 pos: point(80., 80.),
                 size: size(240., 140.),
                 accent: rgb(0xf9e2af).into(),
+                badge: None,
+                remote: None,
             },
             Node {
                 id: 1,
@@ -148,10 +162,12 @@ impl CanvasView {
                 pos: point(380., 120.),
                 size: size(200., 120.),
                 accent: rgb(0xf38ba8).into(),
+                badge: None,
+                remote: None,
             },
         ];
         let regions = vec![Region {
-            label: "battleground".into(),
+            label: "local".into(),
             pos: point(40., 30.),
             size: size(1100., 640.),
             color: rgb(0x89b4fa).into(),
@@ -173,14 +189,21 @@ impl CanvasView {
             pending_keystroke: None,
             marked_text: None,
             next_id: 3,
+            hosts: Vec::new(),
+            last_viewport: (1200., 800.),
             frame_stats: FrameStats::default(),
         };
 
-        // One live terminal running the user's shell.
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let title = format!("zsh · local · {shell}");
-        view.add_terminal(2, title, point(80., 260.), (90, 26), &shell, &["-l"], cx);
-        view.set_focused_node(Some(2));
+        if std::env::var_os("BG_NO_DAEMON").is_some() {
+            // Shell as a direct child of the app (no persistence).
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            let title = format!("zsh · {shell}");
+            view.add_terminal(2, title, point(80., 260.), (90, 26), &shell, &["-l"], cx);
+            view.set_focused_node(Some(2));
+        } else {
+            // Shells live in battleground-daemon, locally and on BG_HOSTS.
+            view.init_hosts(cx);
+        }
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize =
@@ -233,6 +256,8 @@ impl CanvasView {
             pos,
             size: self.terminal_node_size(cols, rows),
             accent: rgb(0xa6e3a1).into(),
+            badge: None,
+            remote: None,
         });
         // Feed PTY output into the terminal on the main thread, batching
         // whatever has queued up so a burst becomes one redraw.
@@ -417,6 +442,10 @@ impl CanvasView {
                 self.drag = None;
             }
             Some(Drag::Terminal { .. }) => return,
+            Some(Drag::Node { index, .. }) | Some(Drag::Resize { index }) => {
+                self.drag = None;
+                self.save_layout(index);
+            }
             Some(_) => self.drag = None,
             None => return,
         }
@@ -531,7 +560,7 @@ impl CanvasView {
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.pending_keystroke = None;
-        if self.handle_camera_key(ev, cx) {
+        if self.handle_camera_key(ev, cx) || self.handle_node_key(&ev.keystroke, cx) {
             cx.stop_propagation();
             return;
         }
@@ -720,7 +749,18 @@ impl CanvasView {
                     .bg(n.accent.opacity(0.25))
                     .cursor(CursorStyle::OpenHand)
                     .overflow_hidden()
-                    .child(title),
+                    .gap(px(8. * z))
+                    .child(div().flex_1().overflow_hidden().child(title))
+                    .children(n.badge.clone().map(|b| {
+                        div()
+                            .flex_none()
+                            .px(px(6. * z))
+                            .rounded(px(4. * z))
+                            .bg(Hsla::from(rgb(0x11111b)).opacity(0.6))
+                            .text_size(px(11. * z))
+                            .text_color(n.accent)
+                            .child(b)
+                    })),
             )
             .child(body)
             .into_any_element()
@@ -861,6 +901,7 @@ impl Render for CanvasView {
         let mut node_elements = Vec::with_capacity(self.nodes.len());
         let vp = window.viewport_size();
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
+        self.last_viewport = (vw, vh);
         for i in 0..self.nodes.len() {
             // Cull nodes that are entirely off screen.
             let n = &self.nodes[i];

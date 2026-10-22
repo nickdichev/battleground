@@ -144,6 +144,7 @@ fn alt_screen_reattach() {
     c.send(ClientMsg::Attach { id });
     let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 1000 }).unwrap();
     // Like vim: switch to the alternate screen and draw, then wait.
+    c.send(ClientMsg::Input { id, data: b"printf '\\033]2;my-title\\033\\\\\\033[5 q'\r".to_vec() });
     c.send(ClientMsg::Input { id, data: b"printf '\\033[?1049h\\033[H\\033[2JFULLSCREEN-APP\\033[10;5Hstatus'; sleep 30\r".to_vec() });
     pump(&mut c, &mut term, |s| s.starts_with("FULLSCREEN-APP"));
     drop(c);
@@ -159,6 +160,12 @@ fn alt_screen_reattach() {
     assert!(line10.starts_with("    status"), "position lost: {line10:?}");
     let alt = fresh.mode(libghostty_vt::terminal::Mode::new(1049, libghostty_vt::terminal::ModeKind::Dec)).unwrap_or(false);
     assert!(alt, "alt-screen mode not restored");
+    // Cursor ends right after "status" (row 10, col 11 / 0-based 9,10).
+    assert_eq!((fresh.cursor_y().unwrap(), fresh.cursor_x().unwrap()), (9, 10), "cursor position");
+    assert_eq!(fresh.title().unwrap(), "my-title");
+    let mut rs = RenderState::new().unwrap();
+    let shape = rs.update(&fresh).unwrap().cursor_visual_style().unwrap();
+    assert!(matches!(shape, libghostty_vt::render::CursorVisualStyle::Bar), "cursor shape {shape:?}");
 }
 
 #[test]

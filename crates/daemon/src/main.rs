@@ -49,8 +49,9 @@ fn main() -> Result<()> {
         "serve" => serve(),
         "proxy" => proxy(),
         "list" => list(),
+        "stop" => stop(),
         _ => {
-            eprintln!("usage: battleground-daemon serve|proxy|list");
+            eprintln!("usage: battleground-daemon serve|proxy|list|stop");
             std::process::exit(2);
         }
     }
@@ -83,6 +84,7 @@ fn serve() -> Result<()> {
     // Only this user may connect.
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     eprintln!("battleground-daemon listening on {}", path.display());
+    std::fs::write(pid_path(&path), std::process::id().to_string())?;
 
     let shared: Shared = Arc::new(Mutex::new(Registry { sessions: HashMap::new() }));
     for stream in listener.incoming() {
@@ -243,13 +245,36 @@ fn proxy() -> Result<()> {
     let sock = connect_or_start()?;
     let mut sock_r = sock.try_clone()?;
     let mut sock_w = sock;
+    // Raw fds: Rust's stdout is line-buffered, which would hold binary frames back.
+    use std::os::fd::AsFd;
+    let mut stdin = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    let mut stdout = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
     let up = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut sock_w);
+        let _ = std::io::copy(&mut stdin, &mut sock_w);
         let _ = sock_w.shutdown(std::net::Shutdown::Write);
     });
-    let mut out = std::io::stdout().lock();
-    let _ = std::io::copy(&mut sock_r, &mut out);
+    let _ = std::io::copy(&mut sock_r, &mut stdout);
     drop(up);
+    Ok(())
+}
+
+fn pid_path(sock: &std::path::Path) -> PathBuf {
+    sock.with_extension("pid")
+}
+
+/// Stop the daemon. All its sessions end.
+fn stop() -> Result<()> {
+    let pid_file = pid_path(&socket_path());
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .context("no daemon pid file; is it running?")?
+        .trim()
+        .parse()?;
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        bail!("could not signal pid {pid}");
+    }
+    let _ = std::fs::remove_file(&pid_file);
+    let _ = std::fs::remove_file(socket_path());
+    println!("stopped daemon (pid {pid})");
     Ok(())
 }
 

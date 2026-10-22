@@ -185,25 +185,30 @@ impl TerminalSession {
         cell_h: f32,
     ) -> Result<(Self, async_channel::Receiver<Vec<u8>>)> {
         let (pty, rx) = LocalPty::spawn(program, args, cols, rows)?;
-        let session = Self::new(Rc::new(pty), cols, rows, cell_w, cell_h)?;
+        let session = Self::new(Rc::new(pty), cols, rows, cell_w, cell_h, true)?;
         Ok((session, rx))
     }
 
+    /// `answer_queries`: reply to VT queries (cursor position, device
+    /// attributes, ...). False for daemon sessions: the daemon's own terminal
+    /// answers, so replies work even when no app is attached and aren't doubled.
     pub fn new(
         backend: Rc<dyn PtyBackend>,
         cols: u16,
         rows: u16,
         cell_w: f32,
         cell_h: f32,
+        answer_queries: bool,
     ) -> Result<Self> {
         let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: 10_000 })?;
         term.resize(cols, rows, cell_w as u32, cell_h as u32)?;
         backend.resize(cols, rows, (cols as f32 * cell_w) as u16, (rows as f32 * cell_h) as u16);
-        {
-            // Replies to VT queries (cursor position, device attributes, ...) go back to the PTY.
+        if answer_queries {
             let b = backend.clone();
-            term.on_pty_write(move |_t, data| b.write(data))?
-                .on_device_attributes(|_t| {
+            term.on_pty_write(move |_t, data| b.write(data))?;
+        }
+        {
+            term.on_device_attributes(|_t| {
                     Some(DeviceAttributes {
                         primary: PrimaryDeviceAttributes::new(
                             ConformanceLevel::VT220,

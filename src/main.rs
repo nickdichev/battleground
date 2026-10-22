@@ -1,6 +1,7 @@
 mod camera;
 mod canvas;
 mod pty;
+mod remote;
 mod terminal;
 
 use gpui::{
