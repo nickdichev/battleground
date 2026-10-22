@@ -21,8 +21,9 @@
 
   packages = [
     pkgs.git
-    # libghostty-vt-sys builds Ghostty's VT library with Zig 0.16.
-    pkgs.zig_0_16
+    # libghostty-vt-sys 0.2.2 builds its pinned Ghostty commit with Zig 0.15.2.
+    # (libghostty-rs main has moved to Zig 0.16; bump together.)
+    pkgs.zig_0_15
   ]
   ++ lib.optionals pkgs.stdenv.isDarwin [
     # Metal, AppKit, CoreText, etc. for gpui.
