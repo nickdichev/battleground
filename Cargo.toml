@@ -25,3 +25,6 @@ async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd
 # Dev-only: BG_SHOT_DIR=dir cargo run --features screenshot
 # runs a short scripted demo and saves rendered frames as PNGs (no screen-recording permission needed).
 screenshot = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+
+[workspace]
+members = [".", "crates/proto", "crates/daemon"]

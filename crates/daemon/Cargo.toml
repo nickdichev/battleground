@@ -1,0 +1,12 @@
+[package]
+name = "battleground-daemon"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+battleground-proto = { path = "../proto" }
+libghostty-vt = "0.2.2"
+portable-pty = "0.9"
+anyhow = "1"
+libc = "0.2"
