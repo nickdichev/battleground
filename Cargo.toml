@@ -1,0 +1,15 @@
+[package]
+name = "battleground"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+# gpui from Zed's repo, pinned to a release tag. crates.io `gpui` is a year stale.
+gpui = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10" }
+# runtime_shaders: compile Metal shaders at startup, so the build doesn't need Xcode's `metal` tool.
+gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10", features = ["font-kit", "runtime_shaders"] }
+
+[patch.crates-io]
+# Copied from Zed's workspace Cargo.toml; git dependents don't inherit it.
+async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
