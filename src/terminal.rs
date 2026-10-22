@@ -814,47 +814,26 @@ pub fn paint_frame(
     }
 }
 
+/// One block per color run, trimmed to its non-blank extent.
 fn paint_blocks(seg: &Segment, origin: gpui::Point<Pixels>, cell_w: Pixels, line_h: Pixels, window: &mut Window) {
-    let mut col = 0usize;
-    let mut run_iter = seg.runs.iter();
-    let mut run_left = 0usize;
-    let mut color = Hsla::default();
-    let mut word: Option<(usize, Hsla)> = None; // (start col, color)
     let h = line_h * 0.55;
     let y = origin.y + (line_h - h) / 2.;
-    let flush = |word: &mut Option<(usize, Hsla)>, end: usize, window: &mut Window| {
-        if let Some((start, c)) = word.take() {
+    let mut byte = 0usize;
+    let mut col = 0usize;
+    for &(len, color, _) in &seg.runs {
+        let text = &seg.text[byte..byte + len];
+        byte += len;
+        let n = text.chars().count();
+        let first = text.chars().position(|c| !c.is_whitespace());
+        let last = text.chars().rev().position(|c| !c.is_whitespace()).map(|p| n - p);
+        if let (Some(a), Some(b)) = (first, last) {
             window.paint_quad(fill(
-                Bounds::new(point(origin.x + cell_w * start as f32, y), size(cell_w * (end - start) as f32, h)),
-                c.opacity(0.7),
+                Bounds::new(point(origin.x + cell_w * (col + a) as f32, y), size(cell_w * (b - a) as f32, h)),
+                color.opacity(0.7),
             ));
         }
-    };
-    for ch in seg.text.chars() {
-        while run_left == 0 {
-            match run_iter.next() {
-                Some(&(len, c, _)) => {
-                    run_left = len;
-                    color = c;
-                }
-                None => break,
-            }
-        }
-        run_left = run_left.saturating_sub(ch.len_utf8());
-        if ch.is_whitespace() {
-            flush(&mut word, col, window);
-        } else {
-            match word {
-                Some((_, c)) if c == color => {}
-                _ => {
-                    flush(&mut word, col, window);
-                    word = Some((col, color));
-                }
-            }
-        }
-        col += 1;
+        col += n;
     }
-    flush(&mut word, col, window);
 }
 
 /// Map a gpui key name to a Ghostty key and its unshifted codepoint.
