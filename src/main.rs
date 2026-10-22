@@ -1,5 +1,6 @@
 mod camera;
 mod canvas;
+mod terminal;
 
 use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
 

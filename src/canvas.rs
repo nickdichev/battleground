@@ -7,15 +7,19 @@ use gpui::{
 };
 
 use crate::camera::{Camera, CameraFlight};
+use crate::terminal::{self, TerminalSession};
 
 const HEADER_H: f32 = 28.0;
 const SLOT_COUNT: usize = 4;
 
 pub enum NodeKind {
     Card { body: String },
+    /// Index into `CanvasView::terminals`.
+    Terminal { session: usize },
 }
 
 pub struct Node {
+    pub id: usize,
     pub title: String,
     pub kind: NodeKind,
     pub pos: Point<f32>,
@@ -47,6 +51,11 @@ pub struct CanvasView {
     drag: Option<Drag>,
     focus: FocusHandle,
     status: String,
+    terminals: Vec<TerminalSession>,
+    /// Node id that receives keyboard input (if it's a terminal).
+    focused_node: Option<usize>,
+    /// Fractional scroll lines not yet applied to a terminal.
+    scroll_accum: f32,
 }
 
 fn to_f32(p: Point<gpui::Pixels>) -> Point<f32> {
@@ -55,8 +64,9 @@ fn to_f32(p: Point<gpui::Pixels>) -> Point<f32> {
 
 impl CanvasView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let nodes = vec![
+        let mut nodes = vec![
             Node {
+                id: 0,
                 title: "Todo".into(),
                 kind: NodeKind::Card {
                     body: "☐ prove gpui canvas\n☐ embed libghostty\n☐ camera hotkeys".into(),
@@ -66,6 +76,7 @@ impl CanvasView {
                 accent: rgb(0xf9e2af).into(),
             },
             Node {
+                id: 1,
                 title: "Sticky".into(),
                 kind: NodeKind::Card { body: "drag me by the header".into() },
                 pos: point(380., 120.),
@@ -79,6 +90,53 @@ impl CanvasView {
             size: size(1100., 640.),
             color: rgb(0x89b4fa).into(),
         }];
+
+        // One live terminal running the user's shell.
+        let mut terminals = Vec::new();
+        let (cols, rows) = (90u16, 26u16);
+        let (cell_w, cell_h) = terminal_cell_size(cx);
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        match TerminalSession::spawn(&shell, cols, rows, cell_w, cell_h) {
+            Ok((session, rx)) => {
+                terminals.push(session);
+                nodes.push(Node {
+                    id: 2,
+                    title: format!("zsh · local · {shell}"),
+                    kind: NodeKind::Terminal { session: 0 },
+                    pos: point(80., 260.),
+                    size: size(
+                        cols as f32 * cell_w + 2. * terminal::PADDING,
+                        rows as f32 * cell_h + 2. * terminal::PADDING + HEADER_H,
+                    ),
+                    accent: rgb(0xa6e3a1).into(),
+                });
+                // Feed PTY output into the terminal on the main thread, batching
+                // whatever has queued up so a burst becomes one redraw.
+                cx.spawn(async move |this, cx| {
+                    while let Ok(mut chunk) = rx.recv().await {
+                        let mut eof = chunk.is_empty();
+                        while !eof && let Ok(more) = rx.try_recv() {
+                            eof = more.is_empty();
+                            chunk.extend_from_slice(&more);
+                        }
+                        let ok = this.update(cx, |view, cx| {
+                            let t = &mut view.terminals[0];
+                            t.feed(&chunk);
+                            if eof {
+                                t.feed(&[]);
+                            }
+                            cx.notify();
+                        });
+                        if ok.is_err() || eof {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(e) => eprintln!("failed to start terminal: {e:#}"),
+        }
+
         Self {
             camera: Camera::default(),
             flight: None,
@@ -87,8 +145,19 @@ impl CanvasView {
             regions,
             drag: None,
             focus: cx.focus_handle(),
-            status: "F1–F4 recall camera · Ctrl+F1–F4 save · scroll/drag to pan · pinch or ⌘-scroll to zoom".into(),
+            status: "F1–F4 recall camera · Ctrl+F1–F4 save · scroll/drag to pan · pinch or ⌘-scroll to zoom · click a terminal to type".into(),
+            terminals,
+            focused_node: Some(2),
+            scroll_accum: 0.,
         }
+    }
+
+    fn focused_terminal(&self) -> Option<usize> {
+        let id = self.focused_node?;
+        self.nodes.iter().find(|n| n.id == id).and_then(|n| match n.kind {
+            NodeKind::Terminal { session } => Some(session),
+            _ => None,
+        })
     }
 
     fn node_at(&self, world: Point<f32>) -> Option<usize> {
@@ -113,6 +182,7 @@ impl CanvasView {
                 self.nodes.push(node);
                 let i = self.nodes.len() - 1;
                 let n = &self.nodes[i];
+                self.focused_node = Some(n.id);
                 let in_header = world.y - n.pos.y <= HEADER_H;
                 if in_header {
                     self.drag = Some(Drag::Node {
@@ -121,9 +191,38 @@ impl CanvasView {
                     });
                 }
             }
-            None => self.drag = Some(Drag::Pan { last: screen }),
+            None => {
+                self.focused_node = None;
+                self.drag = Some(Drag::Pan { last: screen });
+            }
         }
         cx.notify();
+    }
+
+    /// If the cursor is over the focused terminal, scroll its scrollback instead of the canvas.
+    fn scroll_terminal(&mut self, ev: &ScrollWheelEvent) -> bool {
+        if ev.modifiers.platform || ev.modifiers.control {
+            return false;
+        }
+        let Some(session) = self.focused_terminal() else { return false };
+        let world = self.camera.screen_to_world(to_f32(ev.position));
+        let over = self.node_at(world).map(|i| self.nodes[i].id) == self.focused_node;
+        if !over {
+            return false;
+        }
+        let line_h = terminal::BASE_FONT_SIZE * terminal::LINE_HEIGHT_FACTOR * self.camera.zoom;
+        let lines = match ev.delta {
+            ScrollDelta::Pixels(d) => f32::from(d.y) / line_h,
+            ScrollDelta::Lines(d) => d.y * 3.,
+        };
+        self.scroll_accum += lines;
+        let whole = self.scroll_accum.trunc();
+        self.scroll_accum -= whole;
+        if whole != 0. {
+            // Scrolling content down (positive delta) means moving the viewport up.
+            self.terminals[session].scroll(-(whole as isize));
+        }
+        true
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -151,6 +250,10 @@ impl CanvasView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scroll_terminal(ev) {
+            cx.notify();
+            return;
+        }
         self.flight = None;
         let anchor = to_f32(ev.position);
         match ev.delta {
@@ -206,6 +309,13 @@ impl CanvasView {
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.handle_camera_key(ev, cx) {
             cx.stop_propagation();
+            return;
+        }
+        if let Some(session) = self.focused_terminal()
+            && self.terminals[session].key_down(&ev.keystroke)
+        {
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -228,16 +338,32 @@ impl CanvasView {
             .child(r.label.clone())
     }
 
-    fn render_node(&self, n: &Node) -> impl IntoElement {
+    fn render_node(&mut self, i: usize) -> gpui::AnyElement {
         let z = self.camera.zoom;
-        let p = self.camera.world_to_screen(n.pos);
-        let body = match &n.kind {
-            NodeKind::Card { body } => div()
+        let focused = self.focused_node == Some(self.nodes[i].id);
+        let body = match self.nodes[i].kind {
+            NodeKind::Card { ref body } => div()
                 .p(px(10. * z))
                 .flex()
                 .flex_col()
-                .children(body.lines().map(|l| div().child(l.to_string()))),
+                .children(body.lines().map(|l| div().child(l.to_string())))
+                .into_any_element(),
+            NodeKind::Terminal { session } => {
+                let frame = self.terminals[session].frame();
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        terminal::paint_frame(&frame, bounds, z, focused, window, cx)
+                    },
+                )
+                .flex_1()
+                .w_full()
+                .into_any_element()
+            }
         };
+        let n = &self.nodes[i];
+        let p = self.camera.world_to_screen(n.pos);
+        let border = if focused { n.accent } else { n.accent.opacity(0.6) };
         div()
             .absolute()
             .left(px(p.x))
@@ -247,7 +373,7 @@ impl CanvasView {
             .rounded(px(8. * z))
             .bg(rgb(0x313244))
             .border_1()
-            .border_color(n.accent.opacity(0.6))
+            .border_color(border)
             .shadow_md()
             .overflow_hidden()
             .text_size(px(13. * z))
@@ -264,6 +390,7 @@ impl CanvasView {
                     .child(n.title.clone()),
             )
             .child(body)
+            .into_any_element()
     }
 }
 
@@ -271,6 +398,15 @@ impl Focusable for CanvasView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// Terminal cell size in world units (at zoom 1.0).
+fn terminal_cell_size(cx: &App) -> (f32, f32) {
+    let ts = cx.text_system();
+    let font_size = px(terminal::BASE_FONT_SIZE);
+    let id = ts.resolve_font(&terminal::term_font());
+    let w = ts.advance(id, font_size, 'M').map(|s| f32::from(s.width)).unwrap_or(8.0);
+    (w, terminal::BASE_FONT_SIZE * terminal::LINE_HEIGHT_FACTOR)
 }
 
 /// Paint a dot grid that thins out as you zoom out.
@@ -313,6 +449,10 @@ impl Render for CanvasView {
             }
         }
         let cam = self.camera;
+        let mut node_elements = Vec::with_capacity(self.nodes.len());
+        for i in 0..self.nodes.len() {
+            node_elements.push(self.render_node(i));
+        }
         div()
             .size_full()
             .relative()
@@ -331,7 +471,7 @@ impl Render for CanvasView {
                     .size_full(),
             )
             .children(self.regions.iter().map(|r| self.render_region(r)))
-            .children(self.nodes.iter().map(|n| self.render_node(n)))
+            .children(node_elements)
             .child(
                 div()
                     .absolute()
