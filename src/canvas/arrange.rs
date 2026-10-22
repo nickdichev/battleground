@@ -83,21 +83,26 @@ impl CanvasView {
         }
     }
 
-    /// Select every node whose box touches the world rectangle a–b.
-    pub(super) fn select_in_box(&mut self, a: Point<f32>, b: Point<f32>) {
-        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
-        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+    /// Select the nodes (and loose cards) the lasso goes around: a node is in
+    /// when its center or the middle of its header is inside.
+    pub(super) fn select_in_lasso(&mut self, lasso: &[Point<f32>]) {
+        if lasso.len() < 3 {
+            return;
+        }
         self.selected = self
             .nodes
             .iter()
             .filter(|n| n.pin.is_none())
             .filter(|n| {
                 let s = n.shown_size();
-                n.pos.x < x1 && n.pos.x + s.width > x0 && n.pos.y < y1 && n.pos.y + s.height > y0
+                let center = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
+                let header = point(n.pos.x + s.width / 2., n.pos.y + super::HEADER_H / 2.);
+                inside(lasso, center) || inside(lasso, header)
             })
             .map(|n| n.id)
             .collect();
     }
+
 
     /// What a layout applies to: the selection, else the focused node's
     /// workers, else the focused worker and its siblings. Returns node ids,
@@ -267,21 +272,42 @@ impl CanvasView {
         )
     }
 
-    /// The box being dragged out with ⇧-drag.
-    pub(super) fn render_marquee(&self, a: Point<f32>, b: Point<f32>) -> AnyElement {
-        let (a, b) = (self.camera.world_to_screen(a), self.camera.world_to_screen(b));
-        let c: Hsla = rgb(0xb4befe).into();
-        div()
-            .absolute()
-            .left(px(a.x.min(b.x)))
-            .top(px(a.y.min(b.y)))
-            .w(px((a.x - b.x).abs()))
-            .h(px((a.y - b.y).abs()))
-            .border_1()
-            .border_color(c)
-            .bg(c.opacity(0.08))
-            .into_any_element()
+    /// The lasso being drawn with ⇧-drag.
+    pub(super) fn render_lasso(&self, lasso: &[Point<f32>]) -> AnyElement {
+        let cam = self.camera;
+        let pts: Vec<Point<f32>> = lasso.iter().map(|&p| cam.world_to_screen(p)).collect();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                if pts.len() < 2 {
+                    return;
+                }
+                let c: Hsla = rgb(0xb4befe).into();
+                let to = |p: Point<f32>| point(px(p.x), px(p.y));
+                let mut fill = gpui::PathBuilder::fill();
+                let mut line = gpui::PathBuilder::stroke(px(1.5));
+                fill.move_to(to(pts[0]));
+                line.move_to(to(pts[0]));
+                for &p in &pts[1..] {
+                    fill.line_to(to(p));
+                    line.line_to(to(p));
+                }
+                // Close the loop back to the start.
+                fill.line_to(to(pts[0]));
+                line.line_to(to(pts[0]));
+                if let Ok(path) = fill.build() {
+                    window.paint_path(path, c.opacity(0.08));
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, c);
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
     }
+
 }
 
 #[cfg(test)]
@@ -318,5 +344,35 @@ mod tests {
         // More columns than nodes acts like a row.
         assert_eq!(arrange(&sizes()[..2], Arrangement::Columns(9), 10.), arrange(&sizes()[..2], Arrangement::Row, 10.));
         assert!(arrange(&[], Arrangement::Tidy, 10.).is_empty());
+    }
+}
+
+/// Even-odd point-in-polygon test.
+pub fn inside(poly: &[Point<f32>], p: Point<f32>) -> bool {
+    let mut odd = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            odd = !odd;
+        }
+        j = i;
+    }
+    odd
+}
+
+#[cfg(test)]
+mod lasso_tests {
+    use super::*;
+
+    #[test]
+    fn point_in_lasso() {
+        // An L shape.
+        let l = [point(0., 0.), point(10., 0.), point(10., 4.), point(4., 4.), point(4., 10.), point(0., 10.)];
+        assert!(inside(&l, point(2., 2.)));
+        assert!(inside(&l, point(8., 2.)));
+        assert!(inside(&l, point(2., 8.)));
+        assert!(!inside(&l, point(8., 8.)));
+        assert!(!inside(&l, point(-1., 5.)));
     }
 }

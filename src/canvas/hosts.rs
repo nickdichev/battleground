@@ -43,7 +43,7 @@ fn card_title(c: CardColor) -> &'static str {
         CardColor::Red => "Blocked",
         CardColor::Yellow => "Note",
         CardColor::Green => "Done",
-        CardColor::Blue => "Card",
+        CardColor::Blue => "Todo",
     }
 }
 
@@ -66,7 +66,7 @@ pub struct Host {
     conn: Option<Connection>,
     /// Bumped on every (re)connect so events from a dead connection are ignored.
     generation: u64,
-    region: usize,
+    pub(super) region: usize,
     /// Daemon session id → node id.
     nodes: HashMap<SessionId, usize>,
     /// Latest info for every session the daemon has told us about.
@@ -74,7 +74,7 @@ pub struct Host {
     /// Sessions we sent `Attach` for and haven't got a snapshot from yet.
     attaching: HashSet<SessionId>,
     /// Positions for sessions we asked to create (`Created` replies arrive in order).
-    pending_creates: VecDeque<Point<f32>>,
+    pending_creates: VecDeque<Option<Point<f32>>>,
     /// Positions for sessions not yet attached (from saved meta or creation).
     pending_pos: HashMap<SessionId, Layout>,
     /// Daemon card id → (node id, session it's pinned to).
@@ -96,6 +96,7 @@ impl CanvasView {
                     pos: point(40. + i as f32 * 1300., 30.),
                     size: size(1200., 700.),
                     color: host_color(i),
+                    user: None,
                 });
                 self.regions.len() - 1
             };
@@ -228,7 +229,7 @@ impl CanvasView {
                 }
             }
             HostEvent::Msg(DaemonMsg::Created { id }) => {
-                if let Some(pos) = self.hosts[i].pending_creates.pop_front() {
+                if let Some(Some(pos)) = self.hosts[i].pending_creates.pop_front() {
                     self.hosts[i].pending_pos.insert(id, Layout { from_app: true, ..Layout::at(pos.x, pos.y) });
                 }
                 self.attach(i, id);
@@ -383,6 +384,7 @@ impl CanvasView {
                 if let Some(l) = laid_out {
                     node.minimized = l.minimized;
                     node.minimize_workers = l.minimize_workers;
+                    node.lock_workers = l.lock_workers;
                 }
                 self.nodes.push(node);
                 self.hosts[i].nodes.insert(id, nid);
@@ -402,32 +404,104 @@ impl CanvasView {
         }
     }
 
+    /// A login shell at `pos`.
     pub(super) fn create_session(&mut self, host: usize, pos: Point<f32>) {
+        let spec = CreateSpec {
+            program: LOGIN_SHELL[0].into(),
+            args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        self.create(host, Some(pos), spec);
+    }
+
+    /// Ask the daemon for a session. `pos` None: place it like an agent's
+    /// spawn (next to its parent, if it has one).
+    fn create(&mut self, host: usize, pos: Option<Point<f32>>, mut spec: CreateSpec) {
         if self.hosts[host].conn.is_none() {
             self.status = format!("{} is offline", self.hosts[host].spec.name);
             return;
         }
-        let (cols, rows) = DEFAULT_GRID;
+        (spec.cols, spec.rows) = DEFAULT_GRID;
+        if let Some(p) = pos {
+            spec.meta = Layout { from_app: true, ..Layout::at(p.x, p.y) }.encode();
+        }
         self.hosts[host].pending_creates.push_back(pos);
-        self.send(
-            host,
-            ClientMsg::Create(CreateSpec {
-                program: LOGIN_SHELL[0].into(),
-                args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
-                cols,
-                rows,
-                meta: Layout { from_app: true, ..Layout::at(pos.x, pos.y) }.encode(),
-                ..Default::default()
-            }),
-        );
+        self.send(host, ClientMsg::Create(spec));
     }
+
+    /// Start Claude Code in a login shell. With an orchestrator focused, the
+    /// new agent is its worker and goes next to it; otherwise it goes in the
+    /// middle of the view.
+    pub(super) fn start_agent(&mut self, orchestrator: bool, prompt: String) {
+        if self.hosts.is_empty() {
+            self.status = "No daemon (BG_NO_DAEMON is set)".into();
+            return;
+        }
+        let host = self.current_host();
+        let focused = self.focused_node.and_then(|id| self.node_index(id)).map(|ni| &self.nodes[ni]);
+        let focused_info = focused.filter(|n| n.remote.is_some_and(|(h, _)| h == host)).and_then(|n| n.info.clone());
+        let parent = focused_info
+            .as_ref()
+            .filter(|s| !orchestrator && s.role.as_deref() == Some("orchestrator"))
+            .map(|s| s.id);
+        let role = if orchestrator { "orchestrator" } else if parent.is_some() { "worker" } else { "agent" };
+        let count = self.hosts[host].infos.values().filter(|s| s.role.as_deref() == Some(role)).count();
+        let short = match role {
+            "orchestrator" => "orch",
+            r => r,
+        };
+        let mut args = vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec claude "$@"' claude "$@""#.to_string(), "sh".into()];
+        if !prompt.trim().is_empty() {
+            args.push(prompt.trim().to_string());
+        }
+        let spec = CreateSpec {
+            program: "/bin/sh".into(),
+            args,
+            name: format!("{short}-{}", count + 1),
+            role: Some(role.into()),
+            parent,
+            // Work where the focused agent works.
+            cwd: focused_info.map(|s| s.pwd).filter(|p| !p.is_empty()),
+            ..Default::default()
+        };
+        let pos = if parent.is_some() {
+            None
+        } else {
+            let (w, h) = self.last_viewport;
+            let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+            Some(point(c.x - 300., c.y - 200.))
+        };
+        self.status = format!("Starting {role} {}…", spec.name);
+        self.create(host, pos, spec);
+    }
+
+    /// A card: pinned to the focused terminal when `pin` (and one is focused),
+    /// else in the middle of the view.
+    pub(super) fn add_card(&mut self, color: CardColor, text: String, pin: bool) {
+        if self.hosts.is_empty() {
+            self.status = "No daemon (BG_NO_DAEMON is set)".into();
+            return;
+        }
+        let target = if pin { self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].remote) } else { None };
+        let host = target.map(|(h, _)| h).unwrap_or_else(|| self.current_host());
+        self.send(host, ClientMsg::AddCard { text, color, session: target.map(|(_, id)| id), author: None, meta: String::new() });
+    }
+
 
     /// Persist a node's position in the daemon so it comes back on reattach.
     /// Pinned cards store their offset from the node they follow.
     pub(super) fn save_layout(&mut self, node_index: usize) {
         let n = &self.nodes[node_index];
+        let minimized = n.minimized;
         if let Some((host, id)) = n.remote {
-            let layout = Layout { x: n.pos.x, y: n.pos.y, minimized: n.minimized, minimize_workers: n.minimize_workers, from_app: true };
+            let layout = Layout {
+                x: n.pos.x,
+                y: n.pos.y,
+                minimized: n.minimized,
+                minimize_workers: n.minimize_workers,
+                lock_workers: n.lock_workers,
+                from_app: true,
+            };
             self.send(host, ClientMsg::SetMeta { id, meta: layout.encode() });
         }
         if let Some((host, id)) = n.card {
@@ -437,9 +511,9 @@ impl CanvasView {
                     let a = self.nodes[ai].pos;
                     pin.offset = point(n.pos.x - a.x, n.pos.y - a.y);
                     self.nodes[node_index].pin = Some(pin);
-                    Layout::at(pin.offset.x, pin.offset.y).encode()
+                    Layout { minimized, from_app: true, ..Layout::at(pin.offset.x, pin.offset.y) }.encode()
                 }
-                None => Layout::at(n.pos.x, n.pos.y).encode(),
+                None => Layout { minimized: n.minimized, from_app: true, ..Layout::at(n.pos.x, n.pos.y) }.encode(),
             };
             self.send(host, ClientMsg::SetCardMeta { id, meta });
         }
@@ -469,7 +543,8 @@ impl CanvasView {
             }
             let nid = self.next_id;
             self.next_id += 1;
-            let saved = Layout::decode(&card.meta).map(|l| point(l.x, l.y));
+            let layout = Layout::decode(&card.meta);
+            let saved = layout.map(|l| point(l.x, l.y));
             let (w, h) = CARD_SIZE;
             let pos = match (card.session, saved) {
                 (None, Some(p)) => p,
@@ -490,6 +565,7 @@ impl CanvasView {
             );
             node.badge = author;
             node.card = Some((i, card.id));
+            node.minimized = layout.is_some_and(|l| l.minimized);
             if let (Some(_), Some(offset)) = (card.session, saved) {
                 node.pin = Some(Pin { anchor: usize::MAX, offset });
             }
@@ -537,7 +613,7 @@ impl CanvasView {
 
     /// The host a new thing should go on: the focused node's, else the one
     /// whose region is under the view center, else this machine.
-    fn current_host(&self) -> usize {
+    pub(super) fn current_host(&self) -> usize {
         let focused = self.focused_node.and_then(|id| self.node_index(id));
         let (w, h) = self.last_viewport;
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
@@ -566,6 +642,11 @@ impl CanvasView {
         let fid = self.focused_node;
         match (ks.key.as_str(), m.shift) {
             ("/", false) => self.show_help = !self.show_help,
+            ("k", false) => self.toggle_palette(),
+            ("\\", false) => {
+                self.show_sidebar = !self.show_sidebar;
+                self.save_prefs();
+            }
             ("l", false) => {
                 self.layout_keys = true;
                 self.status = "Layout: V column · H row · G tidy grid · 1–9 that many columns · Esc cancel".into();

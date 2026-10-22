@@ -543,6 +543,8 @@ dependencies = [
  "image",
  "libghostty-vt",
  "portable-pty",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

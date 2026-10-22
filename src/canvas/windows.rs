@@ -3,7 +3,7 @@
 
 use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, Size, div, prelude::*, px, rgb, size};
 
-use super::{CanvasView, HEADER_H, NodeKind, STATUS_H};
+use super::{CanvasView, HEADER_H, STATUS_H};
 use crate::camera::Camera;
 use crate::terminal;
 
@@ -35,16 +35,24 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("⌘M · – (+ restores)", "minimize to the header"),
             ("⌘↩ · □ · double-click header", "maximize to the window"),
             ("⌘⇧M · ▼ workers", "minimize this node's workers, now and new ones"),
-            ("⇧-click header · ⇧-drag box", "select several (drag a header to move them all)"),
+            ("🔒 in an orchestrator's header", "its workers move when you drag it"),
+            ("⇧-click header · ⇧-drag a lasso", "select agents and cards (drag a header to move them all)"),
             ("⌘L then V · H · G · 1–9", "arrange: column · row · tidy grid · N columns"),
             ("⌘T", "new terminal"),
             ("⌘W", "close (ends the session)"),
             ("⌘B", "park: red \"don't touch\" card"),
         ],
     ),
-    ("Agents", &[("⌘J", "jump to the next node that needs you")]),
+    ("Agents", &[("⌘J", "jump to the next node that needs you"), ("⌘\\", "agents panel: workspaces, blocked, done, working")]),
+    (
+        "Workspaces",
+        &[
+            ("drag its label · its corner", "move it with the nodes inside · resize"),
+            ("click · drag the minimap", "move the camera there"),
+        ],
+    ),
     ("Terminal", &[("⌘C · ⌘V · ⌘A", "copy · paste · select all")]),
-    ("App", &[("? (no terminal focused) · ⌘/", "this help"), ("⌘Q", "quit")]),
+    ("App", &[("⌘K", "command palette: 1–9 run the numbered rows"), ("? (no terminal focused) · ⌘/", "this help"), ("⌘Q", "quit")]),
 ];
 
 impl CanvasView {
@@ -156,6 +164,10 @@ impl CanvasView {
     /// A node the app is laying out for the first time: start it minimized
     /// if the session that spawned it minimizes its workers.
     pub(super) fn apply_worker_default(&mut self, ni: usize) {
+        // Orchestrators carry their workers along by default.
+        if self.nodes[ni].info.as_ref().and_then(|s| s.role.as_deref()) == Some("orchestrator") {
+            self.nodes[ni].lock_workers = true;
+        }
         let Some((host, _)) = self.nodes[ni].remote else { return };
         let Some(parent) = self.nodes[ni].info.as_ref().and_then(|s| s.parent) else { return };
         let on = self
@@ -186,45 +198,60 @@ impl CanvasView {
                 .child(text)
         };
         let mut out = Vec::new();
+        let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize)| {
+            out.push(
+                button(label, active)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        action(v, id);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        };
         let workers = self.workers_of(i).len();
         let is_orchestrator = n.info.as_ref().and_then(|s| s.role.as_deref()) == Some("orchestrator");
-        if workers > 0 || is_orchestrator || n.minimize_workers {
+        if workers > 0 || is_orchestrator || n.minimize_workers || n.lock_workers {
             let on = n.minimize_workers;
             let label = format!("{} {workers} worker{}", if on { "▶" } else { "▼" }, if workers == 1 { "" } else { "s" });
-            out.push(
-                button(label, on)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.toggle_minimize_workers(id);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
+            add(label, on, |v, id| v.toggle_minimize_workers(id));
+            let lock = if n.lock_workers { "🔒" } else { "🔓" };
+            add(lock.into(), n.lock_workers, |v, id| v.toggle_lock_workers(id));
         }
-        if matches!(n.kind, NodeKind::Terminal { .. }) || n.card.is_some() {
-            out.push(
-                button(if n.minimized { "+".into() } else { "–".into() }, false)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.toggle_minimize(id);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-        if matches!(n.kind, NodeKind::Terminal { .. }) {
-            out.push(
-                button(if maximized { "❐".into() } else { "□".into() }, maximized)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.toggle_maximize(id);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
+        add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id| v.toggle_minimize(id));
+        add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id| v.toggle_maximize(id));
+        out
+    }
+
+    /// Lock or unlock a node's workers to it: locked, they move when it moves.
+    pub(super) fn toggle_lock_workers(&mut self, node_id: usize) {
+        let Some(ni) = self.node_index(node_id) else { return };
+        let on = !self.nodes[ni].lock_workers;
+        self.nodes[ni].lock_workers = on;
+        self.save_layout(ni);
+        self.status = if on { "Workers now move with this node".into() } else { "Workers move on their own".into() };
+    }
+
+    /// Everything that moves with a node: its workers if it's locked, their
+    /// workers if they're locked, and so on.
+    pub(super) fn followers(&self, ni: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let mut stack = vec![ni];
+        while let Some(k) = stack.pop() {
+            if !self.nodes[k].lock_workers {
+                continue;
+            }
+            for w in self.workers_of(k) {
+                let id = self.nodes[w].id;
+                if w != ni && !out.contains(&id) {
+                    out.push(id);
+                    stack.push(w);
+                }
+            }
         }
         out
     }
+
 
     pub(super) fn render_help(&self) -> AnyElement {
         let key_color: Hsla = rgb(0xf9e2af).into();

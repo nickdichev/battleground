@@ -18,7 +18,10 @@ use crate::terminal::{self, TerminalSession};
 mod arrange;
 mod attention;
 mod hosts;
+mod palette;
+mod panels;
 mod windows;
+mod workspaces;
 
 const HEADER_H: f32 = 28.0;
 /// Height of the status bar along the bottom of the window, in pixels.
@@ -55,11 +58,13 @@ pub struct Node {
     /// Sessions this one spawns start minimized (and toggling it applies to
     /// its current workers).
     pub minimize_workers: bool,
+    /// Its workers move with it when it is dragged.
+    pub lock_workers: bool,
 }
 
 impl Node {
     fn new(id: usize, title: String, kind: NodeKind, pos: Point<f32>, size: Size<f32>, accent: Hsla) -> Self {
-        Self { id, title, kind, pos, size, accent, badge: None, remote: None, info: None, card: None, pin: None, minimized: false, minimize_workers: false }
+        Self { id, title, kind, pos, size, accent, badge: None, remote: None, info: None, card: None, pin: None, minimized: false, minimize_workers: false, lock_workers: false }
     }
 
     /// Size on the canvas: just the header when minimized.
@@ -92,11 +97,13 @@ pub struct Region {
     pub pos: Point<f32>,
     pub size: Size<f32>,
     pub color: Hsla,
+    /// A workspace the user made (saved, movable), with its color; None for a host's area.
+    pub user: Option<u32>,
 }
 
 enum Drag {
     /// Moving a node; `grab` is the cursor's offset from the node origin, in world units.
-    Node { index: usize, grab: Point<f32> },
+    Node { index: usize, grab: Point<f32>, followers: Vec<(usize, Point<f32>)> },
     /// Panning by dragging empty canvas.
     Pan { last: Point<f32> },
     /// A button held inside a terminal's grid (selection, or mouse events for the app).
@@ -105,8 +112,14 @@ enum Drag {
     Resize { index: usize },
     /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
     Group { last: Point<f32> },
-    /// ⇧-dragging a selection box (world units).
-    Marquee { start: Point<f32>, current: Point<f32> },
+    /// ⇧-dragging a freehand lasso (world units).
+    Lasso { points: Vec<Point<f32>> },
+    /// Moving a workspace and the nodes in it.
+    Region { index: usize, last: Point<f32>, nodes: Vec<usize> },
+    /// Resizing a workspace by its corner.
+    RegionResize { index: usize },
+    /// Moving the camera by dragging on the minimap.
+    Minimap,
 }
 
 pub struct CanvasView {
@@ -150,6 +163,12 @@ pub struct CanvasView {
     glides: Vec<arrange::Glide>,
     /// ⌘L was pressed: the next key picks a layout.
     layout_keys: bool,
+    /// The ⌘K command palette, when open.
+    palette: Option<palette::Palette>,
+    show_sidebar: bool,
+    show_minimap: bool,
+    /// Where the minimap was drawn last frame (for clicks on it).
+    minimap_xf: Option<panels::MinimapXf>,
     pub frame_stats: FrameStats,
 }
 
@@ -224,12 +243,15 @@ impl CanvasView {
                 rgb(0xf38ba8).into(),
             ),
         ];
-        let regions = vec![Region {
+        let prefs = workspaces::load_prefs();
+        let mut regions = vec![Region {
             label: "local".into(),
             pos: point(40., 30.),
             size: size(1100., 640.),
             color: rgb(0x89b4fa).into(),
+            user: None,
         }];
+        regions.extend(prefs.workspaces.iter().map(workspaces::region_from_saved));
 
         let mut view = Self {
             camera: Camera::default(),
@@ -257,6 +279,10 @@ impl CanvasView {
             selected: Vec::new(),
             glides: Vec::new(),
             layout_keys: false,
+            palette: None,
+            show_sidebar: prefs.sidebar,
+            show_minimap: prefs.minimap,
+            minimap_xf: None,
             frame_stats: FrameStats::default(),
         };
 
@@ -417,17 +443,28 @@ impl CanvasView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        if self.show_help {
+        if self.show_help || self.palette.is_some() {
+            // A click outside an overlay closes it.
             self.show_help = false;
+            self.palette = None;
             cx.notify();
             return;
         }
         self.flight = None;
         let screen = to_f32(ev.position);
+        if panels::is_over(self, screen) {
+            return;
+        }
         let world = self.camera.screen_to_world(screen);
         let Some(i) = self.node_at(world) else {
-            if ev.button == MouseButton::Left && ev.modifiers.shift && self.maximized.is_none() {
-                self.drag = Some(Drag::Marquee { start: world, current: world });
+            let handle = if self.maximized.is_none() && ev.button == MouseButton::Left { self.region_handle_at(world) } else { None };
+            if let Some((index, zone)) = handle {
+                self.drag = Some(match zone {
+                    workspaces::RegionZone::Label => Drag::Region { index, last: world, nodes: self.nodes_in_region(index) },
+                    workspaces::RegionZone::Corner => Drag::RegionResize { index },
+                });
+            } else if ev.button == MouseButton::Left && ev.modifiers.shift && self.maximized.is_none() {
+                self.drag = Some(Drag::Lasso { points: vec![world] });
             } else if ev.button != MouseButton::Right && self.maximized.is_none() {
                 self.set_focused_node(None);
                 self.selected.clear();
@@ -461,13 +498,23 @@ impl CanvasView {
 
         let maximized = self.maximized.is_some();
         match (self.zone(i, world), ev.button) {
-            (Zone::Header, MouseButton::Left) if ev.click_count == 2 && self.session_of(i).is_some() => {
+            (Zone::Header, MouseButton::Left) if ev.click_count == 2 => {
                 self.toggle_maximize(id);
             }
             (Zone::Header, MouseButton::Left) if !maximized && self.selected.len() > 1 => {
                 self.drag = Some(Drag::Group { last: world });
             }
-            (Zone::Header, MouseButton::Left) if !maximized => self.drag = Some(Drag::Node { index: i, grab }),
+            (Zone::Header, MouseButton::Left) if !maximized => {
+                // A locked orchestrator carries its workers: remember where they sit relative to it.
+                let origin = self.nodes[i].pos;
+                let followers = self
+                    .followers(i)
+                    .into_iter()
+                    .filter_map(|fid| self.node_index(fid).map(|k| (fid, self.nodes[k].pos)))
+                    .map(|(fid, p)| (fid, point(p.x - origin.x, p.y - origin.y)))
+                    .collect();
+                self.drag = Some(Drag::Node { index: i, grab, followers });
+            }
             (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
             (Zone::Body, button) => {
                 if let Some(s) = self.session_of(i) {
@@ -485,8 +532,39 @@ impl CanvasView {
         let screen = to_f32(ev.position);
         let world = self.camera.screen_to_world(screen);
         match self.drag {
-            Some(Drag::Node { index, grab }) => {
-                self.nodes[index].pos = point(world.x - grab.x, world.y - grab.y);
+            Some(Drag::Node { index, grab, ref followers }) => {
+                let p = point(world.x - grab.x, world.y - grab.y);
+                self.nodes[index].pos = p;
+                for &(fid, off) in followers {
+                    if let Some(n) = self.nodes.iter_mut().find(|n| n.id == fid) {
+                        n.pos = point(p.x + off.x, p.y + off.y);
+                    }
+                }
+                cx.notify();
+            }
+            Some(Drag::Lasso { ref mut points }) => {
+                points.push(world);
+                let points = points.clone();
+                self.select_in_lasso(&points);
+                cx.notify();
+            }
+            Some(Drag::Region { index, ref mut last, ref nodes }) => {
+                let (dx, dy) = (world.x - last.x, world.y - last.y);
+                *last = world;
+                let r = &mut self.regions[index];
+                r.pos = point(r.pos.x + dx, r.pos.y + dy);
+                for n in self.nodes.iter_mut().filter(|n| nodes.contains(&n.id)) {
+                    n.pos = point(n.pos.x + dx, n.pos.y + dy);
+                }
+                cx.notify();
+            }
+            Some(Drag::RegionResize { index }) => {
+                let r = &mut self.regions[index];
+                r.size = size((world.x - r.pos.x).max(240.), (world.y - r.pos.y).max(160.));
+                cx.notify();
+            }
+            Some(Drag::Minimap) => {
+                self.minimap_drag(screen);
                 cx.notify();
             }
             Some(Drag::Pan { ref mut last }) => {
@@ -508,11 +586,6 @@ impl CanvasView {
                 for n in self.nodes.iter_mut().filter(|n| self.selected.contains(&n.id) && n.pin.is_none()) {
                     n.pos = point(n.pos.x + dx, n.pos.y + dy);
                 }
-                cx.notify();
-            }
-            Some(Drag::Marquee { start, ref mut current }) => {
-                *current = world;
-                self.select_in_box(start, world);
                 cx.notify();
             }
             Some(Drag::Resize { index }) => {
@@ -553,9 +626,29 @@ impl CanvasView {
                 self.drag = None;
             }
             Some(Drag::Terminal { .. }) => return,
-            Some(Drag::Node { index, .. }) | Some(Drag::Resize { index }) => {
+            Some(Drag::Node { index, ref followers, .. }) => {
+                let moved: Vec<usize> = followers.iter().filter_map(|&(id, _)| self.node_index(id)).collect();
                 self.drag = None;
                 self.save_layout(index);
+                for k in moved {
+                    self.save_layout(k);
+                }
+            }
+            Some(Drag::Resize { index }) => {
+                self.drag = None;
+                self.save_layout(index);
+            }
+            Some(Drag::Region { ref nodes, .. }) => {
+                let moved: Vec<usize> = nodes.iter().filter_map(|&id| self.node_index(id)).collect();
+                self.drag = None;
+                for k in moved {
+                    self.save_layout(k);
+                }
+                self.save_prefs();
+            }
+            Some(Drag::RegionResize { .. }) => {
+                self.drag = None;
+                self.save_prefs();
             }
             Some(Drag::Group { .. }) => {
                 self.drag = None;
@@ -688,6 +781,12 @@ impl CanvasView {
         self.pending_keystroke = None;
         let ks = &ev.keystroke;
         let plain = !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
+        if self.palette.is_some() {
+            self.handle_palette_key(ks);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.layout_keys {
             self.handle_layout_key(ks.key.as_str());
             self.layout_keys = false;
@@ -760,6 +859,7 @@ impl CanvasView {
     fn render_region(&self, r: &Region) -> impl IntoElement {
         let z = self.camera.zoom;
         let p = self.camera.world_to_screen(r.pos);
+        let user = r.user.is_some();
         div()
             .absolute()
             .left(px(p.x))
@@ -770,11 +870,32 @@ impl CanvasView {
             .bg(r.color.opacity(0.08))
             .border_1()
             .border_color(r.color.opacity(0.35))
-            .p(px(10. * z))
             .text_size(px(16. * z))
             .text_color(r.color)
-            .child(r.label.clone())
+            .child(
+                // The label strip: drag it to move a workspace and what's in it.
+                div()
+                    .h(px(workspaces::LABEL_H * z))
+                    .px(px(12. * z))
+                    .flex()
+                    .items_center()
+                    .when(user, |d| d.bg(r.color.opacity(0.12)).cursor(CursorStyle::OpenHand))
+                    .child(r.label.clone()),
+            )
+            .when(user, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .size(px(workspaces::CORNER * z))
+                        .rounded_br(px(12. * z))
+                        .bg(workspaces::corner_color(r))
+                        .cursor(CursorStyle::ResizeUpLeftDownRight),
+                )
+            })
     }
+
 
     fn render_node(&mut self, i: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let z = self.camera.zoom;
@@ -795,7 +916,8 @@ impl CanvasView {
                 let frame = t.frame();
                 let paint_acc = self.frame_stats.paint_acc.clone();
                 let preedit = if focused { self.marked_text.clone() } else { None };
-                let input = focused.then(|| (cx.entity(), self.focus.clone()));
+                // Text goes to the palette, not the terminal, while an overlay is open.
+                let input = (focused && self.palette.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
                     .flex_1()
@@ -1175,6 +1297,7 @@ impl Render for CanvasView {
         let links = if maximized.is_some() { Vec::new() } else { self.parent_links() };
         let waiting = self.attention_queue().len();
         self.parked = self.parked_nodes();
+        let minimap = self.render_minimap(cx);
         // Pinned cards draw above everything, so they stay visible on their node.
         let order: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| self.nodes[i].pin.is_none())
@@ -1241,12 +1364,15 @@ impl Render for CanvasView {
                         self.status, cam.pos.x, cam.pos.y, cam.zoom
                     )),
             )
-            .children(match self.drag {
-                Some(Drag::Marquee { start, current }) => Some(self.render_marquee(start, current)),
+            .children(match &self.drag {
+                Some(Drag::Lasso { points }) => Some(self.render_lasso(points)),
                 _ => None,
             })
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
+            .children(self.render_sidebar(cx))
+            .children(minimap)
             .when(self.show_help, |d| d.child(self.render_help()))
+            .children(self.render_palette(cx))
     }
 }
 
@@ -1423,6 +1549,82 @@ impl CanvasView {
                 self.toggle_maximize(orch);
                 self.toggle_minimize(orch);
                 Some(("restored-orch-minimized", 400))
+            }
+            ("tools", 0) => {
+                self.fly_to_fit_all();
+                Some(("panels", 700))
+            }
+            ("tools", 1) => {
+                self.toggle_palette();
+                Some(("palette", 200))
+            }
+            ("tools", 2) => {
+                // Type "ws" into the palette, then pick the first match.
+                for k in ["w", "s"] {
+                    let ks = gpui::Keystroke { key: k.into(), key_char: Some(k.into()), modifiers: Default::default() };
+                    self.handle_palette_key(&ks);
+                }
+                Some(("palette-filtered", 200))
+            }
+            ("tools", 3) => {
+                let enter = gpui::Keystroke { key: "enter".into(), key_char: None, modifiers: Default::default() };
+                self.handle_palette_key(&enter);
+                for c in "auth epic".chars() {
+                    let s = c.to_string();
+                    let ks = gpui::Keystroke { key: s.clone(), key_char: Some(s), modifiers: Default::default() };
+                    self.handle_palette_key(&ks);
+                }
+                Some(("palette-asking", 200))
+            }
+            ("tools", 4) => {
+                let enter = gpui::Keystroke { key: "enter".into(), key_char: None, modifiers: Default::default() };
+                self.handle_palette_key(&enter);
+                self.fly_to_fit_all();
+                Some(("workspace", 700))
+            }
+            ("tools", 5) => {
+                // Lasso around the workers.
+                let ws: Vec<(Point<f32>, Size<f32>)> = self
+                    .nodes
+                    .iter()
+                    .filter(|n| n.info.as_ref().is_some_and(|s| s.role.as_deref() == Some("worker")))
+                    .map(|n| (n.pos, n.shown_size()))
+                    .collect();
+                let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
+                for (p, s) in ws {
+                    a = point(a.x.min(p.x), a.y.min(p.y));
+                    b = point(b.x.max(p.x + s.width), b.y.max(p.y + s.height));
+                }
+                let (cx_, cy) = ((a.x + b.x) / 2., (a.y + b.y) / 2.);
+                let (rx, ry) = ((b.x - a.x) / 2. + 60., (b.y - a.y) / 2. + 60.);
+                let points: Vec<Point<f32>> = (0..40)
+                    .map(|k| {
+                        let t = k as f32 / 40. * std::f32::consts::TAU;
+                        point(cx_ + rx * t.cos() * (1. + 0.06 * (3. * t).sin()), cy + ry * t.sin())
+                    })
+                    .collect();
+                self.select_in_lasso(&points);
+                self.drag = Some(Drag::Lasso { points });
+                Some(("lasso", 200))
+            }
+            ("tools", 6) => {
+                // Drag the locked orchestrator down and left; its workers come along.
+                self.drag = None;
+                self.selected.clear();
+                let i = self.nodes.iter().position(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
+                let mut moving: Vec<usize> = self.followers(i);
+                moving.push(self.nodes[i].id);
+                for n in self.nodes.iter_mut().filter(|n| moving.contains(&n.id)) {
+                    n.pos = point(n.pos.x - 200., n.pos.y + 700.);
+                }
+                self.fly_to_fit_all();
+                Some(("locked-move", 700))
+            }
+            ("tools", 7) => {
+                // Cards minimize too.
+                let card = self.nodes.iter().find(|n| n.card.is_some())?.id;
+                self.toggle_minimize(card);
+                Some(("card-minimized", 300))
             }
             ("arrange", 0) => {
                 self.demo_fit_all(viewport);

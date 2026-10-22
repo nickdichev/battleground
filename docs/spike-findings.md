@@ -412,7 +412,31 @@ Windows:
   workers": its current workers collapse, and new ones it spawns start
   collapsed. ▶ shows the setting is on. ⌘J still opens a minimized node that
   needs you.
-- **Select several:** ⇧-click headers, or ⇧-drag a box on empty canvas.
+- **⌘K command palette.** The first nine rows are numbered, so ⌘K then a
+  digit runs one: 1 start agent, 2 start orchestrator, 3 new terminal, 4 todo
+  card, 5 blocked card, 6 workspace, 7 agents panel, 8 minimap, 9 next node
+  that needs you. Typing filters (fuzzy). Commands that need text ask for it
+  in the palette.
+  - **Start agent** runs `claude` (with the first prompt, if given) in a login
+    shell, in the focused agent's directory. With an orchestrator focused it
+    becomes that orchestrator's worker and goes next to it.
+  - **Workspaces** are background areas. Drag the label strip to move one
+    along with the nodes inside it, or the corner to resize it. They live in
+    `~/.local/state/battleground/canvas.json` (or `$BG_CANVAS_FILE`), not in
+    the daemon, because they belong to the canvas, not to a host.
+- **🔒 Lock:** an orchestrator's header has a lock toggle. When it's locked,
+  dragging the orchestrator moves its workers (and their locked workers)
+  with it. Orchestrators start locked.
+- **Agents panel (⌘\\):** lists workspaces (with agent and blocked counts),
+  then agents grouped as blocked, done, working, idle and no status. Click
+  any entry to fly there.
+- **Minimap** (bottom right): workspaces, nodes colored by state, and the
+  current view. Click or drag on it to move the camera. Both panels can be
+  toggled from the palette, and the choice is saved.
+- Cards minimize and maximize like terminals. A card's minimized state is
+  saved with it.
+- **Select several:** ⇧-click headers, or ⇧-drag a freehand lasso around
+  agents and cards on empty canvas.
   Dragging any selected header moves them all, and Esc or a click on empty
   canvas clears the selection.
 - **Arrange:** a bar above the selection offers Column, Row, Tidy (a grid as

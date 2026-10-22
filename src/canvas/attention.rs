@@ -8,7 +8,7 @@ use battleground_proto::{AgentState, CardColor, ClientMsg};
 use gpui::{Context, Hsla, rgb};
 
 use super::{CanvasView, NodeKind};
-use crate::camera::{Camera, CameraFlight};
+use crate::camera::CameraFlight;
 
 pub struct Entry {
     pub node: usize,
@@ -83,24 +83,22 @@ impl CanvasView {
         )
     }
 
-    /// ⌘J: fly to the next node that needs the user, and focus it.
+    /// ⌘J, then redraw.
     pub(super) fn jump_to_next_attention(&mut self, cx: &mut Context<Self>) {
+        self.jump_to_next_attention_now();
+        cx.notify();
+    }
+
+    /// ⌘J: fly to the next node that needs the user, and focus it.
+    pub(super) fn jump_to_next_attention_now(&mut self) {
         let q = self.attention_queue();
         let current = if self.user_focused { self.focused_node } else { None };
         let Some(nid) = next_after(&q, current) else {
             self.status = "Nothing needs you".into();
             return;
         };
-        self.restore_maximized();
-        let Some(ni) = self.node_index(nid) else { return };
-        // A minimized node that needs you opens up.
-        if self.nodes[ni].minimized {
-            self.nodes[ni].minimized = false;
-            self.save_layout(ni);
-        }
-        let n = &self.nodes[ni];
-        let target = Camera::framing(n.pos, (n.size.width, n.size.height), self.last_viewport, 1.0);
-        self.flight = Some(CameraFlight::new(self.camera, target));
+        self.fly_to_node(nid);
+        let Some(n) = self.node_index(nid).map(|i| &self.nodes[i]) else { return };
         let label = n.info.as_ref().map(|s| if s.name.is_empty() { format!("session {}", s.id) } else { s.name.clone() });
         let msg = n.info.as_ref().and_then(|s| s.attention.message.clone());
         self.status = format!(
@@ -110,14 +108,27 @@ impl CanvasView {
             q.len(),
             msg.map(|m| format!(": {m}")).unwrap_or_default()
         );
-        // Bring to front and focus (which marks it seen).
+    }
+
+    /// Fly to a node, open it if minimized, bring it to front and focus it
+    /// (which marks it seen).
+    pub(super) fn fly_to_node(&mut self, nid: usize) {
+        self.restore_maximized();
+        let Some(ni) = self.node_index(nid) else { return };
+        if self.nodes[ni].minimized {
+            self.nodes[ni].minimized = false;
+            self.save_layout(ni);
+        }
+        let n = &self.nodes[ni];
+        let target = self.framing(n.pos, (n.size.width, n.size.height));
+        self.flight = Some(CameraFlight::new(self.camera, target));
         let node = self.nodes.remove(ni);
         self.nodes.push(node);
         self.set_focused_node(Some(nid));
         self.user_focused = true;
         self.mark_seen(nid);
-        cx.notify();
     }
+
 
     /// Tell the daemon the user has looked at this node (done → idle).
     pub(super) fn mark_seen(&self, node_id: usize) {
