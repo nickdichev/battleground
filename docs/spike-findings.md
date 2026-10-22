@@ -714,7 +714,7 @@ Tests:
    session's SessionEnd hook ran `bgr`, found no socket, and its fallback
    (`battleground-daemon proxy`) started a fresh daemon. `bgr hook` now only
    connects to a running one.
-7. 6. **`bgr spawn` and remote hosts.** `--host` works, but `--cwd` is dropped
+7. **`bgr spawn` and remote hosts.** `--host` works, but `--cwd` is dropped
    for remote hosts, and there's no remote PATH guarantee for `claude`.
 8. **Debounce.** In the title + screen path the tracker can briefly compute
    "done" before the screen rule says "blocked". Publishing once per output
