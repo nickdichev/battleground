@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Refuse frames bigger than this (a full-screen snapshot is far smaller).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
@@ -53,6 +53,76 @@ pub struct SessionInfo {
     pub alive: bool,
     /// Opaque client data stored with the session (the app keeps node layout here).
     pub meta: String,
+    /// Whether the program is working, waiting on the user, or done.
+    pub attention: Attention,
+}
+
+/// What an agent is doing, as far as the daemon can tell.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentState {
+    /// No signal yet (a plain shell, or an agent that hasn't reported).
+    #[default]
+    Unknown,
+    Working,
+    /// Waiting on the user: a permission prompt, a question, a dialog.
+    Blocked,
+    /// Finished its turn and the user hasn't looked yet.
+    Done,
+    /// At its prompt, nothing pending.
+    Idle,
+}
+
+impl AgentState {
+    /// Should this pull the user over?
+    pub fn needs_user(self) -> bool {
+        matches!(self, Self::Blocked | Self::Done)
+    }
+}
+
+impl std::str::FromStr for AgentState {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Ok(match s {
+            "working" | "busy" => Self::Working,
+            "blocked" | "waiting" => Self::Blocked,
+            "done" => Self::Done,
+            "idle" => Self::Idle,
+            "unknown" | "clear" => Self::Unknown,
+            _ => return Err(format!("unknown state {s:?} (working, blocked, done, idle, unknown)")),
+        })
+    }
+}
+
+/// Where an attention signal came from, weakest first.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    /// Output stopped for a while after a burst.
+    OutputIdle,
+    /// BEL, or a desktop notification (OSC 9 / 777 / 99).
+    Bell,
+    /// The window title (Claude Code prefixes a spinner while working, ✳ when idle).
+    Title,
+    /// Text on screen: a permission prompt or dialog (rules borrowed from herdr).
+    Screen,
+    /// Program Status Protocol, OSC 7501 (Claude Code 2.1.295+).
+    ProgramStatus,
+    /// `bgr status`, e.g. from Claude Code hooks.
+    Hook,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Attention {
+    pub state: AgentState,
+    /// For blocked: "permission", "question", "auth", ...
+    pub kind: Option<String>,
+    /// Short text for the user, e.g. the notification message.
+    pub message: Option<String>,
+    /// Which signal decided `state`.
+    pub signal: Option<Signal>,
+    /// Unix ms when `state` last changed.
+    pub since_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +202,10 @@ pub enum ClientMsg {
         remove_tags: Vec<String>,
     },
     Kill { id: SessionId },
+    /// Report an agent's state (what `bgr status` and hooks send).
+    SetStatus { id: SessionId, state: AgentState, kind: Option<String>, message: Option<String> },
+    /// The user looked at this session: `done` becomes `idle`.
+    MarkSeen { id: SessionId },
     /// Receive `SessionChanged` / `SessionRemoved` / `Cards` whenever anything changes.
     Subscribe,
     /// The session's screen as plain text; with `scrollback`, history too.

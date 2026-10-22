@@ -46,6 +46,14 @@ impl Camera {
         self.pos.y += before.y - after.y;
     }
 
+    /// A camera that shows the world rect (`origin`, `size`) centered, with a
+    /// margin, zoomed no further in than `max_zoom`.
+    pub fn framing(origin: Point<f32>, size: (f32, f32), viewport: (f32, f32), max_zoom: f32) -> Camera {
+        let zoom = (viewport.0 * 0.85 / size.0).min(viewport.1 * 0.8 / size.1).min(max_zoom).clamp(MIN_ZOOM, MAX_ZOOM);
+        let center = point(origin.x + size.0 / 2., origin.y + size.1 / 2.);
+        Camera { pos: point(center.x - viewport.0 / 2. / zoom, center.y - viewport.1 / 2. / zoom), zoom }
+    }
+
     fn lerp(a: Camera, b: Camera, t: f32) -> Camera {
         // Interpolate zoom geometrically so zoom changes feel even.
         let zoom = a.zoom * (b.zoom / a.zoom).powf(t);
@@ -87,6 +95,17 @@ mod tests {
         let w = point(12.0, 34.0);
         let back = cam.screen_to_world(cam.world_to_screen(w));
         assert!((back.x - w.x).abs() < 1e-4 && (back.y - w.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn framing_centers_the_rect() {
+        let c = Camera::framing(point(1000., 500.), (800., 600.), (1200., 800.), 1.0);
+        assert!(c.zoom <= 1.0);
+        let mid = c.world_to_screen(point(1400., 800.));
+        assert!((mid.x - 600.).abs() < 0.01 && (mid.y - 400.).abs() < 0.01);
+        // The whole rect is on screen.
+        let br = c.world_to_screen(point(1800., 1100.));
+        assert!(br.x <= 1200. && br.y <= 800.);
     }
 
     #[test]

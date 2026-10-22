@@ -7,6 +7,7 @@
 //!                               the app runs, locally or via `ssh host ...`.
 //!   battleground-daemon list    print sessions (debugging)
 
+mod attention;
 mod session;
 
 use std::collections::HashMap;
@@ -249,6 +250,14 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                 if !send_to(id, SessionCmd::Kill) {
                     err(format!("no session {id}"));
                 }
+            }
+            ClientMsg::SetStatus { id, state, kind, message } => {
+                if !send_to(id, SessionCmd::SetStatus { state, kind, message }) {
+                    err(format!("no session {id}"));
+                }
+            }
+            ClientMsg::MarkSeen { id } => {
+                send_to(id, SessionCmd::MarkSeen);
             }
             ClientMsg::Subscribe => {
                 let mut reg = shared.lock().unwrap();

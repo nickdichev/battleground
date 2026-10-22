@@ -3,9 +3,10 @@
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use battleground_proto::{CreateSpec, DaemonMsg, ENV_SESSION_ID, ENV_SOCKET, SessionId, SessionInfo, socket_path};
+use battleground_proto::{AgentState, CreateSpec, DaemonMsg, ENV_SESSION_ID, ENV_SOCKET, SessionId, SessionInfo, socket_path};
 use libghostty_vt::{
     Terminal, TerminalOptions,
     fmt::{Format, Formatter, FormatterOptions},
@@ -18,6 +19,7 @@ use libghostty_vt::{
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use crate::Shared;
+use crate::attention::{self, ScanEvent, Scanner, Tracker};
 
 pub enum SessionCmd {
     Output(Vec<u8>),
@@ -28,6 +30,8 @@ pub enum SessionCmd {
     Resize { cols: u16, rows: u16, cell_width: u16, cell_height: u16 },
     Kill,
     ReadScreen { scrollback: bool, reply: mpsc::Sender<DaemonMsg> },
+    SetStatus { state: AgentState, kind: Option<String>, message: Option<String> },
+    MarkSeen,
 }
 
 pub struct SessionHandle {
@@ -104,6 +108,7 @@ pub fn spawn(id: SessionId, spec: CreateSpec, shared: Shared) -> Result<SessionH
         rows,
         alive: true,
         meta,
+        attention: Default::default(),
     }));
     let thread_info = info.clone();
     std::thread::Builder::new().name(format!("session-{id}")).spawn(move || {
@@ -167,11 +172,60 @@ fn run(
         .on_xtversion(|_t| Some("battleground"))?;
     }
 
+    // BG_RECORD_DIR=dir: append each session's raw output to dir/session-<id>.raw (debugging).
+    let mut record = std::env::var_os("BG_RECORD_DIR").and_then(|d| {
+        std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&d).join(format!("session-{id}.raw"))).ok()
+    });
     let mut clients: Vec<(u64, mpsc::Sender<DaemonMsg>)> = Vec::new();
-    while let Ok(cmd) = rx.recv() {
+    let mut scanner = Scanner::default();
+    let mut tracker = Tracker::default();
+    tracker.log = std::env::var_os("BG_RECORD_DIR").and_then(|d| {
+        std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&d).join(format!("session-{id}.attn"))).ok()
+    });
+    // Publish attention changes.
+    let publish = |tracker: &Tracker| {
+        info.lock().unwrap().attention = tracker.attention().clone();
+        shared.lock().unwrap().session_changed(id);
+    };
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(cmd) => cmd,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if tracker.tick() {
+                    publish(&tracker);
+                }
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match cmd {
             SessionCmd::Output(data) => {
-                term.vt_write(&data);
+                if let Some(f) = &mut record {
+                    let _ = f.write_all(&data);
+                }
+                tracker.output_heuristic = info.lock().unwrap().role.is_some();
+                let mut attention_changed = tracker.on_output(data.len());
+                // Feed libghostty up to each event, so replies keep their order
+                // (Claude Code expects the OSC 7501 reply before the DA1 reply).
+                let mut fed = 0;
+                for (end, ev) in scanner.feed(&data) {
+                    if let ScanEvent::Osc { code: attention::PROGRAM_STATUS, data: q } = &ev
+                        && q.starts_with('?')
+                        && std::env::var_os("BG_NO_PROGRAM_STATUS").is_none()
+                    {
+                        term.vt_write(&data[fed..end]);
+                        fed = end;
+                        let _ = writer.lock().unwrap().write_all(attention::PROGRAM_STATUS_REPLY);
+                    }
+                    attention_changed |= tracker.on_event(&ev);
+                }
+                term.vt_write(&data[fed..]);
+                if tracker.wants_screen()
+                    && let Ok(text) = screen_text(&term, false)
+                {
+                    let lines: Vec<&str> = text.lines().collect();
+                    attention_changed |= tracker.on_screen(&lines[lines.len().saturating_sub(20)..].join("\n"));
+                }
                 let changed = {
                     let mut i = info.lock().unwrap();
                     let mut changed = false;
@@ -179,6 +233,7 @@ fn run(
                         && i.title != t
                     {
                         i.title = t.to_string();
+                        attention_changed |= tracker.on_title(t);
                         changed = true;
                     }
                     if let Ok(p) = term.pwd()
@@ -189,7 +244,9 @@ fn run(
                     }
                     changed
                 };
-                if changed {
+                if attention_changed {
+                    publish(&tracker);
+                } else if changed {
                     shared.lock().unwrap().session_changed(id);
                 }
                 clients.retain(|(_, tx)| tx.send(DaemonMsg::Output { id, data: data.clone() }).is_ok());
@@ -217,6 +274,19 @@ fn run(
             SessionCmd::Detach { client } => clients.retain(|(c, _)| *c != client),
             SessionCmd::Input(data) => {
                 let _ = writer.lock().unwrap().write_all(&data);
+                if tracker.on_user_input() {
+                    publish(&tracker);
+                }
+            }
+            SessionCmd::SetStatus { state, kind, message } => {
+                if tracker.on_hook(state, kind, message) {
+                    publish(&tracker);
+                }
+            }
+            SessionCmd::MarkSeen => {
+                if tracker.mark_seen() {
+                    publish(&tracker);
+                }
             }
             SessionCmd::Resize { cols, rows, cell_width, cell_height } => {
                 *cell.lock().unwrap() = (cell_width.max(1), cell_height.max(1));

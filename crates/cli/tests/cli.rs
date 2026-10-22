@@ -40,7 +40,7 @@ pub fn start_daemon(name: &str) -> Daemon {
 }
 
 /// Run `bgr args...`; panic on failure; return stdout.
-pub fn bg(d: &Daemon, args: &[&str]) -> String {
+pub fn bgr(d: &Daemon, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
         .args(args)
         .env("BATTLEGROUND_SOCKET", &d.sock)
@@ -52,8 +52,8 @@ pub fn bg(d: &Daemon, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-pub fn bg_json(d: &Daemon, args: &[&str]) -> Value {
-    serde_json::from_str(&bg(d, args)).unwrap()
+pub fn bgr_json(d: &Daemon, args: &[&str]) -> Value {
+    serde_json::from_str(&bgr(d, args)).unwrap()
 }
 
 pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
@@ -78,7 +78,7 @@ fn spawn_list_read_set_card() {
     assert!(matches!(read_frame(&mut r).unwrap(), DaemonMsg::Hello { .. }));
     assert!(matches!(read_frame(&mut r).unwrap(), DaemonMsg::Cards(c) if c.is_empty()));
 
-    let id = bg_json(
+    let id = bgr_json(
         &d,
         &["spawn", "--role", "worker", "--name", "w1", "--tag", "beads", "--", "/bin/sh", "-c", "echo hello-from-w1; exec cat"],
     )["id"]
@@ -95,28 +95,28 @@ fn spawn_list_read_set_card() {
         m => panic!("{m:?}"),
     }
 
-    let list = bg_json(&d, &["list"]);
+    let list = bgr_json(&d, &["list"]);
     assert_eq!(list[0]["name"], "w1");
     assert_eq!(list[0]["role"], "worker");
-    assert_eq!(bg_json(&d, &["list", "--role", "orchestrator"]).as_array().unwrap().len(), 0);
+    assert_eq!(bgr_json(&d, &["list", "--role", "orchestrator"]).as_array().unwrap().len(), 0);
 
-    wait_for("output", || bg(&d, &["read", "w1"]).contains("hello-from-w1"));
-    bg(&d, &["type", "w1", "typed-in", "--enter"]);
-    wait_for("echo", || bg(&d, &["read", "w1", "-n", "1"]).trim() == "typed-in");
+    wait_for("output", || bgr(&d, &["read", "w1"]).contains("hello-from-w1"));
+    bgr(&d, &["type", "w1", "typed-in", "--enter"]);
+    wait_for("echo", || bgr(&d, &["read", "w1", "-n", "1"]).trim() == "typed-in");
 
-    let info = bg_json(&d, &["set", "w1", "--role", "orchestrator", "--tag", "lead", "--untag", "beads"]);
+    let info = bgr_json(&d, &["set", "w1", "--role", "orchestrator", "--tag", "lead", "--untag", "beads"]);
     assert_eq!(info["role"], "orchestrator");
     assert_eq!(info["tags"], serde_json::json!(["lead"]));
 
-    let card = bg_json(&d, &["card", "add", "waiting on CI", "--color", "red", "--on", "w1"])["id"].as_u64().unwrap();
-    let cards = bg_json(&d, &["card", "list"]);
+    let card = bgr_json(&d, &["card", "add", "waiting on CI", "--color", "red", "--on", "w1"])["id"].as_u64().unwrap();
+    let cards = bgr_json(&d, &["card", "list"]);
     assert_eq!(cards[0]["id"].as_u64(), Some(card));
     assert_eq!(cards[0]["color"], "red");
     assert_eq!(cards[0]["session"].as_u64(), Some(id));
 
     // Killing the session removes its pinned cards.
-    bg(&d, &["kill", "w1"]);
-    wait_for("cards removed", || bg_json(&d, &["card", "list"]).as_array().unwrap().is_empty());
+    bgr(&d, &["kill", "w1"]);
+    wait_for("cards removed", || bgr_json(&d, &["card", "list"]).as_array().unwrap().is_empty());
 
     // Errors are reported.
     let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
@@ -132,19 +132,19 @@ fn spawn_list_read_set_card() {
 fn bg_inside_a_session_knows_itself() {
     let d = start_daemon("inside");
     // The session runs `bgr` itself: PATH, socket and BG_SESSION_ID come from the daemon.
-    let id = bg_json(
+    let id = bgr_json(
         &d,
         &["spawn", "--name", "agent", "--", "/bin/sh", "-c", "bgr set --role orchestrator --tag self-set >/dev/null && bgr card add hi >/dev/null; exec cat"],
     )["id"]
         .as_u64()
         .unwrap();
-    wait_for("self-set role", || bg_json(&d, &["list"])[0]["role"] == "orchestrator");
-    let cards = bg_json(&d, &["card", "list"]);
+    wait_for("self-set role", || bgr_json(&d, &["list"])[0]["role"] == "orchestrator");
+    let cards = bgr_json(&d, &["card", "list"]);
     assert_eq!(cards[0]["session"].as_u64(), Some(id));
     assert_eq!(cards[0]["author"].as_u64(), Some(id));
 
     // A child spawned from inside records its parent.
-    bg(&d, &["type", "agent", "x", "--enter"]);
+    bgr(&d, &["type", "agent", "x", "--enter"]);
     let child = Command::new(env!("CARGO_BIN_EXE_bgr"))
         .args(["spawn", "--role", "worker", "--", "/bin/cat"])
         .env("BATTLEGROUND_SOCKET", &d.sock)
@@ -152,6 +152,42 @@ fn bg_inside_a_session_knows_itself() {
         .output()
         .unwrap();
     assert!(child.status.success());
-    let list = bg_json(&d, &["list"]);
+    let list = bgr_json(&d, &["list"]);
     assert_eq!(list[1]["parent"].as_u64(), Some(id));
+}
+
+#[test]
+fn attention_signals_and_status() {
+    let d = start_daemon("attn");
+    let state = |d: &Daemon, name: &str| {
+        let list = bgr_json(d, &["list"]);
+        let s = list.as_array().unwrap().iter().find(|s| s["name"] == name).unwrap().clone();
+        s["attention"].clone()
+    };
+
+    // The daemon answers Claude Code's Program Status probe (cat -v shows the reply).
+    bgr(&d, &["spawn", "--name", "probe", "--", "/bin/sh", "-c", "stty raw -echo; printf '\\033]7501;?\\007'; dd bs=1 count=9 2>/dev/null | od -c; exec cat"]);
+    wait_for("probe reply", || bgr(&d, &["read", "probe"]).contains("033   ]   7   5   0   1   ;   ?  \\a"));
+
+    // OSC 7501 status from the program.
+    bgr(&d, &["spawn", "--name", "osc", "--", "/bin/sh", "-c",
+        "printf '\\033]7501;state=working:app=x\\007'; sleep 0.3; printf '\\033]7501;state=blocked:app=x:kind=permission:msg=QWxsb3c/\\007'; exec cat"]);
+    bgr_json(&d, &["wait", "osc", "--until", "blocked", "--timeout", "10"]);
+    let a = state(&d, "osc");
+    assert_eq!((a["kind"].as_str(), a["message"].as_str(), a["signal"].as_str()), (Some("permission"), Some("Allow?"), Some("program_status")));
+
+    // A bell blocks until the user types.
+    bgr(&d, &["spawn", "--name", "bell", "--", "/bin/sh", "-c", "printf 'ding\\007'; exec cat"]);
+    bgr_json(&d, &["wait", "bell", "--until", "blocked", "--timeout", "10"]);
+    bgr(&d, &["type", "bell", "ok", "--enter"]);
+    wait_for("bell cleared", || state(&d, "bell")["state"] == "unknown");
+
+    // Hook-style reports, and done → idle once seen.
+    bgr(&d, &["spawn", "--name", "hooked", "--", "/bin/cat"]);
+    bgr(&d, &["status", "working", "--on", "hooked"]);
+    bgr(&d, &["status", "done", "-m", "all green", "--on", "hooked"]);
+    let a = state(&d, "hooked");
+    assert_eq!((a["state"].as_str(), a["message"].as_str(), a["signal"].as_str()), (Some("done"), Some("all green"), Some("hook")));
+    bgr(&d, &["seen", "hooked"]);
+    assert_eq!(state(&d, "hooked")["state"], "idle");
 }

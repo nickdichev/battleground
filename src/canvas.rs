@@ -15,6 +15,7 @@ use battleground_proto::{CardId, SessionId, SessionInfo};
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
 
+mod attention;
 mod hosts;
 
 const HEADER_H: f32 = 28.0;
@@ -94,6 +95,10 @@ pub struct CanvasView {
     cell: (f32, f32),
     /// Node id that receives keyboard input (if it's a terminal).
     focused_node: Option<usize>,
+    /// The user chose the focused node (click, ⌘J), as opposed to it being focused on launch.
+    user_focused: bool,
+    /// Recomputed each frame: nodes with a red card on them.
+    parked: Vec<usize>,
     /// Fractional scroll lines not yet applied to a terminal.
     scroll_accum: f32,
     /// A printable keystroke we declined in key_down; the text input handler
@@ -199,6 +204,8 @@ impl CanvasView {
             terminals: Vec::new(),
             cell: terminal_cell_size(cx),
             focused_node: None,
+            user_focused: false,
+            parked: Vec::new(),
             scroll_accum: 0.,
             pending_keystroke: None,
             marked_text: None,
@@ -373,6 +380,8 @@ impl CanvasView {
         let id = n.id;
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
         self.set_focused_node(Some(id));
+        self.user_focused = true;
+        self.mark_seen(id);
 
         match (self.zone(i, world), ev.button) {
             (Zone::Header, MouseButton::Left) => self.drag = Some(Drag::Node { index: i, grab }),
@@ -570,6 +579,10 @@ impl CanvasView {
             cx.stop_propagation();
             return;
         }
+        // Typing into a node means you've seen it.
+        if let Some(id) = self.focused_node {
+            self.mark_seen(id);
+        }
         let Some(s) = self.focused_terminal() else { return };
         if self.handle_clipboard_key(&ev.keystroke, s, cx) {
             cx.stop_propagation();
@@ -745,7 +758,30 @@ impl CanvasView {
                 .child(text)
         };
         let p = self.camera.world_to_screen(n.pos);
-        let border = if focused { n.accent } else { n.accent.opacity(0.6) };
+        let attn = n.info.as_ref().map(|s| (s.attention.state, s.attention.kind.clone()));
+        let attn_color = attn.as_ref().and_then(|(s, _)| attention::state_color(*s));
+        let needs_user = attn.as_ref().is_some_and(|(s, _)| s.needs_user()) && !self.parked.contains(&n.id);
+        let border = match attn_color {
+            Some(c) if needs_user => c,
+            _ if focused => n.accent,
+            _ => n.accent.opacity(0.6),
+        };
+        let shadow = match attn_color {
+            // A glow, so a waiting node stands out even zoomed far out.
+            Some(c) if needs_user => vec![gpui::BoxShadow {
+                color: c.opacity(0.55),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px((24. * z).max(6.)),
+                spread_radius: px((4. * z).max(2.)),
+            }],
+            _ => vec![gpui::BoxShadow {
+                color: Hsla::from(rgb(0x000000)).opacity(0.3),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+            }],
+        };
+        let attn_chip = attn.and_then(|(s, k)| Some((attention::state_label(s, k.as_deref())?, attention::state_color(s)?, s.needs_user())));
         let bg: Hsla = if n.card.is_some() {
             // Daemon cards read as sticky notes: tinted by their color.
             Hsla::from(rgb(0x313244)).blend(n.accent.opacity(0.22))
@@ -760,9 +796,10 @@ impl CanvasView {
             .h(px(n.size.height * z))
             .rounded(px(8. * z))
             .bg(bg)
-            .border_1()
+            .when(needs_user, |d| d.border_2())
+            .when(!needs_user, |d| d.border_1())
             .border_color(border)
-            .shadow_md()
+            .shadow(shadow)
             .overflow_hidden()
             .text_size(px(13. * z))
             .text_color(rgb(0xcdd6f4))
@@ -780,6 +817,7 @@ impl CanvasView {
                     .overflow_hidden()
                     .gap(px(8. * z))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(title))
+                    .children(attn_chip.map(|(t, c, solid)| chip(t, c, solid)))
                     .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), true)))
                     .children(tags.into_iter().map(|t| chip(format!("#{t}"), rgb(0xa6adc8).into(), false)))
                     .children(n.badge.clone().map(|b| chip(b, n.accent, false))),
@@ -982,6 +1020,8 @@ impl Render for CanvasView {
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
         self.last_viewport = (vw, vh);
         let links = self.parent_links();
+        let waiting = self.attention_queue().len();
+        self.parked = self.parked_nodes();
         // Pinned cards draw above everything, so they stay visible on their node.
         let order: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| self.nodes[i].pin.is_none())
@@ -1036,7 +1076,8 @@ impl Render for CanvasView {
                     .text_xs()
                     .text_color(rgb(0xa6adc8))
                     .child(format!(
-                        "{}    [cam ({:.0}, {:.0}) zoom {:.2}]",
+                        "{}{}    [cam ({:.0}, {:.0}) zoom {:.2}]",
+                        match waiting { 0 => String::new(), n => format!("● {n} need{} you (⌘J)    ", if n == 1 { "s" } else { "" }) },
                         self.status, cam.pos.x, cam.pos.y, cam.zoom
                     )),
             )
@@ -1170,6 +1211,18 @@ impl CanvasView {
                 let n = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
                 self.camera = Camera { pos: point(n.pos.x - 40., n.pos.y - 120.), zoom: 0.9 };
                 Some(("closeup", 300))
+            }
+            ("attention", 0) => {
+                self.demo_fit_all(viewport);
+                Some(("fit", 300))
+            }
+            ("attention", 1..=3) => {
+                self.jump_to_next_attention(cx);
+                Some(("jump", 500))
+            }
+            ("attention", 4) => {
+                self.demo_fit_all(viewport);
+                Some(("after", 400))
             }
             _ => None,
         }

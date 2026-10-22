@@ -8,12 +8,13 @@
 //! are set, so `bgr` talks to the right daemon and "self" means this session.
 
 mod conn;
+mod hook;
 
 use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use battleground_proto::{CardColor, ClientMsg, CreateSpec, DaemonMsg, ENV_SESSION_ID, SessionId, SessionInfo};
+use battleground_proto::{AgentState, CardColor, ClientMsg, CreateSpec, DaemonMsg, ENV_SESSION_ID, SessionId, SessionInfo};
 use clap::{Parser, Subcommand};
 
 use conn::Conn;
@@ -62,6 +63,9 @@ enum Cmd {
         /// Canvas position, X,Y (default: next to the spawning session).
         #[arg(long)]
         at: Option<String>,
+        /// Extra environment variable, KEY=VALUE (repeatable).
+        #[arg(long = "env")]
+        env: Vec<String>,
         /// Don't record the calling session as the parent.
         #[arg(long)]
         no_parent: bool,
@@ -120,6 +124,40 @@ enum Cmd {
     Card(CardCmd),
     /// End a session.
     Kill { target: String },
+    /// Report this session's state (for hooks and scripts).
+    Status {
+        /// working, blocked, done, idle, or unknown (clears the report).
+        state: AgentState,
+        /// For blocked: permission, question, ...
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, short)]
+        message: Option<String>,
+        /// Session (default: self).
+        #[arg(long, default_value = "self")]
+        on: String,
+    },
+    /// Handle an agent hook: reads the hook's JSON on stdin and reports the
+    /// state. Never fails, so it can't break the agent.
+    Hook {
+        /// Agent harness. Supported: claude.
+        harness: String,
+        /// Print the settings JSON that installs the hooks, and exit.
+        #[arg(long)]
+        print_settings: bool,
+    },
+    /// Wait until a session reaches one of the given states. Prints its info.
+    Wait {
+        target: String,
+        /// States to wait for (default: blocked, done).
+        #[arg(long = "until", value_delimiter = ',')]
+        until: Vec<AgentState>,
+        /// Give up after this many seconds (exit 1).
+        #[arg(long, default_value = "600")]
+        timeout: u64,
+    },
+    /// Mark a session as seen (done becomes idle).
+    Seen { target: String },
     /// Print this session's info as JSON.
     Whoami,
 }
@@ -152,7 +190,7 @@ fn main() {
     }
 }
 
-fn self_id() -> Option<SessionId> {
+pub fn self_id() -> Option<SessionId> {
     std::env::var(ENV_SESSION_ID).ok()?.parse().ok()
 }
 
@@ -181,9 +219,12 @@ fn resolve(c: &mut Conn, target: &str) -> Result<SessionId> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Cmd::Hook { harness, print_settings } = &cli.cmd {
+        return hook::run(harness, *print_settings, cli.host.as_deref());
+    }
     let mut c = Conn::open(cli.host.as_deref())?;
     match cli.cmd {
-        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, at, no_parent, command } => {
+        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, at, env, no_parent, command } => {
             let prompt = match prompt_file.as_deref() {
                 Some("-") => {
                     let mut s = String::new();
@@ -221,7 +262,7 @@ fn run(cli: Cli) -> Result<()> {
                 parent: if no_parent { None } else { self_id() },
                 // A remote host may not have the same directories.
                 cwd: if cli.host.is_some() { None } else { cwd },
-                env: Vec::new(),
+                env: env.iter().filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             };
             let id = match c.call(ClientMsg::Create(spec))? {
                 DaemonMsg::Created { id } => id,
@@ -241,10 +282,11 @@ fn run(cli: Cli) -> Result<()> {
             if human {
                 for s in list {
                     println!(
-                        "{:>4}  {:<12} {:<13} {:<20} {}",
+                        "{:>4}  {:<12} {:<13} {:<8} {:<20} {}",
                         s.id,
                         if s.name.is_empty() { "-" } else { &s.name },
                         s.role.as_deref().unwrap_or("-"),
+                        format!("{:?}", s.attention.state).to_lowercase(),
                         s.tags.join(","),
                         if s.title.is_empty() { &s.command } else { &s.title }
                     );
@@ -298,6 +340,30 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Kill { target } => {
             let id = resolve(&mut c, &target)?;
             c.exec(ClientMsg::Kill { id })
+        }
+        Cmd::Status { state, kind, message, on } => {
+            let id = resolve(&mut c, &on)?;
+            c.exec(ClientMsg::SetStatus { id, state, kind, message })
+        }
+        Cmd::Hook { .. } => unreachable!("handled before connecting"),
+        Cmd::Wait { target, until, timeout } => {
+            let id = resolve(&mut c, &target)?;
+            let until = if until.is_empty() { vec![AgentState::Blocked, AgentState::Done] } else { until };
+            let deadline = Instant::now() + Duration::from_secs(timeout);
+            loop {
+                let info = c.sessions()?.into_iter().find(|s| s.id == id).context("session ended")?;
+                if until.contains(&info.attention.state) {
+                    return print_json(&info);
+                }
+                if Instant::now() > deadline {
+                    bail!("timed out; state is {:?}", info.attention.state);
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        Cmd::Seen { target } => {
+            let id = resolve(&mut c, &target)?;
+            c.exec(ClientMsg::MarkSeen { id })
         }
         Cmd::Whoami => {
             let id = self_id().context("not inside a Battleground session (BG_SESSION_ID unset)")?;

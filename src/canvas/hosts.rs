@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
-use battleground_proto::{Card, CardColor, CardId, ClientMsg, CreateSpec, DaemonMsg, SessionId, SessionInfo};
+use battleground_proto::{AgentState, Card, CardColor, CardId, ClientMsg, CreateSpec, DaemonMsg, SessionId, SessionInfo};
 use gpui::{Context, Hsla, Keystroke, Point, point, rgb, size};
 
 use super::{CanvasView, Node, NodeKind, Pin, Region};
@@ -237,6 +237,10 @@ impl CanvasView {
                 let id = info.id;
                 if let Some(ni) = self.hosts[i].nodes.get(&id).and_then(|nid| self.node_index(*nid)) {
                     self.nodes[ni].info = Some(info.clone());
+                    // Finished while the user is looking at it: already seen.
+                    if info.attention.state == AgentState::Done && self.user_focused && self.focused_node == Some(self.nodes[ni].id) {
+                        self.send(i, ClientMsg::MarkSeen { id });
+                    }
                 } else if !self.hosts[i].pending_pos.contains_key(&id)
                     && let Some((x, y)) = decode_meta(&info.meta)
                 {
@@ -530,6 +534,7 @@ impl CanvasView {
     /// ⌘T: new terminal on the focused node's host (or this machine).
     /// ⌘W: close the focused terminal (kills its session) or card.
     /// ⌘B: drop a red "blocked" card on the focused terminal.
+    /// ⌘J: jump to the next node that needs you.
     pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
         if !m.platform || m.control || m.alt || m.shift || self.hosts.is_empty() {
@@ -557,6 +562,7 @@ impl CanvasView {
                 }
                 self.remove_node(nid);
             }
+            "j" => self.jump_to_next_attention(cx),
             "b" => {
                 let target = focused.and_then(|ni| self.nodes[ni].remote);
                 let host = target.map(|(h, _)| h).unwrap_or_else(|| self.current_host());
