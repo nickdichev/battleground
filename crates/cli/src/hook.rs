@@ -97,7 +97,10 @@ pub fn run(harness: &str, print_settings: bool, host: Option<&str>) -> Result<()
     // accepts extra context from hooks.
     let event = v["hook_event_name"].as_str().unwrap_or("");
     let is_subagent = v.get("agent_id").is_some_and(|a| !a.is_null());
-    if matches!(event, "PostToolUse" | "UserPromptSubmit" | "Stop") && !is_subagent
+    // A typed mail nudge tells the agent to run `bgr mail read`; leave the
+    // mail unread for that instead of handing it over here.
+    let is_nudge = v["prompt"].as_str().is_some_and(|p| p.trim_start().starts_with(battleground_proto::MAIL_NUDGE));
+    if matches!(event, "PostToolUse" | "UserPromptSubmit" | "Stop") && !is_subagent && !is_nudge
         && let Ok(DaemonMsg::Mail(mail)) = c.call(ClientMsg::ReadMail { id, all: false, mark_read: true })
         && !mail.is_empty()
     {

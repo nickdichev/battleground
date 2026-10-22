@@ -678,6 +678,13 @@ Caveats:
 - A nudge typed while the user is halfway through typing in that node would
   merge with their text. The canvas could hold injections while that node
   has keyboard focus. Not done.
+- **Fixed in the live demo:** a nudge is itself a prompt, so the
+  `UserPromptSubmit` hook used to hand the mail over at once. The agent then
+  ran `bgr mail read`, got "No new messages" and got confused. The hook now
+  leaves mail unread when the prompt is a nudge (`MAIL_NUDGE` in proto).
+- Claude Code 2.1.304 now starts in "auto mode", which approves most tools
+  without asking. So agents rarely block unless they're spawned with
+  `--permission-mode default`.
 
 Tests:
 - An E2E test covers role, all and name addressing, read and unread counts,

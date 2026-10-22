@@ -22,6 +22,8 @@ pub const ENV_SESSION_ID: &str = "BG_SESSION_ID";
 /// Set in every session's environment, and read by the daemon and `bgr`:
 /// the daemon's unix socket.
 pub const ENV_SOCKET: &str = "BATTLEGROUND_SOCKET";
+/// Start of the line the daemon types into an agent to say it has mail.
+pub const MAIL_NUDGE: &str = "[Battleground] New mail from";
 
 pub fn state_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());

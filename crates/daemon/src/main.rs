@@ -338,7 +338,7 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                             Delivery::Inject => Some((Some(id), format!("[mail from {from_name}] {body}"))),
                             Delivery::Auto if !hooked_and_busy => Some((
                                 None,
-                                format!("[Battleground] New mail from {from_name}. Run `bgr mail read` and act on it."),
+                                format!("{} {from_name}. Run `bgr mail read` and act on it.", battleground_proto::MAIL_NUDGE),
                             )),
                             _ => None,
                         };
