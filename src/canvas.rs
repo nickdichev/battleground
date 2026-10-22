@@ -71,6 +71,7 @@ pub struct FrameStats {
     paint_acc: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
+#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
 impl FrameStats {
     pub fn reset(&mut self) {
         *self = Self::default();

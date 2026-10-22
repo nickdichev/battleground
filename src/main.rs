@@ -2,7 +2,11 @@ mod camera;
 mod canvas;
 mod terminal;
 
-use gpui::{App, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size,
+};
+
+actions!(battleground, [Quit]);
 
 use canvas::CanvasView;
 
@@ -23,6 +27,16 @@ fn main() {
             )
             .unwrap();
         cx.activate(true);
+
+        // Cmd-Q quits; closing the window quits too.
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         #[cfg(feature = "screenshot")]
         if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
