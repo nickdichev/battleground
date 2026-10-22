@@ -13,6 +13,7 @@ use libghostty_vt::{
     render::{CellIterator, CursorVisualStyle, RenderState, RowIterator},
     terminal::{
         ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
+        Mode, ModeKind,
         PrimaryDeviceAttributes, SecondaryDeviceAttributes, SizeReportSize,
     },
 };
@@ -32,6 +33,8 @@ pub enum SessionCmd {
     ReadScreen { scrollback: bool, reply: mpsc::Sender<DaemonMsg> },
     SetStatus { state: AgentState, kind: Option<String>, message: Option<String> },
     MarkSeen,
+    /// Type a message in as if the user had (mail delivery).
+    Inject { mail: Option<u64>, text: String },
 }
 
 pub struct SessionHandle {
@@ -109,6 +112,7 @@ pub fn spawn(id: SessionId, spec: CreateSpec, shared: Shared) -> Result<SessionH
         alive: true,
         meta,
         attention: Default::default(),
+        unread: 0,
     }));
     let thread_info = info.clone();
     std::thread::Builder::new().name(format!("session-{id}")).spawn(move || {
@@ -187,8 +191,37 @@ fn run(
         info.lock().unwrap().attention = tracker.attention().clone();
         shared.lock().unwrap().session_changed(id);
     };
+    // Mail waiting to be typed in, and when to press Enter for the last one.
+    let mut inject_queue: std::collections::VecDeque<(Option<u64>, String)> = Default::default();
+    let mut enter_at: Option<std::time::Instant> = None;
     loop {
-        let cmd = match rx.recv_timeout(Duration::from_millis(500)) {
+        if enter_at.is_some_and(|t| t <= std::time::Instant::now()) {
+            enter_at = None;
+            let _ = writer.lock().unwrap().write_all(b"\r");
+        }
+        // One message at a time, never into a permission prompt.
+        if enter_at.is_none()
+            && tracker.attention().state != AgentState::Blocked
+            && let Some((mail, text)) = inject_queue.pop_front()
+        {
+            let paste = term.mode(Mode::new(2004, ModeKind::Dec)).unwrap_or(false);
+            let mut w = writer.lock().unwrap();
+            if paste {
+                let _ = w.write_all(b"\x1b[200~");
+                let _ = w.write_all(text.as_bytes());
+                let _ = w.write_all(b"\x1b[201~");
+            } else {
+                let _ = w.write_all(text.replace(['\r', '\n'], " ").as_bytes());
+            }
+            drop(w);
+            // Enter separately: agent TUIs treat a burst ending in CR as part of a paste.
+            enter_at = Some(std::time::Instant::now() + Duration::from_millis(250));
+            if let Some(mail) = mail {
+                shared.lock().unwrap().mark_read(mail);
+            }
+        }
+        let wait = enter_at.map(|t| t.saturating_duration_since(std::time::Instant::now())).unwrap_or(Duration::from_millis(500));
+        let cmd = match rx.recv_timeout(wait.min(Duration::from_millis(500))) {
             Ok(cmd) => cmd,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if tracker.tick() {
@@ -283,6 +316,7 @@ fn run(
                     publish(&tracker);
                 }
             }
+            SessionCmd::Inject { mail, text } => inject_queue.push_back((mail, text)),
             SessionCmd::MarkSeen => {
                 if tracker.mark_seen() {
                     publish(&tracker);
@@ -365,7 +399,7 @@ pub fn screen_text(term: &Terminal<'_, '_>, scrollback: bool) -> Result<String> 
     if scrollback {
         let opts = FormatterOptions::new().with_format(Format::Plain).with_unwrap(true).with_trim(true);
         let mut f = Formatter::new(term, opts)?;
-        let out = String::from_utf8_lossy(&f.format_alloc(None)?.to_vec()).trim_end().to_string();
+        let out = String::from_utf8_lossy(&f.format_alloc(None)?).trim_end().to_string();
         return Ok(out + "\n");
     }
     let mut rs = RenderState::new()?;

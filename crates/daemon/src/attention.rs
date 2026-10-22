@@ -358,7 +358,7 @@ impl Tracker {
 
     /// Recompute the effective attention. Returns whether it changed.
     fn update(&mut self) -> bool {
-        let strongest = self.reports.iter().filter(|(s, _)| **s != Signal::Bell).next_back();
+        let strongest = self.reports.iter().rfind(|(s, _)| **s != Signal::Bell);
         let bell = self.reports.get(&Signal::Bell);
         let (signal, r) = match (strongest, bell) {
             (Some((s, r)), Some(b)) if b.at <= r.at => (Some(*s), Some(r.clone())),
@@ -379,9 +379,9 @@ impl Tracker {
         let raw = r.as_ref().map(|r| r.state).unwrap_or_default();
         if raw == AgentState::Working || raw == AgentState::Blocked {
             self.done_pending = false;
-        } else if (raw == AgentState::Idle || raw == AgentState::Done) && self.last_raw == AgentState::Working {
-            self.done_pending = true;
-        } else if raw == AgentState::Done && self.last_raw != AgentState::Done {
+        } else if ((raw == AgentState::Idle || raw == AgentState::Done) && self.last_raw == AgentState::Working)
+            || (raw == AgentState::Done && self.last_raw != AgentState::Done)
+        {
             self.done_pending = true;
         }
         self.last_raw = raw;

@@ -62,6 +62,16 @@ pub struct Pin {
     pub offset: Point<f32>,
 }
 
+/// A message on its way between two nodes (animation only).
+pub struct Envelope {
+    /// Sender node id; None = from the user (flies in from below).
+    pub from: Option<usize>,
+    pub to: usize,
+    pub start: std::time::Instant,
+}
+
+const ENVELOPE_FLIGHT: std::time::Duration = std::time::Duration::from_millis(900);
+
 /// A colored background area that groups nodes (Kinopio-style box).
 pub struct Region {
     pub label: String,
@@ -99,6 +109,7 @@ pub struct CanvasView {
     user_focused: bool,
     /// Recomputed each frame: nodes with a red card on them.
     parked: Vec<usize>,
+    envelopes: Vec<Envelope>,
     /// Fractional scroll lines not yet applied to a terminal.
     scroll_accum: f32,
     /// A printable keystroke we declined in key_down; the text input handler
@@ -206,6 +217,7 @@ impl CanvasView {
             focused_node: None,
             user_focused: false,
             parked: Vec::new(),
+            envelopes: Vec::new(),
             scroll_accum: 0.,
             pending_keystroke: None,
             marked_text: None,
@@ -747,6 +759,7 @@ impl CanvasView {
         }
         let role = n.info.as_ref().and_then(|s| s.role.clone());
         let tags = n.info.as_ref().map(|s| s.tags.clone()).unwrap_or_default();
+        let unread = n.info.as_ref().map(|s| s.unread).unwrap_or(0);
         let chip = move |text: String, color: Hsla, solid: bool| {
             div()
                 .flex_none()
@@ -817,6 +830,7 @@ impl CanvasView {
                     .overflow_hidden()
                     .gap(px(8. * z))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(title))
+                    .when(unread > 0, |d| d.child(chip(format!("✉ {unread}"), rgb(0xf9e2af).into(), true)))
                     .children(attn_chip.map(|(t, c, solid)| chip(t, c, solid)))
                     .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), true)))
                     .children(tags.into_iter().map(|t| chip(format!("#{t}"), rgb(0xa6adc8).into(), false)))
@@ -1064,6 +1078,7 @@ impl Render for CanvasView {
                     .size_full(),
             )
             .children(node_elements)
+            .children(self.render_envelopes(window))
             .child(
                 div()
                     .absolute()
@@ -1212,6 +1227,22 @@ impl CanvasView {
                 self.camera = Camera { pos: point(n.pos.x - 40., n.pos.y - 120.), zoom: 0.9 };
                 Some(("closeup", 300))
             }
+            ("mail", 0) => {
+                self.demo_fit_all(viewport);
+                Some(("fit", 200))
+            }
+            ("mail", 1) => {
+                // The orchestrator mails all workers, through the app's own connection.
+                let (host, orch) = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.remote?;
+                self.send(host, battleground_proto::ClientMsg::SendMail {
+                    from: Some(orch),
+                    to: battleground_proto::Address::Role("worker".into()),
+                    body: "stop pulling new cards".into(),
+                    delivery: battleground_proto::Delivery::Inbox,
+                });
+                Some(("flight", 60))
+            }
+            ("mail", 2..=8) => Some(("flight", 60)),
             ("attention", 0) => {
                 self.demo_fit_all(viewport);
                 Some(("fit", 300))
@@ -1226,5 +1257,56 @@ impl CanvasView {
             }
             _ => None,
         }
+    }
+}
+
+impl CanvasView {
+    /// Envelopes flying from sender to recipient along a gentle arc.
+    fn render_envelopes(&mut self, window: &mut Window) -> Vec<gpui::AnyElement> {
+        self.envelopes.retain(|e| e.start.elapsed() < ENVELOPE_FLIGHT);
+        if self.envelopes.is_empty() {
+            return Vec::new();
+        }
+        window.request_animation_frame();
+        let z = self.camera.zoom;
+        let out_port = |n: &Node| point(n.pos.x + n.size.width, n.pos.y + HEADER_H / 2.);
+        let in_port = |n: &Node| point(n.pos.x, n.pos.y + HEADER_H / 2.);
+        let mut out = Vec::new();
+        for e in &self.envelopes {
+            let Some(to) = self.node_index(e.to).map(|i| in_port(&self.nodes[i])) else { continue };
+            let from = e
+                .from
+                .and_then(|f| self.node_index(f))
+                .map(|i| out_port(&self.nodes[i]))
+                .unwrap_or(point(to.x - 400., to.y + 300.));
+            let t = (e.start.elapsed().as_secs_f32() / ENVELOPE_FLIGHT.as_secs_f32()).min(1.);
+            let t = t * t * (3. - 2. * t);
+            // Same curve as the parent → child links, so mail rides along them.
+            let dx = ((to.x - from.x).abs() / 2.).max(40.);
+            let (c1, c2) = (point(from.x + dx, from.y), point(to.x - dx, to.y));
+            let u = 1. - t;
+            let bez = |a: f32, b: f32, c: f32, d: f32| u * u * u * a + 3. * u * u * t * b + 3. * u * t * t * c + t * t * t * d;
+            let w = point(bez(from.x, c1.x, c2.x, to.x), bez(from.y, c1.y, c2.y, to.y));
+            let s = self.camera.world_to_screen(w);
+            let size = (22. * z).max(12.);
+            out.push(
+                div()
+                    .absolute()
+                    .left(px(s.x - size / 2.))
+                    .top(px(s.y - size / 2.))
+                    .size(px(size))
+                    .rounded(px(size / 4.))
+                    .bg(rgb(0xf9e2af))
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(size * 0.7))
+                    .text_color(rgb(0x11111b))
+                    .child("✉")
+                    .into_any_element(),
+            );
+        }
+        out
     }
 }

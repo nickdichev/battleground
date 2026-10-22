@@ -191,3 +191,54 @@ fn attention_signals_and_status() {
     bgr(&d, &["seen", "hooked"]);
     assert_eq!(state(&d, "hooked")["state"], "idle");
 }
+
+#[test]
+fn mail_addressing_inbox_and_injection() {
+    let d = start_daemon("mail");
+    let spawn = |name: &str, role: &str| bgr_json(&d, &["spawn", "--name", name, "--role", role, "--", "/bin/cat"])["id"].as_u64().unwrap();
+    let o1 = spawn("o1", "orchestrator");
+    spawn("o2", "orchestrator");
+    spawn("w1", "worker");
+    let as_session = |id: u64, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
+            .args(args)
+            .env("BATTLEGROUND_SOCKET", &d.sock)
+            .env("BG_SESSION_ID", id.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Role address from o1: reaches the other orchestrator only.
+    let sent: Value = serde_json::from_str(&as_session(o1, &["mail", "send", "role:orchestrator", "stop pulling new cards"])).unwrap();
+    assert_eq!(sent.as_array().unwrap().len(), 1);
+    assert_eq!(sent[0]["from_name"], "o1");
+    let unread = |name: &str| bgr_json(&d, &["list"]).as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["unread"].as_u64();
+    assert_eq!(unread("o2"), Some(1));
+
+    // Everyone (from the user): all three.
+    assert_eq!(bgr_json(&d, &["mail", "send", "all", "standup in 5"]).as_array().unwrap().len(), 3);
+    let text = bgr(&d, &["mail", "read", "--on", "o2"]);
+    assert!(text.contains("from o1 (to role:orchestrator)\nstop pulling new cards"), "{text}");
+    assert!(text.contains("from user (to all)\nstandup in 5"), "{text}");
+    assert_eq!(unread("o2"), Some(0));
+    assert_eq!(bgr(&d, &["mail", "read", "--on", "o2"]).trim(), "No new messages.");
+    assert_eq!(bgr_json(&d, &["mail", "read", "--on", "o2", "--all", "--json"]).as_array().unwrap().len(), 2);
+
+    // Injection types it into the terminal (cat echoes it back).
+    bgr(&d, &["mail", "send", "w1", "rebase on main", "--via", "inject"]);
+    wait_for("injected", || bgr(&d, &["read", "w1"]).contains("[mail from user] rebase on main"));
+
+    // Held while the recipient is blocked; delivered once it isn't.
+    bgr(&d, &["status", "blocked", "--kind", "permission", "--on", "o1"]);
+    bgr(&d, &["mail", "send", "o1", "held message", "--via", "inject"]);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!bgr(&d, &["read", "o1"]).contains("held message"));
+    bgr(&d, &["status", "working", "--on", "o1"]);
+    wait_for("delivered after unblock", || bgr(&d, &["read", "o1"]).contains("[mail from user] held message"));
+
+    // Nobody to send to is an error.
+    let out = Command::new(env!("CARGO_BIN_EXE_bgr")).args(["mail", "send", "role:nobody", "x"]).env("BATTLEGROUND_SOCKET", &d.sock).output().unwrap();
+    assert!(!out.status.success());
+}

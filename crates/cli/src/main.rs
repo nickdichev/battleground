@@ -14,7 +14,7 @@ use std::io::Read as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use battleground_proto::{AgentState, CardColor, ClientMsg, CreateSpec, DaemonMsg, ENV_SESSION_ID, SessionId, SessionInfo};
+use battleground_proto::{Address, AgentState, CardColor, ClientMsg, CreateSpec, DaemonMsg, Delivery, Mail, ENV_SESSION_ID, SessionId, SessionInfo};
 use clap::{Parser, Subcommand};
 
 use conn::Conn;
@@ -43,7 +43,7 @@ enum Cmd {
         /// Extra tags (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
-        /// Initial prompt. Passed as the last argument (claude, codex and most
+        /// Initial prompt. Passed as the first argument (claude, codex and most
         /// agent CLIs accept that), or typed in with --type.
         #[arg(long, short)]
         prompt: Option<String>,
@@ -122,6 +122,9 @@ enum Cmd {
     /// Cards on the canvas.
     #[command(subcommand)]
     Card(CardCmd),
+    /// Messages between sessions.
+    #[command(subcommand)]
+    Mail(MailCmd),
     /// End a session.
     Kill { target: String },
     /// Report this session's state (for hooks and scripts).
@@ -183,6 +186,47 @@ enum CardCmd {
     Rm { id: u64 },
 }
 
+
+#[derive(Subcommand)]
+enum MailCmd {
+    /// Send a message. TO: an id, a name, role:ROLE, tag:TAG, or all.
+    /// Prints the delivered messages as JSON.
+    Send {
+        to: Address,
+        /// Message text ("-" = stdin).
+        body: String,
+        /// auto (inbox + a typed nudge when the recipient won't see it otherwise),
+        /// inbox (wait for `bgr mail read` or a hook), or inject (type the whole
+        /// message into the terminal). Typing is held while the recipient is blocked.
+        #[arg(long, default_value = "auto")]
+        via: Delivery,
+    },
+    /// Print your unread messages and mark them read.
+    Read {
+        /// Whose mailbox (default: self).
+        #[arg(long, default_value = "self")]
+        on: String,
+        /// Include already-read messages.
+        #[arg(long)]
+        all: bool,
+        /// Don't mark them read.
+        #[arg(long)]
+        peek: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Mail as text an agent reads well.
+pub fn format_mail(mail: &[Mail]) -> String {
+    let mut out = String::new();
+    for m in mail {
+        let to = if m.address.parse::<u64>().is_ok() { String::new() } else { format!(" (to {})", m.address) };
+        out.push_str(&format!("--- message {} from {}{to}\n{}\n", m.id, m.from_name, m.body.trim_end()));
+    }
+    out
+}
+
 fn main() {
     if let Err(e) = run(Cli::parse()) {
         eprintln!("bgr: {e:#}");
@@ -242,7 +286,9 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(p) = &prompt
                 && !type_prompt
             {
-                command.push(p.clone());
+                // Right after the program name: appended last, a variadic flag like
+                // claude's `--allowedTools a b` would swallow it.
+                command.insert(1, p.clone());
             }
             // Run through the user's login shell so PATH (nvm, nix, ...) matches a
             // normal terminal. `exec "$@"` keeps arguments exactly as given.
@@ -337,6 +383,34 @@ fn run(cli: Cli) -> Result<()> {
             m => bail!("unexpected reply {m:?}"),
         },
         Cmd::Card(CardCmd::Rm { id }) => c.exec(ClientMsg::RemoveCard { id }),
+        Cmd::Mail(MailCmd::Send { to, body, via }) => {
+            let body = if body == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                body
+            };
+            match c.call(ClientMsg::SendMail { from: self_id(), to, body, delivery: via })? {
+                DaemonMsg::MailSent(sent) => print_json(&sent),
+                m => bail!("unexpected reply {m:?}"),
+            }
+        }
+        Cmd::Mail(MailCmd::Read { on, all, peek, json }) => {
+            let id = resolve(&mut c, &on)?;
+            match c.call(ClientMsg::ReadMail { id, all, mark_read: !peek })? {
+                DaemonMsg::Mail(mail) if json => print_json(&mail),
+                DaemonMsg::Mail(mail) if mail.is_empty() => {
+                    println!("No new messages.");
+                    Ok(())
+                }
+                DaemonMsg::Mail(mail) => {
+                    print!("{}", format_mail(&mail));
+                    Ok(())
+                }
+                m => bail!("unexpected reply {m:?}"),
+            }
+        }
         Cmd::Kill { target } => {
             let id = resolve(&mut c, &target)?;
             c.exec(ClientMsg::Kill { id })

@@ -65,7 +65,7 @@ impl CanvasView {
         self
             .nodes
             .iter()
-            .filter(|n| matches!(n.kind, NodeKind::Card { .. }) && n.accent == Hsla::from(super::hosts::card_color(CardColor::Red)))
+            .filter(|n| matches!(n.kind, NodeKind::Card { .. }) && n.accent == super::hosts::card_color(CardColor::Red))
             .filter_map(|n| n.pin.map(|p| p.anchor))
             .collect()
     }

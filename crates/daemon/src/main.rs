@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use battleground_proto::{
-    Card, CardId, ClientMsg, DaemonMsg, PROTOCOL_VERSION, SessionId, SessionInfo, read_frame,
+    AgentState, Address, Card, CardId, ClientMsg, DaemonMsg, Delivery, Mail, MailId, PROTOCOL_VERSION, SessionId, SessionInfo, read_frame, Signal,
     socket_path, state_dir, write_frame,
 };
 
@@ -56,6 +56,8 @@ pub struct Registry {
     pub sessions: HashMap<SessionId, SessionHandle>,
     pub cards: Vec<Card>,
     next_card: CardId,
+    pub mail: Vec<Mail>,
+    next_mail: MailId,
     /// Clients that asked for change events.
     subscribers: Vec<(u64, mpsc::Sender<DaemonMsg>)>,
 }
@@ -63,6 +65,11 @@ pub struct Registry {
 impl Registry {
     pub fn broadcast(&mut self, msg: DaemonMsg) {
         self.subscribers.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+    }
+
+    /// To every subscriber but `client` (which already got the reply).
+    pub fn broadcast_except(&mut self, client: u64, msg: DaemonMsg) {
+        self.subscribers.retain(|(c, tx)| *c == client || tx.send(msg.clone()).is_ok());
     }
 
     pub fn session_changed(&mut self, id: SessionId) {
@@ -73,6 +80,7 @@ impl Registry {
 
     pub fn session_removed(&mut self, id: SessionId) {
         self.sessions.remove(&id);
+        self.mail.retain(|m| m.to != id);
         // Cards pinned to it go too.
         let before = self.cards.len();
         self.cards.retain(|c| c.session != Some(id));
@@ -85,6 +93,41 @@ impl Registry {
     fn cards_changed(&mut self) {
         let cards = self.cards.clone();
         self.broadcast(DaemonMsg::Cards(cards));
+    }
+
+    /// Recount a session's unread mail and tell subscribers.
+    pub fn mail_changed(&mut self, id: SessionId) {
+        let unread = self.mail.iter().filter(|m| m.to == id && !m.read).count() as u32;
+        if let Some(h) = self.sessions.get(&id) {
+            h.info.lock().unwrap().unread = unread;
+        }
+        self.session_changed(id);
+    }
+
+    pub fn mark_read(&mut self, mail: MailId) {
+        if let Some(m) = self.mail.iter_mut().find(|m| m.id == mail) {
+            m.read = true;
+            let to = m.to;
+            self.mail_changed(to);
+        }
+    }
+
+    fn recipients(&self, from: Option<SessionId>, to: &Address) -> Vec<SessionId> {
+        let mut out: Vec<SessionId> = self
+            .list()
+            .into_iter()
+            .filter(|s| s.alive)
+            .filter(|s| match to {
+                Address::Session(id) => s.id == *id,
+                Address::Name(n) => &s.name == n,
+                Address::Role(r) => s.role.as_deref() == Some(r.as_str()) && Some(s.id) != from,
+                Address::Tag(t) => s.tags.contains(t) && Some(s.id) != from,
+                Address::All => Some(s.id) != from,
+            })
+            .map(|s| s.id)
+            .collect();
+        out.sort();
+        out
     }
 
     fn list(&self) -> Vec<SessionInfo> {
@@ -122,6 +165,8 @@ fn serve() -> Result<()> {
         sessions: HashMap::new(),
         cards: Vec::new(),
         next_card: 1,
+        mail: Vec::new(),
+        next_mail: 1,
         subscribers: Vec::new(),
     }));
     for stream in listener.incoming() {
@@ -258,6 +303,69 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
             }
             ClientMsg::MarkSeen { id } => {
                 send_to(id, SessionCmd::MarkSeen);
+            }
+            ClientMsg::SendMail { from, to, body, delivery } => {
+                let mut reg = shared.lock().unwrap();
+                let recipients = reg.recipients(from, &to);
+                if recipients.is_empty() {
+                    err(format!("no recipients for {to:?}"));
+                    continue;
+                }
+                let from_name = match from.and_then(|f| reg.sessions.get(&f)) {
+                    Some(h) => {
+                        let i = h.info.lock().unwrap();
+                        if !i.name.is_empty() { i.name.clone() } else { format!("session {}", i.id) }
+                    }
+                    None => "user".into(),
+                };
+                let address = match &to {
+                    Address::Session(id) => id.to_string(),
+                    Address::Name(n) => n.clone(),
+                    Address::Role(r) => format!("role:{r}"),
+                    Address::Tag(t) => format!("tag:{t}"),
+                    Address::All => "all".into(),
+                };
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                let mut sent = Vec::new();
+                for to in recipients {
+                    let id = reg.next_mail;
+                    reg.next_mail += 1;
+                    let m = Mail { id, from, from_name: from_name.clone(), to, address: address.clone(), body: body.clone(), sent_ms: now, delivery, read: false };
+                    if let Some(h) = reg.sessions.get(&to) {
+                        let attention = h.info.lock().unwrap().attention.clone();
+                        let hooked_and_busy = attention.state == AgentState::Working && attention.signal == Some(Signal::Hook);
+                        let inject = match delivery {
+                            Delivery::Inject => Some((Some(id), format!("[mail from {from_name}] {body}"))),
+                            Delivery::Auto if !hooked_and_busy => Some((
+                                None,
+                                format!("[Battleground] New mail from {from_name}. Run `bgr mail read` and act on it."),
+                            )),
+                            _ => None,
+                        };
+                        if let Some((mail, text)) = inject {
+                            let _ = h.tx.send(SessionCmd::Inject { mail, text });
+                        }
+                    }
+                    reg.mail.push(m.clone());
+                    sent.push(m);
+                    reg.mail_changed(to);
+                }
+                let _ = out_tx.send(DaemonMsg::MailSent(sent.clone()));
+                reg.broadcast_except(client_id, DaemonMsg::MailSent(sent));
+            }
+            ClientMsg::ReadMail { id, all, mark_read } => {
+                let mut reg = shared.lock().unwrap();
+                let mut out = Vec::new();
+                for m in reg.mail.iter_mut().filter(|m| m.to == id && (all || !m.read)) {
+                    out.push(m.clone());
+                    if mark_read {
+                        m.read = true;
+                    }
+                }
+                if mark_read && !out.is_empty() {
+                    reg.mail_changed(id);
+                }
+                let _ = out_tx.send(DaemonMsg::Mail(out));
             }
             ClientMsg::Subscribe => {
                 let mut reg = shared.lock().unwrap();

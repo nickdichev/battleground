@@ -268,11 +268,19 @@ impl CanvasView {
                 }
             }
             HostEvent::Msg(DaemonMsg::Cards(cards)) => self.sync_cards(i, cards),
+            HostEvent::Msg(DaemonMsg::MailSent(sent)) => {
+                for m in sent {
+                    let from = m.from.and_then(|f| self.session_node(i, f));
+                    if let Some(to) = self.session_node(i, m.to) {
+                        self.envelopes.push(super::Envelope { from, to, start: std::time::Instant::now() });
+                    }
+                }
+            }
             HostEvent::Msg(DaemonMsg::Error { message }) => {
                 self.status = format!("{name}: {message}");
             }
             HostEvent::Msg(
-                DaemonMsg::Pong { .. } | DaemonMsg::Screen { .. } | DaemonMsg::CardCreated { .. },
+                DaemonMsg::Pong { .. } | DaemonMsg::Screen { .. } | DaemonMsg::CardCreated { .. } | DaemonMsg::Mail(_),
             ) => {}
         }
         cx.notify();

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Refuse frames bigger than this (a full-screen snapshot is far smaller).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
@@ -55,6 +55,73 @@ pub struct SessionInfo {
     pub meta: String,
     /// Whether the program is working, waiting on the user, or done.
     pub attention: Attention,
+    /// Unread messages in this session's mailbox.
+    pub unread: u32,
+}
+
+pub type MailId = u64;
+
+/// Who a message is for.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum Address {
+    Session(SessionId),
+    Name(String),
+    /// Everyone with this role ("all orchestrators").
+    Role(String),
+    Tag(String),
+    /// Everyone (except the sender).
+    All,
+}
+
+impl std::str::FromStr for Address {
+    type Err = String;
+    /// `12`, `worker-3`, `role:orchestrator`, `tag:beads`, `all`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        Ok(if s == "all" || s == "*" {
+            Self::All
+        } else if let Some(r) = s.strip_prefix("role:") {
+            Self::Role(r.into())
+        } else if let Some(t) = s.strip_prefix("tag:") {
+            Self::Tag(t.into())
+        } else if let Ok(id) = s.parse() {
+            Self::Session(id)
+        } else if s.is_empty() {
+            return Err("empty address".into());
+        } else {
+            Self::Name(s.into())
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// Inbox, plus a short nudge typed into the terminal ("you have mail, run
+    /// `bgr mail read`") unless the recipient is working with hooks installed
+    /// (the hook delivers it). The nudge is held while the recipient is blocked.
+    #[default]
+    Auto,
+    /// Wait in the mailbox for `bgr mail read` (or an agent hook) to pick it up.
+    Inbox,
+    /// Type it into the recipient's terminal, as if the user had. Held while
+    /// the recipient is blocked, so it can't answer a permission prompt.
+    Inject,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Mail {
+    pub id: MailId,
+    pub from: Option<SessionId>,
+    /// Sender's name or role, for display ("orch", "session 3", "user").
+    pub from_name: String,
+    pub to: SessionId,
+    /// The address it was sent to (e.g. "role:worker").
+    pub address: String,
+    pub body: String,
+    pub sent_ms: u64,
+    pub delivery: Delivery,
+    /// Read via the mailbox, or typed into the terminal.
+    pub read: bool,
 }
 
 /// What an agent is doing, as far as the daemon can tell.
@@ -77,6 +144,18 @@ impl AgentState {
     /// Should this pull the user over?
     pub fn needs_user(self) -> bool {
         matches!(self, Self::Blocked | Self::Done)
+    }
+}
+
+impl std::str::FromStr for Delivery {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "inbox" => Ok(Self::Inbox),
+            "inject" => Ok(Self::Inject),
+            _ => Err(format!("unknown delivery {s:?} (auto, inbox, inject)")),
+        }
     }
 }
 
@@ -206,6 +285,9 @@ pub enum ClientMsg {
     SetStatus { id: SessionId, state: AgentState, kind: Option<String>, message: Option<String> },
     /// The user looked at this session: `done` becomes `idle`.
     MarkSeen { id: SessionId },
+    SendMail { from: Option<SessionId>, to: Address, body: String, delivery: Delivery },
+    /// A session's mail: unread only unless `all`; `mark_read` marks what's returned.
+    ReadMail { id: SessionId, all: bool, mark_read: bool },
     /// Receive `SessionChanged` / `SessionRemoved` / `Cards` whenever anything changes.
     Subscribe,
     /// The session's screen as plain text; with `scrollback`, history too.
@@ -238,6 +320,9 @@ pub enum DaemonMsg {
     /// All cards. Sent for `ListCards`, and to subscribers on any card change.
     Cards(Vec<Card>),
     CardCreated { id: CardId },
+    /// Reply to `SendMail`, and to subscribers (one per recipient) for the canvas.
+    MailSent(Vec<Mail>),
+    Mail(Vec<Mail>),
 }
 
 pub fn write_frame<T: Serialize>(w: &mut impl Write, msg: &T) -> io::Result<()> {

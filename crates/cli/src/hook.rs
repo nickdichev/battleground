@@ -4,11 +4,11 @@
 //! `claude --settings`, or to merge into `.claude/settings.json`).
 
 use anyhow::Result;
-use battleground_proto::{AgentState, ClientMsg};
+use battleground_proto::{AgentState, ClientMsg, DaemonMsg};
 use serde_json::{Value, json};
 
 use crate::conn::Conn;
-use crate::self_id;
+use crate::{format_mail, self_id};
 
 type Report = (AgentState, Option<String>, Option<String>);
 
@@ -86,8 +86,31 @@ pub fn run(harness: &str, print_settings: bool, host: Option<&str>) -> Result<()
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let (Some(id), Ok(v)) = (self_id(), serde_json::from_str::<Value>(&input)) else { return Ok(()) };
-    if let Some((state, kind, message)) = claude_state(&v)
-        && let Ok(mut c) = Conn::open(host)
+    let Ok(mut c) = Conn::open(host) else { return Ok(()) };
+    let mut report = claude_state(&v);
+    // Mail delivery: hand unread mail to the agent at points where Claude Code
+    // accepts extra context from hooks.
+    let event = v["hook_event_name"].as_str().unwrap_or("");
+    let is_subagent = v.get("agent_id").is_some_and(|a| !a.is_null());
+    if matches!(event, "PostToolUse" | "UserPromptSubmit" | "Stop") && !is_subagent
+        && let Ok(DaemonMsg::Mail(mail)) = c.call(ClientMsg::ReadMail { id, all: false, mark_read: true })
+        && !mail.is_empty()
+    {
+        let text = format!(
+            "New Battleground mail (also readable with `bgr mail read`):\n{}Act on it if it changes your task. Reply with `bgr mail send <name> \"...\"` if asked.",
+            format_mail(&mail)
+        );
+        let out = match event {
+            // Blocking the stop makes Claude keep going with the mail as its next input.
+            "Stop" => {
+                report = Some((AgentState::Working, None, None));
+                json!({ "decision": "block", "reason": text })
+            }
+            _ => json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } }),
+        };
+        println!("{out}");
+    }
+    if let Some((state, kind, message)) = report
         && let Err(e) = c.exec(ClientMsg::SetStatus { id, state, kind, message })
     {
         eprintln!("bgr hook: {e:#}");
