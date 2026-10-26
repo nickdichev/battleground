@@ -30,7 +30,8 @@ fn daemon_bin() -> String {
         .unwrap_or_else(|| "battleground-daemon".into())
 }
 
-/// The command for `--host NAME`: its BG_HOSTS entry, else plain ssh.
+/// The command for `--host NAME`: its BG_HOSTS entry, else its `host` in the
+/// config file, else plain ssh.
 fn host_command(name: &str) -> Vec<String> {
     let spec = std::env::var("BG_HOSTS").unwrap_or_default();
     for entry in spec.split(';').map(str::trim) {
@@ -38,6 +39,9 @@ fn host_command(name: &str) -> Vec<String> {
             Some((n, cmd)) if n.trim() == name => return cmd.split_whitespace().map(String::from).collect(),
             _ => {}
         }
+    }
+    if let Some(h) = battleground_config::load().config.hosts.into_iter().find(|h| h.name == name) {
+        return h.command;
     }
     ["ssh", name, "battleground-daemon", "proxy"].map(String::from).to_vec()
 }

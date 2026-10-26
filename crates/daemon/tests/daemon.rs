@@ -17,13 +17,22 @@ struct Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.sock);
+        for ext in ["db", "db-wal", "db-shm", "pid"] {
+            let _ = std::fs::remove_file(self.sock.with_extension(ext));
+        }
     }
 }
 
 fn start_daemon(name: &str) -> Daemon {
     let sock = std::env::temp_dir().join(format!("bg-test-{name}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(sock.with_extension("db"));
+    start_daemon_at(sock)
+}
+
+fn start_daemon_at(sock: PathBuf) -> Daemon {
     let child = Command::new(env!("CARGO_BIN_EXE_battleground-daemon"))
         .arg("serve")
         .env("BATTLEGROUND_SOCKET", &sock)
@@ -194,4 +203,66 @@ fn latency_round_trip() {
     times.sort_by(f64::total_cmp);
     eprintln!("keystroke echo via daemon: p50={:.2}ms p95={:.2}ms", times[25], times[47]);
     assert!(times[25] < 20.0);
+}
+
+#[test]
+fn restart_restores_sessions_cards_and_mail() {
+    let mut d = start_daemon("restart");
+    let mut c = Client::connect(&d);
+    let shell = CreateSpec { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 90, rows: 20, name: "keeper".into(), meta: "10,20,".into(), ..Default::default() };
+    c.send(ClientMsg::Create(shell.clone()));
+    let id = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
+    c.send(ClientMsg::Create(CreateSpec { name: "resumer".into(), ..shell }));
+    let resumer = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
+    c.send(ClientMsg::SetRestore { id: resumer, argv: vec!["/bin/sh".into(), "-c".into(), "echo RESUMED-$BG_SESSION_ID; exec sleep 100".into()], cwd: None });
+    c.send(ClientMsg::Update { id, name: None, role: Some(Some("worker".into())), add_tags: vec!["t1".into()], remove_tags: vec![] });
+    c.send(ClientMsg::AddCard { text: "[ ] ship it".into(), color: battleground_proto::CardColor::Blue, session: Some(id), author: None, meta: String::new() });
+    assert!(matches!(c.recv(), DaemonMsg::CardCreated { .. }));
+    c.send(ClientMsg::SendMail { from: None, to: battleground_proto::Address::Session(id), body: "hello again".into(), delivery: battleground_proto::Delivery::Inbox });
+    assert!(matches!(c.recv(), DaemonMsg::MailSent(_)));
+    c.send(ClientMsg::Ping { nonce: 1 });
+    assert!(matches!(c.recv(), DaemonMsg::Pong { .. }));
+    drop(c);
+
+    // Crash: no clean shutdown.
+    let sock = d.sock.clone();
+    let _ = d.child.kill();
+    let _ = d.child.wait();
+    d.child = start_daemon_at(sock).child_take();
+
+    let mut c = Client::connect(&d);
+    c.send(ClientMsg::List);
+    let list = match c.recv() { DaemonMsg::Sessions(l) => l, m => panic!("{m:?}") };
+    assert_eq!(list.len(), 2, "{list:?}");
+    let s = list.iter().find(|s| s.id == id).unwrap();
+    assert!(s.alive);
+    assert_eq!((s.name.as_str(), s.role.as_deref(), s.meta.as_str(), s.unread), ("keeper", Some("worker"), "10,20,", 1));
+    assert_eq!(s.tags, vec!["t1".to_string()]);
+    c.send(ClientMsg::ListCards);
+    match c.recv() { DaemonMsg::Cards(cards) => assert_eq!(cards[0].text, "[ ] ship it"), m => panic!("{m:?}") }
+    c.send(ClientMsg::ReadMail { id, all: true, mark_read: false });
+    match c.recv() { DaemonMsg::Mail(m) => assert_eq!(m[0].body, "hello again"), m => panic!("{m:?}") }
+
+    // The resumer ran its restore command, still as the same session.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        c.send(ClientMsg::ReadScreen { id: resumer, scrollback: false });
+        if let DaemonMsg::Screen { text, .. } = c.recv() && text.contains(&format!("RESUMED-{resumer}")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "restore command didn't run");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // New ids don't collide with restored ones.
+    c.send(ClientMsg::Create(CreateSpec { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 80, rows: 24, ..Default::default() }));
+    match c.recv() { DaemonMsg::Created { id: new } => assert!(new > resumer), m => panic!("{m:?}") }
+}
+
+impl Daemon {
+    /// Take the child out, leaving the files for the caller's `Daemon` to clean up.
+    fn child_take(mut self) -> Child {
+        let child = std::mem::replace(&mut self.child, Command::new("true").spawn().unwrap());
+        self.sock = PathBuf::from("/nonexistent/bg");
+        child
+    }
 }

@@ -13,6 +13,7 @@ pub enum Cmd {
     StartAgent,
     StartOrchestrator,
     NewTerminal,
+    OpenBrowser,
     TodoCard,
     BlockedCard,
     NoteCard,
@@ -25,6 +26,9 @@ pub enum Cmd {
     LockWorkers,
     MinimizeWorkers,
     ArrangeTidy,
+    AddTodoItem,
+    ArchiveCards,
+    DeleteCards,
     ShowKeys,
 }
 
@@ -46,17 +50,21 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::StartAgent, "Start agent", "", Some("First prompt for the agent (Enter to skip)")),
     e(Cmd::StartOrchestrator, "Start orchestrator", "", Some("First prompt for the orchestrator (Enter to skip)")),
     e(Cmd::NewTerminal, "New terminal", "⌘T", None),
-    e(Cmd::TodoCard, "Create todo card", "", Some("Todo")),
+    e(Cmd::OpenBrowser, "Open browser", "", Some("URL or port (through the focused remote host, if any)")),
+    e(Cmd::TodoCard, "Create todo card", "", Some("Items, separated by ;")),
     e(Cmd::BlockedCard, "Create blocked card on focused node", "⌘B", Some("Blocked because")),
     e(Cmd::NewWorkspace, "Create workspace (background area)", "", Some("Workspace name")),
     e(Cmd::ToggleSidebar, "Show / hide agents panel", "⌘\\", None),
     e(Cmd::ToggleMinimap, "Show / hide minimap", "", None),
     e(Cmd::NextNeedsYou, "Go to next node that needs you", "⌘J", None),
     e(Cmd::NoteCard, "Create note card", "", Some("Note")),
+    e(Cmd::AddTodoItem, "Add item to focused todo card", "", Some("New item")),
     e(Cmd::FitAll, "Zoom to fit everything", "", None),
     e(Cmd::LockWorkers, "Lock / unlock workers to focused node", "", None),
     e(Cmd::MinimizeWorkers, "Minimize / show focused node's workers", "⌘⇧M", None),
     e(Cmd::ArrangeTidy, "Arrange selection or workers in a grid", "⌘L G", None),
+    e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
+    e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
     e(Cmd::DeleteWorkspace, "Delete workspace in the middle of the view", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
 ];
@@ -155,6 +163,7 @@ impl CanvasView {
         match cmd {
             Cmd::StartAgent => self.start_agent(false, text),
             Cmd::StartOrchestrator => self.start_agent(true, text),
+            Cmd::OpenBrowser => self.start_browser(text),
             Cmd::NewTerminal => {
                 if !self.hosts.is_empty() {
                     let (w, h) = self.last_viewport;
@@ -163,7 +172,7 @@ impl CanvasView {
                     self.create_session(host, gpui::point(c.x - 300., c.y - 200.));
                 }
             }
-            Cmd::TodoCard => self.add_card(CardColor::Blue, or(text, "todo"), false),
+            Cmd::TodoCard => self.add_card(CardColor::Blue, battleground_proto::todo_from_input(&or(text, "first item")), false),
             Cmd::NoteCard => self.add_card(CardColor::Yellow, or(text, "note"), false),
             Cmd::BlockedCard => self.add_card(CardColor::Red, or(text, "Blocked: don't touch"), true),
             Cmd::NewWorkspace => self.create_workspace(text),
@@ -187,6 +196,9 @@ impl CanvasView {
                 None => self.status = "Focus an orchestrator first".into(),
             },
             Cmd::ArrangeTidy => self.apply_arrangement(Arrangement::Tidy),
+            Cmd::AddTodoItem => self.add_todo_item(text),
+            Cmd::ArchiveCards => self.archive_cards(self.card_targets()),
+            Cmd::DeleteCards => self.delete_cards(self.card_targets()),
             Cmd::ShowKeys => self.show_help = true,
         }
     }

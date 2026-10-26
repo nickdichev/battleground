@@ -40,6 +40,11 @@ impl LocalPty {
         if let Some(home) = std::env::var_os("HOME") {
             cmd.cwd(home);
         }
+        for (k, _) in std::env::vars_os() {
+            if k.to_str().is_some_and(battleground_proto::is_outer_terminal_var) {
+                cmd.env_remove(k);
+            }
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "battleground");

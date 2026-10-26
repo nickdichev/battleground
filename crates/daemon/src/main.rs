@@ -9,6 +9,7 @@
 
 mod attention;
 mod session;
+mod store;
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};
@@ -58,6 +59,9 @@ pub struct Registry {
     next_card: CardId,
     pub mail: Vec<Mail>,
     next_mail: MailId,
+    store: Option<store::Store>,
+    /// What was last saved per session, to skip writes when nothing kept changed.
+    saved: HashMap<SessionId, String>,
     /// Clients that asked for change events.
     subscribers: Vec<(u64, mpsc::Sender<DaemonMsg>)>,
 }
@@ -74,12 +78,59 @@ impl Registry {
 
     pub fn session_changed(&mut self, id: SessionId) {
         if let Some(info) = self.sessions.get(&id).map(|h| h.info.lock().unwrap().clone()) {
+            self.persist(&info);
             self.broadcast(DaemonMsg::SessionChanged(info));
+        }
+    }
+
+    fn persist(&mut self, i: &SessionInfo) {
+        let Some(store) = &self.store else { return };
+        let key = format!("{:?}", (&i.name, &i.role, &i.tags, i.parent, &i.meta, &i.pwd, i.cols, i.rows));
+        if self.saved.get(&i.id) != Some(&key) {
+            store.save_session(i);
+            self.saved.insert(i.id, key);
+        }
+    }
+
+    pub fn session_exited(&mut self, id: SessionId) {
+        if let Some(store) = &self.store {
+            store.set_exited(id, Some(now_ms()));
+        }
+    }
+
+    fn persist_id(&mut self, id: SessionId) {
+        if let Some(info) = self.sessions.get(&id).map(|h| h.info.lock().unwrap().clone()) {
+            self.persist(&info);
+        }
+    }
+
+    fn save_cards(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.save_cards(&self.cards);
+        }
+    }
+
+    fn save_mail_to(&self, id: SessionId) {
+        if let Some(store) = &self.store {
+            for m in self.mail.iter().filter(|m| m.to == id) {
+                store.save_mail(m);
+            }
+        }
+    }
+
+    fn bump(&self, counter: &str, next: u64) {
+        if let Some(store) = &self.store {
+            store.set_counter(counter, next);
         }
     }
 
     pub fn session_removed(&mut self, id: SessionId) {
         self.sessions.remove(&id);
+        self.saved.remove(&id);
+        if let Some(store) = &self.store {
+            store.remove_session(id);
+            store.remove_mail_to(id);
+        }
         self.mail.retain(|m| m.to != id);
         // Cards pinned to it go too.
         let before = self.cards.len();
@@ -91,6 +142,7 @@ impl Registry {
     }
 
     fn cards_changed(&mut self) {
+        self.save_cards();
         let cards = self.cards.clone();
         self.broadcast(DaemonMsg::Cards(cards));
     }
@@ -101,6 +153,7 @@ impl Registry {
         if let Some(h) = self.sessions.get(&id) {
             h.info.lock().unwrap().unread = unread;
         }
+        self.save_mail_to(id);
         self.session_changed(id);
     }
 
@@ -161,14 +214,14 @@ fn serve() -> Result<()> {
     eprintln!("battleground-daemon listening on {}", path.display());
     std::fs::write(pid_path(&path), std::process::id().to_string())?;
 
-    let shared: Shared = Arc::new(Mutex::new(Registry {
-        sessions: HashMap::new(),
-        cards: Vec::new(),
-        next_card: 1,
-        mail: Vec::new(),
-        next_mail: 1,
-        subscribers: Vec::new(),
-    }));
+    let shared = restore(&path);
+    // Heartbeat: a session that ended after the last one went down with the
+    // daemon (reboot, crash) and is started again; earlier ones just ended.
+    let beat = shared.clone();
+    std::thread::spawn(move || loop {
+        beat.lock().unwrap().bump("alive_ms", now_ms());
+        std::thread::sleep(Duration::from_secs(15));
+    });
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -233,6 +286,13 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
             }
             ClientMsg::Create(spec) => {
                 let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+                {
+                    let reg = shared.lock().unwrap();
+                    reg.bump("session", id + 1);
+                    if let Some(store) = &reg.store {
+                        store.add_session(id, &spec);
+                    }
+                }
                 match session::spawn(id, spec, shared.clone()) {
                     Ok(handle) => {
                         let mut reg = shared.lock().unwrap();
@@ -240,7 +300,12 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                         let _ = out_tx.send(DaemonMsg::Created { id });
                         reg.session_changed(id);
                     }
-                    Err(e) => err(format!("create: {e:#}")),
+                    Err(e) => {
+                        if let Some(store) = &shared.lock().unwrap().store {
+                            store.remove_session(id);
+                        }
+                        err(format!("create: {e:#}"))
+                    }
                 }
             }
             ClientMsg::Attach { id } => {
@@ -264,8 +329,10 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
             }
             ClientMsg::SetMeta { id, meta } => {
                 // Layout only; not broadcast (it would echo every drag back to the app).
-                if let Some(h) = shared.lock().unwrap().sessions.get(&id) {
+                let mut reg = shared.lock().unwrap();
+                if let Some(h) = reg.sessions.get(&id) {
                     h.info.lock().unwrap().meta = meta;
+                    reg.persist_id(id);
                 }
             }
             ClientMsg::Update { id, name, role, add_tags, remove_tags } => {
@@ -330,6 +397,7 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                 for to in recipients {
                     let id = reg.next_mail;
                     reg.next_mail += 1;
+                    reg.bump("mail", reg.next_mail);
                     let m = Mail { id, from, from_name: from_name.clone(), to, address: address.clone(), body: body.clone(), sent_ms: now, delivery, read: false };
                     if let Some(h) = reg.sessions.get(&to) {
                         let attention = h.info.lock().unwrap().attention.clone();
@@ -391,7 +459,8 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                 }
                 let id = reg.next_card;
                 reg.next_card += 1;
-                reg.cards.push(Card { id, text, color, session, author, meta });
+                reg.bump("card", reg.next_card);
+                reg.cards.push(Card { id, text, color, session, author, meta, archived: false });
                 let _ = out_tx.send(DaemonMsg::CardCreated { id });
                 reg.cards_changed();
             }
@@ -405,9 +474,39 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
                     reg.cards_changed();
                 }
             }
+            ClientMsg::SetCardText { id, text } => {
+                let mut reg = shared.lock().unwrap();
+                match reg.cards.iter_mut().find(|c| c.id == id) {
+                    Some(c) => {
+                        c.text = text;
+                        reg.cards_changed();
+                    }
+                    None => err(format!("no card {id}")),
+                }
+            }
+            ClientMsg::ArchiveCard { id, archived } => {
+                let mut reg = shared.lock().unwrap();
+                match reg.cards.iter_mut().find(|c| c.id == id) {
+                    Some(c) => {
+                        c.archived = archived;
+                        reg.cards_changed();
+                    }
+                    None => err(format!("no card {id}")),
+                }
+            }
             ClientMsg::SetCardMeta { id, meta } => {
-                if let Some(c) = shared.lock().unwrap().cards.iter_mut().find(|c| c.id == id) {
+                let mut reg = shared.lock().unwrap();
+                if let Some(c) = reg.cards.iter_mut().find(|c| c.id == id) {
                     c.meta = meta;
+                    reg.save_cards();
+                }
+            }
+            ClientMsg::SetRestore { id, argv, cwd } => {
+                let reg = shared.lock().unwrap();
+                match (&reg.store, reg.sessions.contains_key(&id)) {
+                    (_, false) => err(format!("no session {id}")),
+                    (Some(store), true) => store.set_restore(id, &argv, cwd.as_deref()),
+                    (None, true) => {}
                 }
             }
             ClientMsg::Ping { nonce } => {
@@ -423,6 +522,85 @@ fn handle_client(stream: UnixStream, shared: Shared) -> Result<()> {
     }
     reg.subscribers.retain(|(c, _)| *c != client_id);
     result
+}
+
+/// The registry, with everything saved next to `sock` loaded and the saved
+/// sessions started again (same ids, so cards, mail and layout still match).
+fn restore(sock: &std::path::Path) -> Shared {
+    let store = match store::Store::open(&sock.with_extension("db")) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("not saving state: {e:#}");
+            None
+        }
+    };
+    let (cards, mail, saved) = match &store {
+        Some(s) => (s.cards().unwrap_or_default(), s.mail().unwrap_or_default(), s.sessions().unwrap_or_default()),
+        None => Default::default(),
+    };
+    let next = |name: &str, max: u64| store.as_ref().map_or(1, |s| s.counter(name)).max(max + 1);
+    let next_card = next("card", cards.iter().map(|c| c.id).max().unwrap_or(0));
+    let next_mail = next("mail", mail.iter().map(|m| m.id).max().unwrap_or(0));
+    NEXT_SESSION.store(next("session", saved.iter().map(|s| s.id).max().unwrap_or(0)), Ordering::Relaxed);
+    let shared: Shared = Arc::new(Mutex::new(Registry {
+        sessions: HashMap::new(),
+        cards,
+        next_card,
+        mail,
+        next_mail,
+        store,
+        saved: HashMap::new(),
+        subscribers: Vec::new(),
+    }));
+    let alive_ms = store_counter(&shared, "alive_ms");
+    for s in saved {
+        if s.exited_ms.is_some_and(|t| t < alive_ms) {
+            // It ended on its own while the daemon kept running.
+            if let Some(store) = &shared.lock().unwrap().store {
+                store.remove_session(s.id);
+                store.remove_mail_to(s.id);
+            }
+            continue;
+        }
+        let mut spec = s.spec;
+        if let Some((argv, cwd)) = s.restore {
+            // Through a login shell, like the app starts agents, so PATH is the user's.
+            spec.args = ["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec "$@"' bg-restore "$@""#.into(), "sh".into()]
+                .into_iter()
+                .chain(argv)
+                .collect();
+            spec.program = "/bin/sh".into();
+            spec.cwd = cwd.or(spec.cwd);
+        }
+        spec.cwd = spec.cwd.filter(|d| std::path::Path::new(d).is_dir());
+        let command = format!("{} {}", spec.program, spec.args.join(" "));
+        match session::spawn(s.id, spec, shared.clone()) {
+            Ok(handle) => {
+                eprintln!("restored session {}: {command}", s.id);
+                let mut reg = shared.lock().unwrap();
+                if let Some(store) = &reg.store {
+                    store.set_exited(s.id, None);
+                }
+                reg.sessions.insert(s.id, handle);
+            }
+            Err(e) => eprintln!("could not restore session {}: {e:#}", s.id),
+        }
+    }
+    let mut reg = shared.lock().unwrap();
+    let ids: Vec<SessionId> = reg.sessions.keys().copied().collect();
+    for id in ids {
+        reg.mail_changed(id);
+    }
+    drop(reg);
+    shared
+}
+
+fn store_counter(shared: &Shared, name: &str) -> u64 {
+    shared.lock().unwrap().store.as_ref().map_or(0, |s| s.counter(name))
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 // ----- proxy -----

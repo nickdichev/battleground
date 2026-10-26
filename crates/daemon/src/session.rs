@@ -57,6 +57,11 @@ pub fn spawn(id: SessionId, spec: CreateSpec, shared: Shared) -> Result<SessionH
             }
         }
     }
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(battleground_proto::is_outer_terminal_var) {
+            cmd.env_remove(k);
+        }
+    }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "battleground");
@@ -123,6 +128,9 @@ pub fn spawn(id: SessionId, spec: CreateSpec, shared: Shared) -> Result<SessionH
     Ok(SessionHandle { tx, info })
 }
 
+/// Bytes of Kitty images a session may hold.
+const KITTY_STORAGE: u64 = 128 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     id: SessionId,
@@ -137,7 +145,7 @@ fn run(
 ) -> Result<()> {
     let writer = Arc::new(Mutex::new(writer));
     let cell = Arc::new(Mutex::new((8u16, 17u16)));
-    let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: 10_000 })?;
+    let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: battleground_config::load().config.scrollback })?;
     {
         // The daemon answers VT queries itself, so programs get replies even
         // while no app is attached. (Attached apps don't answer for remote sessions.)
@@ -174,6 +182,19 @@ fn run(
             })
         })?
         .on_xtversion(|_t| Some("battleground"))?;
+    }
+    // Kitty graphics: on, so image queries (`a=q`) get "OK" and programs like
+    // terminal-browser draw. The app keeps its own copy of the images to render.
+    let _ = term.resize(cols, rows, 8, 17);
+    let _ = term.set_kitty_image_storage_limit(KITTY_STORAGE);
+    if std::env::var_os("BG_KITTY_DEBUG").is_some() {
+        eprintln!(
+            "session {id}: kitty limit {:?} file {:?} temp {:?} shm {:?}",
+            term.kitty_image_storage_limit(),
+            term.is_kitty_image_from_file_allowed(),
+            term.is_kitty_image_from_temp_file_allowed(),
+            term.is_kitty_image_from_shared_mem_allowed()
+        );
     }
 
     // BG_RECORD_DIR=dir: append each session's raw output to dir/session-<id>.raw (debugging).
@@ -287,7 +308,10 @@ fn run(
             SessionCmd::Eof => {
                 info.lock().unwrap().alive = false;
                 let _ = child.wait();
-                shared.lock().unwrap().session_changed(id);
+                let mut reg = shared.lock().unwrap();
+                reg.session_exited(id);
+                reg.session_changed(id);
+                drop(reg);
                 clients.retain(|(_, tx)| tx.send(DaemonMsg::Exited { id }).is_ok());
             }
             SessionCmd::Attach { client, tx } => {
@@ -299,6 +323,14 @@ fn run(
                 if tx.send(DaemonMsg::Snapshot { id, cols, rows, data }).is_ok() {
                     if !alive {
                         let _ = tx.send(DaemonMsg::Exited { id });
+                    }
+                    // The snapshot is text only. If the program is showing images
+                    // (terminal-browser), ask it to redraw so the new client gets them.
+                    if alive
+                        && has_images(&term)
+                        && let Some(pgid) = master.process_group_leader()
+                    {
+                        unsafe { libc::kill(-pgid, libc::SIGWINCH) };
                     }
                     clients.retain(|(c, _)| *c != client);
                     clients.push((client, tx));
@@ -425,4 +457,13 @@ pub fn screen_text(term: &Terminal<'_, '_>, scrollback: bool) -> Result<String> 
         lines.pop();
     }
     Ok(lines.join("\n") + "\n")
+}
+
+/// Whether any Kitty graphics image is placed on the active screen.
+fn has_images(term: &Terminal<'_, '_>) -> bool {
+    use libghostty_vt::kitty::graphics::PlacementIterator;
+    let Ok(storage) = term.kitty_graphics() else { return false };
+    let Ok(mut it) = PlacementIterator::new() else { return false };
+    let Ok(mut iter) = it.update(&storage) else { return false };
+    iter.next().is_some()
 }

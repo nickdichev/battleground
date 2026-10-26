@@ -68,6 +68,7 @@ pub fn settings(bgr: &str) -> Value {
             "PermissionRequest": with("*"),
             "Notification": cmd,
             "Stop": cmd,
+            "SessionStart": cmd,
             "SessionEnd": cmd,
         }
     })
@@ -93,6 +94,9 @@ pub fn run(harness: &str, print_settings: bool, host: Option<&str>) -> Result<()
     };
     let Ok(mut c) = conn else { return Ok(()) };
     let mut report = claude_state(&v);
+    if let Some(restore) = restore_for(&v) {
+        let _ = c.exec(restore(id));
+    }
     // Mail delivery: hand unread mail to the agent at points where Claude Code
     // accepts extra context from hooks.
     let event = v["hook_event_name"].as_str().unwrap_or("");
@@ -124,6 +128,29 @@ pub fn run(harness: &str, print_settings: bool, host: Option<&str>) -> Result<()
         eprintln!("bgr hook: {e:#}");
     }
     Ok(())
+}
+
+/// After a daemon restart, start this conversation again: `claude --resume`
+/// with the same hooks. Quitting Claude on purpose forgets it.
+fn restore_for(v: &Value) -> Option<impl FnOnce(battleground_proto::SessionId) -> ClientMsg> {
+    if v.get("agent_id").is_some_and(|a| !a.is_null()) {
+        return None;
+    }
+    let cwd = v["cwd"].as_str().map(str::to_string);
+    let argv = match v["hook_event_name"].as_str()? {
+        "SessionStart" => {
+            let sid = v["session_id"].as_str()?;
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "bgr".into());
+            let flags: Vec<String> = std::env::var(battleground_proto::ENV_CLAUDE_FLAGS).ok().and_then(|f| serde_json::from_str(&f).ok()).unwrap_or_default();
+            let mut argv = vec!["claude".to_string()];
+            argv.extend(flags.into_iter().filter(|f| f != "--settings"));
+            argv.extend(["--settings".into(), settings(&exe).to_string(), "--resume".into(), sid.to_string()]);
+            argv
+        }
+        "SessionEnd" if matches!(v["reason"].as_str(), Some("prompt_input_exit" | "logout")) => Vec::new(),
+        _ => return None,
+    };
+    Some(move |id| ClientMsg::SetRestore { id, argv, cwd })
 }
 
 #[cfg(test)]

@@ -119,6 +119,7 @@ impl CanvasView {
         match hit {
             Some(k) => {
                 let r = self.regions.remove(k);
+                self.selected_regions.clear();
                 for h in &mut self.hosts {
                     if h.region > k {
                         h.region -= 1;

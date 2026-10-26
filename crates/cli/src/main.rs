@@ -73,6 +73,16 @@ enum Cmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Open a web page in a terminal-browser node (a URL, or a port on this
+    /// host). Drive it with `terminal-browser action ...`. Prints {"id": N}.
+    Browse {
+        url: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Terminal size, COLSxROWS.
+        #[arg(long, default_value = "120x38")]
+        size: String,
+    },
     /// List sessions as JSON.
     List {
         /// Only sessions with this role.
@@ -140,6 +150,22 @@ enum Cmd {
         #[arg(long, default_value = "self")]
         on: String,
     },
+    /// After a daemon restart, start this session with this command instead
+    /// of its original one (e.g. a resume command). No command: forget it.
+    OnRestart {
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Session (default: self).
+        #[arg(long, default_value = "self")]
+        on: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// The config file (~/.config/battleground/config.kdl).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// Handle an agent hook: reads the hook's JSON on stdin and reports the
     /// state. Never fails, so it can't break the agent.
     Hook {
@@ -180,9 +206,25 @@ enum CardCmd {
         #[arg(long, conflicts_with = "on")]
         free: bool,
     },
-    /// List cards as JSON.
-    List,
-    /// Remove a card.
+    /// List cards as JSON (archived ones only with --all).
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Tick (or with --undo, untick) item N (1-based) on a todo card.
+    Check {
+        id: u64,
+        item: usize,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Add an item to a todo card.
+    AddItem { id: u64, text: String },
+    /// Hide a card from the canvas but keep it (restore brings it back).
+    Archive { id: u64 },
+    /// Bring an archived card back.
+    Restore { id: u64 },
+    /// Delete a card for good.
     Rm { id: u64 },
 }
 
@@ -234,6 +276,50 @@ fn main() {
     }
 }
 
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print where the config file is (or would be).
+    Path,
+    /// Check the config file; exits 1 if anything is wrong.
+    Check,
+    /// Print a commented config with every setting at its default.
+    Default,
+    /// Write the default config, unless there already is one.
+    Init,
+}
+
+fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
+    let path = battleground_config::path();
+    match cmd {
+        ConfigCmd::Path => println!("{}", path.display()),
+        ConfigCmd::Default => print!("{}", battleground_config::TEMPLATE),
+        ConfigCmd::Init => {
+            if path.exists() {
+                bail!("{} already exists", path.display());
+            }
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&path, battleground_config::TEMPLATE)?;
+            println!("wrote {}", path.display());
+        }
+        ConfigCmd::Check => {
+            let loaded = battleground_config::load();
+            if !loaded.path.exists() {
+                println!("{}: not there, using defaults (`bgr config init` writes one)", loaded.path.display());
+            } else if loaded.problems.is_empty() {
+                println!("{}: ok", loaded.path.display());
+            } else {
+                for p in &loaded.problems {
+                    eprintln!("{}: {p}", loaded.path.display());
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn self_id() -> Option<SessionId> {
     std::env::var(ENV_SESSION_ID).ok()?.parse().ok()
 }
@@ -244,6 +330,21 @@ fn print_json(v: &impl serde::Serialize) -> Result<()> {
 }
 
 /// Resolve "self", an id, or a name to a session id.
+/// Keys of the running terminal-browser instances (empty if it isn't installed).
+fn browser_keys() -> Vec<String> {
+    let out = std::process::Command::new("terminal-browser").args(["ls", "--all", "--json"]).output();
+    let Ok(out) = out else { return Vec::new() };
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    v["browsers"].as_array().into_iter().flatten().filter_map(|b| b["key"].as_str().map(String::from)).collect()
+}
+
+fn card_by_id(c: &mut Conn, id: u64) -> Result<battleground_proto::Card> {
+    match c.call(ClientMsg::ListCards)? {
+        DaemonMsg::Cards(cards) => cards.into_iter().find(|card| card.id == id).with_context(|| format!("no card {id}")),
+        m => bail!("unexpected reply {m:?}"),
+    }
+}
+
 fn resolve(c: &mut Conn, target: &str) -> Result<SessionId> {
     if target == "self" {
         return self_id().context("not inside a Battleground session (BG_SESSION_ID unset)");
@@ -263,6 +364,9 @@ fn resolve(c: &mut Conn, target: &str) -> Result<SessionId> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Cmd::Config { cmd } = &cli.cmd {
+        return config_cmd(cmd);
+    }
     if let Cmd::Hook { harness, print_settings } = &cli.cmd {
         return hook::run(harness, *print_settings, cli.host.as_deref());
     }
@@ -283,12 +387,20 @@ fn run(cli: Cli) -> Result<()> {
                 .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
                 .context("--size must be COLSxROWS")?;
             let mut command = if command.is_empty() { vec!["claude".to_string()] } else { command };
+            let is_claude = command[0].rsplit('/').next() == Some("claude");
+            // Claude's own flags (--model, ...), so a resume after a daemon restart keeps them.
+            let claude_flags = is_claude.then(|| serde_json::to_string(&command[1..]).unwrap_or_default());
             if let Some(p) = &prompt
                 && !type_prompt
             {
                 // Right after the program name: appended last, a variadic flag like
                 // claude's `--allowedTools a b` would swallow it.
                 command.insert(1, p.clone());
+            }
+            // Claude gets Battleground's hooks (state, mail, resume after a daemon restart).
+            if is_claude && !command.iter().any(|a| a == "--settings") {
+                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "bgr".into());
+                command.splice(1..1, ["--settings".to_string(), hook::settings(&exe).to_string()]);
             }
             // Run through the user's login shell so PATH (nvm, nix, ...) matches a
             // normal terminal. `exec "$@"` keeps arguments exactly as given.
@@ -308,7 +420,12 @@ fn run(cli: Cli) -> Result<()> {
                 parent: if no_parent { None } else { self_id() },
                 // A remote host may not have the same directories.
                 cwd: if cli.host.is_some() { None } else { cwd },
-                env: env.iter().filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                env: env
+                    .iter()
+                    .filter_map(|kv| kv.split_once('='))
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .chain(claude_flags.map(|f| (battleground_proto::ENV_CLAUDE_FLAGS.to_string(), f)))
+                    .collect(),
             };
             let id = match c.call(ClientMsg::Create(spec))? {
                 DaemonMsg::Created { id } => id,
@@ -319,6 +436,42 @@ fn run(cli: Cli) -> Result<()> {
                 type_text(&mut c, id, &p, true)?;
             }
             print_json(&serde_json::json!({ "id": id }))
+        }
+        Cmd::Browse { url, name, size } => {
+            let (cols, rows) = size
+                .split_once('x')
+                .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
+                .context("--size must be COLSxROWS")?;
+            let url = if url.chars().all(|c| c.is_ascii_digit()) { format!("localhost:{url}") } else { url };
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+            let args = ["-lc", "exec \"$@\"", "bg-spawn", "terminal-browser", "open", &url].map(String::from).to_vec();
+            let spec = CreateSpec {
+                program: shell,
+                args,
+                cols,
+                rows,
+                name: name.unwrap_or_else(|| "browser".into()),
+                tags: vec!["browser".into()],
+                parent: self_id(),
+                ..Default::default()
+            };
+            let before = browser_keys();
+            let id = match c.call(ClientMsg::Create(spec))? {
+                DaemonMsg::Created { id } => id,
+                m => bail!("unexpected reply {m:?}"),
+            };
+            // The new browser's key, for `terminal-browser action --browser KEY -- ...`.
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let key = loop {
+                if let Some(k) = browser_keys().into_iter().find(|k| !before.contains(k)) {
+                    break Some(k);
+                }
+                if Instant::now() > deadline {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            };
+            print_json(&serde_json::json!({ "id": id, "browser": key }))
         }
         Cmd::List { role, human } => {
             let mut list = c.sessions()?;
@@ -378,10 +531,26 @@ fn run(cli: Cli) -> Result<()> {
                 m => bail!("unexpected reply {m:?}"),
             }
         }
-        Cmd::Card(CardCmd::List) => match c.call(ClientMsg::ListCards)? {
-            DaemonMsg::Cards(cards) => print_json(&cards),
+        Cmd::Card(CardCmd::List { all }) => match c.call(ClientMsg::ListCards)? {
+            DaemonMsg::Cards(cards) => print_json(&cards.into_iter().filter(|c| all || !c.archived).collect::<Vec<_>>()),
             m => bail!("unexpected reply {m:?}"),
         },
+        Cmd::Card(CardCmd::Check { id, item, undo }) => {
+            let card = card_by_id(&mut c, id)?;
+            let text = item
+                .checked_sub(1)
+                .and_then(|k| battleground_proto::set_todo(&card.text, k, !undo))
+                .with_context(|| format!("card {id} has no item {item}"))?;
+            c.exec(ClientMsg::SetCardText { id, text })
+        }
+        Cmd::Card(CardCmd::AddItem { id, text }) => {
+            let card = card_by_id(&mut c, id)?;
+            let mut items = battleground_proto::todo_items(&card.text);
+            items.push((false, text.trim()));
+            c.exec(ClientMsg::SetCardText { id, text: battleground_proto::todo_text(&items) })
+        }
+        Cmd::Card(CardCmd::Archive { id }) => c.exec(ClientMsg::ArchiveCard { id, archived: true }),
+        Cmd::Card(CardCmd::Restore { id }) => c.exec(ClientMsg::ArchiveCard { id, archived: false }),
         Cmd::Card(CardCmd::Rm { id }) => c.exec(ClientMsg::RemoveCard { id }),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
             let body = if body == "-" {
@@ -419,7 +588,11 @@ fn run(cli: Cli) -> Result<()> {
             let id = resolve(&mut c, &on)?;
             c.exec(ClientMsg::SetStatus { id, state, kind, message })
         }
-        Cmd::Hook { .. } => unreachable!("handled before connecting"),
+        Cmd::OnRestart { cwd, on, argv } => {
+            let id = resolve(&mut c, &on)?;
+            c.exec(ClientMsg::SetRestore { id, argv, cwd })
+        }
+        Cmd::Hook { .. } | Cmd::Config { .. } => unreachable!("handled before connecting"),
         Cmd::Wait { target, until, timeout } => {
             let id = resolve(&mut c, &target)?;
             let until = if until.is_empty() { vec![AgentState::Blocked, AgentState::Done] } else { until };

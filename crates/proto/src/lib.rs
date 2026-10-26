@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Refuse frames bigger than this (a full-screen snapshot is far smaller).
 const MAX_FRAME: u32 = 64 * 1024 * 1024;
 
@@ -22,6 +22,9 @@ pub const ENV_SESSION_ID: &str = "BG_SESSION_ID";
 /// Set in every session's environment, and read by the daemon and `bgr`:
 /// the daemon's unix socket.
 pub const ENV_SOCKET: &str = "BATTLEGROUND_SOCKET";
+/// Set by `bgr spawn` for Claude: its flags as a JSON array, so the
+/// resume command saved for a daemon restart keeps them.
+pub const ENV_CLAUDE_FLAGS: &str = "BG_CLAUDE_FLAGS";
 /// Start of the line the daemon types into an agent to say it has mail.
 pub const MAIL_NUDGE: &str = "[Battleground] New mail from";
 
@@ -215,6 +218,7 @@ pub enum CardColor {
     Yellow,
     /// Done.
     Green,
+    /// Todo: each line is a checkable item (see [`todo_items`]).
     Blue,
 }
 
@@ -225,8 +229,8 @@ impl std::str::FromStr for CardColor {
             "red" | "blocked" => Self::Red,
             "yellow" | "note" => Self::Yellow,
             "green" | "done" => Self::Green,
-            "blue" => Self::Blue,
-            _ => return Err(format!("unknown card color {s:?} (red, yellow, green, blue)")),
+            "blue" | "todo" => Self::Blue,
+            _ => return Err(format!("unknown card color {s:?} (red, yellow, green, blue or todo)")),
         })
     }
 }
@@ -244,6 +248,8 @@ pub struct Card {
     pub author: Option<SessionId>,
     /// Opaque client data (the app keeps the card's position here).
     pub meta: String,
+    /// Hidden from the canvas and `bgr card list`, but kept so it can come back.
+    pub archived: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -298,6 +304,14 @@ pub enum ClientMsg {
     AddCard { text: String, color: CardColor, session: Option<SessionId>, author: Option<SessionId>, meta: String },
     RemoveCard { id: CardId },
     SetCardMeta { id: CardId, meta: String },
+    /// Replace a card's text (ticking a todo item rewrites it).
+    SetCardText { id: CardId, text: String },
+    /// Archive (hide, keep) or restore a card.
+    ArchiveCard { id: CardId, archived: bool },
+    /// How to start this session again after a daemon restart, set by the
+    /// program (Claude's SessionStart hook: `claude --resume <id>`). Empty
+    /// `argv` goes back to the original command.
+    SetRestore { id: SessionId, argv: Vec<String>, cwd: Option<String> },
     /// Echoed back as `Pong`. Replies are in order, so this also works as a
     /// barrier: once `Pong` arrives, earlier requests have been handled.
     Ping { nonce: u64 },
@@ -372,4 +386,67 @@ mod tests {
         write_frame(&mut buf, &msg).unwrap();
         assert_eq!(read_frame::<ClientMsg>(&mut buf.as_slice()).unwrap(), msg);
     }
+}
+
+/// A todo card's items: one per non-empty line, checked when it starts with
+/// `[x]` (or `☑`/`✓`). `[ ]`, `☐` and `- ` prefixes are dropped, and any
+/// other line is an unchecked item.
+pub fn todo_items(text: &str) -> Vec<(bool, &str)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let l = l.strip_prefix("- ").unwrap_or(l);
+            for (prefix, done) in [("[x]", true), ("[X]", true), ("☑", true), ("✓", true), ("[ ]", false), ("☐", false)] {
+                if let Some(rest) = l.strip_prefix(prefix) {
+                    return (done, rest.trim_start());
+                }
+            }
+            (false, l)
+        })
+        .collect()
+}
+
+/// Write todo items back as text, one `[ ] item` / `[x] item` per line.
+pub fn todo_text(items: &[(bool, &str)]) -> String {
+    items.iter().map(|(done, t)| format!("[{}] {t}", if *done { "x" } else { " " })).collect::<Vec<_>>().join("\n")
+}
+
+/// `text` with item `k` (0-based) checked or unchecked; None if there's no such item.
+pub fn set_todo(text: &str, k: usize, done: bool) -> Option<String> {
+    let mut items = todo_items(text);
+    items.get_mut(k)?.0 = done;
+    Some(todo_text(&items))
+}
+
+/// Items typed in one go: split on newlines or `;`.
+pub fn todo_from_input(input: &str) -> String {
+    let items: Vec<(bool, &str)> = input.split(['\n', ';']).map(str::trim).filter(|s| !s.is_empty()).map(|s| (false, s)).collect();
+    todo_text(&items)
+}
+
+#[cfg(test)]
+mod todo_tests {
+    use super::*;
+
+    #[test]
+    fn todo_items_round_trip() {
+        let t = "☐ prove canvas\n[x] embed libghostty\n- [ ] hotkeys\n\nplain line";
+        assert_eq!(todo_items(t), vec![(false, "prove canvas"), (true, "embed libghostty"), (false, "hotkeys"), (false, "plain line")]);
+        let t2 = set_todo(t, 0, true).unwrap();
+        assert_eq!(t2, "[x] prove canvas\n[x] embed libghostty\n[ ] hotkeys\n[ ] plain line");
+        assert_eq!(todo_items(&t2), todo_items(&set_todo(&t2, 0, true).unwrap()));
+        assert_eq!(set_todo(t, 9, true), None);
+        assert_eq!(todo_from_input("a; b ;;c"), "[ ] a\n[ ] b\n[ ] c");
+    }
+}
+
+/// Whether an environment variable belongs to the terminal (or multiplexer)
+/// that launched us. Sessions run inside Battleground, not inside that
+/// terminal, so these are removed: otherwise a program like terminal-browser
+/// would think it's in herdr or Ghostty and try to split *their* panes.
+pub fn is_outer_terminal_var(name: &str) -> bool {
+    const PREFIXES: &[&str] = &["HERDR_", "GHOSTTY_", "KITTY_", "WEZTERM_", "CMUX_", "SUPACODE_", "ITERM_", "TMUX", "VSCODE_", "ZELLIJ"];
+    const NAMES: &[&str] = &["TERM_PROGRAM_VERSION", "TERMINFO", "LC_TERMINAL", "LC_TERMINAL_VERSION", "STY", "WINDOWID", "TERM_SESSION_ID"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }

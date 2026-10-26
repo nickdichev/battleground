@@ -23,6 +23,27 @@ pub const CARD_SIZE: (f32, f32) = (200., 84.);
 /// Run the host user's own login shell, whatever it is.
 const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"];
 
+/// A JSON array of strings (the app has no JSON library).
+fn json_strings(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|s| {
+            let mut q = String::from('"');
+            for ch in s.chars() {
+                match ch {
+                    '"' => q.push_str("\\\""),
+                    '\\' => q.push_str("\\\\"),
+                    c if (c as u32) < 0x20 => q.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => q.push(c),
+                }
+            }
+            q.push('"');
+            q
+        })
+        .collect();
+    format!("[{}]", quoted.join(","))
+}
+
 fn host_color(i: usize) -> Hsla {
     const COLORS: [u32; 5] = [0x89b4fa, 0xcba6f7, 0xfab387, 0x94e2d5, 0xf5c2e7];
     rgb(COLORS[i % COLORS.len()]).into()
@@ -45,6 +66,16 @@ fn card_title(c: CardColor) -> &'static str {
         CardColor::Green => "Done",
         CardColor::Blue => "Todo",
     }
+}
+
+/// A card's header text; todo cards show how many items are done.
+fn card_heading(c: CardColor, text: &str) -> String {
+    if c != CardColor::Blue {
+        return card_title(c).into();
+    }
+    let items = battleground_proto::todo_items(text);
+    let done = items.iter().filter(|i| i.0).count();
+    format!("Todo {done}/{}", items.len())
 }
 
 /// Color for a role chip. Known roles get fixed colors; others are hashed.
@@ -79,6 +110,8 @@ pub struct Host {
     pending_pos: HashMap<SessionId, Layout>,
     /// Daemon card id → (node id, session it's pinned to).
     cards: HashMap<CardId, (usize, Option<SessionId>)>,
+    /// Archived cards (not on the canvas), newest first.
+    pub(super) archived: Vec<Card>,
     /// Nodes waiting for their parent's node before they can be placed.
     unplaced: HashSet<SessionId>,
     created_default: bool,
@@ -86,7 +119,7 @@ pub struct Host {
 
 impl CanvasView {
     pub(super) fn init_hosts(&mut self, cx: &mut Context<Self>) {
-        let specs: Vec<HostSpec> = std::iter::once(HostSpec::local()).chain(HostSpec::from_env()).collect();
+        let specs: Vec<HostSpec> = std::iter::once(HostSpec::local()).chain(HostSpec::configured()).collect();
         for (i, spec) in specs.into_iter().enumerate() {
             let region = if i == 0 {
                 0
@@ -111,6 +144,7 @@ impl CanvasView {
                 pending_creates: VecDeque::new(),
                 pending_pos: HashMap::new(),
                 cards: HashMap::new(),
+                archived: Vec::new(),
                 unplaced: HashSet::new(),
                 created_default: false,
             });
@@ -406,10 +440,14 @@ impl CanvasView {
 
     /// A login shell at `pos`.
     pub(super) fn create_session(&mut self, host: usize, pos: Point<f32>) {
-        let spec = CreateSpec {
-            program: LOGIN_SHELL[0].into(),
-            args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
+        let spec = match &crate::settings::get().shell {
+            // The configured shell is this machine's; other hosts use their .
+            Some(shell) if host == 0 => CreateSpec { program: shell.clone(), args: vec!["-l".into()], ..Default::default() },
+            _ => CreateSpec {
+                program: LOGIN_SHELL[0].into(),
+                args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
         };
         self.create(host, Some(pos), spec);
     }
@@ -421,7 +459,9 @@ impl CanvasView {
             self.status = format!("{} is offline", self.hosts[host].spec.name);
             return;
         }
-        (spec.cols, spec.rows) = DEFAULT_GRID;
+        if spec.cols == 0 || spec.rows == 0 {
+            (spec.cols, spec.rows) = DEFAULT_GRID;
+        }
         if let Some(p) = pos {
             spec.meta = Layout { from_app: true, ..Layout::at(p.x, p.y) }.encode();
         }
@@ -450,7 +490,20 @@ impl CanvasView {
             "orchestrator" => "orch",
             r => r,
         };
-        let mut args = vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec claude "$@"' claude "$@""#.to_string(), "sh".into()];
+        // With Battleground's hooks (state, mail, resume after a daemon restart)
+        // when `bgr` is on PATH; the daemon puts it there.
+        // The inner script runs in the user's login shell (their PATH). It adds
+        // the hooks for Claude when `bgr` is on PATH (the daemon puts it there).
+        const OUTER: &str = r#"s=$1; shift; exec "${SHELL:-/bin/sh}" -lc "$s" bg-agent "$@""#;
+        const INNER: &str = r#"c=$1; shift; if [ "${c##*/}" = claude ] && s=$(bgr hook claude --print-settings 2>/dev/null); then exec "$c" --settings "$s" "$@"; else exec "$c" "$@"; fi"#;
+        let agent = &crate::settings::get().agent;
+        let mut args = vec!["-c".to_string(), OUTER.into(), "sh".into(), INNER.into()];
+        args.extend(agent.iter().cloned());
+        // Claude's flags, so its resume command after a daemon restart keeps them.
+        let env = match agent[0].rsplit('/').next() {
+            Some("claude") => vec![(battleground_proto::ENV_CLAUDE_FLAGS.to_string(), json_strings(&agent[1..]))],
+            _ => Vec::new(),
+        };
         if !prompt.trim().is_empty() {
             args.push(prompt.trim().to_string());
         }
@@ -460,6 +513,7 @@ impl CanvasView {
             name: format!("{short}-{}", count + 1),
             role: Some(role.into()),
             parent,
+            env,
             // Work where the focused agent works.
             cwd: focused_info.map(|s| s.pwd).filter(|p| !p.is_empty()),
             ..Default::default()
@@ -473,6 +527,50 @@ impl CanvasView {
         };
         self.status = format!("Starting {role} {}…", spec.name);
         self.create(host, pos, spec);
+    }
+
+    /// Open terminal-browser in a new node. It always runs on this machine:
+    /// it needs a local, headed session (over ssh it lags). When a node on a
+    /// remote host is focused, its network requests go through that host
+    /// (`--ssh`), so `localhost:3000` is the remote agent's dev server.
+    pub(super) fn start_browser(&mut self, url: String) {
+        if self.hosts.is_empty() {
+            self.status = "No daemon (BG_NO_DAEMON is set)".into();
+            return;
+        }
+        let url = match url.trim() {
+            "" => crate::settings::get().browser.home.clone(),
+            u if u.chars().all(|c| c.is_ascii_digit()) => format!("localhost:{u}"),
+            u => u.to_string(),
+        };
+        let via = self
+            .focused_node
+            .and_then(|id| self.node_index(id))
+            .and_then(|ni| self.nodes[ni].remote)
+            .map(|(h, _)| h)
+            .filter(|&h| h != 0)
+            .and_then(|h| self.hosts[h].spec.ssh_target().map(str::to_string));
+        let mut args = vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.to_string(), "sh".into(), url.clone()];
+        if let Some(target) = &via {
+            args.extend(["--ssh".to_string(), target.clone()]);
+        }
+        let count = self.hosts[0].infos.values().filter(|s| s.tags.iter().any(|t| t == "browser")).count();
+        let spec = CreateSpec {
+            program: "/bin/sh".into(),
+            args,
+            cols: crate::settings::get().browser.cols,
+            rows: crate::settings::get().browser.rows,
+            name: format!("browser-{}", count + 1),
+            tags: vec!["browser".into()],
+            ..Default::default()
+        };
+        let (w, h) = self.last_viewport;
+        let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+        self.status = match via {
+            Some(t) => format!("Opening {url} (through {t})…"),
+            None => format!("Opening {url}…"),
+        };
+        self.create(0, Some(point(c.x - 480., c.y - 300.)), spec);
     }
 
     /// A card: pinned to the focused terminal when `pin` (and one is focused),
@@ -493,6 +591,7 @@ impl CanvasView {
     pub(super) fn save_layout(&mut self, node_index: usize) {
         let n = &self.nodes[node_index];
         let minimized = n.minimized;
+        let card_size = Some((n.size.width, n.size.height));
         if let Some((host, id)) = n.remote {
             let layout = Layout {
                 x: n.pos.x,
@@ -501,6 +600,7 @@ impl CanvasView {
                 minimize_workers: n.minimize_workers,
                 lock_workers: n.lock_workers,
                 from_app: true,
+                size: None,
             };
             self.send(host, ClientMsg::SetMeta { id, meta: layout.encode() });
         }
@@ -511,9 +611,9 @@ impl CanvasView {
                     let a = self.nodes[ai].pos;
                     pin.offset = point(n.pos.x - a.x, n.pos.y - a.y);
                     self.nodes[node_index].pin = Some(pin);
-                    Layout { minimized, from_app: true, ..Layout::at(pin.offset.x, pin.offset.y) }.encode()
+                    Layout { minimized, from_app: true, size: card_size, ..Layout::at(pin.offset.x, pin.offset.y) }.encode()
                 }
-                None => Layout { minimized: n.minimized, from_app: true, ..Layout::at(n.pos.x, n.pos.y) }.encode(),
+                None => Layout { minimized: n.minimized, from_app: true, size: card_size, ..Layout::at(n.pos.x, n.pos.y) }.encode(),
             };
             self.send(host, ClientMsg::SetCardMeta { id, meta });
         }
@@ -521,6 +621,9 @@ impl CanvasView {
 
     /// Make the canvas's cards for host `i` match the daemon's list.
     fn sync_cards(&mut self, i: usize, cards: Vec<Card>) {
+        let (mut archived, cards): (Vec<Card>, Vec<Card>) = cards.into_iter().partition(|c| c.archived);
+        archived.reverse();
+        self.hosts[i].archived = archived;
         let live: HashSet<CardId> = cards.iter().map(|c| c.id).collect();
         let gone: Vec<CardId> = self.hosts[i].cards.keys().filter(|id| !live.contains(id)).copied().collect();
         for id in gone {
@@ -535,9 +638,9 @@ impl CanvasView {
                 .map(|s| if s.name.is_empty() { format!("session {}", s.id) } else { s.name.clone() });
             if let Some(ni) = self.hosts[i].cards.get(&card.id).and_then(|(nid, _)| self.node_index(*nid)) {
                 let n = &mut self.nodes[ni];
-                n.kind = NodeKind::Card { body: card.text };
+                n.title = card_heading(card.color, &card.text);
+                n.kind = NodeKind::Card { todo: card.color == CardColor::Blue, body: card.text };
                 n.accent = card_color(card.color);
-                n.title = card_title(card.color).into();
                 n.badge = author;
                 continue;
             }
@@ -545,7 +648,7 @@ impl CanvasView {
             self.next_id += 1;
             let layout = Layout::decode(&card.meta);
             let saved = layout.map(|l| point(l.x, l.y));
-            let (w, h) = CARD_SIZE;
+            let (w, h) = layout.and_then(|l| l.size).unwrap_or(CARD_SIZE);
             let pos = match (card.session, saved) {
                 (None, Some(p)) => p,
                 (None, None) => {
@@ -557,8 +660,8 @@ impl CanvasView {
             };
             let mut node = Node::new(
                 nid,
-                card_title(card.color).into(),
-                NodeKind::Card { body: card.text },
+                card_heading(card.color, &card.text),
+                NodeKind::Card { todo: card.color == CardColor::Blue, body: card.text },
                 pos,
                 size(w, h),
                 card_color(card.color),
@@ -606,6 +709,7 @@ impl CanvasView {
             if self.maximized.as_ref().is_some_and(|m| m.node == node_id) {
                 self.restore_maximized();
             }
+            self.selected.retain(|&id| id != node_id);
             self.drag = None;
             self.nodes.remove(ni);
         }
@@ -691,9 +795,10 @@ impl CanvasView {
             "w" => {
                 let Some(ni) = focused else { return true };
                 let nid = self.nodes[ni].id;
-                if let Some((host, id)) = self.nodes[ni].card {
-                    // The daemon broadcasts the new card list, which removes the node.
-                    self.send(host, ClientMsg::RemoveCard { id });
+                if self.nodes[ni].card.is_some() {
+                    // Cards are archived, not deleted (restore them from the agents panel).
+                    self.archive_cards(vec![nid]);
+                    cx.notify();
                     return true;
                 }
                 if let Some((host, id)) = self.nodes[ni].remote {

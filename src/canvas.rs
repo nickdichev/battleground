@@ -16,6 +16,7 @@ use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
 
 mod arrange;
+mod cards;
 mod attention;
 mod hosts;
 mod palette;
@@ -31,7 +32,8 @@ const GRIP: f32 = 16.0;
 const SLOT_COUNT: usize = 4;
 
 pub enum NodeKind {
-    Card { body: String },
+    /// `todo`: the body is checkable items (blue cards).
+    Card { body: String, todo: bool },
     /// Index into `CanvasView::terminals`.
     Terminal { session: usize },
 }
@@ -111,7 +113,7 @@ enum Drag {
     /// Resizing a terminal by its corner grip.
     Resize { index: usize },
     /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
-    Group { last: Point<f32> },
+    Group { last: Point<f32>, nodes: Vec<usize> },
     /// ⇧-dragging a freehand lasso (world units).
     Lasso { points: Vec<Point<f32>> },
     /// Moving a workspace and the nodes in it.
@@ -159,6 +161,8 @@ pub struct CanvasView {
     show_help: bool,
     /// Node ids picked with ⇧-click or ⇧-drag, for moving and arranging together.
     selected: Vec<usize>,
+    /// Selected workspaces (indices into `regions`).
+    selected_regions: Vec<usize>,
     /// Nodes on their way to a new spot after an arrangement.
     glides: Vec<arrange::Glide>,
     /// ⌘L was pressed: the next key picks a layout.
@@ -211,6 +215,31 @@ impl FrameStats {
     }
 }
 
+/// The three-dot resize grip in a bottom-right corner.
+fn grip(z: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .right_0()
+        .bottom_0()
+        .size(px(GRIP * z))
+        .cursor(CursorStyle::ResizeUpLeftDownRight)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |b, _, window, _| {
+                    let c: Hsla = rgb(0x6c7086).into();
+                    let s = px((2. * z).max(1.));
+                    for k in 1..=3 {
+                        let d = px(4. * k as f32 * z);
+                        window.paint_quad(fill(Bounds::new(point(b.right() - d, b.bottom() - s * 2.), size(s, s)), c));
+                        window.paint_quad(fill(Bounds::new(point(b.right() - s * 2., b.bottom() - d), size(s, s)), c));
+                    }
+                },
+            )
+            .size_full(),
+        )
+}
+
 fn to_f32(p: Point<Pixels>) -> Point<f32> {
     point(p.x.into(), p.y.into())
 }
@@ -229,7 +258,7 @@ impl CanvasView {
             Node::new(
                 0,
                 "Todo".into(),
-                NodeKind::Card { body: "☐ prove gpui canvas\n☐ embed libghostty\n☐ camera hotkeys".into() },
+                NodeKind::Card { body: "☐ prove gpui canvas\n☐ embed libghostty\n☐ camera hotkeys".into(), todo: true },
                 point(80., 80.),
                 size(240., 140.),
                 rgb(0xf9e2af).into(),
@@ -237,7 +266,7 @@ impl CanvasView {
             Node::new(
                 1,
                 "Sticky".into(),
-                NodeKind::Card { body: "drag me by the header".into() },
+                NodeKind::Card { body: "drag me by the header".into(), todo: false },
                 point(380., 120.),
                 size(200., 120.),
                 rgb(0xf38ba8).into(),
@@ -277,6 +306,7 @@ impl CanvasView {
             maximized: None,
             show_help: false,
             selected: Vec::new(),
+            selected_regions: Vec::new(),
             glides: Vec::new(),
             layout_keys: false,
             palette: None,
@@ -286,6 +316,13 @@ impl CanvasView {
             frame_stats: FrameStats::default(),
         };
 
+        let config = crate::settings::loaded();
+        if let Some(first) = config.problems.first() {
+            let more = config.problems.len() - 1;
+            let more = if more > 0 { format!(" (+{more} more, see `bgr config check`)") } else { String::new() };
+            view.status = format!("{}: {first}{more}", config.path.display());
+            eprintln!("config {}:\n  {}", config.path.display(), config.problems.join("\n  "));
+        }
         if std::env::var_os("BG_NO_DAEMON").is_some() {
             // Shell as a direct child of the app (no persistence).
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
@@ -313,8 +350,8 @@ impl CanvasView {
     /// Node size that exactly fits a terminal grid.
     fn terminal_node_size(&self, cols: u16, rows: u16) -> Size<f32> {
         size(
-            cols as f32 * self.cell.0 + 2. * terminal::PADDING,
-            rows as f32 * self.cell.1 + 2. * terminal::PADDING + HEADER_H,
+            cols as f32 * self.cell.0 + 2. * terminal::padding(),
+            rows as f32 * self.cell.1 + 2. * terminal::padding() + HEADER_H,
         )
     }
 
@@ -425,7 +462,8 @@ impl CanvasView {
         let (lx, ly) = (world.x - n.pos.x, world.y - n.pos.y);
         if ly <= HEADER_H {
             Zone::Header
-        } else if self.session_of(index).is_some()
+        } else if (self.session_of(index).is_some() || matches!(n.kind, NodeKind::Card { .. }))
+            && !n.minimized
             && lx >= n.size.width - GRIP
             && ly >= n.size.height - GRIP
         {
@@ -438,7 +476,7 @@ impl CanvasView {
     /// World point → terminal-grid-local coordinates (world units, origin at cell 0,0).
     fn grid_local(&self, index: usize, world: Point<f32>) -> (f32, f32) {
         let n = &self.nodes[index];
-        (world.x - n.pos.x - terminal::PADDING, world.y - n.pos.y - HEADER_H - terminal::PADDING)
+        (world.x - n.pos.x - terminal::padding(), world.y - n.pos.y - HEADER_H - terminal::padding())
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -459,15 +497,29 @@ impl CanvasView {
         let Some(i) = self.node_at(world) else {
             let handle = if self.maximized.is_none() && ev.button == MouseButton::Left { self.region_handle_at(world) } else { None };
             if let Some((index, zone)) = handle {
-                self.drag = Some(match zone {
-                    workspaces::RegionZone::Label => Drag::Region { index, last: world, nodes: self.nodes_in_region(index) },
-                    workspaces::RegionZone::Corner => Drag::RegionResize { index },
-                });
+                let selected = self.selected_regions.contains(&index);
+                self.drag = match zone {
+                    // ⇧-click a label: add the workspace to (or drop it from) the selection.
+                    workspaces::RegionZone::Label if ev.modifiers.shift => {
+                        self.toggle_selected_region(index);
+                        None
+                    }
+                    workspaces::RegionZone::Label if selected && self.selection_count() > 1 => {
+                        Some(Drag::Group { last: world, nodes: self.selection_movers() })
+                    }
+                    workspaces::RegionZone::Label => {
+                        if !selected {
+                            self.clear_selection();
+                        }
+                        Some(Drag::Region { index, last: world, nodes: self.nodes_in_region(index) })
+                    }
+                    workspaces::RegionZone::Corner => Some(Drag::RegionResize { index }),
+                };
             } else if ev.button == MouseButton::Left && ev.modifiers.shift && self.maximized.is_none() {
                 self.drag = Some(Drag::Lasso { points: vec![world] });
             } else if ev.button != MouseButton::Right && self.maximized.is_none() {
                 self.set_focused_node(None);
-                self.selected.clear();
+                self.clear_selection();
                 self.drag = Some(Drag::Pan { last: screen });
             }
             cx.notify();
@@ -482,7 +534,7 @@ impl CanvasView {
             return;
         }
         if !self.is_selected(self.nodes[i].id) {
-            self.selected.clear();
+            self.clear_selection();
         }
 
         // Bring to front.
@@ -501,8 +553,8 @@ impl CanvasView {
             (Zone::Header, MouseButton::Left) if ev.click_count == 2 => {
                 self.toggle_maximize(id);
             }
-            (Zone::Header, MouseButton::Left) if !maximized && self.selected.len() > 1 => {
-                self.drag = Some(Drag::Group { last: world });
+            (Zone::Header, MouseButton::Left) if !maximized && self.selection_count() > 1 => {
+                self.drag = Some(Drag::Group { last: world, nodes: self.selection_movers() });
             }
             (Zone::Header, MouseButton::Left) if !maximized => {
                 // A locked orchestrator carries its workers: remember where they sit relative to it.
@@ -580,20 +632,31 @@ impl CanvasView {
                     cx.notify();
                 }
             }
-            Some(Drag::Group { ref mut last }) => {
+            Some(Drag::Group { ref mut last, ref nodes }) => {
                 let (dx, dy) = (world.x - last.x, world.y - last.y);
                 *last = world;
-                for n in self.nodes.iter_mut().filter(|n| self.selected.contains(&n.id) && n.pin.is_none()) {
+                for n in self.nodes.iter_mut().filter(|n| nodes.contains(&n.id)) {
                     n.pos = point(n.pos.x + dx, n.pos.y + dy);
+                }
+                for &k in &self.selected_regions {
+                    if let Some(r) = self.regions.get_mut(k) {
+                        r.pos = point(r.pos.x + dx, r.pos.y + dy);
+                    }
                 }
                 cx.notify();
             }
             Some(Drag::Resize { index }) => {
-                let Some(s) = self.session_of(index) else { return };
+                let Some(s) = self.session_of(index) else {
+                    // A card: any size, down to something still readable.
+                    let n = &mut self.nodes[index];
+                    n.size = size((world.x - n.pos.x).max(140.), (world.y - n.pos.y).max(HEADER_H + 50.));
+                    cx.notify();
+                    return;
+                };
                 let n = &self.nodes[index];
                 let (w, h) = (world.x - n.pos.x, world.y - n.pos.y - HEADER_H);
-                let cols = ((w - 2. * terminal::PADDING) / self.cell.0).floor().max(10.) as u16;
-                let rows = ((h - 2. * terminal::PADDING) / self.cell.1).floor().max(3.) as u16;
+                let cols = ((w - 2. * terminal::padding()) / self.cell.0).floor().max(10.) as u16;
+                let rows = ((h - 2. * terminal::padding()) / self.cell.1).floor().max(3.) as u16;
                 self.terminals[s].resize(cols, rows);
                 let (cols, rows) = self.terminals[s].grid_size();
                 self.nodes[index].size = self.terminal_node_size(cols, rows);
@@ -650,11 +713,14 @@ impl CanvasView {
                 self.drag = None;
                 self.save_prefs();
             }
-            Some(Drag::Group { .. }) => {
+            Some(Drag::Group { ref nodes, .. }) => {
+                let moved: Vec<usize> = nodes.iter().filter_map(|&id| self.node_index(id)).collect();
                 self.drag = None;
-                let moved: Vec<usize> = self.selected.iter().filter_map(|&id| self.node_index(id)).collect();
                 for i in moved {
                     self.save_layout(i);
+                }
+                if !self.selected_regions.is_empty() {
+                    self.save_prefs();
                 }
             }
             Some(_) => self.drag = None,
@@ -806,8 +872,8 @@ impl CanvasView {
         }
         // A minimized terminal is hidden, so it doesn't take typing.
         let typing_target = self.focused_terminal().filter(|_| !self.focused_node_minimized());
-        if typing_target.is_none() && ks.key == "escape" && !self.selected.is_empty() {
-            self.selected.clear();
+        if typing_target.is_none() && ks.key == "escape" && self.selection_count() > 0 {
+            self.clear_selection();
             cx.notify();
             return;
         }
@@ -856,7 +922,8 @@ impl CanvasView {
 
     // ----- rendering -----
 
-    fn render_region(&self, r: &Region) -> impl IntoElement {
+    fn render_region(&self, k: usize, r: &Region) -> impl IntoElement {
+        let selected = self.selected_regions.contains(&k);
         let z = self.camera.zoom;
         let p = self.camera.world_to_screen(r.pos);
         let user = r.user.is_some();
@@ -868,8 +935,8 @@ impl CanvasView {
             .h(px(r.size.height * z))
             .rounded(px(12. * z))
             .bg(r.color.opacity(0.08))
-            .border_1()
-            .border_color(r.color.opacity(0.35))
+            .when(selected, |d| d.border_2().border_color(rgb(0xb4befe)))
+            .when(!selected, |d| d.border_1().border_color(r.color.opacity(0.35)))
             .text_size(px(16. * z))
             .text_color(r.color)
             .child(
@@ -891,7 +958,8 @@ impl CanvasView {
                         .size(px(workspaces::CORNER * z))
                         .rounded_br(px(12. * z))
                         .bg(workspaces::corner_color(r))
-                        .cursor(CursorStyle::ResizeUpLeftDownRight),
+                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                        .child(grip(z)),
                 )
             })
     }
@@ -902,12 +970,21 @@ impl CanvasView {
         let focused = self.focused_node == Some(self.nodes[i].id);
         let mut title = self.nodes[i].title.clone();
         let body = match self.nodes[i].kind {
-            NodeKind::Card { ref body } => div()
-                .p(px(10. * z))
-                .flex()
-                .flex_col()
-                .children(body.lines().map(|l| div().child(l.to_string())))
-                .into_any_element(),
+            NodeKind::Card { ref body, todo } => {
+                let lines = if todo {
+                    self.todo_rows(self.nodes[i].id, body, cx)
+                } else {
+                    body.lines().map(|l| div().child(l.to_string()).into_any_element()).collect()
+                };
+                div()
+                    .flex_1()
+                    .w_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(div().p(px(10. * z)).flex().flex_col().gap(px(4. * z)).children(lines))
+                    .child(grip(z))
+                    .into_any_element()
+            }
             NodeKind::Terminal { session } => {
                 let t = &mut self.terminals[session];
                 if let Some(t) = t.title() {
@@ -944,8 +1021,8 @@ impl CanvasView {
                                     let cursor_bounds = frame.cursor.map(|(cx_, cy)| {
                                         let o = bounds.origin
                                             + point(
-                                                px(terminal::PADDING * z) + m.cell_w * cx_ as f32,
-                                                px(terminal::PADDING * z) + m.line_h * cy as f32,
+                                                px(terminal::padding() * z) + m.cell_w * cx_ as f32,
+                                                px(terminal::padding() * z) + m.line_h * cy as f32,
                                             );
                                         Bounds::new(o, size(m.cell_w, m.line_h))
                                     });
@@ -961,42 +1038,7 @@ impl CanvasView {
                         )
                         .size_full(),
                     )
-                    .child(
-                        // Resize grip.
-                        div()
-                            .absolute()
-                            .right_0()
-                            .bottom_0()
-                            .size(px(GRIP * z))
-                            .cursor(CursorStyle::ResizeUpLeftDownRight)
-                            .child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |b, _, window, _| {
-                                        let c: Hsla = rgb(0x6c7086).into();
-                                        for k in 1..=3 {
-                                            let d = px(4. * k as f32 * z);
-                                            let s = px((2. * z).max(1.));
-                                            window.paint_quad(fill(
-                                                Bounds::new(
-                                                    point(b.right() - d, b.bottom() - s * 2.),
-                                                    size(s, s),
-                                                ),
-                                                c,
-                                            ));
-                                            window.paint_quad(fill(
-                                                Bounds::new(
-                                                    point(b.right() - s * 2., b.bottom() - d),
-                                                    size(s, s),
-                                                ),
-                                                c,
-                                            ));
-                                        }
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                    )
+                    .child(grip(z))
                     .into_any_element()
             }
         };
@@ -1173,10 +1215,10 @@ impl Focusable for CanvasView {
 /// Terminal cell size in world units (at zoom 1.0).
 fn terminal_cell_size(cx: &App) -> (f32, f32) {
     let ts = cx.text_system();
-    let font_size = px(terminal::BASE_FONT_SIZE);
+    let font_size = px(terminal::base_font_size());
     let id = ts.resolve_font(&terminal::term_font());
     let w = ts.advance(id, font_size, 'M').map(|s| f32::from(s.width)).unwrap_or(8.0);
-    (w, terminal::BASE_FONT_SIZE * terminal::LINE_HEIGHT_FACTOR)
+    (w, terminal::base_font_size() * terminal::line_height_factor())
 }
 
 impl CanvasView {
@@ -1337,7 +1379,7 @@ impl Render for CanvasView {
                     .absolute()
                     .size_full(),
             )
-            .children(self.regions.iter().filter(|_| maximized.is_none()).map(|r| self.render_region(r)))
+            .children(self.regions.iter().enumerate().filter(|_| maximized.is_none()).map(|(k, r)| self.render_region(k, r)))
             .child(
                 canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, window))
                     .absolute()
@@ -1625,6 +1667,56 @@ impl CanvasView {
                 let card = self.nodes.iter().find(|n| n.card.is_some())?.id;
                 self.toggle_minimize(card);
                 Some(("card-minimized", 300))
+            }
+            ("browser", 0) => {
+                // Give terminal-browser time to redraw at the app's cell size.
+                self.fly_to_fit_all();
+                Some(("fit", 4000))
+            }
+            ("browser", 1) => {
+                let web = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.tags.iter().any(|t| t == "browser")))?.id;
+                self.fly_to_node(web);
+                Some(("close", 2500))
+            }
+            ("browser", 2) => {
+                // Zoomed out, the page scales with the node.
+                self.camera.zoom *= 0.45;
+                Some(("zoomed-out", 800))
+            }
+            ("cards", 0) => {
+                // Two workspaces somewhere off to the right, one with the reviewer in it.
+                self.camera.pos = point(1600., 0.);
+                self.create_workspace("auth".into());
+                self.camera.pos = point(2900., 600.);
+                self.create_workspace("billing".into());
+                let rev = self.nodes.iter().position(|n| n.info.as_ref().is_some_and(|s| s.name == "rev"))?;
+                let r = &self.regions[self.regions.len() - 1];
+                self.nodes[rev].pos = point(r.pos.x + 60., r.pos.y + 80.);
+                self.fly_to_fit_all();
+                Some(("start", 700))
+            }
+            ("cards", 1) => {
+                // Resize a card as if by its grip, then select both cards and both workspaces.
+                let ci = self.nodes.iter().position(|n| n.card.is_some())?;
+                self.nodes[ci].size = size(380., 220.);
+                self.save_layout(ci);
+                self.selected = self.nodes.iter().filter(|n| n.card.is_some()).map(|n| n.id).collect();
+                self.selected_regions = self.regions.iter().enumerate().filter(|(_, r)| r.user.is_some()).map(|(k, _)| k).collect();
+                Some(("mixed-selection", 300))
+            }
+            ("cards", 2) => {
+                self.apply_arrangement(arrange::Arrangement::Row);
+                Some(("gliding", 600))
+            }
+            ("cards", 3) => {
+                self.fly_to_fit_all();
+                Some(("arranged-row", 700))
+            }
+            ("cards", 4) => {
+                self.clear_selection();
+                let card = self.nodes.iter().find(|n| n.card.is_some())?.id;
+                self.archive_cards(vec![card]);
+                Some(("archived", 600))
             }
             ("arrange", 0) => {
                 self.demo_fit_all(viewport);

@@ -238,6 +238,7 @@ impl CanvasView {
                 .child(header("WORKSPACES".into(), rgb(0x89b4fa).into()))
                 .children(workspaces)
                 .children(agent_els)
+                .children(self.render_archived(cx))
                 .into_any_element(),
         )
     }

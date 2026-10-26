@@ -413,9 +413,9 @@ Windows:
   collapsed. ▶ shows the setting is on. ⌘J still opens a minimized node that
   needs you.
 - **⌘K command palette.** The first nine rows are numbered, so ⌘K then a
-  digit runs one: 1 start agent, 2 start orchestrator, 3 new terminal, 4 todo
-  card, 5 blocked card, 6 workspace, 7 agents panel, 8 minimap, 9 next node
-  that needs you. Typing filters (fuzzy). Commands that need text ask for it
+  digit runs one: 1 start agent, 2 start orchestrator, 3 new terminal, 4 open
+  browser, 5 todo card, 6 blocked card, 7 workspace, 8 agents panel, 9
+  minimap. Typing filters (fuzzy). Commands that need text ask for it
   in the palette.
   - **Start agent** runs `claude` (with the first prompt, if given) in a login
     shell, in the focused agent's directory. With an orchestrator focused it
@@ -433,11 +433,26 @@ Windows:
 - **Minimap** (bottom right): workspaces, nodes colored by state, and the
   current view. Click or drag on it to move the camera. Both panels can be
   toggled from the palette, and the choice is saved.
-- Cards minimize and maximize like terminals. A card's minimized state is
-  saved with it.
-- **Select several:** ⇧-click headers, or ⇧-drag a freehand lasso around
-  agents and cards on empty canvas.
-  Dragging any selected header moves them all, and Esc or a click on empty
+- Cards minimize and maximize like terminals, and resize from their corner
+  grip. A card's minimized state and size are saved with it (card meta
+  `x,y,flags,w,h`).
+- **Archive or delete cards:** 📥 in a card's header (or ⌘W, or ⌘K → Archive)
+  hides it from the canvas but keeps it in the daemon; the agents panel lists
+  archived cards at the bottom with *restore* and ×. 🗑 (or ⌘K → Delete)
+  removes it for good. Both act on every selected card when cards are
+  selected. Agents see the same thing: `bgr card list` skips archived cards
+  (`--all` shows them), and `bgr card archive|restore|rm ID`.
+- **Todo cards** (blue) are checklists: each line is an item with a box to
+  click, and done items are struck through, with "Todo 2/5" in the header.
+  ⌘K → Create todo card takes items separated by `;`, and ⌘K → Add item adds
+  one to the focused todo card. The card text stays plain (`[ ] item` /
+  `[x] item` per line) so agents can use it: `bgr card add --color todo
+  "$(printf 'a\nb')"`, `bgr card check ID N [--undo]`, `bgr card add-item ID
+  TEXT`.
+- **Select several:** ⇧-click headers or workspace labels, or ⇧-drag a
+  freehand lasso on empty canvas (a workspace is in when the middle of its
+  label is). Dragging any selected header or label moves them all, with
+  everything inside the selected workspaces, and Esc or a click on empty
   canvas clears the selection.
 - **Arrange:** a bar above the selection offers Column, Row, Tidy (a grid as
   close to square as possible), and 2, 3 or 4 columns. Or press **⌘L**, then
@@ -445,13 +460,14 @@ Windows:
   selected, ⌘L arranges the focused orchestrator's workers next to it (or,
   from a worker, it and its siblings). Order follows where the nodes
   already are, so you can drag one to change its slot and re-run.
-  Minimized nodes take only their header's height.
+  Minimized nodes take only their header's height. Selected workspaces are
+  arranged as whole blocks and carry their contents.
 - Both flags are saved in the daemon with the node's position (session meta
   `x,y,flags`), so they survive restarting the app.
 
 Agents (rounds 4–6, §10–12):
 - **⌘J** flies to the next node that needs you. **⌘B** drops a red "blocked"
-  card on the focused terminal. **⌘W** on a card removes it.
+  card on the focused terminal. **⌘W** on a card archives it.
 - `bgr --help` lists everything. The ones you'll use most:
   ```
   bgr spawn --role worker --name w1 --prompt "fix the flaky test"   # claude by default
@@ -462,7 +478,7 @@ Agents (rounds 4–6, §10–12):
   bgr mail read            bgr wait w1 --until blocked,done
   bgr hook claude --print-settings > .claude/bg-hooks.json          # then claude --settings ...
   ```
-- After upgrading, run `battleground-daemon stop` once: the protocol is now v4
+- After upgrading, run `battleground-daemon stop` once: the protocol is now v5
   and an old daemon refuses new clients. This ends the sessions it holds.
 
 ## 9. Updated recommendation and open risks
@@ -780,3 +796,147 @@ Tests:
 Size: rounds 4–6 added about 2,900 lines across 15 files, including tests.
 That's roughly 1,400 for the CLI, the tracker and the canvas attention code,
 and the rest in protocol, daemon and canvas changes.
+
+## 14. Round 7: browser nodes (terminal-browser)
+
+**Result: works.** A live web page renders in a canvas node, zooms and pans
+with the canvas, and agents can read and drive it.
+
+How:
+- terminal-browser draws with the **Kitty graphics protocol**. libghostty-vt
+  0.2.2 already parses it and stores images (`kitty-graphics` is a default
+  feature). It only needs a storage limit, plus a PNG decoder for `f=100`
+  images (ours uses the `image` crate; the crate's own decoder has no public
+  constructor).
+- `src/kitty.rs` reads each terminal's placements, converts each image to a
+  BGRA gpui image once per generation, and paints it at its cell position,
+  scaled by on-screen cell size. Replaced images are freed from gpui's sprite
+  atlas, because terminal-browser replaces its frame many times a second.
+- What terminal-browser sends, from a recording: it probes `a=q` for direct,
+  file and shared-memory transfer, then uses direct, zlib-compressed RGBA
+  chunks (`a=T,f=32,o=z,t=d`), replacing image 1 at the top-left on each
+  change. A static page costs about 20 KB per frame. It asks for the cell
+  size (CSI 14t/16t), SGR-pixel mouse (mode 1016) and the Kitty keyboard.
+- **Pixel density:** programs are told cells are 2× their on-screen size in
+  points, so the page renders at Retina resolution. The mouse encoder now
+  uses that same reported cell size, so pixel-mouse clicks land where you
+  click.
+- **Reattach:** the daemon's snapshot is text only. When an app attaches to
+  a session that is showing images, the daemon sends the program SIGWINCH so
+  it redraws. Programs that don't redraw on SIGWINCH (a one-off `icat`) lose
+  their image on reattach; the fix is for the daemon to replay the images it
+  stores. Not done yet.
+- Sessions no longer inherit the outer terminal's variables (`HERDR_*`,
+  `GHOSTTY_*`, `KITTY_*`, `TMUX*`, ...). Without this, terminal-browser
+  started from a daemon launched inside herdr would try to split herdr's
+  panes.
+
+Using it:
+- ⌘K → **Open browser** (row 4) asks for a URL or a port. It always runs on
+  this machine (it needs a local, headed session). With a node on a remote
+  host focused, it adds `--ssh <host>`, so `3000` opens that host's
+  `localhost:3000`. Not yet tried against a real remote host.
+- Agents: `bgr browse URL|PORT [--name N] [--size 120x38]` prints
+  `{"id": N, "browser": "KEY"}`. They drive the page with
+  `terminal-browser action --browser KEY -- snapshot | click @e3 | fill @e5 "x" | eval "..."`.
+  Without `--browser`, `action` looks for "the browser in this terminal
+  tab", which means nothing inside Battleground.
+
+Open:
+- Clicking, scrolling and typing in the page have only been checked at the
+  protocol level. They need a hands-on try.
+- Remote sessions: images stream through the daemon connection, so over ssh
+  the same lag the vault notes describe will apply. That's why browser
+  nodes are local only.
+- terminal-browser has adapters for terminals it can split (herdr, Ghostty,
+  kitty, tmux, ...). A Battleground adapter (or `bgr browse` matching by tty,
+  which `ls --json` reports) would let `action` find "this" browser without
+  a key.
+
+## 15. Round 8: the daemon remembers (daily-driver hardening)
+
+Restarting the daemon used to lose everything. Now each daemon keeps a SQLite
+file next to its socket (`daemon.sock` → `daemon.db`, WAL mode).
+- **What it saves:**
+  - sessions: the original command, env and cwd, plus name, role, tags,
+    parent, layout meta, last pwd and size;
+  - cards, mail, and the id counters.
+- **How it saves:** writes go through on every change. A session's row is only
+  rewritten when one of the kept fields changes, so title spinners don't
+  write.
+- **On start:** the daemon starts every saved session again with the same id,
+  so the canvas layout, pinned cards and mail still line up.
+  - A shell starts in its last known directory (OSC 7 pwd, else the original
+    cwd).
+  - A program can record a better restart command with
+    `ClientMsg::SetRestore` / `bgr on-restart -- <cmd>`.
+  - The Claude hook does this on `SessionStart`: `claude <its flags> --settings <hooks> --resume <session id>`,
+    in the hook's cwd. Quitting Claude on purpose (`/exit`, ctrl-d) clears it.
+- **Sessions that ended on their own:** the daemon writes a heartbeat every
+  15s. On restart, a session that ended before the last heartbeat stays ended
+  and is dropped. One that ended after it went down with the daemon (reboot,
+  crash) and is started again.
+- **No sync between machines:** each machine's daemon owns its own sessions,
+  and the app already draws every daemon on one canvas. If cross-machine
+  cards or mail ever matter, they'd be messages to the owning daemon, not
+  replication.
+- **Hooks everywhere:**
+  - Agents from ⌘K now start as
+    `claude --settings "$(bgr hook claude --print-settings)"`, falling back to
+    plain `claude` when `bgr` isn't on PATH.
+  - `bgr spawn` adds the hooks for any `claude` command, and passes Claude's
+    flags in `BG_CLAUDE_FLAGS` so the resume command keeps them.
+- **Protocol v6** (`SetRestore`).
+- **Tested:**
+  - `restart_restores_sessions_cards_and_mail` kills the daemon with SIGKILL
+    and checks that sessions (names, roles, tags, layout), unread counts,
+    cards, mail, restore commands and id counters all come back.
+  - By hand: a real Claude agent was told a codeword, the daemon was killed
+    with -9 and restarted, and the resumed agent answered with the codeword.
+    Hook states kept working.
+- **Not done:**
+  - Scrollback isn't saved; a resumed Claude redraws its conversation, but a
+    shell starts blank.
+  - A prompt given inside the `bgr spawn -- claude ... "prompt"` command is
+    treated as a flag and would be re-sent on resume; use `--prompt`.
+  - Shell pwd needs OSC 7 from the shell; without it a shell restarts in its
+    original directory.
+
+## 16. Config file (KDL)
+
+`~/.config/battleground/config.kdl` (or `$XDG_CONFIG_HOME/...`, or
+`$BG_CONFIG`). It's read by the app at start, by the daemon when it spawns a
+session, and by `bgr`. It lives in its own crate, `battleground-config`, using
+`kdl` 6 (KDL v2).
+
+```kdl
+font "Menlo" size=13 line-height=1.3
+terminal padding=6 scrollback=10000
+shell "/bin/zsh"                       // this machine's new terminals
+agent "claude" "--model" "opus"        // ⌘K → Start agent
+browser home="https://example.com" size="120x38"
+host "mini"                            // ssh mini battleground-daemon proxy
+host "nas" daemon="~/bin/battleground-daemon"
+host "box" command="ssh -p 2222 box battleground-daemon proxy"
+```
+
+- **Mistakes never block startup.** Each problem is reported with its line
+  number and the default is used instead:
+  - an unknown setting or property;
+  - a value out of range or of the wrong type;
+  - a duplicate host;
+  - a syntax error.
+
+  The app shows the first problem in the status bar.
+- **`bgr config` commands:**
+  - `path`;
+  - `check` (exits 1 on problems);
+  - `default` (prints the commented template);
+  - `init` (writes the template).
+- **Hosts:** `BG_HOSTS` still works and wins over a config host of the same
+  name.
+- **The `agent` setting:** any command can be used. A `claude` command gets
+  the hooks added, and its flags go into `BG_CLAUDE_FLAGS` so the resume
+  command keeps them.
+- **Not yet:** live reload (restart the app; sessions survive), keybindings,
+  colors/theme.

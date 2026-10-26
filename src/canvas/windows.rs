@@ -31,15 +31,17 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
         "Nodes",
         &[
             ("click", "focus (type into a terminal)"),
-            ("drag header · corner", "move · resize"),
+            ("drag header · corner", "move · resize (terminals and cards)"),
             ("⌘M · – (+ restores)", "minimize to the header"),
             ("⌘↩ · □ · double-click header", "maximize to the window"),
             ("⌘⇧M · ▼ workers", "minimize this node's workers, now and new ones"),
             ("🔒 in an orchestrator's header", "its workers move when you drag it"),
-            ("⇧-click header · ⇧-drag a lasso", "select agents and cards (drag a header to move them all)"),
-            ("⌘L then V · H · G · 1–9", "arrange: column · row · tidy grid · N columns"),
+            ("⇧-click header or workspace label · ⇧-drag a lasso", "select agents, cards and workspaces (drag one to move them all)"),
+            ("⌘L then V · H · G · 1–9", "arrange the selection: column · row · tidy grid · N columns"),
             ("⌘T", "new terminal"),
-            ("⌘W", "close (ends the session)"),
+            ("⌘W", "close (ends the session); on a card, archive it"),
+            ("📥 · 🗑 in a card's header", "archive (restore from the agents panel) · delete"),
+            ("click a todo item's box", "tick it (⌘K → Add item adds one)"),
             ("⌘B", "park: red \"don't touch\" card"),
         ],
     ),
@@ -104,8 +106,8 @@ impl CanvasView {
         let (vw, vh) = viewport;
         let h = vh - STATUS_H;
         if let Some(s) = self.session_of(ni) {
-            let cols = ((vw - 2. * terminal::PADDING) / self.cell.0).floor().max(10.) as u16;
-            let rows = ((h - HEADER_H - 2. * terminal::PADDING) / self.cell.1).floor().max(3.) as u16;
+            let cols = ((vw - 2. * terminal::padding()) / self.cell.0).floor().max(10.) as u16;
+            let rows = ((h - HEADER_H - 2. * terminal::padding()) / self.cell.1).floor().max(3.) as u16;
             self.terminals[s].resize(cols, rows);
         }
         self.nodes[ni].size = size(vw, h);
@@ -217,6 +219,10 @@ impl CanvasView {
             add(label, on, |v, id| v.toggle_minimize_workers(id));
             let lock = if n.lock_workers { "🔒" } else { "🔓" };
             add(lock.into(), n.lock_workers, |v, id| v.toggle_lock_workers(id));
+        }
+        if n.card.is_some() {
+            add("📥".into(), false, |v, id| v.archive_cards(vec![id]));
+            add("🗑".into(), false, |v, id| v.delete_cards(vec![id]));
         }
         add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id| v.toggle_minimize(id));
         add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id| v.toggle_maximize(id));

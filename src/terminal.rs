@@ -39,17 +39,35 @@ use libghostty_vt::{
 use crate::pty::{LocalPty, PtyBackend};
 
 /// Font size at zoom 1.0. The terminal grid is laid out in these units.
-pub const BASE_FONT_SIZE: f32 = 13.0;
-pub const LINE_HEIGHT_FACTOR: f32 = 1.3;
-pub const PADDING: f32 = 6.0;
+pub fn base_font_size() -> f32 {
+    crate::settings::get().font.size
+}
+
+pub fn line_height_factor() -> f32 {
+    crate::settings::get().font.line_height
+}
+
+pub fn padding() -> f32 {
+    crate::settings::get().padding
+}
 /// Below this on-screen font size, draw colored blocks instead of glyphs.
 const MIN_GLYPH_FONT_PX: f32 = 6.0;
-/// Virtual integer cell size used when talking to libghostty's mouse/selection APIs.
+/// Programs are told cells are this many times their on-screen size in points,
+/// so images they draw (terminal-browser) stay sharp on Retina screens and when
+/// zoomed in a little.
+const PIXEL_DENSITY: f32 = 2.0;
+
+/// Whole-pixel cell size reported to programs (CSI 14t/16t, images, pixel mouse).
+pub fn reported_cell(cell_w: f32, cell_h: f32) -> (u32, u32) {
+    (((cell_w * PIXEL_DENSITY) as u32).max(1), ((cell_h * PIXEL_DENSITY) as u32).max(1))
+}
+
+/// Virtual integer cell size used when talking to libghostty's selection APIs.
 const VCW: f32 = 10.0;
 const VCH: f32 = 20.0;
 
 pub fn term_font() -> Font {
-    font("Menlo")
+    font(crate::settings::get().font.family.clone())
 }
 
 /// Everything needed to paint one terminal frame, as plain data
@@ -64,6 +82,12 @@ pub struct TermFrame {
     pub cursor_style: CursorShape,
     pub cursor_color: Hsla,
     pub exited: bool,
+    /// Kitty graphics placements, and the cell size (in pixels) the program
+    /// was told, which their sizes are in.
+    pub images: Vec<crate::kitty::Placed>,
+    pub cell_px: (f32, f32),
+    /// Replaced images to free from the sprite atlas when painting.
+    pub stale_images: Rc<std::cell::RefCell<Vec<std::sync::Arc<gpui::RenderImage>>>>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
@@ -138,6 +162,7 @@ pub struct TerminalSession {
     /// Mouse buttons currently pressed and reported to the app.
     app_buttons: u8,
     focused: bool,
+    kitty: crate::kitty::Cache,
 }
 
 fn hsla(c: RgbColor) -> Hsla {
@@ -200,9 +225,11 @@ impl TerminalSession {
         cell_h: f32,
         answer_queries: bool,
     ) -> Result<Self> {
-        let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: 10_000 })?;
-        term.resize(cols, rows, cell_w as u32, cell_h as u32)?;
-        backend.resize(cols, rows, (cols as f32 * cell_w) as u16, (rows as f32 * cell_h) as u16);
+        let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: crate::settings::get().scrollback })?;
+        let (pw, ph) = reported_cell(cell_w, cell_h);
+        term.resize(cols, rows, pw, ph)?;
+        crate::kitty::enable(&mut term);
+        backend.resize(cols, rows, (cols as u32 * pw) as u16, (rows as u32 * ph) as u16);
         if answer_queries {
             let b = backend.clone();
             term.on_pty_write(move |_t, data| b.write(data))?;
@@ -260,6 +287,7 @@ impl TerminalSession {
             selecting: false,
             app_buttons: 0,
             focused: false,
+            kitty: Default::default(),
         })
     }
 
@@ -296,13 +324,9 @@ impl TerminalSession {
         }
         self.cols = cols;
         self.rows = rows;
-        let _ = self.term.resize(cols, rows, self.cell_w as u32, self.cell_h as u32);
-        self.backend.resize(
-            cols,
-            rows,
-            (cols as f32 * self.cell_w) as u16,
-            (rows as f32 * self.cell_h) as u16,
-        );
+        let (pw, ph) = reported_cell(self.cell_w, self.cell_h);
+        let _ = self.term.resize(cols, rows, pw, ph);
+        self.backend.resize(cols, rows, (cols as u32 * pw) as u16, (rows as u32 * ph) as u16);
         self.dirty = true;
     }
 
@@ -454,7 +478,10 @@ impl TerminalSession {
     }
 
     fn send_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, local: (f32, f32), m: &Modifiers) {
-        let (vx, vy) = self.virtual_pos(local);
+        // In the pixel space the program was told about, so SGR-pixel mouse
+        // reports (mode 1016, used by terminal-browser) land where you clicked.
+        let (pw, ph) = reported_cell(self.cell_w, self.cell_h);
+        let (vx, vy) = (local.0 / self.cell_w * pw as f32, local.1 / self.cell_h * ph as f32);
         self.mouse_event
             .set_action(action)
             .set_button(button)
@@ -465,10 +492,10 @@ impl TerminalSession {
             .mouse_encoder
             .set_options_from_terminal(&self.term)
             .set_size(mouse::EncoderSize {
-                screen_width: (self.cols as f32 * VCW) as u32,
-                screen_height: (self.rows as f32 * VCH) as u32,
-                cell_width: VCW as u32,
-                cell_height: VCH as u32,
+                screen_width: self.cols as u32 * pw,
+                screen_height: self.rows as u32 * ph,
+                cell_width: pw,
+                cell_height: ph,
                 padding_top: 0,
                 padding_bottom: 0,
                 padding_left: 0,
@@ -597,6 +624,12 @@ impl TerminalSession {
                 _ => CursorShape::Block,
             },
             exited: self.exited,
+            images: self.kitty.placements(&self.term),
+            cell_px: {
+                let (pw, ph) = reported_cell(self.cell_w, self.cell_h);
+                (pw as f32, ph as f32)
+            },
+            stale_images: self.kitty.stale.clone(),
             ..Default::default()
         };
         if snapshot.cursor_visible()?
@@ -693,14 +726,14 @@ pub struct CellMetrics {
 }
 
 pub fn cell_metrics(zoom: f32, window: &Window) -> CellMetrics {
-    let font_size = px(BASE_FONT_SIZE * zoom);
+    let font_size = px(base_font_size() * zoom);
     let font_id = window.text_system().resolve_font(&term_font());
     let cell_w = window
         .text_system()
         .advance(font_id, font_size, 'M')
         .map(|s| s.width)
         .unwrap_or(font_size * 0.6);
-    CellMetrics { font_size, cell_w, line_h: font_size * LINE_HEIGHT_FACTOR }
+    CellMetrics { font_size, cell_w, line_h: font_size * line_height_factor() }
 }
 
 /// Paint a terminal frame into `bounds` at the given zoom.
@@ -718,7 +751,7 @@ pub fn paint_frame(
 
     let CellMetrics { font_size, cell_w, line_h } = cell_metrics(zoom, window);
     let base = term_font();
-    let origin = bounds.origin + point(px(PADDING * zoom), px(PADDING * zoom));
+    let origin = bounds.origin + point(px(padding() * zoom), px(padding() * zoom));
     let cell_origin = |col: u16, row: usize| origin + point(cell_w * col as f32, line_h * row as f32);
 
     for &(row, col, len, color) in &frame.bg_spans {
@@ -727,6 +760,10 @@ pub fn paint_frame(
             color,
         ));
     }
+
+    crate::kitty::drop_stale(&frame.stale_images, window);
+    let image_scale = (f32::from(cell_w) / frame.cell_px.0, f32::from(line_h) / frame.cell_px.1);
+    crate::kitty::paint(&frame.images, true, origin, image_scale, frame.cell_px, window);
 
     if font_size < px(MIN_GLYPH_FONT_PX) {
         // Zoomed far out: one colored block per word. Much cheaper than shaping,
@@ -765,6 +802,9 @@ pub fn paint_frame(
             }
         }
     }
+
+    // Images placed above the text (the default; terminal-browser draws here).
+    crate::kitty::paint(&frame.images, false, origin, image_scale, frame.cell_px, window);
 
     if let Some((cx_, cy)) = frame.cursor {
         let at = cell_origin(cx_, cy as usize);

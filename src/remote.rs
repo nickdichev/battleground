@@ -22,6 +22,15 @@ pub struct HostSpec {
 }
 
 impl HostSpec {
+    /// The ssh destination, for hosts reached with `ssh <target> ...`.
+    pub fn ssh_target(&self) -> Option<&str> {
+        let (prog, args) = self.command.split_first()?;
+        if !prog.ends_with("ssh") {
+            return None;
+        }
+        args.iter().map(String::as_str).find(|a| !a.starts_with('-'))
+    }
+
     /// The daemon on this machine: the `battleground-daemon` binary next to
     /// this executable (cargo puts them side by side), else from PATH.
     pub fn local() -> Self {
@@ -40,6 +49,24 @@ impl HostSpec {
     /// A bare name means `ssh <name> battleground-daemon proxy`.
     pub fn from_env() -> Vec<Self> {
         let Ok(spec) = std::env::var("BG_HOSTS") else { return Vec::new() };
+        Self::parse_env(&spec)
+    }
+
+    /// `host` entries from the config file, then `BG_HOSTS` (which wins on a
+    /// name both have).
+    pub fn configured() -> Vec<Self> {
+        let mut hosts: Vec<Self> =
+            crate::settings::get().hosts.iter().map(|h| Self { name: h.name.clone(), command: h.command.clone() }).collect();
+        for h in Self::from_env() {
+            match hosts.iter_mut().find(|x| x.name == h.name) {
+                Some(x) => *x = h,
+                None => hosts.push(h),
+            }
+        }
+        hosts
+    }
+
+    fn parse_env(spec: &str) -> Vec<Self> {
         spec.split(';')
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -171,6 +198,8 @@ pub struct Layout {
     pub lock_workers: bool,
     /// Written by the app (has a flags field), as opposed to `bgr spawn --at`.
     pub from_app: bool,
+    /// Size, for nodes the user sizes freely (cards). Terminals size by their grid.
+    pub size: Option<(f32, f32)>,
 }
 
 impl Layout {
@@ -192,7 +221,10 @@ impl Layout {
         if flags.is_empty() {
             flags.push('-');
         }
-        format!("{:.0},{:.0},{flags}", self.x, self.y)
+        match self.size {
+            Some((w, h)) => format!("{:.0},{:.0},{flags},{w:.0},{h:.0}", self.x, self.y),
+            None => format!("{:.0},{:.0},{flags}", self.x, self.y),
+        }
     }
 
     pub fn decode(meta: &str) -> Option<Self> {
@@ -201,7 +233,9 @@ impl Layout {
         let y = parts.next()?.trim().parse().ok()?;
         let flags = parts.next();
         let has = |c| flags.is_some_and(|f| f.contains(c));
-        Some(Self { x, y, minimized: has('m'), minimize_workers: has('w'), lock_workers: has('l'), from_app: flags.is_some() })
+        let mut num = || parts.next().and_then(|p| p.trim().parse::<f32>().ok());
+        let size = num().zip(num());
+        Some(Self { x, y, minimized: has('m'), minimize_workers: has('w'), lock_workers: has('l'), from_app: flags.is_some(), size })
     }
 }
 
@@ -211,9 +245,12 @@ mod layout_tests {
 
     #[test]
     fn layout_round_trips_and_reads_bare_positions() {
-        let l = Layout { x: 10., y: -20., minimized: true, minimize_workers: true, lock_workers: true, from_app: true };
+        let l = Layout { x: 10., y: -20., minimized: true, minimize_workers: true, lock_workers: true, from_app: true, size: None };
         assert_eq!(l.encode(), "10,-20,mwl");
         assert_eq!(Layout::decode(&l.encode()), Some(l));
+        let sized = Layout { size: Some((300., 180.)), ..l };
+        assert_eq!(sized.encode(), "10,-20,mwl,300,180");
+        assert_eq!(Layout::decode(&sized.encode()), Some(sized));
         assert_eq!(Layout::decode("5,6,-"), Some(Layout { from_app: true, ..Layout::at(5., 6.) }));
         // `bgr spawn --at 5,6`: a position, but the app hasn't applied defaults yet.
         assert_eq!(Layout::decode("5,6"), Some(Layout::at(5., 6.)));

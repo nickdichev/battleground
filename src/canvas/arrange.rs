@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, Point, Size, div, point, prelude::*, px, rgb};
 
-use super::{CanvasView, Node};
+use super::CanvasView;
 
 /// Space between arranged nodes, in world units.
 const GAP: f32 = 32.0;
@@ -62,9 +62,19 @@ pub fn arrange(sizes: &[Size<f32>], a: Arrangement, gap: f32) -> Vec<Point<f32>>
     (0..sizes.len()).map(|k| point(offset(&col_w, k % cols), offset(&row_h, k / cols))).collect()
 }
 
-/// A node moving to a new spot (animation).
+/// Something that can be selected and arranged.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Item {
+    Node(usize),
+    /// A workspace, by index into `regions`.
+    Region(usize),
+}
+
+/// A node or workspace moving to a new spot (animation). A workspace carries
+/// `riders`: the nodes inside it, with their offsets from its corner.
 pub struct Glide {
-    node: usize,
+    item: Item,
+    riders: Vec<(usize, Point<f32>)>,
     from: Point<f32>,
     to: Point<f32>,
     start: Instant,
@@ -83,12 +93,52 @@ impl CanvasView {
         }
     }
 
+    pub(super) fn toggle_selected_region(&mut self, k: usize) {
+        if let Some(at) = self.selected_regions.iter().position(|&r| r == k) {
+            self.selected_regions.remove(at);
+        } else {
+            self.selected_regions.push(k);
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.selected_regions.clear();
+    }
+
+    /// How many things are selected, nodes and workspaces.
+    pub(super) fn selection_count(&self) -> usize {
+        self.selected.iter().filter(|&&id| self.node_index(id).is_some()).count() + self.selected_regions.len()
+    }
+
+    /// Nodes that move when the selection moves: the selected ones and
+    /// everything inside a selected workspace (pinned cards follow their node).
+    pub(super) fn selection_movers(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.selected.clone();
+        for &k in &self.selected_regions {
+            out.extend(self.nodes_in_region(k));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|&id| self.node_index(id).is_some_and(|i| self.nodes[i].pin.is_none()));
+        out
+    }
+
     /// Select the nodes (and loose cards) the lasso goes around: a node is in
-    /// when its center or the middle of its header is inside.
+    /// when its center or the middle of its header is inside. A workspace is
+    /// in when the middle of its label strip is.
     pub(super) fn select_in_lasso(&mut self, lasso: &[Point<f32>]) {
         if lasso.len() < 3 {
             return;
         }
+        self.selected_regions = self
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.user.is_some())
+            .filter(|(_, r)| inside(lasso, point(r.pos.x + r.size.width / 2., r.pos.y + super::workspaces::LABEL_H / 2.)))
+            .map(|(k, _)| k)
+            .collect();
         self.selected = self
             .nodes
             .iter()
@@ -107,15 +157,15 @@ impl CanvasView {
     /// What a layout applies to: the selection, else the focused node's
     /// workers, else the focused worker and its siblings. Returns node ids,
     /// and where the group's top-left corner goes.
-    fn layout_targets(&self) -> Option<(Vec<usize>, Point<f32>)> {
-        let ids: Vec<usize> = self.selected.iter().copied().filter(|&id| self.node_index(id).is_some()).collect();
-        if ids.len() >= 2 {
-            let (x, y) = ids
+    fn layout_targets(&self) -> Option<(Vec<Item>, Point<f32>)> {
+        let items = self.selected_items();
+        if items.len() >= 2 {
+            let (x, y) = items
                 .iter()
-                .filter_map(|&id| self.node_index(id))
-                .map(|i| self.nodes[i].pos)
+                .filter_map(|&it| self.item_rect(it))
+                .map(|(p, _)| p)
                 .fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
-            return Some((ids, point(x, y)));
+            return Some((items, point(x, y)));
         }
         let fi = self.node_index(self.focused_node?)?;
         let workers = self.workers_of(fi);
@@ -130,56 +180,111 @@ impl CanvasView {
         };
         let p = &self.nodes[parent];
         let anchor = point(p.pos.x + p.size.width + 80., p.pos.y);
-        Some((workers.into_iter().map(|i| self.nodes[i].id).collect(), anchor))
+        Some((workers.into_iter().map(|i| Item::Node(self.nodes[i].id)).collect(), anchor))
+    }
+
+    /// The selection as things to arrange: selected workspaces, and selected
+    /// nodes that aren't inside one of them (those move with their workspace).
+    fn selected_items(&self) -> Vec<Item> {
+        let carried: Vec<usize> = self.selected_regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
+        let regions = self.selected_regions.iter().filter(|&&k| k < self.regions.len()).map(|&k| Item::Region(k));
+        let nodes = self
+            .selected
+            .iter()
+            .filter(|&&id| self.node_index(id).is_some() && !carried.contains(&id))
+            .map(|&id| Item::Node(id));
+        regions.chain(nodes).collect()
+    }
+
+    /// Where an item is and how big it looks, in world units.
+    fn item_rect(&self, item: Item) -> Option<(Point<f32>, Size<f32>)> {
+        match item {
+            Item::Node(id) => self.node_index(id).map(|i| (self.nodes[i].pos, self.nodes[i].shown_size())),
+            Item::Region(k) => self.regions.get(k).map(|r| (r.pos, r.size)),
+        }
+    }
+
+    fn set_item_pos(&mut self, item: Item, p: Point<f32>) {
+        match item {
+            Item::Node(id) => {
+                if let Some(i) = self.node_index(id) {
+                    self.nodes[i].pos = p;
+                }
+            }
+            Item::Region(k) => {
+                if let Some(r) = self.regions.get_mut(k) {
+                    r.pos = p;
+                }
+            }
+        }
     }
 
     pub(super) fn apply_arrangement(&mut self, a: Arrangement) {
-        let Some((ids, anchor)) = self.layout_targets() else {
-            self.status = "Select nodes first (⇧-click headers or ⇧-drag a box), or focus an orchestrator".into();
+        let Some((items, anchor)) = self.layout_targets() else {
+            self.status = "Select things first (⇧-click headers or workspace labels, or ⇧-drag a lasso), or focus an orchestrator".into();
             return;
         };
         if self.maximized.is_some() {
             self.restore_maximized();
         }
         // Keep the current reading order: rows for a row, columns for a column.
-        let mut order: Vec<(usize, Point<f32>, Size<f32>)> = ids
-            .iter()
-            .filter_map(|&id| self.node_index(id))
-            .map(|i| (self.nodes[i].id, self.nodes[i].pos, self.nodes[i].shown_size()))
-            .collect();
+        let mut order: Vec<(Item, Point<f32>, Size<f32>)> =
+            items.iter().filter_map(|&it| self.item_rect(it).map(|(p, s)| (it, p, s))).collect();
         match a {
             Arrangement::Row => order.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y))),
             _ => order.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x))),
         }
         let sizes: Vec<Size<f32>> = order.iter().map(|o| o.2).collect();
         let now = Instant::now();
-        for ((id, from, _), off) in order.iter().zip(arrange(&sizes, a, GAP)) {
-            self.glides.retain(|g| g.node != *id);
-            self.glides.push(Glide { node: *id, from: *from, to: point(anchor.x + off.x, anchor.y + off.y), start: now });
+        for ((item, from, _), off) in order.iter().zip(arrange(&sizes, a, GAP)) {
+            let riders = match *item {
+                Item::Region(k) => self
+                    .nodes_in_region(k)
+                    .into_iter()
+                    .filter_map(|id| self.node_index(id).map(|i| (id, point(self.nodes[i].pos.x - from.x, self.nodes[i].pos.y - from.y))))
+                    .collect(),
+                Item::Node(_) => Vec::new(),
+            };
+            // A node now riding a workspace stops its own glide.
+            let rider_ids: Vec<usize> = riders.iter().map(|r| r.0).collect();
+            self.glides.retain(|g| g.item != *item && !matches!(g.item, Item::Node(id) if rider_ids.contains(&id)));
+            self.glides.push(Glide { item: *item, riders, from: *from, to: point(anchor.x + off.x, anchor.y + off.y), start: now });
         }
-        self.status = format!("Arranged {} nodes in {}", order.len(), a.label());
+        self.status = format!("Arranged {} in {}", plural(order.len()), a.label());
         self.layout_keys = false;
     }
 
     /// Move gliding nodes along; save each one's spot when it lands.
     /// Returns true while any are still moving.
     pub(super) fn step_glides(&mut self) -> bool {
-        let mut landed = Vec::new();
-        for g in &self.glides {
+        let glides = std::mem::take(&mut self.glides);
+        let mut landed: Vec<usize> = Vec::new();
+        let mut region_landed = false;
+        for g in glides {
             let t = (g.start.elapsed().as_secs_f32() / GLIDE.as_secs_f32()).min(1.);
             let t = 1. - (1. - t) * (1. - t) * (1. - t);
-            if let Some(i) = self.nodes.iter().position(|n| n.id == g.node) {
-                self.nodes[i].pos = point(g.from.x + (g.to.x - g.from.x) * t, g.from.y + (g.to.y - g.from.y) * t);
+            let p = point(g.from.x + (g.to.x - g.from.x) * t, g.from.y + (g.to.y - g.from.y) * t);
+            self.set_item_pos(g.item, p);
+            for &(id, off) in &g.riders {
+                self.set_item_pos(Item::Node(id), point(p.x + off.x, p.y + off.y));
             }
-            if t >= 1. {
-                landed.push(g.node);
+            if t < 1. {
+                self.glides.push(g);
+                continue;
             }
+            match g.item {
+                Item::Node(id) => landed.push(id),
+                Item::Region(_) => region_landed = true,
+            }
+            landed.extend(g.riders.iter().map(|r| r.0));
         }
-        self.glides.retain(|g| !landed.contains(&g.node));
         for id in landed {
             if let Some(i) = self.node_index(id) {
                 self.save_layout(i);
             }
+        }
+        if region_landed {
+            self.save_prefs();
         }
         !self.glides.is_empty()
     }
@@ -201,17 +306,16 @@ impl CanvasView {
         true
     }
 
-    /// Screen-space box around the selection, if 2+ nodes are selected.
+    /// Screen-space box around the selection, if 2+ things are selected.
     fn selection_bounds(&self) -> Option<(Point<f32>, Point<f32>)> {
-        let nodes: Vec<&Node> = self.selected.iter().filter_map(|&id| self.node_index(id)).map(|i| &self.nodes[i]).collect();
-        if nodes.len() < 2 {
+        let items = self.selected_items();
+        if items.len() < 2 {
             return None;
         }
         let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
-        for n in nodes {
-            let s = n.shown_size();
-            a = point(a.x.min(n.pos.x), a.y.min(n.pos.y));
-            b = point(b.x.max(n.pos.x + s.width), b.y.max(n.pos.y + s.height));
+        for (p, s) in items.into_iter().filter_map(|it| self.item_rect(it)) {
+            a = point(a.x.min(p.x), a.y.min(p.y));
+            b = point(b.x.max(p.x + s.width), b.y.max(p.y + s.height));
         }
         Some((self.camera.world_to_screen(a), self.camera.world_to_screen(b)))
     }
@@ -219,7 +323,7 @@ impl CanvasView {
     /// The layout bar floating above a selection.
     pub(super) fn render_selection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (a, b) = self.selection_bounds()?;
-        let count = self.selected.iter().filter(|&&id| self.node_index(id).is_some()).count();
+        let count = self.selection_count();
         let button = |label: &'static str, arr: Arrangement| {
             div()
                 .px_2()
@@ -375,4 +479,8 @@ mod lasso_tests {
         assert!(!inside(&l, point(8., 8.)));
         assert!(!inside(&l, point(-1., 5.)));
     }
+}
+
+fn plural(n: usize) -> String {
+    if n == 1 { "1 thing".into() } else { format!("{n} things") }
 }
