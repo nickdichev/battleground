@@ -22,6 +22,14 @@ pub struct HostSpec {
 }
 
 impl HostSpec {
+    /// The iroh id, for hosts reached with `battleground-link proxy <id>`.
+    pub fn link_id(&self) -> Option<&str> {
+        match self.command.as_slice() {
+            [prog, sub, id, ..] if prog.ends_with("battleground-link") && sub == "proxy" => Some(id),
+            _ => None,
+        }
+    }
+
     /// The ssh destination, for hosts reached with `ssh <target> ...`.
     pub fn ssh_target(&self) -> Option<&str> {
         let (prog, args) = self.command.split_first()?;

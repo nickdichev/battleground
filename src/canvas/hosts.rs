@@ -543,17 +543,36 @@ impl CanvasView {
             u if u.chars().all(|c| c.is_ascii_digit()) => format!("localhost:{u}"),
             u => u.to_string(),
         };
-        let via = self
+        let remote = self
             .focused_node
             .and_then(|id| self.node_index(id))
             .and_then(|ni| self.nodes[ni].remote)
             .map(|(h, _)| h)
             .filter(|&h| h != 0)
-            .and_then(|h| self.hosts[h].spec.ssh_target().map(str::to_string));
-        let mut args = vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.to_string(), "sh".into(), url.clone()];
-        if let Some(target) = &via {
-            args.extend(["--ssh".to_string(), target.clone()]);
-        }
+            .map(|h| &self.hosts[h].spec);
+        let link = remote.and_then(|s| s.link_id()).map(str::to_string);
+        let via = match &link {
+            Some(_) => remote.map(|s| s.name.clone()),
+            None => remote.and_then(|s| s.ssh_target()).map(str::to_string),
+        };
+        let args = match &link {
+            // iroh host: this session runs its own SOCKS proxy whose connections
+            // are made on that host, and the browser goes through it. Needs a
+            // terminal-browser that takes --socks-port.
+            Some(id) => vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc '
+                id=$1; shift
+                f=$(mktemp); battleground-link socks "$id" > "$f" & socks=$!
+                trap "kill $socks 2>/dev/null; rm -f $f" EXIT
+                while [ ! -s "$f" ]; do kill -0 $socks 2>/dev/null || { echo "battleground-link socks failed"; sleep 5; exit 1; }; sleep 0.1; done
+                terminal-browser open "$@" --socks-port="$(head -1 "$f")"' terminal-browser "$@""#.to_string(), "sh".into(), id.clone(), url.clone()],
+            None => {
+                let mut args = vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.to_string(), "sh".into(), url.clone()];
+                if let Some(target) = &via {
+                    args.extend(["--ssh".to_string(), target.clone()]);
+                }
+                args
+            }
+        };
         let count = self.hosts[0].infos.values().filter(|s| s.tags.iter().any(|t| t == "browser")).count();
         let spec = CreateSpec {
             program: "/bin/sh".into(),

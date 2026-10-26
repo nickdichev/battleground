@@ -940,3 +940,55 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
   command keeps them.
 - **Not yet:** live reload (restart the app; sessions survive), keybindings,
   colors/theme.
+
+## 17. Round 9: iroh instead of ssh (spike)
+
+`battleground-link` is a separate binary (crates/link, iroh 1.4), so the
+daemon and app don't carry iroh's dependencies. A machine's identity is an
+ed25519 key in `link.key`; the allow list is `link-allowed`, both in the state
+dir.
+
+```
+remote$ battleground-link id                 # prints its id
+laptop$ battleground-link id
+remote$ battleground-link allow <laptop id>
+remote$ battleground-link serve              # keep running (launchd/systemd later)
+laptop config.kdl:
+    host "mini" command="battleground-link proxy <remote id>"
+```
+
+- **Transport.** `proxy <id>` stands in for `ssh host battleground-daemon
+  proxy`, so the app and `bgr --host` need no changes.
+  - Each stream starts with a header line. `daemon` pipes to
+    `battleground-daemon proxy` on the remote, which starts the daemon if
+    needed. `tcp HOST:PORT` opens a TCP connection there.
+  - Connections from keys not in `link-allowed` are closed. The list is
+    re-read for each connection, so `allow` takes effect without a restart.
+- **Browser.** `socks <id>` runs a local SOCKS5 proxy (CONNECT, names
+  resolved remotely); each connection is a `tcp` stream made from the remote
+  machine.
+  - terminal-browser already routes loopback through its proxy
+    (`<-loopback>`), so `localhost:3000` is the remote's port 3000.
+  - When the focused node is on an iroh host, ⌘K → Open browser runs a session
+    that starts `battleground-link socks` and then
+    `terminal-browser open URL --socks-port=N`. The tunnel lives and dies with
+    the browser session and comes back with daemon restore.
+  - **Needs a patched terminal-browser.** 0.6.0 passes `--socks-port` to the
+    browser internally but its CLI rejects it. The patch adds one entry to
+    `BROWSER_FLAGS` in `cli/dist/main.js`:
+    `substituteInPlace cli/dist/main.js --replace-fail '"--ssh=",' '"--ssh=", "--socks-port=",'`
+- **Tested on one Mac with two identities** (separate HOMEs):
+  - `bgr --host` created and read a session through iroh; connecting took
+    about 1.5s;
+  - a third, unapproved key was refused;
+  - curl through SOCKS reached A's localhost and HTTPS sites;
+  - the patched browser loaded A's `localhost:8765`, and A's link logged
+    making that connection;
+  - the app's exact browser script was run as a session.
+- **Not done yet:**
+  - a test across two machines (NAT, relays);
+  - running `serve` as a service;
+  - pairing UX (copying ids by hand);
+  - remote agents driving the local browser (CDP back through the link);
+  - one shared connection per host instead of one per proxy, socks or bgr
+    process.

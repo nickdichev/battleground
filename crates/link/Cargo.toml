@@ -1,0 +1,15 @@
+[package]
+name = "battleground-link"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "battleground-link"
+path = "src/main.rs"
+
+[dependencies]
+battleground-proto = { path = "../proto" }
+iroh = "1.4"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
