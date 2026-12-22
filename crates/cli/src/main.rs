@@ -320,8 +320,13 @@ fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
     Ok(())
 }
 
+/// This session: `BG_SESSION_ID` from battleground-daemon, else
+/// `HC_TERMINAL_ID` (`t7`) inside a herdr-core terminal.
 pub fn self_id() -> Option<SessionId> {
-    std::env::var(ENV_SESSION_ID).ok()?.parse().ok()
+    if let Some(id) = std::env::var(ENV_SESSION_ID).ok().and_then(|s| s.parse().ok()) {
+        return Some(id);
+    }
+    conn::hc_terminal()
 }
 
 fn print_json(v: &impl serde::Serialize) -> Result<()> {
@@ -407,7 +412,8 @@ fn run(cli: Cli) -> Result<()> {
             let mut args = vec!["-lc".to_string(), "exec \"$@\"".to_string(), "bg-spawn".to_string()];
             args.extend(command);
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            let cwd = cwd.or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
+            // A remote host may not have the caller's directory; an explicit --cwd is kept.
+            let cwd = cwd.or_else(|| cli.host.is_none().then(|| std::env::current_dir().ok()).flatten().map(|d| d.display().to_string()));
             let spec = CreateSpec {
                 program: shell,
                 args,
@@ -418,8 +424,7 @@ fn run(cli: Cli) -> Result<()> {
                 role,
                 tags,
                 parent: if no_parent { None } else { self_id() },
-                // A remote host may not have the same directories.
-                cwd: if cli.host.is_some() { None } else { cwd },
+                cwd,
                 env: env
                     .iter()
                     .filter_map(|kv| kv.split_once('='))

@@ -1,0 +1,15 @@
+[package]
+name = "battleground-hc"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "battleground-hc"
+path = "src/main.rs"
+
+[dependencies]
+battleground-proto = { path = "../proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"

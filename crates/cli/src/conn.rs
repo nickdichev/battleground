@@ -30,6 +30,26 @@ fn daemon_bin() -> String {
         .unwrap_or_else(|| "battleground-daemon".into())
 }
 
+/// Inside a herdr-core terminal (and not a battleground-daemon session):
+/// its id. `bgr` then talks to that core through `battleground-hc`.
+pub fn hc_terminal() -> Option<SessionId> {
+    if std::env::var(battleground_proto::ENV_SESSION_ID).is_ok_and(|s| !s.is_empty()) {
+        return None;
+    }
+    std::env::var("HC_TERMINAL_ID").ok()?.strip_prefix('t')?.parse().ok()
+}
+
+/// `battleground-hc` next to this executable, else PATH.
+fn hc_bridge() -> Vec<String> {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("battleground-hc")))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "battleground-hc".into());
+    vec![bin]
+}
+
 /// The command for `--host NAME`: its BG_HOSTS entry, else its `host` in the
 /// config file, else plain ssh.
 fn host_command(name: &str) -> Vec<String> {
@@ -50,6 +70,9 @@ impl Conn {
     /// Connect to a daemon that is already running; never start one. For hooks,
     /// which may fire after their daemon is gone (e.g. SessionEnd on shutdown).
     pub fn open_existing() -> Result<Self> {
+        if hc_terminal().is_some() {
+            return Self::open(None);
+        }
         let s = UnixStream::connect(socket_path()).context("daemon not running")?;
         let mut conn = Self { r: BufReader::new(Box::new(s.try_clone()?)), w: BufWriter::new(Box::new(s)), _child: None, nonce: 0 };
         conn.send(ClientMsg::Hello { version: PROTOCOL_VERSION })?;
@@ -61,6 +84,7 @@ impl Conn {
 
     pub fn open(host: Option<&str>) -> Result<Self> {
         let mut conn = match host {
+            None | Some("local") if hc_terminal().is_some() => Self::spawn(&hc_bridge())?,
             None | Some("local") => match UnixStream::connect(socket_path()) {
                 Ok(s) => Self {
                     r: BufReader::new(Box::new(s.try_clone()?)),

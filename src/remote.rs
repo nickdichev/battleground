@@ -41,7 +41,14 @@ impl HostSpec {
 
     /// The daemon on this machine: the `battleground-daemon` binary next to
     /// this executable (cargo puts them side by side), else from PATH.
+    /// `BG_LOCAL` replaces that command, e.g. `BG_LOCAL=battleground-hc` to
+    /// keep this machine's sessions in herdr-core.
     pub fn local() -> Self {
+        if let Ok(cmd) = std::env::var("BG_LOCAL")
+            && !cmd.trim().is_empty()
+        {
+            return Self { name: "local".into(), command: cmd.split_whitespace().map(String::from).collect() };
+        }
         let sibling = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("battleground-daemon")))

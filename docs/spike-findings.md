@@ -992,3 +992,89 @@ laptop config.kdl:
   - remote agents driving the local browser (CDP back through the link);
   - one shared connection per host instead of one per proxy, socks or bgr
     process.
+
+## 18. Round 10: herdr-core as the backend (spike)
+
+[herdr-core](https://github.com/herdrdev/herdr-core) (`hc`, Apache-2.0,
+0.1.14) is a headless terminal daemon, the core the Herdr app is built on.
+It draws nothing. Clients speak JSON-RPC 2.0 over a unix socket, or over
+`hc connect` on stdio. It keeps its own screen state with libghostty-vt,
+the same library as our daemon.
+
+It already covers most of `battleground-daemon`:
+- holder processes own the PTYs, so terminals survive hc restarts and
+  updates;
+- `keep` brings a lost terminal back as a shell in its last folder;
+- remote machines are merged into one list (`hc machine add`, `--via cmd`);
+- parent/child terminals, `send`/`read`/`wait`, free-form labels and an
+  event stream;
+- versioned JSON documents (`doc.get`/`doc.set`);
+- status only from programs (OSC 7501). It never guesses from the screen.
+  Claude Code 2.1.295+ reports it natively.
+
+**The spike: `battleground-hc`** (`crates/hc`). It's a translator that
+speaks our daemon protocol on stdin/stdout and hc's on the other side, so
+it is a drop-in host command. The app, `bgr` and the hooks are unchanged:
+
+```
+BG_LOCAL=battleground-hc battleground          # this machine's sessions in hc
+host "box" command="battleground-hc --via ssh box hc connect"
+```
+
+- **Mapping.** Session `7` is hc terminal `t7`. Terminals on machines hc
+  added (`box/t7`) are skipped; a Battleground host is one core.
+  - Name, role, tags, layout, hook status, seen time, size and the restore
+    command are labels: `bg.name`, `bg.role`, `bg.tags`, `bg.meta`,
+    `bg.state`/`bg.kind`/`bg.msg`/`bg.since`/`bg.pid`, `bg.seen`,
+    `bg.size`, `bg.restore`/`bg.restore_cwd`/`bg.restore_pid`.
+  - Cards and mail are hc documents (`bg-cards`, `bg-mail`), changed with
+    version-checked writes and retried on conflict, so any number of
+    translator processes agree.
+  - Attach is hc's framed mode. The app gets a minimal Snapshot, then hc's
+    first paint and live bytes as Output, with credit returned as bytes are
+    handed on.
+  - Events come over a second, plain-mode connection (no credit to manage).
+- **Attention.** The newest of the hook label and hc's 7501 status wins,
+  and Claude's title spinner is the fallback.
+  - A hook state only counts while the program that reported it is still
+    running (`bg.pid` matches the terminal's pid). A shell hc started in
+    its place has no state.
+- **Sizes.** hc runs a terminal with no viewer at its headless size
+  (200x120). The translator saves the client's last size in `bg.size` and
+  attaches at it, so nodes come back the same size after the app restarts.
+- **Claude resume.** On hc a crash leaves a shell, never the original
+  command. The resume command (from the SessionStart hook, as before) is
+  saved with the terminal's pid.
+  - When a subscribed client sees a different pid, it types the command
+    into the new shell once (`bg.restored`). It checks on `restarted` and
+    when subscribing, because hc restarts parked terminals at startup,
+    before anyone is listening.
+- **`bgr` inside hc terminals.** `self_id` falls back to `HC_TERMINAL_ID`.
+  Connections go through `battleground-hc`, using the terminal's own core
+  (`HC_TERMINAL_SOCKET`).
+- **Verified:**
+  - **Integration test** (`crates/hc/tests/bridge.rs`, against an isolated
+    core; skipped without herdr-core): live output, typing, hook status,
+    cards and kill. hc is then stopped completely; the session is still
+    listed after the restart, the restore command runs, the saved size is
+    used and cards survive.
+  - **App screenshots on hc:** first paint, statuses (done/working from
+    hooks), mail badges and flights, and cards.
+  - **Real Claude:** started via `bgr spawn` on hc; hook and native status
+    both came through. Told a codeword, then `hc server stop`. On
+    reconnect the app resumed it, and it answered "OSPREY-7".
+- **Differences to know:**
+  - when the app disconnects, terminals reflow to 200x120 (hc's `headless`
+    config can change this);
+  - `hc send` won't type into a blocked program, which matches our
+    hold-while-blocked mail rule;
+  - finished terminals stay in hc's list for a day unless a subscribed
+    client removes them (the translator does);
+  - no screen heuristics (bell, prompt text) beyond the title;
+  - no auth beyond the socket, the same as ours.
+- **Not done yet:**
+  - choosing hc in the config, not just `BG_LOCAL`/a host command;
+  - a remote test (`--via ssh box hc connect`, or through
+    `battleground-link`);
+  - moving the screen heuristics into the translator, or dropping them;
+  - deciding whether `battleground-daemon` goes away.

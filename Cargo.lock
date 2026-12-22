@@ -669,6 +669,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-hc"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "battleground-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "battleground-link"
 version = "0.0.1"
 dependencies = [

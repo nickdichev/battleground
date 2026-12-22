@@ -24,6 +24,7 @@
     # libghostty-vt-sys 0.2.2 builds its pinned Ghostty commit with Zig 0.15.2.
     # (libghostty-rs main has moved to Zig 0.16; bump together.)
     pkgs.zig_0_15
+    pkgs.python3
   ]
   ++ lib.optionals pkgs.stdenv.isDarwin [
     # Metal, AppKit, CoreText, etc. for gpui.
