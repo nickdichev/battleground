@@ -45,13 +45,45 @@ pub struct Browser {
 pub struct Host {
     pub name: String,
     /// Runs the daemon's `proxy` on that host, speaking the protocol on stdio.
+    /// Empty for `transport=` entries, which only the herdr-core stack reads.
     pub command: Vec<String>,
+    /// How the herdr-core stack (`crates/transport`) reaches this host. Set
+    /// for `transport=` entries, and to plain `ssh` for a bare name or
+    /// `daemon=` (the daemon path means nothing to herdr-core). `None` for
+    /// `command=`: that command is used as it is.
+    pub transport: Option<HostTransport>,
 }
+
+/// `host NAME transport=T key=value...`: a transport and its settings, every
+/// value as text (`port=2222` is `"2222"`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostTransport {
+    pub name: String,
+    pub options: Vec<(String, String)>,
+}
+
+impl HostTransport {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.options.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+}
+
+/// Settings every transport takes: what to run on the far side.
+pub const SERVICE_KEYS: &[&str] = &["service", "session"];
+
+/// The built-in transports and the settings each takes besides
+/// [`SERVICE_KEYS`] and `transport`. Any other name is an external
+/// `battleground-net-NAME`, which may take any settings.
+pub const BUILTIN_TRANSPORTS: &[(&str, &[&str])] = &[("local", &[]), ("ssh", &["target", "port"]), ("iroh", &["id"])];
 
 impl Host {
     /// `ssh <name> <daemon> proxy`.
     pub fn ssh(name: &str, daemon: &str) -> Host {
-        Host { name: name.into(), command: ["ssh", name, daemon, "proxy"].map(String::from).to_vec() }
+        Host {
+            name: name.into(),
+            command: ["ssh", name, daemon, "proxy"].map(String::from).to_vec(),
+            transport: Some(HostTransport { name: "ssh".into(), options: Vec::new() }),
+        }
     }
 }
 
@@ -92,6 +124,10 @@ browser home="https://example.com" size="120x38"
 // host "mini"
 // host "nas" daemon="~/bin/battleground-daemon"
 // host "box" command="ssh -p 2222 box battleground-daemon proxy"
+// For herdr-core (not used by the app yet): a transport and what to run there.
+// host "box" transport="ssh" target="me@box" port=2222 service="hc connect"
+// host "mini" transport="iroh" id="<battleground-link id>"
+// host "lab" transport="tailscale" machine="lab"   // runs battleground-net-tailscale
 "#;
 
 /// `$BG_CONFIG`, else `$XDG_CONFIG_HOME/battleground/config.kdl`, else
@@ -188,10 +224,24 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
             "host" => {
                 let Some(host) = p.arg_str(node, 0) else { continue };
                 let host = host.to_string();
-                let entry = match (p.prop_str(node, "command"), p.prop_str(node, "daemon")) {
-                    (Some(cmd), _) => Host { name: host, command: cmd.split_whitespace().map(String::from).collect() },
-                    (None, Some(daemon)) => Host::ssh(&host, daemon),
-                    (None, None) => Host::ssh(&host, "battleground-daemon"),
+                // `transport=5`: reported by prop_str; not an ssh host with its settings unchecked.
+                if node.get("transport").is_some_and(|v| v.as_string().is_none()) {
+                    let _ = p.prop_str(node, "transport");
+                    continue;
+                }
+                let entry = match (p.prop_str(node, "transport"), p.prop_str(node, "command"), p.prop_str(node, "daemon")) {
+                    (Some(t), cmd, daemon) => {
+                        if cmd.is_some() || daemon.is_some() {
+                            p.at(node, "host takes transport= or command=/daemon=, not both".into());
+                        }
+                        let t = t.to_string();
+                        Host { name: host, command: Vec::new(), transport: Some(p.transport(node, t)) }
+                    }
+                    (None, Some(cmd), _) => {
+                        Host { name: host, command: cmd.split_whitespace().map(String::from).collect(), transport: None }
+                    }
+                    (None, None, Some(daemon)) => Host::ssh(&host, daemon),
+                    (None, None, None) => Host::ssh(&host, "battleground-daemon"),
                 };
                 if entry.name == "local" {
                     p.at(node, "\"local\" is this machine; pick another name".into());
@@ -200,7 +250,9 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 } else {
                     c.hosts.push(entry);
                 }
-                p.only(node, &["command", "daemon"], 1);
+                if node.get("transport").is_none() {
+                    p.only(node, &["command", "daemon"], 1);
+                }
             }
             other => p.at(node, format!("unknown setting {other:?}")),
         }
@@ -245,6 +297,57 @@ impl Problems<'_> {
             self.at(node, format!("{key} wants text, got {v}"));
         }
         s
+    }
+
+    /// A `transport=` host's settings. Built-in transports get their keys
+    /// checked; an external one gets every key passed on.
+    fn transport(&mut self, node: &KdlNode, name: String) -> HostTransport {
+        let builtin = BUILTIN_TRANSPORTS.iter().find(|(n, _)| *n == name).map(|(_, keys)| *keys);
+        if name.is_empty() || name == "command" || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            self.at(node, format!("transport {name:?} isn't a transport name (for a command, use command=)"));
+        }
+        let mut options = Vec::new();
+        let mut positional = 0;
+        for e in node.entries() {
+            let Some(key) = e.name().map(|k| k.value()) else {
+                positional += 1;
+                continue;
+            };
+            if ["transport", "command", "daemon"].contains(&key) {
+                continue;
+            }
+            if name == "iroh" && SERVICE_KEYS.contains(&key) {
+                self.at(node, format!("transport \"iroh\" can't choose what runs on the far side yet (drop {key}=)"));
+                continue;
+            }
+            if let Some(keys) = builtin
+                && !keys.contains(&key)
+                && !SERVICE_KEYS.contains(&key)
+            {
+                self.at(node, format!("transport {name:?} has no setting {key:?}"));
+                continue;
+            }
+            let v = e.value();
+            let value = match (v.as_string(), v.as_integer()) {
+                (Some(s), _) => s.to_string(),
+                (None, Some(i)) => i.to_string(),
+                _ => {
+                    self.at(node, format!("{key} wants text or a whole number, got {v}"));
+                    continue;
+                }
+            };
+            options.push((key.to_string(), value));
+        }
+        if name == "iroh" && !options.iter().any(|(k, _)| k == "id") {
+            self.at(node, "transport \"iroh\" needs id= (the remote's `battleground-link id`)".into());
+        }
+        if positional > 1 {
+            self.at(node, "host takes 1 value".into());
+        }
+        if node.children().is_some() {
+            self.at(node, "host doesn't take a { } block".into());
+        }
+        HostTransport { name, options }
     }
 
     fn number(&mut self, node: &KdlNode, key: &str, min: f32, max: f32, out: &mut f32) {
@@ -316,6 +419,53 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
         assert_eq!(c.hosts[0].command, ["ssh", "mini", "battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[1].command, ["ssh", "nas", "~/bin/battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[2].command, ["ssh", "-p", "2222", "box", "battleground-daemon", "proxy"]);
+    }
+
+    #[test]
+    fn transport_hosts() {
+        let (c, problems) = parse(
+            r#"
+host "box" transport="ssh" target="me@box" port=2222 service="~/bin/hc connect" session="bg"
+host "mini" transport="iroh" id="abc123"
+host "lab" transport="tailscale" machine="lab" fast=1
+host "scratch" transport="local" session="scratch"
+host "dev" command="fly ssh console -C 'hc connect'"
+"#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let t = |i: usize| c.hosts[i].transport.clone().unwrap();
+        assert!(c.hosts[0].command.is_empty());
+        assert_eq!(t(0).name, "ssh");
+        assert_eq!(t(0).options, [("target", "me@box"), ("port", "2222"), ("service", "~/bin/hc connect"), ("session", "bg")].map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_eq!((t(1).name.as_str(), t(1).get("id")), ("iroh", Some("abc123")));
+        assert_eq!((t(2).name.as_str(), t(2).get("machine"), t(2).get("fast")), ("tailscale", Some("lab"), Some("1")));
+        assert_eq!((t(3).name.as_str(), t(3).get("session")), ("local", Some("scratch")));
+        assert_eq!(c.hosts[4].transport, None);
+        // Split on whitespace, quotes and all, as before (so a quoted argument needs a wrapper script).
+        assert_eq!(c.hosts[4].command, ["fly", "ssh", "console", "-C", "'hc", "connect'"]);
+
+        let (_, problems) = parse(
+            "host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" transport=\"iroh\"\nhost \"c\" transport=\"ssh\" command=\"ssh c\"\nhost \"d\" transport=\"command\"\nhost \"e\" transport=\"iroh\" id=\"x\" session=\"s\"\nhost \"f\" transport=5 bogus=1\n",
+        );
+        assert_eq!(
+            problems,
+            [
+                "line 1: transport \"ssh\" has no setting \"id\"",
+                "line 2: transport \"iroh\" needs id= (the remote's `battleground-link id`)",
+                "line 3: host takes transport= or command=/daemon=, not both",
+                "line 4: transport \"command\" isn't a transport name (for a command, use command=)",
+                "line 5: transport \"iroh\" can't choose what runs on the far side yet (drop session=)",
+                "line 6: transport wants text, got 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn old_hosts_keep_their_command_and_gain_ssh() {
+        let (c, _) = parse("host \"mini\"\nhost \"nas\" daemon=\"~/bin/battleground-daemon\"\n");
+        let ssh = Some(HostTransport { name: "ssh".into(), options: Vec::new() });
+        assert_eq!(c.hosts[0], Host { name: "mini".into(), command: ["ssh", "mini", "battleground-daemon", "proxy"].map(String::from).to_vec(), transport: ssh.clone() });
+        assert_eq!(c.hosts[1].transport, ssh);
     }
 
     #[test]
