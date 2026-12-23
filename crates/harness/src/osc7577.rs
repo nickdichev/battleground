@@ -1,0 +1,153 @@
+//! OSC 7577, herdr-core's program resume protocol (0.1.23).
+//!
+//! A program in a kept terminal (`hc run --keep`, `terminal.keep`) tells the
+//! core how to bring it back: if it is lost (holder or core gone, death by
+//! signal), the core runs that command in the same terminal instead of a
+//! shell. Format, from `crates/herdr-core/src/resume/protocol.rs` at v0.1.23:
+//!
+//! ```text
+//! ESC ] 7577 ; pid=<n>:time=<unix s>:argv=<b64>,<b64>...[:cwd=<b64>]:mac=<hex> BEL
+//! ESC ] 7577 ; pid=<n>:time=<unix s>:clear=1:mac=<hex> BEL
+//! ```
+//!
+//! `mac` is lowercase hex SHA-256 of `<body> ":" <token>`, where the token is
+//! the terminal's `OSC7577_TOKEN` (never sent). `time` must be within 60 s of
+//! the core's clock. The core accepts it from any process in the terminal's
+//! tree and rejects a pid outside it (checked by hand against 0.1.23, see
+//! the design doc); a hook writing to `/dev/tty` works.
+
+use std::io::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use sha2::{Digest, Sha256};
+
+use crate::Resume;
+
+/// Set by herdr-core in each terminal's environment.
+pub const ENV_TOKEN: &str = "OSC7577_TOKEN";
+/// The core drops longer frames (opener and terminator included).
+pub const MAX_FRAME: usize = 8192;
+const OPEN: &[u8] = b"\x1b]7577;";
+
+fn mac(body: &str, token: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(body.as_bytes());
+    h.update(b":");
+    h.update(token.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The frame that sets or clears `pid`'s resume command.
+pub fn encode(resume: &Resume, pid: u32, token: &str, unix_secs: u64) -> Result<Vec<u8>> {
+    let mut body = format!("pid={pid}:time={unix_secs}");
+    match resume {
+        Resume::Set { argv, cwd } => {
+            ensure!((1..=64).contains(&argv.len()), "a resume command has 1 to 64 arguments, not {}", argv.len());
+            let program = &argv[0];
+            ensure!(
+                program.starts_with('/') || (!program.is_empty() && !program.starts_with('-') && !program.contains('/')),
+                "resume program {program:?} must be an absolute path or a bare name"
+            );
+            if let Some(arg) = argv.iter().find(|a| a.chars().any(char::is_control)) {
+                bail!("resume argument {arg:?} has a control character");
+            }
+            body.push_str(":argv=");
+            body.push_str(&argv.iter().map(|a| B64.encode(a)).collect::<Vec<_>>().join(","));
+            if let Some(cwd) = cwd {
+                ensure!(cwd.starts_with('/'), "resume cwd {cwd:?} must be absolute");
+                body.push_str(":cwd=");
+                body.push_str(&B64.encode(cwd));
+            }
+        }
+        Resume::Clear => body.push_str(":clear=1"),
+    }
+    let mac = mac(&body, token);
+    let frame = [OPEN, body.as_bytes(), b":mac=", mac.as_bytes(), b"\x07"].concat();
+    ensure!(frame.len() <= MAX_FRAME, "resume command too long ({} bytes, at most {MAX_FRAME})", frame.len());
+    Ok(frame)
+}
+
+/// Check and read a frame the way herdr-core does (MAC, clock skew, fields).
+/// For tests and debugging; the core does its own.
+pub fn decode(frame: &[u8], token: &str, now_secs: u64) -> Result<(u32, Resume)> {
+    let inner = frame.strip_prefix(OPEN).context("not OSC 7577")?;
+    let inner = inner.strip_suffix(b"\x07").or_else(|| inner.strip_suffix(b"\x1b\\")).context("unterminated")?;
+    let text = std::str::from_utf8(inner)?;
+    let (body, got) = text.rsplit_once(":mac=").context("no mac")?;
+    ensure!(mac(body, token) == got, "bad mac");
+    let field = |k: &str| body.split(':').find_map(|f| f.strip_prefix(k)?.strip_prefix('='));
+    let pid: u32 = field("pid").context("no pid")?.parse()?;
+    let time: u64 = field("time").context("no time")?.parse()?;
+    ensure!(now_secs.abs_diff(time) <= 60, "time {time} is more than 60 s from {now_secs}");
+    let decode = |s: &str| -> Result<String> { Ok(String::from_utf8(B64.decode(s)?)?) };
+    let resume = match (field("argv"), field("clear")) {
+        (Some(argv), None) => Resume::Set {
+            argv: argv.split(',').map(decode).collect::<Result<_>>()?,
+            cwd: field("cwd").map(decode).transpose()?,
+        },
+        (None, Some("1")) => Resume::Clear,
+        _ => bail!("needs argv or clear=1"),
+    };
+    Ok((pid, resume))
+}
+
+/// Whether this process runs inside a herdr-core terminal that takes OSC 7577.
+pub fn token_from_env() -> Option<String> {
+    std::env::var(ENV_TOKEN).ok().filter(|t| !t.is_empty())
+}
+
+/// Send `resume` for process `pid` to the controlling terminal. A hook's
+/// stdout goes to its program, not the terminal, so this opens `/dev/tty`.
+/// Errors when there is no token (not under herdr-core) or no terminal.
+pub fn send(resume: &Resume, pid: u32) -> Result<()> {
+    let token = token_from_env().context("no OSC7577_TOKEN: not in a herdr-core terminal")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let frame = encode(resume, pid, &token, now)?;
+    let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty").context("open /dev/tty")?;
+    tty.write_all(&frame)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "a2fec13294753e34be1d2d39b5907aad";
+
+    #[test]
+    fn set_round_trips() {
+        let resume = Resume::Set { argv: vec!["claude".into(), "--resume".into(), "abc".into()], cwd: Some("/work".into()) };
+        let frame = encode(&resume, 4242, TOKEN, 1_795_543_200).unwrap();
+        let text = String::from_utf8(frame.clone()).unwrap();
+        assert!(text.starts_with("\x1b]7577;pid=4242:time=1795543200:argv=Y2xhdWRl,LS1yZXN1bWU=,YWJj:cwd=L3dvcms=:mac="));
+        assert_eq!(decode(&frame, TOKEN, 1_795_543_230).unwrap(), (4242, resume));
+        assert!(decode(&frame, "other", 1_795_543_200).is_err(), "wrong token");
+        assert!(decode(&frame, TOKEN, 1_795_543_261).is_err(), "too old");
+    }
+
+    #[test]
+    fn clear_round_trips() {
+        let frame = encode(&Resume::Clear, 7, TOKEN, 100).unwrap();
+        assert!(String::from_utf8_lossy(&frame).contains("pid=7:time=100:clear=1:mac="));
+        assert_eq!(decode(&frame, TOKEN, 100).unwrap(), (7, Resume::Clear));
+    }
+
+    #[test]
+    fn refuses_what_the_core_refuses() {
+        let set = |argv: &[&str], cwd: Option<&str>| Resume::Set {
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: cwd.map(String::from),
+        };
+        assert!(encode(&set(&[], None), 1, TOKEN, 1).is_err());
+        assert!(encode(&set(&["bin/claude"], None), 1, TOKEN, 1).is_err());
+        assert!(encode(&set(&["-x"], None), 1, TOKEN, 1).is_err());
+        assert!(encode(&set(&["claude", "a\nb"], None), 1, TOKEN, 1).is_err());
+        assert!(encode(&set(&["claude"], Some("rel")), 1, TOKEN, 1).is_err());
+        assert!(encode(&set(&["/bin/claude"], Some("/")), 1, TOKEN, 1).is_ok());
+        let long = "x".repeat(MAX_FRAME);
+        assert!(encode(&set(&["claude", &long], None), 1, TOKEN, 1).is_err());
+    }
+}
