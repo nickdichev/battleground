@@ -141,21 +141,29 @@ impl SubShared {
     /// Returns the bytes to credit at once: lines that give the caller
     /// nothing (heartbeats, events older than the snapshot), and the early
     /// part of a very long line.
-    pub fn feed(&self, epoch: u64, channel: u32, bytes: &[u8]) -> usize {
+    pub fn feed(&self, epoch: u64, channel: u32, bytes: &[u8]) -> (usize, Vec<String>) {
         let mut s = self.st.lock().unwrap();
         if s.channel != Some(channel) || s.epoch != epoch {
             // Closed meanwhile: hc gets no more credit for it.
-            return 0;
+            return (0, Vec::new());
         }
         s.buf.extend_from_slice(bytes);
         let mut now = 0;
+        let mut about = Vec::new();
         let mut from = 0;
         while let Some(i) = s.buf[from..].iter().position(|&b| b == b'\n') {
             let end = from + i + 1;
             let owed = (end - from).saturating_sub(std::mem::take(&mut s.ahead));
             let credit = Some(Credit { epoch, channel, bytes: owed });
             match serde_json::from_slice::<Value>(&s.buf[from..end]).map(|v| events::parse(&v)) {
-                Ok(Note::Event { seq, event }) if seq == 0 || seq > s.floor => self.push(*event, credit),
+                Ok(Note::Event { seq, event }) if seq == 0 || seq > s.floor => {
+                    if let Some(m) = event.remote_machine()
+                        && !about.iter().any(|a| a == m)
+                    {
+                        about.push(m.to_string());
+                    }
+                    self.push(*event, credit)
+                }
                 Ok(Note::Missed { seq, terminals }) => {
                     s.floor = seq;
                     self.push(Event::Resync { why: Resync::Missed, terminals }, credit);
@@ -169,7 +177,7 @@ impl SubShared {
             now += s.buf.len() - s.ahead;
             s.ahead = s.buf.len();
         }
-        now
+        (now, about)
     }
 
     fn push(&self, event: Event, credit: Option<Credit>) {
@@ -293,20 +301,24 @@ mod tests {
     #[test]
     fn credit_follows_the_lines_that_carry_events() {
         let s = routed(3, 7);
-        let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"data":{"name":"d","version":1},"seq":9,"type":"doc"}}"#;
+        let doc = br#"{"jsonrpc":"2.0","method":"event","params":{"data":{"name":"d","version":1},"machine":"b","seq":9,"type":"doc"}}"#;
         let beat = br#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":9}}"#;
         let mut bytes = doc.to_vec();
         bytes.push(b'\n');
         bytes.extend_from_slice(beat);
         bytes.push(b'\n');
         // Split inside the first line: nothing is lost or counted twice.
-        let now = s.feed(3, 7, &bytes[..20]) + s.feed(3, 7, &bytes[20..]);
-        assert_eq!(now, beat.len() + 1, "the heartbeat is credited at once");
+        let (first, none) = s.feed(3, 7, &bytes[..20]);
+        let (rest, about) = s.feed(3, 7, &bytes[20..]);
+        assert_eq!(first + rest, beat.len() + 1, "the heartbeat is credited at once");
+        // An event about b: heard from b.
+        assert!(none.is_empty());
+        assert_eq!(about, ["b"]);
         let got = items(&s);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].1, Some(Credit { epoch: 3, channel: 7, bytes: doc.len() + 1 }));
         // Another connection's bytes, or a closed channel: ignored.
-        assert_eq!(s.feed(4, 7, &bytes), 0);
+        assert_eq!(s.feed(4, 7, &bytes).0, 0);
         assert!(items(&s).is_empty());
     }
 
@@ -316,9 +328,9 @@ mod tests {
         let head = br#"{"jsonrpc":"2.0","method":"missed","params":{"seq":5,"terminals":[],"pad":""#;
         let mut line = head.to_vec();
         line.extend(std::iter::repeat_n(b'x', LONG_LINE + 10));
-        let early = s.feed(1, 2, &line);
+        let (early, _) = s.feed(1, 2, &line);
         assert_eq!(early, line.len(), "the partial line is credited once it's long");
-        let late = s.feed(1, 2, b"\"}}\n");
+        let (late, _) = s.feed(1, 2, b"\"}}\n");
         assert_eq!(late, 0);
         let got = items(&s);
         assert!(matches!(got[0], (Event::Resync { why: Resync::Missed, .. }, Some(Credit { bytes: 4, .. }))), "{:?}", got[0].1);

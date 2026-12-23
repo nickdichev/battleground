@@ -62,6 +62,10 @@ pub enum Error {
     /// refused before it went there: it did not happen. For input, nothing
     /// was sent (hc would have dropped it silently).
     MachineUnreachable { machine: String, why: Option<String> },
+    /// Input refused because the client's probe finds the machine
+    /// [`crate::Link::Silent`] (hc itself still calls it connected): nothing
+    /// was sent. Word it as "not answering", not "disconnected".
+    MachineSilent { machine: String, for_ms: u64 },
     /// The local core lost its line to this machine while the call was out:
     /// like [`Error::ConnectionLost`], **it may or may not have happened
     /// there**. A write that matters has to be checked once the line is back
@@ -113,10 +117,10 @@ impl Error {
         }
     }
 
-    /// True when this error says the machine is unreachable (whether or not
-    /// the call got there).
+    /// True when this error says the machine is unreachable or silent
+    /// (whether or not the call got there).
     pub fn is_unreachable(&self) -> bool {
-        matches!(self, Error::MachineUnreachable { .. } | Error::LineLost { .. })
+        matches!(self, Error::MachineUnreachable { .. } | Error::MachineSilent { .. } | Error::LineLost { .. })
     }
 
     /// True when the call may have happened although it failed: the
@@ -145,6 +149,9 @@ impl fmt::Display for Error {
                     write!(f, ": {w}")?;
                 }
                 Ok(())
+            }
+            Error::MachineSilent { machine, for_ms } => {
+                write!(f, "{machine} hasn't answered for {:.1}s", *for_ms as f64 / 1000.0)
             }
             Error::LineLost { machine, why } => {
                 write!(f, "the line to {machine} was lost during the call; it may or may not have happened")?;

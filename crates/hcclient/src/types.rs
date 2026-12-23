@@ -164,14 +164,21 @@ impl Exit {
     }
 }
 
-/// The local core's line to a machine, as `machine.list` reports it.
+/// The local core's line to a machine, as `machine.list` reports it, or as
+/// the client's probe found it ([`Link::Silent`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
     Connecting,
     Connected,
     /// Its ssh login needs a person (`hc machine login NAME`).
     NeedsLogin { why: Option<String> },
+    /// hc's own word: the line is down (or a call just failed `unavailable`).
     Unreachable { since_ms: Option<u64>, why: Option<String> },
+    /// The client's word, not hc's: hc still calls it connected, but nothing
+    /// came from it for `for_ms` (the probe's wait when it gave up). Most
+    /// likely a line gone quiet; possibly a very slow one (see the crate
+    /// docs, "A silent line"). Gated like a dropped line.
+    Silent { for_ms: u64 },
     /// A state this client doesn't know (a newer hc).
     Other(String),
 }

@@ -24,10 +24,11 @@ pub enum Output {
     /// client's probe found the machine silent. hc keeps the stream open
     /// (and writes `[line to NAME lost; reconnecting...]` into it on a real
     /// drop); [`Terminal::input`] fails with [`Error::MachineUnreachable`]
-    /// until [`Output::LinkBack`]. `maybe_lost`: bytes sent that the machine
-    /// hasn't been seen to take (since its last probe answer, or the last
-    /// poll that saw the line up when probes are off). They may not have
-    /// reached the program; see the crate docs for the window.
+    /// (or [`Error::MachineSilent`]) until [`Output::LinkBack`]. `maybe_lost`:
+    /// bytes sent that the machine hasn't been seen to take (since its last
+    /// probe answer, or the last poll that saw the line up when probes are
+    /// off). They may not have reached the program; see the crate docs for
+    /// the window.
     LinkLost { maybe_lost: usize },
     /// The line is back: the same stream repaints and takes input again.
     LinkBack,
@@ -294,8 +295,8 @@ impl Terminal {
 
     /// Keys or pasted bytes for the program. Fails, and sends nothing, when
     /// they can't arrive: the local connection is down
-    /// ([`Error::NotConnected`]), the terminal's machine is unreachable or
-    /// too old, the stream has ended, or it is attached to watch only.
+    /// ([`Error::NotConnected`]), the terminal's machine is unreachable, silent
+    /// or too old, the stream has ended, or it is attached to watch only.
     pub fn input(&self, bytes: &[u8]) -> Result<(), Error> {
         if self.shared.opts.observe {
             return Err(Error::ObserveOnly { addr: self.shared.addr.clone() });
@@ -313,6 +314,9 @@ impl Terminal {
             && let Some(mi) = st.machines.get(m)
             && !mi.link.is_connected()
         {
+            if let Link::Silent { for_ms } = mi.link {
+                return Err(Error::MachineSilent { machine: m.into(), for_ms });
+            }
             let why = match &mi.link {
                 Link::Unreachable { why, .. } | Link::NeedsLogin { why } => why.clone(),
                 Link::Connecting => Some("connecting".into()),

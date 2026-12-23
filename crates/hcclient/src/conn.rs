@@ -42,9 +42,24 @@ const KICK_GAP: Duration = Duration::from_millis(100);
 /// The document a probe reads. Reading a name never written creates nothing.
 const PROBE_DOC: &str = "hcclient-probe";
 
+/// While a call of this client's to a machine is out, its probe waiting
+/// behind the call says nothing: a big reply on a slow line takes long. Up
+/// to this long without hearing from the machine, so a hung core is still
+/// caught.
+const BUSY_CAP: Duration = Duration::from_secs(30);
+
+/// Calls that wait on purpose (for a program, a quiet pause, a command):
+/// their being out is no sign of traffic on the line.
+const WAITS: &[&str] = &["terminal.wait", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.run", "machine.exec"];
+
 struct Pending {
     tx: Sender<Reply>,
     hook: Option<Hook>,
+    /// The machine it is about.
+    about: Option<String>,
+    /// When it went, if its being out explains a late probe (not a probe,
+    /// not one of [`WAITS`]).
+    busy: Option<Instant>,
 }
 
 pub(crate) struct Live {
@@ -77,10 +92,11 @@ pub(crate) struct State {
     /// hc's last report, as it said it.
     reported: BTreeMap<String, MachineInfo>,
     /// Machines hc calls connected that haven't answered a probe in time:
-    /// why.
-    silent: BTreeMap<String, String>,
-    /// When something last came from each machine (a probe's answer,
-    /// terminal bytes): a busy line whose probe waits behind them is alive.
+    /// how long the probe had waited.
+    silent: BTreeMap<String, u64>,
+    /// When something last came from each machine (any reply about it, any
+    /// of its terminals' frames, events about it): a busy line whose probe
+    /// waits behind them is alive.
     heard: HashMap<String, Instant>,
     /// Probes on: input is confirmed by probe answers, not by polls.
     probing: bool,
@@ -127,7 +143,7 @@ impl State {
         self.reported
             .values()
             .map(|m| match self.silent.get(&m.name) {
-                Some(why) if m.link.is_connected() => MachineInfo { link: Link::Unreachable { since_ms: None, why: Some(why.clone()) }, ..m.clone() },
+                Some(&for_ms) if m.link.is_connected() => MachineInfo { link: Link::Silent { for_ms }, ..m.clone() },
                 _ => m.clone(),
             })
             .collect()
@@ -170,8 +186,8 @@ impl State {
         self.publish(self.machines.values().filter(|o| o.name != name).cloned().chain([m]).collect());
     }
 
-    /// The probe's verdict on a machine: silent (`Some(why)`) or not.
-    fn set_silent(&mut self, name: &str, why: Option<String>) {
+    /// The probe's verdict on a machine: silent (`Some(ms waited)`) or not.
+    fn set_silent(&mut self, name: &str, why: Option<u64>) {
         let changed = match why {
             Some(w) => self.silent.insert(name.into(), w).is_none(),
             None => self.silent.remove(name).is_some(),
@@ -470,6 +486,13 @@ impl Core {
             let Some(p) = st.pending.remove(&id) else {
                 return;
             };
+            // Anything but `unavailable` (the local core answering for it)
+            // came from the machine.
+            if let Some(m) = &p.about
+                && !matches!(&reply, Err(e) if e.kind == "unavailable")
+            {
+                st.heard_from(m, Instant::now());
+            }
             if let (Ok(r), Some(hook)) = (&reply, p.hook) {
                 hook(r, &mut st, epoch);
             }
@@ -485,7 +508,7 @@ impl Core {
                 // A channel we've closed: its last bytes.
                 None => return,
             };
-            if let (Route::Term(t), frame::DATA) = (&route, f.kind)
+            if let Route::Term(t) = &route
                 && let Some(m) = t.addr.machine.on()
             {
                 st.heard_from(m, Instant::now());
@@ -515,9 +538,14 @@ impl Core {
                 t.end(exit);
             }
             (Route::Sub(s), frame::DATA) => {
-                let now = s.feed(epoch, f.channel, &f.payload);
+                let (now, about) = s.feed(epoch, f.channel, &f.payload);
+                let mut st = self.lock();
+                let at = Instant::now();
+                for m in &about {
+                    st.heard_from(m, at);
+                }
                 if now > 0 {
-                    self.lock().send(epoch, frame::credit(f.channel, now));
+                    st.send(epoch, frame::credit(f.channel, now));
                 }
             }
             (Route::Sub(s), frame::CLOSE) => {
@@ -561,7 +589,7 @@ impl Core {
 
     /// Send a request; the reply comes on the returned channel. Also says
     /// whether the machine `on` looked usable when it was sent.
-    fn request(&self, method: &str, params: Value, hook: Option<Hook>, on: Option<&str>) -> Result<(Receiver<Reply>, bool), Error> {
+    fn request(&self, method: &str, params: Value, hook: Option<Hook>, on: Option<&str>, probe: bool) -> Result<(Receiver<Reply>, bool), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
@@ -573,7 +601,8 @@ impl Core {
         st.next_id += 1;
         let id = st.next_id;
         let (tx, rx) = async_channel::bounded(1);
-        st.pending.insert(id, Pending { tx, hook });
+        let busy = (!probe && !WAITS.contains(&method)).then(Instant::now);
+        st.pending.insert(id, Pending { tx, hook, about: on.map(String::from), busy });
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if !st.send(epoch, frame::encode(0, frame::DATA, msg.to_string().as_bytes())) {
             st.pending.remove(&id);
@@ -585,20 +614,14 @@ impl Core {
     /// A call and its reply. `on`: the machine it's about, for errors.
     pub async fn call(&self, method: &str, params: Value, on: Option<&str>, hook: Option<Hook>) -> Result<Value, Error> {
         let started = Instant::now();
-        let (rx, sent_usable) = self.request(method, params, hook, on)?;
+        let (rx, sent_usable) = self.request(method, params, hook, on, false)?;
         let reply = match rx.recv().await {
             Ok(r) => r,
             Err(_) if self.is_closed() => return Err(Error::Closed),
             Err(_) => return Err(Error::ConnectionLost),
         };
-        {
-            let mut st = self.lock();
-            if let Some(l) = &st.live {
-                l.handle.note_round_trip(started.elapsed());
-            }
-            if let (Some(m), Ok(_)) = (on, &reply) {
-                st.heard_from(m, Instant::now());
-            }
+        if let Some(l) = &self.lock().live {
+            l.handle.note_round_trip(started.elapsed());
         }
         reply.map_err(|e| {
             let e = Error::from_rpc(e, on, None, sent_usable);
@@ -752,23 +775,31 @@ impl Core {
     /// One round of probes: a cheap call (`doc.get` of [`PROBE_DOC`]) to each
     /// machine hc calls connected, at most one in flight per machine and at
     /// most one per `poll_interval`. A machine whose probe is unanswered for
-    /// `probe_timeout`, with nothing else heard from it meanwhile, is shown
-    /// unreachable until a probe answers. Never waits.
+    /// `probe_timeout`, with nothing else heard from it meanwhile (see
+    /// [`silent`] for a call of ours that is out), is shown [`Link::Silent`]
+    /// until a probe answers. Never waits.
     fn probe(&self, probes: &mut HashMap<String, Probe>) {
         let Some(limit) = self.opts.probe_timeout else {
             return;
         };
         let now = Instant::now();
-        let (connected, heard) = {
+        let (connected, heard, busy) = {
             let st = self.lock();
             let connected: Vec<String> = st.reported.values().filter(|m| m.usable()).map(|m| m.name.clone()).collect();
             let heard: HashMap<String, Instant> = connected.iter().filter_map(|n| Some((n.clone(), *st.heard.get(n)?))).collect();
-            (connected, heard)
+            // Each machine's oldest call out.
+            let mut busy: HashMap<String, Instant> = HashMap::new();
+            for p in st.pending.values() {
+                if let (Some(m), Some(at)) = (&p.about, p.busy) {
+                    busy.entry(m.clone()).and_modify(|t| *t = (*t).min(at)).or_insert(at);
+                }
+            }
+            (connected, heard, busy)
         };
         // A line hc calls down (or a machine removed): hc reports it; a new
         // line starts with a fresh probe.
         probes.retain(|n, _| connected.contains(n));
-        let mut verdicts: Vec<(String, Option<String>)> = Vec::new();
+        let mut verdicts: Vec<(String, Option<u64>)> = Vec::new();
         for name in &connected {
             let p = probes.entry(name.clone()).or_default();
             match p.rx.as_ref().map(Receiver::try_recv) {
@@ -788,16 +819,19 @@ impl Core {
                 Some(Err(TryRecvError::Closed)) => p.rx = None,
                 Some(Err(TryRecvError::Empty)) => {
                     let waited = p.sent.map_or(Duration::ZERO, |s| now - s);
-                    let quiet = heard.get(name).is_none_or(|h| now - *h >= limit);
-                    if waited >= limit && quiet {
-                        verdicts.push((name.clone(), Some(format!("no answer from it for {:.1}s", waited.as_secs_f32()))));
+                    let heard = heard.get(name).copied();
+                    let quiet = heard.map(|h| now - h);
+                    // Out since the call went or since last heard, if later.
+                    let busy = busy.get(name).map(|&b| now - heard.map_or(b, |h| h.max(b)));
+                    if silent(waited, quiet, busy, limit) {
+                        verdicts.push((name.clone(), Some(waited.as_millis() as u64)));
                     }
                 }
                 None => {}
             }
             if p.rx.is_none() && p.sent.is_none_or(|s| now - s >= self.opts.poll_interval) {
                 self.mark_probe(name);
-                if let Ok((rx, _)) = self.request("doc.get", json!({"name": PROBE_DOC, "on": name}), None, Some(name)) {
+                if let Ok((rx, _)) = self.request("doc.get", json!({"name": PROBE_DOC, "on": name}), None, Some(name), true) {
                     p.rx = Some(rx);
                     p.sent = Some(now);
                 }
@@ -930,6 +964,16 @@ impl Core {
     }
 }
 
+/// The probe's verdict: its probe has waited `waited`, nothing came from
+/// the machine for `quiet` (`None`: never), and a call of ours to it has
+/// been out, with nothing heard, for `busy` (`None`: none out). Silent when
+/// the probe and the machine are quiet for `limit`, unless a call out
+/// explains it, and that only up to [`BUSY_CAP`].
+fn silent(waited: Duration, quiet: Option<Duration>, busy: Option<Duration>, limit: Duration) -> bool {
+    let explained = busy.is_some_and(|b| b < BUSY_CAP);
+    waited >= limit && quiet.is_none_or(|q| q >= limit) && !explained
+}
+
 pub(crate) fn machines_of(v: Option<&Value>, min: Version) -> Vec<MachineInfo> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|m| MachineInfo::from_value(m, min)).collect()).unwrap_or_default()
 }
@@ -942,5 +986,25 @@ pub(crate) fn check_machine(st: &State, m: &Machine, min: Version) -> Result<(),
     match st.machines.get(name) {
         Some(mi) if mi.compat != crate::Compat::Ok => Err(Error::MachineTooOld { machine: name.clone(), version: mi.version.clone(), minimum: min }),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_out_holds_off_silence_up_to_the_cap() {
+        let s = Duration::from_secs;
+        let limit = s(5);
+        // Nothing out, nothing heard: silent once the probe waited 5 s.
+        assert!(silent(s(6), None, None, limit));
+        assert!(silent(s(6), Some(s(6)), None, limit));
+        assert!(!silent(s(4), None, None, limit));
+        // Heard from lately: alive.
+        assert!(!silent(s(6), Some(s(1)), None, limit));
+        // A big reply on its way: alive, up to the cap.
+        assert!(!silent(s(20), Some(s(20)), Some(s(20)), limit));
+        assert!(silent(s(31), Some(s(31)), Some(s(31)), limit));
     }
 }

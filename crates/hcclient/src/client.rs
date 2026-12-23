@@ -37,8 +37,8 @@ pub struct Options {
     /// closed and dialled again.
     pub ping_timeout: Duration,
     /// A connected machine that hasn't answered a probe for this long, and
-    /// sent nothing else meanwhile, is shown unreachable until it answers
-    /// (`None`: no probes). This bounds how long a silent line (a frozen
+    /// sent nothing else meanwhile, is shown [`crate::Link::Silent`] until
+    /// it answers (`None`: no probes; a call out holds it off up to 30 s). This bounds how long a silent line (a frozen
     /// network, a sleeping laptop, a `--via` command without keepalive)
     /// goes unnoticed: about this plus `poll_interval`. Default 5 s; see
     /// the crate docs for why.

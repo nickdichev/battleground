@@ -113,32 +113,53 @@
 //! goes quiet (a laptop asleep, wifi changing, a frozen `--via` command),
 //! hc notices only when the link does: ssh's keepalive if one is set (often
 //! 45 s), and **never** for a `--via` command without one. So the client
-//! probes: every `poll_interval`, one `doc.get` of a fixed name (`on` that
-//! machine) per machine hc calls connected. A machine whose probe is
-//! unanswered for [`Options::probe_timeout`] (5 s), with no terminal bytes
-//! from it either, is shown [`Link::Unreachable`] (`why`: no answer) and
-//! gated like a dropped line, until a probe answers.
+//! probes: every `poll_interval`, one `doc.get` of `hcclient-probe` (`on`
+//! that machine) per machine hc calls connected. A machine whose probe is
+//! unanswered for [`Options::probe_timeout`] (5 s), with nothing else heard
+//! from it either, is shown [`Link::Silent`] and gated like a dropped line
+//! (input fails with [`Error::MachineSilent`]), until a probe answers. That
+//! is the client's verdict, not hc's: hc still calls the machine connected,
+//! so word it as "not answering". hc's own "down" stays
+//! [`Link::Unreachable`] and [`Error::MachineUnreachable`].
+//!
+//! "Heard" is anything from or about that machine on this connection: a
+//! reply to any call about it (other than hc's `unavailable`), any frame of
+//! one of its attached terminals, an event about one of its terminals or
+//! documents. And while a call of this client's to the machine is out
+//! (other than calls that wait on purpose: `terminal.wait`, `.send`,
+//! `.keys`, `.interrupt`, `.run`, `machine.exec`), a late probe is put down
+//! to the reply ahead of it (a big `doc_get` on a slow line), for up to
+//! 30 s without hearing anything, so a hung core is still caught.
 //!
 //! How the numbers were chosen: a healthy line answers a `doc.get` in one
 //! round trip, well under a second even on a bad mobile link, and the
 //! worst latency spikes of a busy wifi or a bufferbloated uplink are a
-//! couple of seconds; 5 s is several times that, so a slow but alive
-//! machine doesn't trip it, while a silent one is caught in about
-//! `probe_timeout + poll_interval` (5.5 s), against 45 s or never. It
-//! doesn't flap: a machine is shown unreachable only after a whole
-//! `probe_timeout` with nothing from it, and back on its first answer, so
-//! at most one down/up pair per 5 s, each for a real 5 s of silence. A
-//! busy line, whose probe answer waits behind terminal output, counts as
-//! alive because the output is still arriving. Only one probe per machine
-//! is ever in flight, and a new one goes only after the last one answered,
-//! so probes never pile up behind a stuck one. Cost: ~100 bytes each way
-//! per machine every 500 ms. Set `probe_timeout: None` to turn them off.
+//! couple of seconds; 5 s is several times that. A silent line is caught
+//! in about `probe_timeout + poll_interval` (5.5 s) when only keystrokes are
+//! out, against 45 s or never. A machine is shown silent only after a whole
+//! `probe_timeout` with nothing from it, and back on its first answer. Only
+//! one probe per machine is ever in flight, and a new one goes only after
+//! the last one answered, so probes never pile up behind a stuck one.
+//! Cost: ~100 bytes each way per machine every 500 ms. Set
+//! `probe_timeout: None` to turn them off.
+//!
+//! What it can't tell, because hc reports no per-line "last heard":
+//! - **Another connection's traffic** on a very slow line (`bgr`, or a
+//!   second app, reading a busy terminal there: hc lets each viewer have
+//!   ~256 KiB in flight) can hold the probe's answer for over 5 s while
+//!   this client hears nothing. The machine is then shown silent, and may
+//!   flap, though it is alive. Seen at 16 KB/s, not at 48 KB/s.
+//! - **A big transfer on a line that then dies** (a `doc_get` of a large
+//!   document, a `file.read`) delays noticing it by up to 30 s after the
+//!   call went, and a transfer taking longer than 30 s with nothing else
+//!   heard is shown silent.
 //!
 //! ## What can still be lost
 //!
 //! Keys sent after the line died and before the client knows. That window
 //! is hc's own detection (at once when the link command exits) or the
-//! probe's (about 5.5 s for a silent line), plus the client's (the poll is
+//! probe's (about 5.5 s for a silent line, up to 30 s while a call is out),
+//! plus the client's (the poll is
 //! at most `poll_interval` after the banner, and no sooner than 100 ms after
 //! the last poll). [`Output::LinkLost::maybe_lost`] counts the bytes the
 //! machine wasn't seen to take (sent after its last answered probe), so the

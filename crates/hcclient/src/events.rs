@@ -102,6 +102,17 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// The other machine an event of hc's came from, if any.
+    pub(crate) fn remote_machine(&self) -> Option<&str> {
+        match self {
+            Event::Terminal { addr, .. } => addr.machine.on(),
+            Event::Doc { machine, .. } => machine.on(),
+            _ => None,
+        }
+    }
+}
+
 /// What changed about a terminal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {

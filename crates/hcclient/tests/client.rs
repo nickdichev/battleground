@@ -637,11 +637,12 @@ struct Pair {
     _root: Root,
 }
 
-fn pair(tag: &str, hc: &Path, tune: impl FnOnce(&mut Options)) -> Pair {
+/// `filter`: a command b's output to a passes through (see [`Core::via`]).
+fn pair(tag: &str, hc: &Path, filter: Option<&str>, tune: impl FnOnce(&mut Options)) -> Pair {
     let root = Root::new(tag);
     let b = Core::new(&root, hc, "b");
     let a = Core::new(&root, hc, "a");
-    let via = b.via(&root, None);
+    let via = b.via(&root, filter);
     let mut opts = a.options();
     tune(&mut opts);
     let client = within(Duration::from_secs(20), Client::connect(opts)).expect("connect");
@@ -674,7 +675,7 @@ fn events_until(sub: &Subscription, what: &str, mut f: impl FnMut(&Event) -> boo
 #[test]
 fn a_forged_banner_changes_nothing() {
     let hc = need_hc!();
-    let p = pair("banner", &hc, |_| {});
+    let p = pair("banner", &hc, None, |_| {});
     let bm = Machine::named("b");
     let t1 = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
     let t2 = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
@@ -819,12 +820,14 @@ fn a_slow_subscriber_stays_bounded() {
     assert!(titles > most, "{titles} titles read, {most} queued at most");
 }
 
-/// N1 and B5: a line that goes silent (frozen, not cut) is noticed by the
-/// probe; a write out when the line is then cut fails "may have happened".
+/// N1, R1, B5 and R2: a line that goes silent (frozen, not cut) with only
+/// keystrokes out is noticed by the probe, as silent (not hc's
+/// "unreachable"); a write sent then still goes (hc calls b connected), so
+/// when the line is cut it fails "may have happened".
 #[test]
 fn a_silent_line_is_noticed() {
     let hc = need_hc!();
-    let p = pair("silent", &hc, |o| o.probe_timeout = Some(Duration::from_millis(1500)));
+    let p = pair("silent", &hc, None, |o| o.probe_timeout = Some(Duration::from_millis(1500)));
     let bm = Machine::named("b");
     let info = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
     let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
@@ -834,19 +837,20 @@ fn a_silent_line_is_noticed() {
 
     let frozen = p.b.freeze();
     let froze = Instant::now();
-    // A write goes out while the client still sees b connected.
-    let value = json!("v");
-    let mut write = Box::pin(p.client.doc_set(&bm, "bg-x", &value, 0));
-    assert!(block_on(futures_lite::future::poll_once(&mut write)).is_none());
     term.input(b"typed-into-the-void\r").unwrap();
+    // Within T (15 s): well before the 30 s a call out would allow.
     expect(&p.sub, T, "b silent", |e| machine_down(e, "b"));
     eprintln!("silence noticed after {:?}", froze.elapsed());
     // hc itself still calls it connected; the client's probe says otherwise.
-    assert!(matches!(p.client.machine("b").unwrap().link, Link::Unreachable { .. }));
+    assert!(matches!(p.client.machine("b").unwrap().link, Link::Silent { for_ms } if for_ms >= 1500));
     let lost = next_signal(&term, T);
     assert!(matches!(lost, Output::LinkLost { maybe_lost } if maybe_lost >= b"typed-into-the-void\r".len()), "{lost:?}");
-    assert!(matches!(term.input(b"x"), Err(Error::MachineUnreachable { .. })));
+    assert!(matches!(term.input(b"x"), Err(Error::MachineSilent { ref machine, .. }) if machine == "b"));
 
+    // A write goes out: hc forwards it into the frozen line.
+    let value = json!("v");
+    let mut write = Box::pin(p.client.doc_set(&bm, "bg-x", &value, 0));
+    assert!(block_on(futures_lite::future::poll_once(&mut write)).is_none());
     // The line is cut while the write is out: it may have happened.
     p.b.cut();
     drop(frozen);
@@ -862,6 +866,69 @@ fn a_silent_line_is_noticed() {
     // Not marked silent again: probes are answered.
     assert!(p.client.machine("b").unwrap().usable());
     drop(p.a);
+}
+
+/// R1: a slow but live line with a big reply on it, which holds the probe's
+/// answer for several probe timeouts, is neither shown silent nor refuses
+/// input.
+#[test]
+fn a_slow_line_with_a_big_reply_stays_up() {
+    let hc = need_hc!();
+    // b's output to a at about 50 KB/s.
+    let throttle = "/usr/bin/perl -e '$|=1; while (sysread(STDIN, $b, 1024)) { syswrite(STDOUT, $b); select(undef, undef, undef, 0.02) }'";
+    let probe = Duration::from_millis(1500);
+    let p = pair("slowline", &hc, Some(throttle), |o| o.probe_timeout = Some(probe));
+    let bm = Machine::named("b");
+    // ~300 KB that doesn't compress: some 6 s to come back.
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let big: String = (0..300_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(b"0123456789abcdef"[(x & 15) as usize])
+        })
+        .collect();
+    let big = json!(big);
+    within(T, p.client.doc_set(&bm, "bg-big", &big, 0)).unwrap();
+    let info = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
+    output_until(&term, "ready-mark", T);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (client, bm, done) = (p.client.clone(), bm.clone(), done.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let d = within(Duration::from_secs(60), client.doc_get(&bm, "bg-big"));
+            done.store(true, Ordering::SeqCst);
+            (d, started.elapsed())
+        })
+    };
+    let (mut typed, mut refused, mut down) = (0, Vec::new(), 0);
+    while !done.load(Ordering::SeqCst) {
+        match term.input(b"k") {
+            Ok(()) => typed += 1,
+            Err(e) => refused.push(e),
+        }
+        if !p.client.machine("b").unwrap().usable() {
+            down += 1;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (d, took) = reader.join().unwrap();
+    eprintln!("doc_get took {took:?}; {typed} keys typed, {} refused, {down} samples down", refused.len());
+    assert_eq!(d.unwrap().value, big);
+    assert!(took >= probe * 3, "the line isn't slow enough to test anything: {took:?}");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(down, 0);
+    // No down/up on the subscription either, before a marker written now.
+    within(T, p.client.doc_set(&Machine::Local, "bg-sync", &json!(1), 0)).unwrap();
+    let before = events_until(&p.sub, "sync", |e| matches!(e, Event::Doc { name, .. } if name == "bg-sync"));
+    assert!(!before.iter().any(|e| machine_down(e, "b")), "{before:?}");
+    while let Some(o) = term.try_recv() {
+        assert!(!matches!(o, Output::LinkLost { .. }), "the stream was gated");
+    }
 }
 
 /// N7, N8 and N11: watch-only attaches, scrollback, raw calls, another
