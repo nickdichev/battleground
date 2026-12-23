@@ -159,7 +159,8 @@ mod screenshot {
                 executor.timer(Duration::from_secs(5)).await;
                 window
                     .update(cx, |view, window, _| {
-                        eprintln!("{name}: {}", view.frame_stats.summary());
+                        let active = window.is_window_active();
+                        eprintln!("{name}: {}", view.frame_stats.summary(5.0, active));
                         let img = window.render_to_image().expect("render_to_image");
                         img.save(dir.join(format!("{name}.png"))).unwrap();
                     })

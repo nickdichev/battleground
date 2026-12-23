@@ -193,7 +193,8 @@ impl FrameStats {
         *self = Self::default();
     }
 
-    pub fn summary(&self) -> String {
+    /// `secs` is the measured wall time; `active` is whether the window had focus.
+    pub fn summary(&self, secs: f32, active: bool) -> String {
         fn pct(v: &[f32], p: f32) -> f32 {
             if v.is_empty() {
                 return 0.;
@@ -202,8 +203,11 @@ impl FrameStats {
             s.sort_by(|a, b| a.total_cmp(b));
             s[((s.len() - 1) as f32 * p) as usize]
         }
+        // Main-thread busy time per second: frames/s x (render + paint), i.e. the sums over the run.
+        let busy = (self.render_ms.iter().sum::<f32>() + self.paint_ms.iter().sum::<f32>()) / secs;
         format!(
-            "frames={} interval p50={:.1}ms p95={:.1}ms | render() p50={:.2}ms p95={:.2}ms | terminal paint p50={:.2}ms p95={:.2}ms",
+            "active={active} fps={:.1} busy={busy:.0}ms/s | frames={} interval p50={:.1}ms p95={:.1}ms | render() p50={:.2}ms p95={:.2}ms | terminal paint p50={:.2}ms p95={:.2}ms",
+            self.intervals_ms.len() as f32 / secs,
             self.intervals_ms.len(),
             pct(&self.intervals_ms, 0.5),
             pct(&self.intervals_ms, 0.95),
