@@ -51,7 +51,7 @@ fn helper() {
         osc7577::send(&resume, pid).unwrap();
         return;
     }
-    let script = r#""$0" --exact helper --test-threads=1; true"#;
+    let script = r#""$0" --exact helper --test-threads=1; s=$?; exit $s"#;
     let ok = Command::new("sh").args(["-c", script]).arg(exe).env(HELPER, "hook").status().unwrap().success();
     // Past EXIT_GRACE_MS, so the core has seen the hook's shell exit.
     std::thread::sleep(Duration::from_secs(4));
