@@ -1,6 +1,8 @@
 //! Any program Battleground has no harness for, e.g. a plain shell.
 //!
-//! - Launch: argv as given; a prompt is typed in once the program is quiet.
+//! - Launch: argv as given, with the prompt as the first argument (what `bgr
+//!   spawn` always did, for codex and most agents); typed in once the program
+//!   is quiet only when the request says so.
 //! - Status: only what the program reports itself with OSC 7501. A shell
 //!   reports nothing, so its state stays unknown.
 //! - Resume: none. herdr-core's `keep` brings a lost terminal back as a shell
@@ -21,11 +23,13 @@ impl Harness for Generic {
     }
 
     fn launch(&self, req: &LaunchRequest) -> Launch {
-        Launch {
-            argv: req.argv.clone(),
-            env: Vec::new(),
-            type_prompt: req.prompt.as_ref().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()),
+        let prompt = req.prompt.as_ref().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        let (in_argv, typed) = if req.type_prompt { (None, prompt) } else { (prompt, None) };
+        let mut argv = req.argv.clone();
+        if let Some(p) = in_argv {
+            argv.insert(1.min(argv.len()), p);
         }
+        Launch { argv, env: Vec::new(), type_prompt: typed }
     }
 
     fn mail(&self) -> MailPolicy {
@@ -39,16 +43,21 @@ mod tests {
     use crate::{HookContext, MailPoint};
 
     #[test]
-    fn runs_argv_as_given_and_types_the_prompt() {
-        let req = LaunchRequest {
-            argv: vec!["zsh".into(), "-l".into()],
+    fn runs_argv_with_the_prompt_first_and_types_it_on_request() {
+        let mut req = LaunchRequest {
+            argv: vec!["codex".into(), "--model".into(), "x".into()],
             prompt: Some(" make test ".into()),
             hook_command: Some("/bin/bgr hook claude".into()),
             trust_mail: true,
+            type_prompt: false,
         };
         let l = Generic.launch(&req);
-        assert_eq!(l.argv, req.argv);
+        assert_eq!(l.argv, ["codex", "make test", "--model", "x"]);
         assert!(l.env.is_empty());
+        assert_eq!(l.type_prompt, None);
+        req.type_prompt = true;
+        let l = Generic.launch(&req);
+        assert_eq!(l.argv, ["codex", "--model", "x"]);
         assert_eq!(l.type_prompt.as_deref(), Some("make test"));
     }
 

@@ -24,7 +24,7 @@ use serde_json::Value;
 
 pub use claude::Claude;
 pub use generic::Generic;
-pub use status::{State, Status, pick};
+pub use status::{Picked, Source, State, Status, pick};
 
 /// Start of the line typed into an agent to say it has mail. A prompt that
 /// starts with it is a nudge, so hooks leave the mail for `bgr mail read`.
@@ -40,9 +40,14 @@ pub struct LaunchRequest {
     /// How hooks reach Battleground on the host the program runs on, e.g.
     /// `"/path/to/bgr hook claude"`. None: no hooks (bgr isn't there).
     pub hook_command: Option<String>,
-    /// Tell the agent that Battleground mail is from its own fleet and is to
-    /// be acted on (§12: Claude otherwise refuses hook-delivered mail).
+    /// Add the trust line to the agent's system prompt (§12: Claude otherwise
+    /// refuses hook-delivered mail). **Off by default**, and the design
+    /// recommends it only for workers an orchestrator spawns: see
+    /// `docs/design/harness.md`, "Open questions", and `claude::TRUST_LINE`.
     pub trust_mail: bool,
+    /// Type the prompt into the running program (herdr-core `terminal.send`)
+    /// instead of putting it in argv. For `bgr spawn --type`.
+    pub type_prompt: bool,
 }
 
 /// What to run.
@@ -101,19 +106,28 @@ pub struct HookContext {
     pub hook_command: String,
     /// Flags the program was launched with, saved at launch in its environment.
     pub launch_flags: Vec<String>,
+    /// The program as launched (argv[0], maybe a path), saved at launch.
+    /// None: the harness's own name.
+    pub program: Option<String>,
 }
 
 impl HookContext {
     pub fn from_env(hook_command: impl Into<String>) -> Self {
         let launch_flags = std::env::var(ENV_LAUNCH_FLAGS).ok().and_then(|f| parse_json_strings(&f)).unwrap_or_default();
-        Self { hook_command: hook_command.into(), launch_flags }
+        let program = std::env::var(ENV_LAUNCH_PROGRAM).ok().filter(|p| !p.is_empty());
+        Self { hook_command: hook_command.into(), launch_flags, program }
     }
 }
 
 /// Set at launch: the program's flags as a JSON array of strings, so a resume
 /// command can repeat them. Same name as before, so sessions started by the
 /// old daemon still resume with their flags.
+/// Kept for every harness, not just Claude.
 pub const ENV_LAUNCH_FLAGS: &str = "BG_CLAUDE_FLAGS";
+
+/// Set at launch: argv[0] as given (`/opt/claude`), so a resume command runs
+/// the same program. New; sessions started by the old daemon don't have it.
+pub const ENV_LAUNCH_PROGRAM: &str = "BG_AGENT_PROGRAM";
 
 /// How mail may reach this harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
