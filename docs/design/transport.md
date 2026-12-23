@@ -15,7 +15,7 @@ Named transports are built in and each one only decides which command to run:
 | `ssh` | `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAlive… [-p PORT] -- TARGET 'hc connect'` | `target` (default: the host name), `port`, `service`, `session` |
 | `iroh` | `battleground-link proxy ID`, unchanged | `id` |
 | *(none: `command=`)* | the command as written | none |
-| any other name `foo` | `battleground-net-foo connect HOST SERVICE [KEY=VALUE]...` | anything; passed on |
+| any other name `foo` | `battleground-net-foo connect HOST SERVICE [KEY=VALUE]...` | anything; passed on. HOST, `foo` and each KEY are refused when they start with `-` |
 
 This settles "host as a command, or named network plugins": **both, because a
 plugin is a command.** A network plugin is a program called
@@ -242,7 +242,8 @@ latency, facts }`. Latency comes from one of two places:
 
 - an external transport prints `bg-net: latency-ms=7 path=relay` on stderr.
   These lines are parsed into `latency` and `facts` and are not copied to
-  our stderr;
+  our stderr. Only an external transport's lines count: ssh forwards the
+  remote's stderr, and the remote mustn't set our facts;
 - the protocol layer calls `handle.note_round_trip(rtt)` for each request
   and reply. The result is a moving average.
 

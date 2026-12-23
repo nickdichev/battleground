@@ -297,10 +297,20 @@ impl Transport for External {
     }
 
     fn launch(&self, target: &Target, _: &Transports) -> Result<Launch, Error> {
+        if !is_name(&self.name) {
+            return Err(Error::Config(format!("host {:?}: {:?} isn't a transport name", target.host, self.name)));
+        }
+        // Nothing the program could read as an option.
+        if target.host.is_empty() || target.host.starts_with('-') {
+            return Err(Error::Config(format!("host {:?}: a host name for an external transport can't start with '-'", target.host)));
+        }
         let mut args = vec!["connect".to_string(), target.host.clone(), target.service()];
-        args.extend(
-            target.options.iter().filter(|(k, _)| !["service", "session"].contains(&k.as_str())).map(|(k, v)| format!("{k}={v}")),
-        );
+        for (k, v) in target.options.iter().filter(|(k, _)| !["service", "session"].contains(&k.as_str())) {
+            if !is_name(k) {
+                return Err(Error::Config(format!("host {:?}: {k:?} isn't a setting name", target.host)));
+            }
+            args.push(format!("{k}={v}"));
+        }
         Ok(Launch::new(self.program(), args))
     }
 }
@@ -385,6 +395,12 @@ impl Transports {
     }
 }
 
+/// A transport or setting name: letters, digits, `-` and `_`, not starting
+/// with `-`. Names can come from elsewhere than the config (`BG_HOSTS`).
+fn is_name(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -460,5 +476,9 @@ mod tests {
         let e = env().launch(&t).unwrap_err();
         assert!(e.is_permanent());
         assert!(e.to_string().contains("no transport \"tailscale\""), "{e}");
+        // Nothing that reaches the program as an option, or a path.
+        for bad in [Target::new("-x", "tailscale", &[]), Target::new("lab", "tailscale", &[("-o", "1")]), Target::new("lab", "../x", &[]), Target::new("lab", "-x", &[])] {
+            assert!(matches!(env().launch(&bad), Err(Error::Config(_))), "{bad:?}");
+        }
     }
 }

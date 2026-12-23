@@ -13,11 +13,16 @@ use futures_lite::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as
 struct Dir(PathBuf);
 
 impl Dir {
+    /// A fresh, private (0700) dir with an unguessable name (mkdtemp). Under
+    /// /tmp rather than $TMPDIR, to keep the socket path short.
     fn new(tag: &str) -> Self {
-        let d = PathBuf::from(format!("/tmp/bgtr-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Dir(d)
+        let template = std::ffi::CString::new(format!("/tmp/bgtr-{tag}-XXXXXX")).unwrap();
+        let mut buf = template.into_bytes_with_nul();
+        // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
+        let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+        assert!(!p.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
+        buf.pop();
+        Dir(PathBuf::from(String::from_utf8(buf).unwrap()))
     }
 
     /// An executable script `name` in this dir.
@@ -121,6 +126,20 @@ fn a_dropped_connection_says_why() {
     assert!(closed.stderr.contains("Connection refused"), "{closed:?}");
     let msg = closed.to_string();
     assert!(msg.starts_with("fake (command) lost after") && msg.ends_with("exit code 255: ssh: connect to host box port 22: Connection refused"), "{msg}");
+}
+
+#[test]
+fn only_external_transports_report_facts() {
+    let dir = Dir::new("facts");
+    // As if a remote host said it over ssh.
+    dir.script("chatty", "echo 'bg-net: latency-ms=1' >&2\necho ready\nexec cat");
+    let conn = dir.transports().connect(&command(&["chatty"])).unwrap();
+    let mut r = BufReader::new(conn.reader);
+    assert_eq!(read_line(&mut r), "ready");
+    conn.handle.close();
+    let closed = block_on(conn.handle.closed());
+    assert_eq!(conn.handle.latency(), None);
+    assert!(closed.stderr.contains("bg-net: latency-ms=1"), "{closed:?}");
 }
 
 #[test]

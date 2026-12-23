@@ -461,6 +461,9 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     let (err_done_tx, err_done_rx) = std::sync::mpsc::channel::<()>();
     {
         let (shared, tail, forward) = (shared.clone(), tail.clone(), env.forward_stderr);
+        // Only an external transport's own lines are facts. ssh forwards the
+        // remote's stderr, which mustn't get to set our latency.
+        let facts_from = external.then_some(FACT_PREFIX);
         std::thread::Builder::new()
             .name(format!("bg-transport-err-{}", target.host))
             .spawn(move || {
@@ -482,7 +485,7 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
                     // Not every program writes UTF-8 (a Latin-1 banner, a plugin's junk).
                     let line = String::from_utf8_lossy(&line);
                     let text = line.trim_end();
-                    if let Some(facts) = text.strip_prefix(FACT_PREFIX) {
+                    if let Some(facts) = facts_from.and_then(|p| text.strip_prefix(p)) {
                         let mut info = shared.info.lock().unwrap();
                         for (k, v) in facts.split_whitespace().filter_map(|kv| kv.split_once('=')) {
                             if k == "latency-ms"
