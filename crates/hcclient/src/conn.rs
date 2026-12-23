@@ -122,6 +122,13 @@ impl State {
         self.live.as_ref().map(|l| l.epoch)
     }
 
+    /// Whether hc itself (its last report, not the probe's verdict) calls
+    /// the machine usable: then hc forwards a call to it rather than refuse
+    /// it, and an `unavailable` reply means the line went during the call.
+    fn hc_calls_usable(&self, machine: &str) -> bool {
+        self.reported.get(machine).is_some_and(MachineInfo::usable)
+    }
+
     fn broadcast(&self, e: Event) {
         for s in self.subs.values() {
             s.push_own(e.clone());
@@ -588,7 +595,7 @@ impl Core {
     }
 
     /// Send a request; the reply comes on the returned channel. Also says
-    /// whether the machine `on` looked usable when it was sent.
+    /// whether hc called the machine `on` usable when it was sent.
     fn request(&self, method: &str, params: Value, hook: Option<Hook>, on: Option<&str>, probe: bool) -> Result<(Receiver<Reply>, bool), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
@@ -597,7 +604,7 @@ impl Core {
         let Some(epoch) = st.live_epoch() else {
             return Err(Error::NotConnected);
         };
-        let usable = on.is_some_and(|m| st.machines.get(m).is_some_and(MachineInfo::usable));
+        let usable = on.is_some_and(|m| st.hc_calls_usable(m));
         st.next_id += 1;
         let id = st.next_id;
         let (tx, rx) = async_channel::bounded(1);
@@ -993,6 +1000,11 @@ pub(crate) fn check_machine(st: &State, m: &Machine, min: Version) -> Result<(),
 mod tests {
     use super::*;
 
+    fn info(name: &str, link: Link) -> MachineInfo {
+        let v = json!({"name": name, "host": name, "id": name, "version": "0.1.23", "link": {"state": "connected"}, "target": "x"});
+        MachineInfo { link, ..MachineInfo::from_value(&v, crate::MIN_VERSION).unwrap() }
+    }
+
     #[test]
     fn a_call_out_holds_off_silence_up_to_the_cap() {
         let s = Duration::from_secs;
@@ -1006,5 +1018,22 @@ mod tests {
         // A big reply on its way: alive, up to the cap.
         assert!(!silent(s(20), Some(s(20)), Some(s(20)), limit));
         assert!(silent(s(31), Some(s(31)), Some(s(31)), limit));
+    }
+
+    /// R2: a call sent while hc calls the machine connected, though the
+    /// probe finds it silent, went there: an `unavailable` reply means it may
+    /// have happened, whatever hc's wording.
+    #[test]
+    fn classified_by_hcs_own_view() {
+        let mut st = State { probing: true, ..State::default() };
+        st.apply_machines(vec![info("b", Link::Connected)]);
+        st.set_silent("b", Some(5000));
+        assert_eq!(st.machines["b"].link, Link::Silent { for_ms: 5000 });
+        assert!(st.hc_calls_usable("b"));
+        let e = Error::from_rpc(RpcError { kind: "unavailable".into(), message: "b is unreachable".into(), hint: None }, Some("b"), None, st.hc_calls_usable("b"));
+        assert!(matches!(e, Error::LineLost { .. }), "{e:?}");
+        // hc's own word that the line is down: refused before it went.
+        st.apply_machines(vec![info("b", Link::Unreachable { since_ms: None, why: None })]);
+        assert!(!st.hc_calls_usable("b"));
     }
 }
