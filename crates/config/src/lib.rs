@@ -432,6 +432,7 @@ host "dev" command="fly ssh console -C 'hc connect'"
         assert_eq!((t(2).name.as_str(), t(2).get("machine"), t(2).get("fast")), ("tailscale", Some("lab"), Some("1")));
         assert_eq!((t(3).name.as_str(), t(3).get("session")), ("local", Some("scratch")));
         assert_eq!(c.hosts[4].transport, None);
+        // Split on whitespace, quotes and all, as before (so a quoted argument needs a wrapper script).
         assert_eq!(c.hosts[4].command, ["fly", "ssh", "console", "-C", "'hc", "connect'"]);
 
         let (_, problems) = parse(

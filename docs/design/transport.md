@@ -63,8 +63,14 @@ host "nixdev"  transport="ssh" service="~/.nix-profile/bin/hc connect" session="
 host "mini"    transport="iroh" id="9f3c…"            // see "iroh today"
 host "lab"     transport="tailscale" machine="lab"     // runs battleground-net-tailscale
 host "scratch" transport="local" session="scratch"     // a second core on this machine
-host "fly"     command="fly ssh console -a dev -C 'hc connect'"
+host "box2"    command="docker exec -i dev hc connect"   // a container on this machine
 ```
+
+- **`command=` is split on whitespace, and quotes are not honoured**, as
+  before (existing configs keep their meaning). A command that needs a
+  quoted argument, such as `fly ssh console -a dev -C 'hc connect'`, goes
+  in a wrapper script: `command="/Users/me/bin/fly-dev"`, where the script
+  runs `exec fly ssh console -a dev --pty=false -C 'hc connect'`.
 
 - **Existing configs parse exactly as before.** `Host.name` and
   `Host.command` keep their values, and the old app and `bgr` keep using
