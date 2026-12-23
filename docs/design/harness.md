@@ -121,9 +121,9 @@ program (OSC 7501) and its hooks.
   - **Limits:** control characters in an argument, or a frame over 8 KiB,
     make `encode` fail: no resume. A multi-line `--append-system-prompt`
     (common for orchestrator workers) or a large `--mcp-config` does that. A
-    normal Claude frame is about 2.2 KB. If OQ2 keeps the state-layer
-    restore label as a fallback, the caller uses it when `encode` fails, not
-    only when there's no token.
+    normal Claude frame is about 2.2 KB. The caller then uses the state
+    layer's restore label (`state.md`, "Resume fallback"), when `encode`
+    fails as well as when there's no token.
   - `tests/osc7577_hc.rs` puts a non-exec `sh -c '…; true'` between the
     "agent" and the "hook", waits past the 2 s grace, and checks both ways:
     the agent's pid resumes, the shell's pid doesn't. The positive case
@@ -132,7 +132,8 @@ program (OSC 7501) and its hooks.
   isolated `CLAUDE_CONFIG_DIR` stops at onboarding before SessionStart fires.
   Doing it properly needs a logged-in Claude, which T5 should also use to read
   the agent's pid (hc `Terminal.pid`) and to see what `ps` calls it.
-  `osc7577::send` fails quietly with no tty; what the caller does then is OQ2.
+  `osc7577::send` fails quietly with no tty; the caller then writes the
+  fallback label (`state.md`, "Resume fallback").
 - **`ps` name:** on macOS `ps -o comm=` shows the running Claude Code as
   `claude` (checked by the reviewer); Linux is unchecked, and `comm` is cut at
   15 characters there. `ancestor_pid` runs `ps` from PATH, like the hook itself.
@@ -169,7 +170,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:77-85` harness name check, `--print-settings`. **Moves** to `by_name` and `hook_settings`. Argument parsing stays in `bgr`.
 - `:86-99` never fail, never start a backend. **Stays** in `bgr` (T5).
 - `:100-124` mail at PostToolUse, UserPromptSubmit and Stop; nudge check; Stop block; Working override. **Moves** to `on_hook().mail` and `mail_in_hook`.
-- `:133-154` `restore_for` (resume argv, or forget on a deliberate quit). **Moves** to `on_hook().resume`. It goes out as OSC 7577; whether the state layer's restore is the fallback is OQ2. Also fixed: `:146` dropped `--settings` but kept its value, and a user's `--resume`/`--continue` was kept.
+- `:133-154` `restore_for` (resume argv, or forget on a deliberate quit). **Moves** to `on_hook().resume`. It goes out as OSC 7577, with the state layer's restore label as the fallback (OQ2, `state.md`). Also fixed: `:146` dropped `--settings` but kept its value, and a user's `--resume`/`--continue` was kept.
 
 `crates/cli/src/main.rs`
 - `:35`, `:72` default command `claude`. **Stays:** it is config `agent`.
@@ -191,7 +192,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:342-380` hook-versus-7501 merge with the `bg.pid` same-program check. **Moves** to `pick()` (newest wins) plus the caller dropping a hook report whose pid is gone.
 - `:369-375` Claude's title-spinner fallback. **Dropped,** as the plan says.
 - `:823-828` the nudge/inject rule, `hooked_and_busy`. **Moves** to `MailPolicy.hooks` plus `pick().source == Hook`.
-- `:984-…` typing the restore command into the new shell. **Replaced** by OSC 7577 as the main path; kept as the fallback when 7577 can't be sent, if OQ2 keeps it (the recommendation).
+- `:984-…` typing the restore command into the new shell. **Replaced** by OSC 7577 as the main path; kept as the fallback when 7577 can't be sent (OQ2); `state.md`, "Resume fallback", owns it.
 
 `crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status. Fine for Claude 2.1.333, which reports blocked natively. **A behaviour change.**
 
@@ -294,7 +295,8 @@ gets Pi's status and resume from hc.
    last folder" whenever any trigger fires. **Recommendation:** keep the
    fallback whatever the real-Claude tty check shows, because the second
    trigger fires regardless. T5 still runs the check, to know how often the
-   fallback is used.
+   fallback is used. **Decided: keep it.** Its labels, the exactly-once claim
+   and the API event are in `state.md`, "Resume fallback".
 3. **Kept terminals by default.** OSC 7577 only helps in terminals started
    with `keep`. Should every agent terminal be `keep: true`? It also brings
    plain shells back after a crash. **Recommendation:** yes for agents, and
