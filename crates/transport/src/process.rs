@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+#[cfg(test)]
+use std::path::Path;
 use std::io::Write as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::pin::Pin;
@@ -245,17 +247,29 @@ fn signal_group(pgid: i32, sig: i32) {
 }
 
 /// Kill a process group once its parent (us) is gone. `$1` is the grace
-/// time in seconds; the group id comes first on stdin, then nothing until EOF.
+/// time in whole seconds; the group id comes first on stdin, then nothing
+/// until EOF. POSIX sh only: `/bin/sh` is dash on Debian and Ubuntu, whose
+/// `kill` takes `-s SIG --` but not `-SIG --`, and whose `sleep` may refuse
+/// fractions.
 const WATCHDOG: &str = r#"trap '' INT HUP TERM QUIT
 read pg || exit 0
 while read _; do :; done
-kill -TERM -- "-$pg" 2>/dev/null
+kill -s TERM -- "-$pg" 2>/dev/null
 sleep "$1"
-kill -KILL -- "-$pg" 2>/dev/null"#;
+kill -s KILL -- "-$pg" 2>/dev/null"#;
+
+/// The grace time as the watchdog's `sleep` takes it: whole seconds, rounded up.
+fn grace_secs(grace: Duration) -> String {
+    grace.as_secs_f64().ceil().max(1.0).to_string()
+}
 
 fn watchdog(pgid: i32, grace: Duration) -> std::io::Result<std::process::Child> {
-    let mut w = std::process::Command::new("/bin/sh")
-        .args(["-c", WATCHDOG, "battleground-transport-watchdog", &format!("{:.3}", grace.as_secs_f64())])
+    watchdog_in("/bin/sh", pgid, grace)
+}
+
+fn watchdog_in(shell: &str, pgid: i32, grace: Duration) -> std::io::Result<std::process::Child> {
+    let mut w = std::process::Command::new(shell)
+        .args(["-c", WATCHDOG, "battleground-transport-watchdog", &grace_secs(grace)])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -391,4 +405,85 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
         writer: Writer { io: Some(Box::new(stdin)), _conn: inner.clone() },
         handle: Handle { inner },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks the pid exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn grace_is_whole_seconds() {
+        assert_eq!(grace_secs(Duration::from_millis(300)), "1");
+        assert_eq!(grace_secs(Duration::from_secs(1)), "1");
+        assert_eq!(grace_secs(Duration::from_millis(1500)), "2");
+    }
+
+    /// The watchdog under every shell we can find, not just this machine's
+    /// `/bin/sh` (bash on macOS hid a dash-only failure once).
+    #[test]
+    fn the_watchdog_kills_the_group_under_each_shell() {
+        let mut shells: Vec<String> = ["/bin/sh", "/bin/dash", "/bin/bash"].iter().filter(|s| Path::new(s).exists()).map(|s| s.to_string()).collect();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for name in ["dash", "busybox"] {
+            if let Some(p) = std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()) {
+                let p = p.canonicalize().unwrap_or(p).display().to_string();
+                if !shells.contains(&p) {
+                    shells.push(p);
+                }
+            }
+        }
+        for shell in shells {
+            let busybox = shell.ends_with("busybox");
+            // A group that ignores SIGTERM, so only the SIGKILL after the grace time ends it.
+            let mut group = std::process::Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; sleep 300 & while :; do sleep 1; done"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let pgid = group.id() as i32;
+            // Killed even when an assert fails.
+            struct Reap(i32);
+            impl Drop for Reap {
+                fn drop(&mut self) {
+                    signal_group(self.0, libc::SIGKILL);
+                }
+            }
+            let _reap = Reap(pgid);
+            let mut dog = if busybox {
+                // `busybox sh -c SCRIPT NAME ARG`
+                let mut w = std::process::Command::new(&shell)
+                    .args(["sh", "-c", WATCHDOG, "watchdog", "1"])
+                    .stdin(Stdio::piped())
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                w.stdin.as_mut().unwrap().write_all(format!("{pgid}\n").as_bytes()).unwrap();
+                w
+            } else {
+                watchdog_in(&shell, pgid, Duration::from_millis(300)).unwrap()
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(alive(pgid), "{shell}: the group died early");
+            // Our end of the pipe goes, as when we die.
+            drop(dog.stdin.take());
+            let until = Instant::now() + Duration::from_secs(5);
+            while group.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "{shell}: the watchdog didn't kill the group");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // And the rest of the group (the `sleep 300`).
+            let until = Instant::now() + Duration::from_secs(2);
+            // SAFETY: signal 0 only checks the group exists.
+            while unsafe { libc::kill(-pgid, 0) } == 0 {
+                assert!(Instant::now() < until, "{shell}: something in the group survived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = dog.wait();
+            eprintln!("watchdog ok under {shell}");
+        }
+    }
 }
