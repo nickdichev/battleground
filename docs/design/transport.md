@@ -92,12 +92,28 @@ flow (`hc machine login`), a real network, and iroh.
 - What B costs, and what T3 must handle:
   - the local core must run (it starts itself on connect);
   - the link-lost banner arrives as text inside the terminal stream;
-  - there is no machine-state event, so the app learns of a drop from
-    `machine.list` (poll it) or from the `missed` snapshot;
+  - there is no machine-state event. `missed` comes only once the link is
+    back, so during a drop the only signals are `machine.list` (poll it) and
+    the banner;
+  - **keys typed during a drop are silently lost**: the channel stays open
+    and accepts them, but they never reach B. The app (T6) must notice the
+    drop and stop sending input. Under A the write fails at once;
+  - **document changes made during a drop are not replayed**: the
+    subscription gets only `missed`. T4 must then re-read every document on
+    every machine, and key its state by (machine, name);
+  - **hc accepts a remote of any version** (fake 0.1.5 and 0.2.0 cores both
+    joined), and Battleground never sees the remote's `hello`. T3 must check
+    `machine.list[].version` against a minimum;
+  - **a remote host sits in front of the local core's API**, not only
+    Battleground's client. hc denies by default: a hostile fake core tried
+    `machine.exec`, `terminal.run`, `terminal.send`, `doc.set` and
+    `file.write` toward the local core, all were refused, and forged events
+    for other machines were dropped;
   - hc owns the network policy: ssh, or any `--via` command.
 - **iroh under B** needs `--via battleground-link …` to run the remote line
-  that hc passes. That is exactly the "peer sends a command line" design
-  the link avoids. So iroh stays a question either way (open question 3).
+  that hc passes. hc's line is always the same (`… exec herdr-core connect`),
+  so a wrapper could ignore it and have the remote link run a fixed
+  `hc connect`. iroh stays a question either way (open question 3).
 - **Where the host list lives:** in hc (`machines.json` of the local core),
   so `hc machine ls` and the canvas agree. Battleground's `host` entries
   could stay as a declaration that the app adds with `machine.add` when it
@@ -109,6 +125,12 @@ flow (`hc machine login`), a real network, and iroh.
   `ssh`, `iroh` and external plugins become `--via` commands for hc, which
   is a reason to give plugins hc's calling convention now (open question
   6). Nothing is rebuilt on this branch.
+- **Several local cores work** (two laptops on one host): each saw the
+  other's document writes, and a write race gave one new version and one
+  `conflict`.
+- **Hooks on the remote** talk to the remote's own core, and a label they set
+  shows up here as `b/t1`. `bgr` must be installed there; `hc machine
+  update` installs only hc.
 - **A mix stays possible:** a client can talk to a host's core directly and
   through the local core at the same time (the test did). So A remains the
   fallback for a host hc can't reach.
