@@ -1,29 +1,30 @@
 //! The connection underneath a [`crate::Client`]: one framed hc connection,
-//! the threads that read and write it, and the supervisor that dials it again
-//! when it drops.
+//! the threads that read and write it, and the supervisor that polls, probes
+//! and dials it again when it drops.
 //!
 //! Threads, not tasks, so the client needs no executor: the public API only
 //! awaits channels, which works on gpui's executor and under `block_on`.
 //! - **conn thread** (one per connection): reads frames and routes them
 //!   (replies to their callers, terminal bytes to their [`crate::Terminal`],
 //!   events to their [`crate::Subscription`]), and writes what callers queue.
-//! - **supervisor** (one per client): polls `machine.list`, notices a dead
-//!   connection, and reconnects with [`Backoff`], subscribing and attaching
-//!   again.
+//!   JSON is parsed outside the shared lock.
+//! - **supervisor** (one per client): polls `machine.list`, probes each
+//!   connected machine, notices a dead connection, and reconnects with
+//!   [`Backoff`], subscribing and attaching again.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, Sender, TryRecvError};
 use battleground_transport::{Backoff, Connection, Handle, Reader, Writer};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use serde_json::{Value, json};
 
-use crate::events::{self, Note};
 use crate::frame;
+use crate::sub::SubShared;
 use crate::terminal::{Item, TermShared};
 use crate::{CoreInfo, Error, Event, Exit, Link, Machine, MachineInfo, Options, Output, Resync, RpcError, Version};
 
@@ -32,6 +33,14 @@ pub(crate) type Reply = Result<Value, RpcError>;
 /// before the next frame is read: an attach or a subscribe registers its
 /// channel here, so no byte on it can arrive unrouted.
 pub(crate) type Hook = Box<dyn FnOnce(&Value, &mut State, u64) + Send>;
+
+/// Polls that a banner or an `unavailable` reply asks for come at most this
+/// often. A program can print the banner text as often as it likes; it then
+/// costs at most ten `machine.list` round trips a second.
+const KICK_GAP: Duration = Duration::from_millis(100);
+
+/// The document a probe reads. Reading a name never written creates nothing.
+const PROBE_DOC: &str = "hcclient-probe";
 
 struct Pending {
     tx: Sender<Reply>,
@@ -50,7 +59,8 @@ pub(crate) enum Route {
 }
 
 /// Everything shared, behind one lock. Lock order: `State`, then a
-/// terminal's or subscription's own lock.
+/// terminal's or subscription's own lock (a subscription's queue lock is a
+/// leaf, taken with nothing else held, or under those).
 #[derive(Default)]
 pub(crate) struct State {
     pub live: Option<Live>,
@@ -61,7 +71,19 @@ pub(crate) struct State {
     pub routes: HashMap<u32, Route>,
     pub terms: HashMap<u64, Arc<TermShared>>,
     pub subs: HashMap<u64, Arc<SubShared>>,
+    /// The machines as callers see them: hc's last report, with what the
+    /// client learned since (an `unavailable` reply, a silent probe).
     pub machines: BTreeMap<String, MachineInfo>,
+    /// hc's last report, as it said it.
+    reported: BTreeMap<String, MachineInfo>,
+    /// Machines hc calls connected that haven't answered a probe in time:
+    /// why.
+    silent: BTreeMap<String, String>,
+    /// When something last came from each machine (a probe's answer,
+    /// terminal bytes): a busy line whose probe waits behind them is alive.
+    heard: HashMap<String, Instant>,
+    /// Probes on: input is confirmed by probe answers, not by polls.
+    probing: bool,
     next_key: u64,
     pub failed: Option<String>,
 }
@@ -86,16 +108,36 @@ impl State {
 
     fn broadcast(&self, e: Event) {
         for s in self.subs.values() {
-            let _ = s.tx.try_send(e.clone());
+            s.push_own(e.clone());
         }
     }
 
-    /// Take in a fresh `machine.list` (or `terminal.list`'s machines):
-    /// tell subscribers what changed, and terminals whose machine's line
-    /// went down or came back.
+    /// Take in a fresh `machine.list` (or `terminal.list`'s machines).
     pub fn apply_machines(&mut self, fresh: Vec<MachineInfo>) {
-        let mut next = BTreeMap::new();
-        for m in fresh {
+        self.reported = fresh.into_iter().map(|m| (m.name.clone(), m)).collect();
+        // A machine hc no longer calls connected is hc's to report again.
+        let reported = &self.reported;
+        self.silent.retain(|n, _| reported.get(n).is_some_and(|m| m.link.is_connected()));
+        self.heard.retain(|n, _| reported.contains_key(n));
+        self.publish(self.effective());
+    }
+
+    /// hc's report, with silent machines shown unreachable.
+    fn effective(&self) -> Vec<MachineInfo> {
+        self.reported
+            .values()
+            .map(|m| match self.silent.get(&m.name) {
+                Some(why) if m.link.is_connected() => MachineInfo { link: Link::Unreachable { since_ms: None, why: Some(why.clone()) }, ..m.clone() },
+                _ => m.clone(),
+            })
+            .collect()
+    }
+
+    /// Show `next` to callers: tell subscribers what changed, and terminals
+    /// whose machine's line went down or came back.
+    fn publish(&mut self, next: Vec<MachineInfo>) {
+        let mut map = BTreeMap::new();
+        for m in next {
             let before = self.machines.get(&m.name);
             let changed = before.is_none_or(|b| !b.link.same_state(&m.link) || b.compat != m.compat || b.version != m.version || b.host != m.host);
             let was_usable = before.is_some_and(MachineInfo::usable);
@@ -103,27 +145,49 @@ impl State {
                 self.broadcast(Event::Machine { name: m.name.clone(), after: Some(m.clone()) });
             }
             self.link_changed(&m.name, was_usable, m.usable());
-            next.insert(m.name.clone(), m);
+            map.insert(m.name.clone(), m);
         }
         for (name, old) in &self.machines {
-            if !next.contains_key(name) {
+            if !map.contains_key(name) {
                 self.broadcast(Event::Machine { name: name.clone(), after: None });
                 self.link_changed(name, old.usable(), false);
             }
         }
-        self.machines = next;
+        self.machines = map;
     }
 
-    /// A sign that a machine's line is down before the next poll says so:
-    /// hc's banner in a terminal stream, or an `unavailable` reply.
+    /// hc said `unavailable` for a call about this machine: shown
+    /// unreachable until the next poll, which has the last word.
     pub fn mark_unreachable(&mut self, name: &str, why: &str) {
-        let Some(m) = self.machines.get(name) else { return };
+        let Some(m) = self.machines.get(name) else {
+            return;
+        };
         if matches!(m.link, Link::Unreachable { .. }) {
             return;
         }
         let mut m = m.clone();
         m.link = Link::Unreachable { since_ms: None, why: Some(why.into()) };
-        self.apply_machines(self.machines.values().filter(|o| o.name != name).cloned().chain([m]).collect());
+        self.publish(self.machines.values().filter(|o| o.name != name).cloned().chain([m]).collect());
+    }
+
+    /// The probe's verdict on a machine: silent (`Some(why)`) or not.
+    fn set_silent(&mut self, name: &str, why: Option<String>) {
+        let changed = match why {
+            Some(w) => self.silent.insert(name.into(), w).is_none(),
+            None => self.silent.remove(name).is_some(),
+        };
+        if changed {
+            self.publish(self.effective());
+        }
+    }
+
+    fn heard_from(&mut self, machine: &str, at: Instant) {
+        match self.heard.get_mut(machine) {
+            Some(t) => *t = (*t).max(at),
+            None => {
+                self.heard.insert(machine.into(), at);
+            }
+        }
     }
 
     fn link_changed(&self, machine: &str, was: bool, now: bool) {
@@ -134,80 +198,27 @@ impl State {
             let mut st = t.st.lock().unwrap();
             match (was, now) {
                 (true, false) => {
-                    let maybe_lost = std::mem::take(&mut st.unconfirmed);
+                    let maybe_lost = st.unconfirmed();
+                    {
+                        let sent = st.sent;
+                        st.confirm(sent)
+                    };
                     let _ = t.tx.try_send(Item::Out(Output::LinkLost { maybe_lost }));
                 }
                 (false, true) => {
-                    st.unconfirmed = 0;
+                    {
+                        let sent = st.sent;
+                        st.confirm(sent)
+                    };
                     let _ = t.tx.try_send(Item::Out(Output::LinkBack));
                 }
-                // Seen up again: what was typed so far got there.
-                (true, true) => st.unconfirmed = 0,
-                (false, false) => {}
-            }
-        }
-    }
-}
-
-/// A subscription's share of the connection.
-pub(crate) struct SubShared {
-    pub key: u64,
-    pub filter: crate::Filter,
-    pub tx: Sender<Event>,
-    pub rx: Receiver<Event>,
-    pub st: Mutex<SubSt>,
-}
-
-#[derive(Default)]
-pub(crate) struct SubSt {
-    pub epoch: u64,
-    pub channel: Option<u32>,
-    buf: Vec<u8>,
-    /// Events at or below this sequence predate the last snapshot.
-    floor: u64,
-}
-
-impl SubShared {
-    /// The subscribe reply: route its channel here and hand out the snapshot.
-    pub fn started(self: &Arc<Self>, v: &Value, st: &mut State, epoch: u64, why: Resync) {
-        let mut s = self.st.lock().unwrap();
-        if self.tx.is_closed() {
-            // Dropped while subscribing again: let hc know.
-            if let Some(ch) = v.get("channel").and_then(Value::as_u64) {
-                st.send(epoch, frame::encode(ch as u32, frame::CLOSE, b""));
-            }
-            return;
-        }
-        if let Some(old) = s.channel.take() {
-            st.routes.remove(&old);
-        }
-        if let Some(ch) = v.get("channel").and_then(Value::as_u64) {
-            s.channel = Some(ch as u32);
-            st.routes.insert(ch as u32, Route::Sub(self.clone()));
-        }
-        s.epoch = epoch;
-        s.buf.clear();
-        s.floor = v.get("seq").and_then(Value::as_u64).unwrap_or(0);
-        let _ = self.tx.try_send(Event::Resync { why, terminals: crate::TerminalInfo::list(v.get("terminals")) });
-    }
-
-    fn feed(&self, bytes: &[u8]) {
-        let mut s = self.st.lock().unwrap();
-        s.buf.extend_from_slice(bytes);
-        while let Some(i) = s.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = s.buf.drain(..=i).collect();
-            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-            match events::parse(&v) {
-                Note::Event { seq, event } => {
-                    if seq == 0 || seq > s.floor {
-                        let _ = self.tx.try_send(event);
-                    }
+                // Seen up again: without probes, what was typed so far is
+                // taken to have got there.
+                (true, true) if !self.probing => {
+                    let sent = st.sent;
+                    st.confirm(sent)
                 }
-                Note::Missed { seq, terminals } => {
-                    s.floor = seq;
-                    let _ = self.tx.try_send(Event::Resync { why: Resync::Missed, terminals });
-                }
-                Note::Ignore => {}
+                _ => {}
             }
         }
     }
@@ -225,6 +236,8 @@ pub(crate) struct Core {
     kick: (Sender<()>, Receiver<()>),
     /// Fires on every connect and disconnect.
     pub changed: event_listener::Event,
+    /// `machine.list` polls made, for tests.
+    pub polls: AtomicU64,
 }
 
 /// A connection that has said hello.
@@ -235,15 +248,24 @@ struct Session {
     core: CoreInfo,
 }
 
+/// A machine's probe: the one in flight, and when it was sent.
+#[derive(Default)]
+struct Probe {
+    rx: Option<Receiver<Reply>>,
+    sent: Option<Instant>,
+}
+
 impl Core {
     pub fn new(opts: Options) -> Arc<Self> {
+        let probing = opts.probe_timeout.is_some();
         Arc::new(Core {
             opts,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State { probing, ..State::default() }),
             closed: AtomicBool::new(false),
             shutdown: async_channel::bounded(1),
             kick: async_channel::bounded(1),
             changed: event_listener::Event::new(),
+            polls: AtomicU64::new(0),
         })
     }
 
@@ -255,6 +277,7 @@ impl Core {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// Ask for a poll soon (at most one per [`KICK_GAP`]).
     pub fn kick(&self) {
         let _ = self.kick.0.try_send(());
     }
@@ -288,7 +311,7 @@ impl Core {
             t.tx.close();
         }
         for s in st.subs.values() {
-            s.tx.close();
+            s.shut();
         }
         drop(st);
         self.changed.notify(usize::MAX);
@@ -325,9 +348,7 @@ impl Core {
                 })
                 .await;
                 return Err(match closed {
-                    Some(c) if !c.stderr.is_empty() || c.code.is_some() => {
-                        Error::Transport { message: c.to_string(), permanent: c.is_permanent() }
-                    }
+                    Some(c) if !c.stderr.is_empty() || c.code.is_some() => Error::Transport { message: c.to_string(), permanent: c.is_permanent() },
                     _ => e,
                 });
             }
@@ -430,52 +451,86 @@ impl Core {
     }
 
     fn dispatch(&self, epoch: u64, f: frame::Frame) {
-        let mut st = self.lock();
         if f.channel == 0 {
             if f.kind != frame::DATA {
                 return;
             }
-            let Ok(v) = serde_json::from_slice::<Value>(&f.payload) else { return };
-            let Some(id) = v.get("id").and_then(Value::as_u64) else { return };
-            let Some(p) = st.pending.remove(&id) else { return };
+            // Parsed before taking the lock: a reply can be megabytes.
+            let Ok(mut v) = serde_json::from_slice::<Value>(&f.payload) else {
+                return;
+            };
+            let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                return;
+            };
             let reply = match v.get("error") {
                 Some(e) => Err(RpcError::from_value(e)),
-                None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                None => Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
+            };
+            let mut st = self.lock();
+            let Some(p) = st.pending.remove(&id) else {
+                return;
             };
             if let (Ok(r), Some(hook)) = (&reply, p.hook) {
                 hook(r, &mut st, epoch);
             }
+            drop(st);
             let _ = p.tx.try_send(reply);
             return;
         }
-        let route = match st.routes.get(&f.channel) {
-            Some(Route::Term(t)) => Route::Term(t.clone()),
-            Some(Route::Sub(s)) => Route::Sub(s.clone()),
-            // A channel we've closed: its last bytes.
-            None => return,
+        let route = {
+            let mut st = self.lock();
+            let route = match st.routes.get(&f.channel) {
+                Some(Route::Term(t)) => Route::Term(t.clone()),
+                Some(Route::Sub(s)) => Route::Sub(s.clone()),
+                // A channel we've closed: its last bytes.
+                None => return,
+            };
+            if let (Route::Term(t), frame::DATA) = (&route, f.kind)
+                && let Some(m) = t.addr.machine.on()
+            {
+                st.heard_from(m, Instant::now());
+            }
+            route
         };
         match (route, f.kind) {
             (Route::Term(t), frame::DATA) => {
-                let banner = t.saw_banner(&f.payload);
-                let _ = t.tx.try_send(Item::Data { epoch, channel: f.channel, bytes: f.payload });
-                if let Some(m) = banner {
-                    st.mark_unreachable(&m, "the line to it was lost (hc's banner in the terminal stream)");
+                // Only a reason to poll now, never a state: a program can
+                // print the same text.
+                if t.saw_banner(&f.payload).is_some() {
                     self.kick();
                 }
+                let _ = t.tx.try_send(Item::Data { epoch, channel: f.channel, bytes: f.payload });
+            }
+            (Route::Term(t), frame::RESIZE) if f.payload.len() >= 4 => {
+                let cols = u16::from_le_bytes([f.payload[0], f.payload[1]]);
+                let rows = u16::from_le_bytes([f.payload[2], f.payload[3]]);
+                let _ = t.tx.try_send(Item::Out(Output::Resize { cols, rows }));
             }
             (Route::Term(t), frame::CLOSE) => {
+                let exit = serde_json::from_slice::<Value>(&f.payload).map(|v| Exit::from_value(&v)).unwrap_or_default();
+                let mut st = self.lock();
                 st.routes.remove(&f.channel);
                 st.terms.remove(&t.key);
-                let exit = serde_json::from_slice::<Value>(&f.payload).map(|v| Exit::from_value(&v)).unwrap_or_default();
+                drop(st);
                 t.end(exit);
             }
             (Route::Sub(s), frame::DATA) => {
-                st.send(epoch, frame::credit(f.channel, f.payload.len()));
-                s.feed(&f.payload);
+                let now = s.feed(epoch, f.channel, &f.payload);
+                if now > 0 {
+                    self.lock().send(epoch, frame::credit(f.channel, now));
+                }
             }
             (Route::Sub(s), frame::CLOSE) => {
+                // hc ended it: the supervisor subscribes again.
+                let mut st = self.lock();
+                let mut ss = s.st.lock().unwrap();
+                if ss.channel == Some(f.channel) && ss.epoch == epoch {
+                    ss.channel = None;
+                }
+                drop(ss);
                 st.routes.remove(&f.channel);
-                s.st.lock().unwrap().channel = None;
+                drop(st);
+                self.kick();
             }
             _ => {}
         }
@@ -504,13 +559,17 @@ impl Core {
         self.changed.notify(usize::MAX);
     }
 
-    /// Send a request; the reply comes on the returned channel.
-    pub fn request(&self, method: &str, params: Value, hook: Option<Hook>) -> Result<Receiver<Reply>, Error> {
+    /// Send a request; the reply comes on the returned channel. Also says
+    /// whether the machine `on` looked usable when it was sent.
+    fn request(&self, method: &str, params: Value, hook: Option<Hook>, on: Option<&str>) -> Result<(Receiver<Reply>, bool), Error> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
         let mut st = self.lock();
-        let Some(epoch) = st.live_epoch() else { return Err(Error::NotConnected) };
+        let Some(epoch) = st.live_epoch() else {
+            return Err(Error::NotConnected);
+        };
+        let usable = on.is_some_and(|m| st.machines.get(m).is_some_and(MachineInfo::usable));
         st.next_id += 1;
         let id = st.next_id;
         let (tx, rx) = async_channel::bounded(1);
@@ -520,24 +579,30 @@ impl Core {
             st.pending.remove(&id);
             return Err(Error::NotConnected);
         }
-        Ok(rx)
+        Ok((rx, usable))
     }
 
     /// A call and its reply. `on`: the machine it's about, for errors.
     pub async fn call(&self, method: &str, params: Value, on: Option<&str>, hook: Option<Hook>) -> Result<Value, Error> {
         let started = Instant::now();
-        let rx = self.request(method, params, hook)?;
+        let (rx, sent_usable) = self.request(method, params, hook, on)?;
         let reply = match rx.recv().await {
             Ok(r) => r,
             Err(_) if self.is_closed() => return Err(Error::Closed),
             Err(_) => return Err(Error::ConnectionLost),
         };
-        if let Some(l) = &self.lock().live {
-            l.handle.note_round_trip(started.elapsed());
+        {
+            let mut st = self.lock();
+            if let Some(l) = &st.live {
+                l.handle.note_round_trip(started.elapsed());
+            }
+            if let (Some(m), Ok(_)) = (on, &reply) {
+                st.heard_from(m, Instant::now());
+            }
         }
         reply.map_err(|e| {
-            let e = Error::from_rpc(e, on, None);
-            if let (Error::MachineUnreachable { machine, why }, true) = (&e, on.is_some()) {
+            let e = Error::from_rpc(e, on, None, sent_usable);
+            if let Error::MachineUnreachable { machine, why } | Error::LineLost { machine, why } = &e {
                 self.lock().mark_unreachable(machine, why.as_deref().unwrap_or("unavailable"));
                 self.kick();
             }
@@ -547,6 +612,7 @@ impl Core {
 
     pub async fn poll_machines(&self, epoch: u64) -> Result<(), Error> {
         let v = self.call("machine.list", json!({}), None, None).await?;
+        self.polls.fetch_add(1, Ordering::Relaxed);
         let fresh = machines_of(v.get("machines"), self.opts.min_version);
         let mut st = self.lock();
         if st.live_epoch() == Some(epoch) {
@@ -555,32 +621,42 @@ impl Core {
         Ok(())
     }
 
-    /// Wait for `d`, or less if kicked or closed.
-    fn nap(&self, d: Duration) {
+    /// Wait until `until`, or less if closed or kicked. True when kicked.
+    fn nap_until(&self, until: Instant, kickable: bool) -> bool {
+        let d = until.saturating_duration_since(Instant::now());
         future::block_on(future::or(
             future::or(
                 async {
                     async_io::Timer::after(d).await;
+                    false
                 },
                 async {
-                    let _ = self.kick.1.recv().await;
+                    if !kickable {
+                        future::pending::<()>().await;
+                    }
+                    self.kick.1.recv().await.is_ok()
                 },
             ),
             async {
                 let _ = self.shutdown.1.recv().await;
+                false
             },
-        ));
+        ))
     }
 
     fn sleep_unless_closed(&self, d: Duration) {
-        future::block_on(future::or(
-            async {
-                async_io::Timer::after(d).await;
-            },
-            async {
-                let _ = self.shutdown.1.recv().await;
-            },
-        ));
+        self.nap_until(Instant::now() + d, false);
+    }
+
+    /// Until the next poll is due: `poll_interval` after the last one
+    /// started, or sooner when kicked, but never sooner than [`KICK_GAP`]
+    /// after it (unless the connection went).
+    fn pace(&self, epoch: u64, last: Instant) {
+        let due = last + self.opts.poll_interval;
+        if !self.nap_until(due, true) || self.is_closed() || self.lock().live_epoch() != Some(epoch) {
+            return;
+        }
+        self.nap_until((last + KICK_GAP).min(due), false);
     }
 
     fn fail(&self, why: String) {
@@ -628,17 +704,20 @@ impl Core {
         }
     }
 
-    /// While `epoch` is live: poll machines, attach what's missing, and close
-    /// the connection if the core stops answering.
+    /// While `epoch` is live: poll machines, probe them, subscribe and
+    /// attach what's missing, and close the connection if the core stops
+    /// answering.
     fn watch(&self, epoch: u64) -> Option<battleground_transport::Closed> {
         let handle = match &self.lock().live {
             Some(l) if l.epoch == epoch => l.handle.clone(),
             _ => return None,
         };
+        let mut probes: HashMap<String, Probe> = HashMap::new();
         loop {
             if self.is_closed() || self.lock().live_epoch() != Some(epoch) {
                 break;
             }
+            let started = Instant::now();
             let ping = self.opts.ping_timeout;
             let polled = future::block_on(future::or(async { Some(self.poll_machines(epoch).await) }, async {
                 async_io::Timer::after(ping).await;
@@ -655,8 +734,10 @@ impl Core {
                 Some(Err(Error::NotConnected | Error::ConnectionLost | Error::Closed)) => break,
                 Some(_) => {}
             }
+            self.probe(&mut probes);
+            future::block_on(self.resubscribe_missing(epoch));
             future::block_on(self.reattach_missing(epoch));
-            self.nap(self.opts.poll_interval);
+            self.pace(epoch, started);
         }
         self.wait_lost(epoch);
         handle.try_closed()
@@ -664,7 +745,100 @@ impl Core {
 
     fn wait_lost(&self, epoch: u64) {
         while !self.is_closed() && self.lock().live_epoch() == Some(epoch) {
-            self.nap(Duration::from_millis(50));
+            self.nap_until(Instant::now() + Duration::from_millis(50), true);
+        }
+    }
+
+    /// One round of probes: a cheap call (`doc.get` of [`PROBE_DOC`]) to each
+    /// machine hc calls connected, at most one in flight per machine and at
+    /// most one per `poll_interval`. A machine whose probe is unanswered for
+    /// `probe_timeout`, with nothing else heard from it meanwhile, is shown
+    /// unreachable until a probe answers. Never waits.
+    fn probe(&self, probes: &mut HashMap<String, Probe>) {
+        let Some(limit) = self.opts.probe_timeout else {
+            return;
+        };
+        let now = Instant::now();
+        let (connected, heard) = {
+            let st = self.lock();
+            let connected: Vec<String> = st.reported.values().filter(|m| m.usable()).map(|m| m.name.clone()).collect();
+            let heard: HashMap<String, Instant> = connected.iter().filter_map(|n| Some((n.clone(), *st.heard.get(n)?))).collect();
+            (connected, heard)
+        };
+        // A line hc calls down (or a machine removed): hc reports it; a new
+        // line starts with a fresh probe.
+        probes.retain(|n, _| connected.contains(n));
+        let mut verdicts: Vec<(String, Option<String>)> = Vec::new();
+        for name in &connected {
+            let p = probes.entry(name.clone()).or_default();
+            match p.rx.as_ref().map(Receiver::try_recv) {
+                // `unavailable` is the local core answering for it (the
+                // line is going): the poll says what's next.
+                Some(Ok(Err(e))) if e.kind == "unavailable" => {
+                    p.rx = None;
+                    self.kick();
+                }
+                // Anything else came from the machine: it is there.
+                Some(Ok(_)) => {
+                    p.rx = None;
+                    // Before the next probe moves the mark.
+                    self.confirm_probed(name);
+                    verdicts.push((name.clone(), None));
+                }
+                Some(Err(TryRecvError::Closed)) => p.rx = None,
+                Some(Err(TryRecvError::Empty)) => {
+                    let waited = p.sent.map_or(Duration::ZERO, |s| now - s);
+                    let quiet = heard.get(name).is_none_or(|h| now - *h >= limit);
+                    if waited >= limit && quiet {
+                        verdicts.push((name.clone(), Some(format!("no answer from it for {:.1}s", waited.as_secs_f32()))));
+                    }
+                }
+                None => {}
+            }
+            if p.rx.is_none() && p.sent.is_none_or(|s| now - s >= self.opts.poll_interval) {
+                self.mark_probe(name);
+                if let Ok((rx, _)) = self.request("doc.get", json!({"name": PROBE_DOC, "on": name}), None, Some(name)) {
+                    p.rx = Some(rx);
+                    p.sent = Some(now);
+                }
+            }
+        }
+        let mut st = self.lock();
+        for (name, why) in verdicts {
+            match why {
+                Some(w) => {
+                    // Still silent: keep the first reason (its wording
+                    // would otherwise change every round).
+                    if !st.silent.contains_key(&name) {
+                        st.set_silent(&name, Some(w));
+                    }
+                }
+                None => {
+                    st.heard_from(&name, now);
+                    st.set_silent(&name, None);
+                }
+            }
+        }
+    }
+
+    /// Before a probe goes: remember how much each of the machine's
+    /// terminals has been sent, to confirm when it answers.
+    fn mark_probe(&self, machine: &str) {
+        let st = self.lock();
+        for t in st.terms.values().filter(|t| t.addr.machine.on() == Some(machine)) {
+            let mut s = t.st.lock().unwrap();
+            s.probe_mark = s.sent;
+        }
+    }
+
+    /// A probe answered: what was typed before it was sent got there (the
+    /// line keeps order).
+    fn confirm_probed(&self, machine: &str) {
+        let st = self.lock();
+        for t in st.terms.values().filter(|t| t.addr.machine.on() == Some(machine)) {
+            let mut s = t.st.lock().unwrap();
+            let mark = s.probe_mark;
+            s.confirm(mark);
         }
     }
 
@@ -672,16 +846,47 @@ impl Core {
     /// terminals had.
     async fn restore(&self, epoch: u64) {
         let _ = self.poll_machines(epoch).await;
-        let subs: Vec<Arc<SubShared>> = self.lock().subs.values().cloned().collect();
-        for s in subs {
+        self.resubscribe_missing(epoch).await;
+        self.reattach_missing(epoch).await;
+    }
+
+    /// Subscribe again every subscription without a channel on `epoch`:
+    /// after a reconnect, or when subscribing again failed or hc closed it.
+    async fn resubscribe_missing(&self, epoch: u64) {
+        let todo: Vec<Arc<SubShared>> = {
+            let st = self.lock();
+            st.subs
+                .values()
+                .filter(|s| {
+                    let s = s.st.lock().unwrap();
+                    s.channel.is_none() || s.epoch != epoch
+                })
+                .cloned()
+                .collect()
+        };
+        for s in todo {
             let me = s.clone();
-            let hook: Hook = Box::new(move |v, st, epoch| me.started(v, st, epoch, Resync::Reconnected));
-            if let Err(e) = self.call("events.subscribe", s.filter.params(), None, Some(hook)).await {
-                // Can't hear changes: say so, and try again on the next connection.
-                let _ = s.tx.try_send(Event::Disconnected { why: format!("subscribing again: {e}") });
+            let hook: Hook = Box::new(move |v, st, epoch| {
+                me.started(v, st, epoch, Resync::Reconnected);
+            });
+            match self.call("events.subscribe", s.filter.params(), None, Some(hook)).await {
+                Ok(_) => {}
+                Err(Error::NotConnected | Error::ConnectionLost | Error::Closed) => return,
+                // Its filter names a terminal or machine that is gone: it
+                // can't work again.
+                Err(e @ (Error::NotFound { .. } | Error::MachineUnknown { .. })) => {
+                    s.push_own(Event::Failed { why: format!("subscribing again: {e}") });
+                    s.close(&mut self.lock());
+                }
+                // Try again next round; say so once.
+                Err(e) => {
+                    let first = !std::mem::replace(&mut s.st.lock().unwrap().failing, true);
+                    if first {
+                        s.push_own(Event::Disconnected { why: format!("subscribing again: {e}") });
+                    }
+                }
             }
         }
-        self.reattach_missing(epoch).await;
     }
 
     /// Attach every terminal that has no channel on `epoch` and whose machine
@@ -711,6 +916,18 @@ impl Core {
             }
         }
     }
+
+    /// Counts for tests.
+    pub fn stats(&self) -> crate::client::Stats {
+        let st = self.lock();
+        crate::client::Stats {
+            pending: st.pending.len(),
+            terminals: st.terms.len(),
+            subscriptions: st.subs.len(),
+            routes: st.routes.len(),
+            polls: self.polls.load(Ordering::Relaxed),
+        }
+    }
 }
 
 pub(crate) fn machines_of(v: Option<&Value>, min: Version) -> Vec<MachineInfo> {
@@ -719,11 +936,11 @@ pub(crate) fn machines_of(v: Option<&Value>, min: Version) -> Vec<MachineInfo> {
 
 /// The machine a call is about must be new enough.
 pub(crate) fn check_machine(st: &State, m: &Machine, min: Version) -> Result<(), Error> {
-    let Machine::Named(name) = m else { return Ok(()) };
+    let Machine::Named(name) = m else {
+        return Ok(());
+    };
     match st.machines.get(name) {
-        Some(mi) if mi.compat != crate::Compat::Ok => {
-            Err(Error::MachineTooOld { machine: name.clone(), version: mi.version.clone(), minimum: min })
-        }
+        Some(mi) if mi.compat != crate::Compat::Ok => Err(Error::MachineTooOld { machine: name.clone(), version: mi.version.clone(), minimum: min }),
         _ => Ok(()),
     }
 }

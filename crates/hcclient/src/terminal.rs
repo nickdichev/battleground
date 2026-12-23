@@ -16,17 +16,26 @@ pub enum Output {
     /// hc's first paint: the screen as it is (screen restore).
     Data(Vec<u8>),
     /// The client reconnected to the local core and attached again. A fresh
-    /// first paint follows: reset the emulator before applying it.
+    /// first paint follows: reset the emulator before applying it. Input
+    /// sent shortly before the drop may not have arrived; nothing counts it
+    /// (see the crate docs).
     Restored,
-    /// The local core lost its line to this terminal's machine. hc keeps the
-    /// stream open (and writes `[line to NAME lost; reconnecting...]` into
-    /// it); [`Terminal::input`] fails with [`Error::MachineUnreachable`]
-    /// until [`Output::LinkBack`]. `maybe_lost`: bytes sent since the client
-    /// last saw the line up. They may not have reached the program; see the
-    /// crate docs for the window.
+    /// The local core lost its line to this terminal's machine, or the
+    /// client's probe found the machine silent. hc keeps the stream open
+    /// (and writes `[line to NAME lost; reconnecting...]` into it on a real
+    /// drop); [`Terminal::input`] fails with [`Error::MachineUnreachable`]
+    /// until [`Output::LinkBack`]. `maybe_lost`: bytes sent that the machine
+    /// hasn't been seen to take (since its last probe answer, or the last
+    /// poll that saw the line up when probes are off). They may not have
+    /// reached the program; see the crate docs for the window.
     LinkLost { maybe_lost: usize },
     /// The line is back: the same stream repaints and takes input again.
     LinkBack,
+    /// hc's RESIZE to a viewer: the terminal is now this size (another
+    /// viewer resized it), and the paint that follows is at this size. Sent
+    /// only when [`Terminal::resize_notifications`] is true; otherwise watch
+    /// `Change::Size` on a subscription.
+    Resize { cols: u16, rows: u16 },
     /// The stream ended: the program exited or was killed (`exit` says
     /// how), or hc dropped the stream (the terminal was lost; a kept one
     /// comes back as `Change::Restarted`, attach it again). Nothing follows.
@@ -35,13 +44,30 @@ pub enum Output {
 
 pub(crate) enum Item {
     /// `epoch`/`channel`: where its credit goes back to.
-    Data { epoch: u64, channel: u32, bytes: Vec<u8> },
+    Data {
+        epoch: u64,
+        channel: u32,
+        bytes: Vec<u8>,
+    },
     Out(Output),
+}
+
+/// How to attach ([`crate::Client::attach_with`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttachOptions {
+    /// Watch only: hc never takes input or a size from this viewer, so it
+    /// doesn't resize the terminal for anyone else. [`Terminal::input`]
+    /// fails with [`Error::ObserveOnly`]; [`Terminal::resize`] is only kept.
+    pub observe: bool,
+    /// Scrollback lines to paint above the screen first (main screen only).
+    /// Asked for again on every reattach.
+    pub history: usize,
 }
 
 pub(crate) struct TermShared {
     pub key: u64,
     pub addr: Addr,
+    pub opts: AttachOptions,
     pub tx: Sender<Item>,
     rx: Receiver<Item>,
     pub st: Mutex<TermSt>,
@@ -55,29 +81,59 @@ pub(crate) struct TermSt {
     pub size: (u16, u16),
     pub cell: Option<(u16, u16)>,
     pub ended: bool,
-    /// Bytes typed since the client last saw this machine's line up.
-    pub unconfirmed: usize,
+    /// hc sends RESIZE before replacement paints on this stream.
+    pub resize_notifications: bool,
+    /// Bytes typed, ever.
+    pub sent: usize,
+    /// Of those, the bytes the machine was seen to take.
+    pub confirmed: usize,
+    /// `sent` when the machine's probe in flight was sent: confirmed when it
+    /// answers.
+    pub probe_mark: usize,
     /// The end of the last data, for a banner split across frames.
     tail: Vec<u8>,
 }
 
+impl TermSt {
+    /// Everything sent so far reached the machine (it answered after).
+    pub fn confirm(&mut self, upto: usize) {
+        self.confirmed = self.confirmed.max(upto);
+    }
+
+    pub fn unconfirmed(&self) -> usize {
+        self.sent - self.confirmed
+    }
+}
+
 impl TermShared {
-    pub fn new(key: u64, addr: Addr, size: (u16, u16)) -> Arc<Self> {
+    pub fn new(key: u64, addr: Addr, size: (u16, u16), opts: AttachOptions) -> Arc<Self> {
         let (tx, rx) = async_channel::unbounded();
         let banner = addr.machine.on().map(|m| format!("[line to {m} lost").into_bytes());
         Arc::new(TermShared {
             key,
             addr,
+            opts,
             tx,
             rx,
             banner,
-            st: Mutex::new(TermSt { epoch: 0, channel: None, size, cell: None, ended: false, unconfirmed: 0, tail: Vec::new() }),
+            st: Mutex::new(TermSt {
+                epoch: 0,
+                channel: None,
+                size,
+                cell: None,
+                ended: false,
+                resize_notifications: false,
+                sent: 0,
+                confirmed: 0,
+                probe_mark: 0,
+                tail: Vec::new(),
+            }),
         })
     }
 
     /// hc's link-lost banner in this data (or across the last frame's end)?
-    /// Returns the machine. Only a hint: a program could print the same
-    /// text, and the next `machine.list` poll corrects it.
+    /// Returns the machine. Only a reason to poll now: a program can print
+    /// the same text, so it never changes any state by itself.
     pub fn saw_banner(&self, bytes: &[u8]) -> Option<String> {
         let needle = self.banner.as_ref()?;
         let mut st = self.st.lock().unwrap();
@@ -100,12 +156,30 @@ impl TermShared {
         self.tx.close();
     }
 
+    /// The terminal is dropped, or its attach was cancelled: forget it, close
+    /// hc's stream, end ours. Under the state lock. A reply still on its way
+    /// then finds it ended and closes the stream it opened.
+    pub fn detach(&self, st: &mut State) {
+        st.terms.remove(&self.key);
+        let mut s = self.st.lock().unwrap();
+        if let Some(ch) = s.channel.take()
+            && st.live_epoch() == Some(s.epoch)
+        {
+            st.routes.remove(&ch);
+            st.send(s.epoch, frame::encode(ch, frame::CLOSE, b""));
+        }
+        s.ended = true;
+        self.tx.close();
+    }
+
     /// The attach reply: route its channel here.
     fn attached(self: &Arc<Self>, v: &Value, st: &mut State, epoch: u64, again: bool) {
-        let Some(ch) = v.get("channel").and_then(Value::as_u64).map(|c| c as u32) else { return };
+        let Some(ch) = v.get("channel").and_then(Value::as_u64).map(|c| c as u32) else {
+            return;
+        };
         let mut s = self.st.lock().unwrap();
         if s.ended {
-            // Detached meanwhile: let hc know.
+            // Detached or cancelled meanwhile: let hc know.
             st.send(epoch, frame::encode(ch, frame::CLOSE, b""));
             return;
         }
@@ -117,6 +191,7 @@ impl TermShared {
         }
         s.epoch = epoch;
         s.tail.clear();
+        s.resize_notifications = v.get("resize_notifications").and_then(Value::as_bool).unwrap_or(false);
         st.routes.insert(ch, Route::Term(self.clone()));
         st.terms.insert(self.key, self.clone());
         if again {
@@ -129,13 +204,21 @@ impl TermShared {
         let (params, epoch) = {
             let st = core.lock();
             let s = self.st.lock().unwrap();
-            let mut p = json!({"terminal": self.addr.to_string(), "cols": s.size.0, "rows": s.size.1});
+            let mut p = json!({"terminal": self.addr.to_string(), "cols": s.size.0, "rows": s.size.1, "resize_notifications": true});
+            if self.opts.observe {
+                p["observe"] = true.into();
+            }
+            if self.opts.history > 0 {
+                p["history"] = self.opts.history.into();
+            }
             if let Some((w, h)) = s.cell {
                 p["display"] = json!({"cell": [w, h]});
             }
             (p, st.live_epoch())
         };
-        let Some(_) = epoch else { return Err(Error::NotConnected) };
+        let Some(_) = epoch else {
+            return Err(Error::NotConnected);
+        };
         let me = self.clone();
         let hook: Hook = Box::new(move |v, st, epoch| me.attached(v, st, epoch, again));
         let what = self.addr.to_string();
@@ -174,6 +257,16 @@ impl Terminal {
         self.shared.st.lock().unwrap().size
     }
 
+    /// Whether hc sends [`Output::Resize`] on this stream (true when every
+    /// core on the way supports it).
+    pub fn resize_notifications(&self) -> bool {
+        self.shared.st.lock().unwrap().resize_notifications
+    }
+
+    pub fn options(&self) -> AttachOptions {
+        self.shared.opts
+    }
+
     /// The next piece of output; `None` once the stream has ended (after
     /// [`Output::Ended`]) or the client is closed.
     pub async fn recv(&self) -> Option<Output> {
@@ -202,10 +295,15 @@ impl Terminal {
     /// Keys or pasted bytes for the program. Fails, and sends nothing, when
     /// they can't arrive: the local connection is down
     /// ([`Error::NotConnected`]), the terminal's machine is unreachable or
-    /// too old, or the stream has ended.
+    /// too old, the stream has ended, or it is attached to watch only.
     pub fn input(&self, bytes: &[u8]) -> Result<(), Error> {
+        if self.shared.opts.observe {
+            return Err(Error::ObserveOnly { addr: self.shared.addr.clone() });
+        }
         let st = self.core.lock();
-        let Some(epoch) = st.live_epoch() else { return Err(Error::NotConnected) };
+        let Some(epoch) = st.live_epoch() else {
+            return Err(Error::NotConnected);
+        };
         let mut s = self.shared.st.lock().unwrap();
         if s.ended {
             return Err(Error::Ended { addr: self.shared.addr.clone() });
@@ -230,12 +328,16 @@ impl Terminal {
         if !st.send(epoch, frame::encode(ch, frame::DATA, bytes)) {
             return Err(Error::NotConnected);
         }
-        s.unconfirmed += bytes.len();
+        s.sent += bytes.len();
+        if self.shared.addr.machine.is_local() {
+            // No line in between: nothing to wait for.
+            s.confirmed = s.sent;
+        }
         Ok(())
     }
 
     /// Resize it. Kept even while disconnected, and used when it's attached
-    /// again.
+    /// again. Watching only ([`AttachOptions::observe`]), it's only kept.
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
         let st = self.core.lock();
         let mut s = self.shared.st.lock().unwrap();
@@ -245,6 +347,7 @@ impl Terminal {
         s.size = (cols, rows);
         if let (Some(ch), Some(epoch)) = (s.channel, st.live_epoch())
             && s.epoch == epoch
+            && !self.shared.opts.observe
         {
             st.send(epoch, frame::resize(ch, cols, rows));
         }
@@ -272,15 +375,7 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let mut st = self.core.lock();
-        st.terms.remove(&self.shared.key);
-        let mut s = self.shared.st.lock().unwrap();
-        if let Some(ch) = s.channel.take() {
-            st.routes.remove(&ch);
-            st.send(s.epoch, frame::encode(ch, frame::CLOSE, b""));
-        }
-        s.ended = true;
-        self.shared.tx.close();
+        self.shared.detach(&mut self.core.lock());
     }
 }
 
@@ -291,11 +386,11 @@ mod tests {
 
     #[test]
     fn the_banner_is_seen_across_frames() {
-        let t = TermShared::new(1, Addr::on(Machine::named("box"), "t1"), (80, 24));
+        let t = TermShared::new(1, Addr::on(Machine::named("box"), "t1"), (80, 24), AttachOptions::default());
         assert_eq!(t.saw_banner(b"hello\x18\r\x1b[0m\x1b[2K[line to b"), None);
         assert_eq!(t.saw_banner(b"ox lost; reconnecting...]").as_deref(), Some("box"));
         assert_eq!(t.saw_banner(b"[line to other lost; reconnecting...]"), None);
-        let local = TermShared::new(2, Addr::local("t1"), (80, 24));
+        let local = TermShared::new(2, Addr::local("t1"), (80, 24), AttachOptions::default());
         assert_eq!(local.saw_banner(b"[line to box lost; reconnecting...]"), None);
     }
 }

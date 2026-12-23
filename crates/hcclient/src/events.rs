@@ -66,19 +66,40 @@ pub enum Resync {
 pub enum Event {
     /// Re-read everything: terminals from `terminals` (a fresh snapshot of
     /// what the filter matches), documents with `doc_get` on each machine.
-    Resync { why: Resync, terminals: Vec<TerminalInfo> },
-    Terminal { addr: Addr, change: Change },
+    Resync {
+        why: Resync,
+        terminals: Vec<TerminalInfo>,
+    },
+    Terminal {
+        addr: Addr,
+        change: Change,
+    },
     /// A document was written; read it with `doc_get(machine, name)`.
-    Doc { machine: Machine, name: String, version: u64 },
-    /// A machine's line changed (from polling `machine.list`; hc sends no
-    /// event for it), or it was added or removed. `after: None`: removed.
-    Machine { name: String, after: Option<MachineInfo> },
+    Doc {
+        machine: Machine,
+        name: String,
+        version: u64,
+    },
+    /// A machine's line changed (from polling `machine.list`, which hc sends
+    /// no event for, or from the client's own probe finding it silent), or
+    /// it was added or removed. `after: None`: removed. Only the latest one
+    /// per machine waits in a subscription's queue.
+    Machine {
+        name: String,
+        after: Option<MachineInfo>,
+    },
     /// The connection to the local core dropped. The client reconnects by
     /// itself, and a `Resync { why: Reconnected }` follows once it's back.
-    Disconnected { why: String },
+    Disconnected {
+        why: String,
+    },
     /// The client gave up reconnecting (the transport says retrying is
-    /// pointless, or the core is too old). Nothing more follows.
-    Failed { why: String },
+    /// pointless, or the core is too old), or this subscription can't be
+    /// made again (its filter names a terminal or machine that is gone).
+    /// Nothing more follows.
+    Failed {
+        why: String,
+    },
 }
 
 /// What changed about a terminal.
@@ -91,19 +112,26 @@ pub enum Change {
     Removed,
     /// Its program was lost (holder gone, crash). A kept one restarts.
     Lost(Value),
-    Size { cols: u16, rows: u16 },
+    Size {
+        cols: u16,
+        rows: u16,
+    },
     /// The whole label set after the change.
     Labels(BTreeMap<String, String>),
     Title(String),
     Status(Option<Status>),
     Foreground(Option<Foreground>),
     /// keep, turn, and kinds this client doesn't type.
-    Other { kind: String, data: Value },
+    Other {
+        kind: String,
+        data: Value,
+    },
 }
 
-/// One line from an events channel.
+/// One line from an events channel. The event is boxed: it is much bigger
+/// than the other variants (an `Event::Machine` carries a whole record).
 pub(crate) enum Note {
-    Event { seq: u64, event: Event },
+    Event { seq: u64, event: Box<Event> },
     Missed { seq: u64, terminals: Vec<TerminalInfo> },
     Ignore,
 }
@@ -121,11 +149,15 @@ pub(crate) fn parse(v: &Value) -> Note {
     let kind = params["type"].as_str().unwrap_or("");
     let data = &params["data"];
     if kind == "doc" {
-        let Some(name) = data["name"].as_str() else { return Note::Ignore };
+        let Some(name) = data["name"].as_str() else {
+            return Note::Ignore;
+        };
         let machine = Machine::from_field(params.get("machine").and_then(Value::as_str));
-        return Note::Event { seq, event: Event::Doc { machine, name: name.into(), version: data["version"].as_u64().unwrap_or(0) } };
+        return Note::Event { seq, event: Box::new(Event::Doc { machine, name: name.into(), version: data["version"].as_u64().unwrap_or(0) }) };
     }
-    let Some(addr) = params["terminal"].as_str().and_then(Addr::parse) else { return Note::Ignore };
+    let Some(addr) = params["terminal"].as_str().and_then(Addr::parse) else {
+        return Note::Ignore;
+    };
     let record = || TerminalInfo::from_value(data).map(Box::new);
     let change = match kind {
         "created" => match record() {
@@ -148,7 +180,7 @@ pub(crate) fn parse(v: &Value) -> Note {
         "foreground" => Change::Foreground(Some(data).filter(|d| d.is_object()).and_then(|d| serde_json::from_value(d.clone()).ok())),
         _ => Change::Other { kind: kind.into(), data: data.clone() },
     };
-    Note::Event { seq, event: Event::Terminal { addr, change } }
+    Note::Event { seq, event: Box::new(Event::Terminal { addr, change }) }
 }
 
 #[cfg(test)]
@@ -158,7 +190,7 @@ mod tests {
 
     fn event(line: &str) -> Event {
         match parse(&serde_json::from_str(line).unwrap()) {
-            Note::Event { event, .. } => event,
+            Note::Event { event, .. } => *event,
             _ => panic!("not an event: {line}"),
         }
     }
@@ -175,7 +207,9 @@ mod tests {
             Event::Doc { machine: Machine::Local, name: "x".into(), version: 1 }
         );
         assert_eq!(
-            event(r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"exit_code":3,"finished_ms":17,"reason":"exited","signal":null},"seq":5,"terminal":"b/t1","type":"finished"}}"#),
+            event(
+                r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"exit_code":3,"finished_ms":17,"reason":"exited","signal":null},"seq":5,"terminal":"b/t1","type":"finished"}}"#
+            ),
             Event::Terminal {
                 addr: Addr::on(Machine::named("b"), "t1"),
                 change: Change::Finished(Exit { exit_code: Some(3), signal: None, reason: Some("exited".into()), finished_ms: Some(17) })
@@ -189,9 +223,9 @@ mod tests {
             event(r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"cols":100,"rows":30},"seq":4,"terminal":"t1","type":"size"}}"#),
             Event::Terminal { addr: Addr::local("t1"), change: Change::Size { cols: 100, rows: 30 } }
         );
-        let Event::Terminal { change: Change::Status(Some(s)), .. } =
-            event(r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"records":{},"reported":true,"status":{"state":"working"},"status_ms":1},"seq":2,"terminal":"t2","type":"status"}}"#)
-        else {
+        let Event::Terminal { change: Change::Status(Some(s)), .. } = event(
+            r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"records":{},"reported":true,"status":{"state":"working"},"status_ms":1},"seq":2,"terminal":"t2","type":"status"}}"#,
+        ) else {
             panic!()
         };
         assert_eq!(s.state, "working");

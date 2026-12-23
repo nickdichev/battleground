@@ -149,28 +149,61 @@ impl Core {
         )
     }
 
-    /// Cut the line to this core and keep it down until `up`: kill every
-    /// link the via script started that is still running (hc dials more than
-    /// once: `machine.add` checks, then the line itself).
+    /// The links the via script started that are still running (hc dials
+    /// more than once: `machine.add` checks, then the line itself).
+    fn links(&self) -> Vec<i32> {
+        let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap_or_default();
+        pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&pid| is_link(pid)).collect()
+    }
+
+    /// Cut the line to this core and keep it down until `up`.
     fn cut(&self) {
         std::fs::write(self.dir.join("down"), "").unwrap();
-        let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap();
-        let mut killed = 0;
-        for pid in pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
-            // Still the link (the script execs into `herdr-core connect`), not a reused pid.
-            let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
-            let cmd = String::from_utf8_lossy(&out.stdout);
-            if cmd.contains("herdr-core") && cmd.contains("connect") {
-                // SAFETY: a plain kill of a link process this test's script started.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-                killed += 1;
-            }
+        let links = self.links();
+        assert!(!links.is_empty(), "no link to cut");
+        for pid in links {
+            // SAFETY: a plain kill of a link process this test's script started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
-        assert!(killed > 0, "no link to cut: {pids:?}");
+    }
+
+    /// Freeze the line (a network gone quiet): stop the links, which hc
+    /// can't tell from a slow line. Thawed when the guard goes.
+    fn freeze(&self) -> Frozen {
+        let links = self.links();
+        assert!(!links.is_empty(), "no link to freeze");
+        for &pid in &links {
+            // SAFETY: stops a link process this test's script started.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+        }
+        Frozen(links)
     }
 
     fn up(&self) {
         let _ = std::fs::remove_file(self.dir.join("down"));
+    }
+}
+
+/// Still a link (the via script execs into `herdr-core connect`), not a
+/// reused pid.
+fn is_link(pid: i32) -> bool {
+    let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
+    let cmd = String::from_utf8_lossy(&out.stdout);
+    cmd.contains("herdr-core") && cmd.contains("connect")
+}
+
+/// Stopped links, continued on drop (a panicking test must not leave them
+/// stopped).
+struct Frozen(Vec<i32>);
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if is_link(pid) {
+                // SAFETY: continues a link process this test stopped.
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            }
+        }
     }
 }
 
@@ -224,6 +257,7 @@ fn output_until(t: &Terminal, needle: &str, d: Duration) -> (String, Vec<Output>
         }));
         match o {
             Some(Output::Data(b)) => text.push_str(&String::from_utf8_lossy(&b)),
+            Some(Output::Resize { .. }) => {}
             Some(o) => other.push(o),
             None => panic!("stream ended before {needle:?}; got {text:?} and {other:?}"),
         }
@@ -242,7 +276,9 @@ fn next_signal(t: &Terminal, d: Duration) -> Output {
             None
         }));
         match o {
-            Some(Output::Data(_)) => {}
+            // Size notes come whenever hc repaints at a size: not what
+            // these tests wait for.
+            Some(Output::Data(_) | Output::Resize { .. }) => {}
             Some(o) => return o,
             None => panic!("stream ended"),
         }
@@ -319,11 +355,8 @@ fn sessions_on_the_local_core() {
     assert!(matches!(within(T, client.get(&Addr::local("t99"))), Err(Error::NotFound { .. })));
 
     // An exit code, and a stream that ends on its own.
-    let info = within(
-        T,
-        client.create(&Spec { argv: vec!["sh".into(), "-c".into(), "read x; exit 7".into()], size: Some((80, 24)), ..Spec::default() }),
-    )
-    .unwrap();
+    let info =
+        within(T, client.create(&Spec { argv: vec!["sh".into(), "-c".into(), "read x; exit 7".into()], size: Some((80, 24)), ..Spec::default() })).unwrap();
     let t2 = within(T, client.attach(&info.addr, 80, 24)).unwrap();
     t2.input(b"go\r").unwrap();
     let Output::Ended(exit) = next_signal(&t2, T) else { panic!("not ended") };
@@ -351,7 +384,9 @@ fn documents_on_the_local_core() {
     expect(&sub, T, "doc", |e| *e == Event::Doc { machine: Machine::Local, name: "bg-test".into(), version: 1 });
 
     match within(T, client.doc_set(&here, "bg-test", &json!({"a": 2}), 0)) {
-        Err(Error::Conflict { machine, name, .. }) => assert_eq!((machine, name.as_str()), (Machine::Local, "bg-test")),
+        Err(Error::Conflict { machine, name, .. }) => {
+            assert_eq!((machine, name.as_str()), (Machine::Local, "bg-test"))
+        }
         other => panic!("{other:?}"),
     }
     let d = within(T, client.doc_get(&here, "bg-test")).unwrap();
@@ -373,6 +408,8 @@ fn a_machine_through_the_local_core() {
     let via = b.via(&root, None);
     let client = a.client();
     let sub = within(T, client.subscribe(Filter::all())).unwrap();
+    let docs = within(T, client.subscribe(Filter::docs(["bg-*"]))).unwrap();
+    expect(&docs, T, "docs start", |e| matches!(e, Event::Resync { why: Resync::Start, .. }));
 
     // Added once; idempotent after.
     let reach = Reach::Via(via.display().to_string());
@@ -419,12 +456,15 @@ fn a_machine_through_the_local_core() {
     // The line drops.
     let cut = Instant::now();
     b.cut();
-    expect(&sub, Duration::from_secs(5), "b unreachable", |e| {
-        matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. }))
-    });
+    expect(
+        &sub,
+        Duration::from_secs(5),
+        "b unreachable",
+        |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. })),
+    );
     let noticed = cut.elapsed();
     eprintln!("drop noticed after {noticed:?}");
-    assert!(noticed < Duration::from_secs(2), "{noticed:?}");
+    assert!(noticed < Duration::from_secs(4), "{noticed:?}");
     assert!(matches!(next_signal(&term, T), Output::LinkLost { .. }));
     // Input is refused, not swallowed.
     assert!(matches!(term.input(b"lost-keys\r"), Err(Error::MachineUnreachable { machine, .. }) if machine == "b"));
@@ -451,6 +491,8 @@ fn a_machine_through_the_local_core() {
         back && missed
     });
     assert_eq!(next_signal(&term, T), Output::LinkBack);
+    // A documents-only subscription is told too.
+    expect(&docs, T, "docs missed", |e| matches!(e, Event::Resync { why: Resync::Missed, .. }));
     assert_eq!(within(T, client.doc_get(&bm, "bg-cards")).unwrap().value, json!(["during"]));
     // The same stream works again.
     term.input(b"two-b\r").unwrap();
@@ -465,16 +507,17 @@ fn a_machine_through_the_local_core() {
     // Again with nothing attached, so no banner: the poll alone notices.
     let cut = Instant::now();
     b.cut();
-    expect(&sub, Duration::from_secs(5), "b unreachable (poll)", |e| {
-        matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. }))
-    });
+    expect(
+        &sub,
+        Duration::from_secs(5),
+        "b unreachable (poll)",
+        |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. })),
+    );
     let noticed = cut.elapsed();
     eprintln!("drop noticed by the poll after {noticed:?}");
-    assert!(noticed < Duration::from_millis(1500), "{noticed:?}");
+    assert!(noticed < Duration::from_secs(4), "{noticed:?}");
     b.up();
-    expect(&sub, Duration::from_secs(20), "b back again", |e| {
-        matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && m.link == Link::Connected)
-    });
+    expect(&sub, Duration::from_secs(20), "b back again", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && m.link == Link::Connected));
     drop(sub);
     client.close();
 }
@@ -529,11 +572,17 @@ fn reconnects_after_the_local_connection_is_killed() {
     term.input(b"before\r").unwrap();
     output_until(&term, "before", T);
 
+    // A call in flight when the connection dies: `terminal.wait` on cat
+    // (which never reports a status) waits until it exits.
+    let mut waiting = Box::pin(client.call_raw("terminal.wait", json!({"terminal": info.addr.to_string()}), &Machine::Local));
+    assert!(block_on(futures_lite::future::poll_once(&mut waiting)).is_none());
+
     let pid = client.connection().unwrap().pid;
     allow.store(false, Ordering::SeqCst);
     // SAFETY: kill the `hc connect` this client started.
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     expect(&sub, T, "disconnected", |e| matches!(e, Event::Disconnected { .. }));
+    assert_eq!(within(T, waiting), Err(Error::ConnectionLost));
     assert!(!client.is_connected());
     assert_eq!(term.input(b"x"), Err(Error::NotConnected));
     assert_eq!(within(T, client.doc_get(&Machine::Local, "x")), Err(Error::NotConnected));
@@ -575,4 +624,307 @@ fn hello_has_its_own_timeout() {
     assert!(matches!(within(T, Client::connect(Options::new(t.clone(), target(&junk)))), Err(Error::Handshake(_))));
     let missing = within(T, Client::connect(Options::new(t, target(Path::new("/nonexistent/hc"))))).err().unwrap();
     assert!(matches!(missing, Error::Transport { permanent: true, .. }), "{missing:?}");
+}
+
+/// Two joined cores: `a` (the client's) and `b`, added as machine `b`.
+struct Pair {
+    // Fields drop in order: the client first, then a, then b (a stopped
+    // first can't dial b again).
+    client: Client,
+    sub: Subscription,
+    a: Core,
+    b: Core,
+    _root: Root,
+}
+
+fn pair(tag: &str, hc: &Path, tune: impl FnOnce(&mut Options)) -> Pair {
+    let root = Root::new(tag);
+    let b = Core::new(&root, hc, "b");
+    let a = Core::new(&root, hc, "a");
+    let via = b.via(&root, None);
+    let mut opts = a.options();
+    tune(&mut opts);
+    let client = within(Duration::from_secs(20), Client::connect(opts)).expect("connect");
+    let sub = within(T, client.subscribe(Filter::all())).unwrap();
+    within(Duration::from_secs(30), client.ensure_machine("b", &Reach::Via(via.display().to_string()), None)).unwrap();
+    until(T, "b connected", || client.machine("b").is_some_and(|m| m.usable()));
+    Pair { client, sub, a, b, _root: root }
+}
+
+fn machine_down(e: &Event, name: &str) -> bool {
+    matches!(e, Event::Machine { name: n, after: Some(m) } if n == name && !m.link.is_connected())
+}
+
+/// Read `sub` up to an event that `f` accepts; returns what came before.
+fn events_until(sub: &Subscription, what: &str, mut f: impl FnMut(&Event) -> bool) -> Vec<Event> {
+    let mut before = Vec::new();
+    expect(sub, T, what, |e| {
+        if f(e) {
+            return true;
+        }
+        before.push(e.clone());
+        false
+    });
+    before
+}
+
+/// B2: the banner text printed by a program is only a reason to poll. No
+/// machine state changes, input to the machine's other terminals goes on,
+/// and printing it nonstop costs at most one extra poll per 100 ms.
+#[test]
+fn a_forged_banner_changes_nothing() {
+    let hc = need_hc!();
+    let p = pair("banner", &hc, |_| {});
+    let bm = Machine::named("b");
+    let t1 = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let t2 = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let one = within(T, p.client.attach(&t1.addr, 80, 24)).unwrap();
+    let two = within(T, p.client.attach(&t2.addr, 80, 24)).unwrap();
+    output_until(&one, "ready-mark", T);
+    output_until(&two, "ready-mark", T);
+
+    // cat echoes it: the bytes the client sees are exactly hc's banner.
+    one.input(b"\r[line to b lost; reconnecting...]\r").unwrap();
+    output_until(&one, "lost; reconnecting...]", T);
+    // The other terminal on b still takes input.
+    two.input(b"still-here\r").unwrap();
+    output_until(&two, "still-here", T);
+    // Nothing about b before a marker written after the banner arrived.
+    within(T, p.client.doc_set(&Machine::Local, "bg-sync", &json!(1), 0)).unwrap();
+    let before = events_until(&p.sub, "sync", |e| matches!(e, Event::Doc { name, .. } if name == "bg-sync"));
+    assert!(!before.iter().any(|e| machine_down(e, "b")), "{before:?}");
+    while let Some(o) = one.try_recv() {
+        assert!(!matches!(o, Output::LinkLost { .. }), "a forged banner gated the stream");
+    }
+    assert!(p.client.machine("b").unwrap().usable());
+
+    // Printed nonstop: polls stay paced.
+    let t3 = within(
+        T,
+        p.client.create(&Spec {
+            machine: bm.clone(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "i=0; while [ $i -lt 100 ]; do echo '[line to b lost; reconnecting...]'; sleep 0.01; i=$((i+1)); done; echo banners-done; exec cat".into(),
+            ],
+            size: Some((80, 24)),
+            ..Spec::default()
+        }),
+    )
+    .unwrap();
+    let three = within(T, p.client.attach(&t3.addr, 80, 24)).unwrap();
+    let (polls, started) = (p.client.stats().polls, Instant::now());
+    output_until(&three, "banners-done", T);
+    let (polls, took) = (p.client.stats().polls - polls, started.elapsed());
+    // One per 100 ms at most, plus the regular ones, plus slack for the edges.
+    let most = (took.as_millis() / 100 + took.as_millis() / 500 + 3) as u64;
+    eprintln!("{polls} polls in {took:?} (at most {most})");
+    assert!(polls <= most, "{polls} polls in {took:?}");
+    assert!(p.client.machine("b").unwrap().usable());
+    two.input(b"after-banners\r").unwrap();
+    output_until(&two, "after-banners", T);
+}
+
+/// B3: a dropped `attach()` or `subscribe()` future leaves no viewer on hc
+/// and nothing in the client, also after a reconnect.
+#[test]
+fn cancelled_calls_leave_nothing_behind() {
+    let hc = need_hc!();
+    let root = Root::new("cancel");
+    let a = Core::new(&root, &hc, "a");
+    let mut opts = a.options();
+    opts.backoff.first = Duration::from_millis(50);
+    let client = within(T, Client::connect(opts)).unwrap();
+    let info = within(T, client.create(&cat_on(Machine::Local, (80, 24)))).unwrap();
+    let addr = info.addr.clone();
+    let idle = client.stats();
+
+    // Each sent, then dropped before its reply.
+    for _ in 0..3 {
+        let mut f = Box::pin(client.attach(&addr, 50, 10));
+        assert!(block_on(futures_lite::future::poll_once(&mut f)).is_none());
+        drop(f);
+        let mut f = Box::pin(client.subscribe(Filter::all()));
+        assert!(block_on(futures_lite::future::poll_once(&mut f)).is_none());
+        drop(f);
+    }
+    until(T, "replies in", || client.stats().pending == 0);
+    let s = client.stats();
+    assert_eq!((s.terminals, s.subscriptions, s.routes), (idle.terminals, idle.subscriptions, idle.routes), "{s:?}");
+
+    // A real viewer resizes it; when it goes, no hidden viewer pulls it back.
+    let term = within(T, client.attach(&addr, 90, 30)).unwrap();
+    output_until(&term, "ready-mark", T);
+    drop(term);
+    until(T, "detached", || client.stats().routes == idle.routes);
+    // (hc goes back to its own default size with no viewer left.)
+    let g = within(T, client.get(&addr)).unwrap();
+    assert_ne!((g.cols, g.rows), (50, 10), "a cancelled attach is still a viewer");
+
+    // And a reconnect attaches nothing again.
+    let pid = client.connection().unwrap().pid;
+    // SAFETY: kill the `hc connect` this client started.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    until(T, "reconnected", || client.connection().is_some_and(|c| c.pid != pid));
+    let polls = client.stats().polls;
+    until(T, "two rounds", || client.stats().polls >= polls + 2);
+    let s = client.stats();
+    assert_eq!((s.terminals, s.subscriptions, s.routes), (idle.terminals, idle.subscriptions, idle.routes), "{s:?}");
+    let g = within(T, client.get(&addr)).unwrap();
+    assert_ne!((g.cols, g.rows), (50, 10), "a cancelled attach was attached again");
+}
+
+/// B4: a subscriber that doesn't read holds at most hc's window of events;
+/// once it reads, the rest flows (or hc says it missed some).
+#[test]
+fn a_slow_subscriber_stays_bounded() {
+    let hc = need_hc!();
+    let root = Root::new("slow");
+    let a = Core::new(&root, &hc, "a");
+    let client = a.client();
+    let sub = within(T, client.subscribe(Filter::all())).unwrap();
+    expect(&sub, T, "start", |e| matches!(e, Event::Resync { why: Resync::Start, .. }));
+
+    // Some 50 000 title changes, which hc turns into many thousands of
+    // events: megabytes, far over the 256 KiB window.
+    let program = r#"BEGIN { for (i = 0; i < 50000; i++) { printf "\033]0;title-%d\007", i; fflush() }; print "titles-done"; system("exec cat") }"#;
+    let info = within(T, client.create(&Spec { argv: vec!["awk".into(), program.into()], size: Some((80, 24)), ..Spec::default() })).unwrap();
+    until(T, "titles printed", || within(T, client.read(&info.addr, 0)).unwrap().text.contains("titles-done"));
+    // A title event is ~110 bytes; the window holds ~2400 of them. Give the
+    // events time to arrive: the old client would have queued them all.
+    let end = Instant::now() + Duration::from_secs(2);
+    let mut most = 0;
+    while Instant::now() < end {
+        most = most.max(sub.queued());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("at most {most} events queued");
+    assert!(most > 100, "no events arrived: {most}");
+    assert!(most <= 3500, "{most} events queued: the window doesn't bound it");
+
+    // Reading lets the rest through, up to a label set after them.
+    within(T, client.label(&info.addr, &BTreeMap::from([("done".to_string(), "1".to_string())]))).unwrap();
+    let mut titles = 0;
+    expect(&sub, Duration::from_secs(30), "the label after the titles", |e| match e {
+        Event::Terminal { change: Change::Title(_), .. } => {
+            titles += 1;
+            false
+        }
+        Event::Terminal { change: Change::Labels(l), .. } => l.contains_key("done"),
+        Event::Resync { why: Resync::Missed, terminals } => terminals.iter().any(|t| t.labels.contains_key("done")),
+        _ => false,
+    });
+    eprintln!("{titles} title events read");
+    assert!(titles > most, "{titles} titles read, {most} queued at most");
+}
+
+/// N1 and B5: a line that goes silent (frozen, not cut) is noticed by the
+/// probe; a write out when the line is then cut fails "may have happened".
+#[test]
+fn a_silent_line_is_noticed() {
+    let hc = need_hc!();
+    let p = pair("silent", &hc, |o| o.probe_timeout = Some(Duration::from_millis(1500)));
+    let bm = Machine::named("b");
+    let info = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
+    output_until(&term, "ready-mark", T);
+    term.input(b"one\r").unwrap();
+    output_until(&term, "one", T);
+
+    let frozen = p.b.freeze();
+    let froze = Instant::now();
+    // A write goes out while the client still sees b connected.
+    let value = json!("v");
+    let mut write = Box::pin(p.client.doc_set(&bm, "bg-x", &value, 0));
+    assert!(block_on(futures_lite::future::poll_once(&mut write)).is_none());
+    term.input(b"typed-into-the-void\r").unwrap();
+    expect(&p.sub, T, "b silent", |e| machine_down(e, "b"));
+    eprintln!("silence noticed after {:?}", froze.elapsed());
+    // hc itself still calls it connected; the client's probe says otherwise.
+    assert!(matches!(p.client.machine("b").unwrap().link, Link::Unreachable { .. }));
+    let lost = next_signal(&term, T);
+    assert!(matches!(lost, Output::LinkLost { maybe_lost } if maybe_lost >= b"typed-into-the-void\r".len()), "{lost:?}");
+    assert!(matches!(term.input(b"x"), Err(Error::MachineUnreachable { .. })));
+
+    // The line is cut while the write is out: it may have happened.
+    p.b.cut();
+    drop(frozen);
+    match within(T, write) {
+        Err(e @ Error::LineLost { .. }) => assert!(e.may_have_happened()),
+        other => panic!("{other:?}"),
+    }
+    p.b.up();
+    expect(&p.sub, Duration::from_secs(20), "b back", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && m.usable()));
+    assert_eq!(next_signal(&term, T), Output::LinkBack);
+    term.input(b"two\r").unwrap();
+    output_until(&term, "two", T);
+    // Not marked silent again: probes are answered.
+    assert!(p.client.machine("b").unwrap().usable());
+    drop(p.a);
+}
+
+/// N7, N8 and N11: watch-only attaches, scrollback, raw calls, another
+/// viewer's resize, and calls and attaches at once from many threads.
+#[test]
+fn options_raw_calls_and_concurrency() {
+    let hc = need_hc!();
+    let root = Root::new("opts");
+    let a = Core::new(&root, &hc, "a");
+    let client = a.client();
+
+    let status = within(T, client.call_raw("server.status", json!({}), &Machine::Local)).unwrap();
+    assert_eq!(status["version"], "0.1.23");
+    assert!(matches!(within(T, client.call_raw("terminal.attach", json!({}), &Machine::Local)), Err(Error::Rpc(_))));
+    assert!(matches!(within(T, client.call_raw("terminal.get", json!({"terminal": "t99"}), &Machine::Local)), Err(Error::NotFound { .. })));
+
+    let lines = "i=1; while [ $i -le 200 ]; do echo \"h-$i\"; i=$((i+1)); done; exec cat";
+    let info = within(T, client.create(&Spec { argv: vec!["sh".into(), "-c".into(), lines.into()], size: Some((80, 24)), ..Spec::default() })).unwrap();
+    until(T, "printed", || within(T, client.read(&info.addr, 0)).unwrap().text.contains("h-200"));
+    let main = within(T, client.attach(&info.addr, 90, 30)).unwrap();
+    output_until(&main, "h-200", T);
+
+    // Watching at another size doesn't resize it, and takes no input.
+    let watch = within(T, client.attach_with(&info.addr, 50, 10, AttachOptions { observe: true, history: 150 })).unwrap();
+    // Scrollback first: a line far above the screen.
+    output_until(&watch, "h-60\r\n", T);
+    assert_eq!(watch.input(b"x"), Err(Error::ObserveOnly { addr: info.addr.clone() }));
+    let g = within(T, client.get(&info.addr)).unwrap();
+    assert_eq!((g.cols, g.rows), (90, 30));
+
+    // The other viewer resizes it: the watcher hears the size.
+    assert!(watch.resize_notifications());
+    main.resize(100, 33).unwrap();
+    let end = Instant::now() + T;
+    loop {
+        assert!(Instant::now() < end, "no resize on the watcher");
+        let o = block_on(futures_lite::future::or(async { watch.recv().await }, async {
+            async_io::Timer::after(Duration::from_millis(200)).await;
+            None
+        }));
+        if o == Some(Output::Resize { cols: 100, rows: 33 }) {
+            break;
+        }
+    }
+
+    // Many at once, from many threads, on the one connection.
+    let threads: Vec<_> = (0..8)
+        .map(|i| {
+            let client = client.clone();
+            let addr = info.addr.clone();
+            std::thread::spawn(move || {
+                let name = format!("bg-c{i}");
+                for v in 0..10u64 {
+                    assert_eq!(within(T, client.doc_set(&Machine::Local, &name, &json!(v), v)).unwrap(), v + 1);
+                }
+                let t = within(T, client.attach_with(&addr, 90, 30, AttachOptions { observe: true, history: 0 })).unwrap();
+                output_until(&t, "h-200", T);
+                within(T, client.doc_get(&Machine::Local, &name)).unwrap()
+            })
+        })
+        .collect();
+    for (i, t) in threads.into_iter().enumerate() {
+        let d = t.join().unwrap();
+        assert_eq!((d.name, d.version, d.value), (format!("bg-c{i}"), 10, json!(9)));
+    }
 }

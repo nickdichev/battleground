@@ -49,17 +49,30 @@
 //!   document name exists separately on each machine: **key state by
 //!   (machine, name).**
 //! - **Sessions:** [`Client::list`], [`Client::create`], [`Client::attach`]
-//!   (first paint is the restored screen), [`Terminal::input`],
+//!   (first paint is the restored screen; [`Client::attach_with`] to watch
+//!   only or paint scrollback first), [`Terminal::input`],
 //!   [`Terminal::resize`], [`Client::kill`], [`Client::label`],
 //!   [`Client::remove`]. Exits arrive as [`Output::Ended`] on the stream and
-//!   [`Change::Finished`] on subscriptions.
+//!   [`Change::Finished`] on subscriptions. Another viewer's resize arrives
+//!   as [`Output::Resize`] where hc supports it.
 //! - **Documents:** [`Client::doc_get`], [`Client::doc_set`] (typed
-//!   [`Error::Conflict`]), [`Event::Doc`] (name and version only; read it).
+//!   [`Error::Conflict`]; see its docs for a write whose outcome is
+//!   unknown), [`Event::Doc`] (name and version only; read it). A
+//!   `doc_get` after an `Event::Doc { version }` returns at least that
+//!   version.
+//! - **Anything else** hc has: [`Client::call_raw`] (`terminal.wait`,
+//!   `terminal.keys`, `file.*`, `machine.rm`, `server.status`, …).
 //! - **Machines:** [`Client::machines`], [`Client::ensure_machine`]
 //!   (idempotent add), [`MachineInfo::link`] (connected, unreachable, …),
 //!   [`MachineInfo::compat`] against [`MIN_VERSION`]. A too-old machine is
 //!   refused locally with [`Error::MachineTooOld`]; hc itself accepts any
 //!   version. [`Client::host_name`] is the machine's own name.
+//!
+//! **Strings from other machines are untrusted.** [`MachineInfo::host`],
+//! labels, titles, status messages and the text of errors
+//! ([`RpcError::message`], `why`) come from other cores or from programs in
+//! terminals, unfiltered. Strip control characters before printing them to
+//! a terminal (`bgr`), or a remote can send escape sequences.
 //!
 //! # Re-read everything: [`Event::Resync`]
 //!
@@ -76,11 +89,16 @@
 //!
 //! hc emits no event for it. The client polls `machine.list` every
 //! [`Options::poll_interval`] (500 ms) and turns changes into
-//! [`Event::Machine`]. Two hints make it sooner: hc's banner
-//! `[line to box lost; reconnecting...]` in an attached stream, and any call
-//! about that machine failing `unavailable`. A hint marks the machine
-//! unreachable at once; the next poll has the last word (a program printing
-//! the banner text only gates input until then).
+//! [`Event::Machine`]. Two things make it look sooner:
+//! - hc's banner `[line to box lost; reconnecting...]` in one of that
+//!   machine's attached streams. It only makes the client poll now; it
+//!   never changes any state by itself, because a program in the terminal
+//!   can print the same text (`cat` of this file). hc already says
+//!   `connecting` when the banner arrives, so the poll gates input about one
+//!   local round trip after the banner. Extra polls come at most every
+//!   100 ms, however often the text is printed.
+//! - a call about that machine failing `unavailable`: hc's own word, so the
+//!   machine is shown unreachable at once, until the next poll.
 //!
 //! While a machine is not connected, [`Terminal::input`] to its terminals
 //! fails with [`Error::MachineUnreachable`] and sends nothing (hc would
@@ -89,14 +107,50 @@
 //! stream (no reattach), the stream gets [`Output::LinkBack`], and
 //! subscriptions get `Resync { Missed }`.
 //!
-//! **What can still be lost:** keys sent after the line died and before the
-//! client knows. That window is hc's own detection (at once when the link
-//! command exits; for a silent network, as long as the link takes to notice,
-//! e.g. ssh's keepalive, about 45 s) plus the client's (the banner arrives
-//! right after hc notices; the poll is at most `poll_interval` later).
-//! [`Output::LinkLost::maybe_lost`] counts the bytes sent since the last
-//! poll that saw the line up, so the UI can say "the last keys may not have
-//! arrived". It can't count keys hc took before it noticed a silent network.
+//! ## A silent line: probes
+//!
+//! When the link command exits, hc notices at once. When the network just
+//! goes quiet (a laptop asleep, wifi changing, a frozen `--via` command),
+//! hc notices only when the link does: ssh's keepalive if one is set (often
+//! 45 s), and **never** for a `--via` command without one. So the client
+//! probes: every `poll_interval`, one `doc.get` of a fixed name (`on` that
+//! machine) per machine hc calls connected. A machine whose probe is
+//! unanswered for [`Options::probe_timeout`] (5 s), with no terminal bytes
+//! from it either, is shown [`Link::Unreachable`] (`why`: no answer) and
+//! gated like a dropped line, until a probe answers.
+//!
+//! How the numbers were chosen: a healthy line answers a `doc.get` in one
+//! round trip, well under a second even on a bad mobile link, and the
+//! worst latency spikes of a busy wifi or a bufferbloated uplink are a
+//! couple of seconds; 5 s is several times that, so a slow but alive
+//! machine doesn't trip it, while a silent one is caught in about
+//! `probe_timeout + poll_interval` (5.5 s), against 45 s or never. It
+//! doesn't flap: a machine is shown unreachable only after a whole
+//! `probe_timeout` with nothing from it, and back on its first answer, so
+//! at most one down/up pair per 5 s, each for a real 5 s of silence. A
+//! busy line, whose probe answer waits behind terminal output, counts as
+//! alive because the output is still arriving. Only one probe per machine
+//! is ever in flight, and a new one goes only after the last one answered,
+//! so probes never pile up behind a stuck one. Cost: ~100 bytes each way
+//! per machine every 500 ms. Set `probe_timeout: None` to turn them off.
+//!
+//! ## What can still be lost
+//!
+//! Keys sent after the line died and before the client knows. That window
+//! is hc's own detection (at once when the link command exits) or the
+//! probe's (about 5.5 s for a silent line), plus the client's (the poll is
+//! at most `poll_interval` after the banner, and no sooner than 100 ms after
+//! the last poll). [`Output::LinkLost::maybe_lost`] counts the bytes the
+//! machine wasn't seen to take (sent after its last answered probe), so the
+//! UI can say "the last keys may not have arrived".
+//!
+//! Calls to a machine whose line goes while they are out fail with
+//! [`Error::LineLost`]: like [`Error::ConnectionLost`], they may have
+//! happened. [`Error::MachineUnreachable`] means hc refused the call before
+//! it went. **Calls have no timeout of their own:** a call to a machine
+//! that is alive but stuck (its core hung) waits until the line is cut.
+//! Wrap one in your own timer if you need to; dropping a call's future is
+//! safe (nothing is left behind), but the call may still happen.
 //!
 //! # The local connection drops
 //!
@@ -104,12 +158,29 @@
 //! when the transport says it's pointless, [`Event::Failed`]). Meanwhile
 //! calls and input fail with [`Error::NotConnected`]; calls in flight fail
 //! with [`Error::ConnectionLost`] (they may have happened). Subscriptions
-//! get [`Event::Disconnected`], then `Resync { Reconnected }`. Attached
-//! terminals are attached again at the size they had ([`Terminal::resize`]
-//! is remembered), and their stream gets [`Output::Restored`] followed by a
-//! fresh first paint. The hello has its own timeout
-//! ([`Options::hello_timeout`]), and a poll unanswered for
+//! get [`Event::Disconnected`], then `Resync { Reconnected }`; one that
+//! can't be made again (its filter names a terminal that is gone) gets
+//! [`Event::Failed`] and ends. Attached terminals are attached again at the
+//! size they had ([`Terminal::resize`] is remembered), and their stream
+//! gets [`Output::Restored`] followed by a fresh first paint. The hello has
+//! its own timeout ([`Options::hello_timeout`]), and a poll unanswered for
 //! [`Options::ping_timeout`] counts as a dead connection.
+//!
+//! **Input lost in a local drop is not counted.** Keys still queued in the
+//! client, or written to `hc connect` and not yet taken by the core, when
+//! the connection dies are gone, and `Restored` doesn't say how many (the
+//! local connection has no acknowledgement to count by). The window is the
+//! time `hc connect` takes to die and the client to notice, normally well
+//! under a second; the core itself, and the programs, keep running.
+//!
+//! # Memory
+//!
+//! A [`Subscription`] holds at most hc's 256 KiB window of events plus a
+//! few the client makes (the latest [`Event::Machine`] per machine, one
+//! `Disconnected`, one `Resync`): credit goes back as you take events, so a
+//! reader that stops makes hc hold the rest, and one that falls far behind
+//! gets `Resync { Missed }`. A [`Terminal`] likewise holds at most 256 KiB
+//! of output. Neither grows because a reader is slow.
 
 mod addr;
 mod client;
@@ -117,13 +188,17 @@ mod conn;
 mod error;
 mod events;
 mod frame;
+mod sub;
 mod terminal;
 mod types;
 
 pub use addr::{Addr, Machine};
 pub use battleground_transport::Backoff;
-pub use client::{Client, Dialer, MIN_VERSION, Options, Subscription};
+#[doc(hidden)]
+pub use client::Stats;
+pub use client::{Client, Dialer, MIN_VERSION, Options};
 pub use error::{Error, RpcError};
 pub use events::{Change, Event, Filter, Resync};
-pub use terminal::{Output, Terminal};
+pub use sub::Subscription;
+pub use terminal::{AttachOptions, Output, Terminal};
 pub use types::{Compat, CoreInfo, Doc, Ensured, Exit, Foreground, Link, Listing, MachineInfo, Reach, Screen, Spec, Status, TerminalInfo, Version};

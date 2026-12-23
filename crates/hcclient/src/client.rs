@@ -7,10 +7,11 @@ use std::time::Duration;
 use battleground_transport::{Backoff, Connection, Info, Target, Transports};
 use serde_json::{Value, json};
 
-use crate::conn::{self, Core, Hook, Route, SubShared};
+use crate::conn::{self, Core, Hook};
+use crate::sub::SubShared;
 use crate::terminal::TermShared;
 use crate::{
-    Addr, CoreInfo, Doc, Ensured, Error, Event, Filter, Listing, Machine, MachineInfo, Reach, Resync, Screen, Spec, Terminal,
+    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, Filter, Listing, Machine, MachineInfo, Reach, Resync, RpcError, Screen, Spec, Subscription, Terminal,
     TerminalInfo, Version,
 };
 
@@ -35,6 +36,13 @@ pub struct Options {
     /// A poll unanswered this long means the connection is dead: it is
     /// closed and dialled again.
     pub ping_timeout: Duration,
+    /// A connected machine that hasn't answered a probe for this long, and
+    /// sent nothing else meanwhile, is shown unreachable until it answers
+    /// (`None`: no probes). This bounds how long a silent line (a frozen
+    /// network, a sleeping laptop, a `--via` command without keepalive)
+    /// goes unnoticed: about this plus `poll_interval`. Default 5 s; see
+    /// the crate docs for why.
+    pub probe_timeout: Option<Duration>,
     /// Machines (and the local core) older than this are refused.
     pub min_version: Version,
     pub backoff: Backoff,
@@ -61,6 +69,7 @@ impl Options {
             hello_timeout: Duration::from_secs(10),
             poll_interval: Duration::from_millis(500),
             ping_timeout: Duration::from_secs(5),
+            probe_timeout: Some(Duration::from_secs(5)),
             min_version: MIN_VERSION,
             backoff: Backoff::new(),
         }
@@ -83,6 +92,42 @@ impl Drop for KeepInner {
     fn drop(&mut self) {
         self.0.shutdown();
     }
+}
+
+/// Runs its closure when dropped, unless disarmed: what a cancelled future
+/// leaves to undo.
+struct Undo<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Undo<F> {
+    fn new(f: F) -> Self {
+        Undo(Some(f))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for Undo<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// Counts of what the client holds, for tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    /// Calls sent and not answered.
+    pub pending: usize,
+    pub terminals: usize,
+    pub subscriptions: usize,
+    /// hc channels routed to a terminal or subscription.
+    pub routes: usize,
+    /// `machine.list` polls so far.
+    pub polls: u64,
 }
 
 /// A herdr-core client. Cheap to clone; the connection closes when the
@@ -165,8 +210,34 @@ impl Client {
         }
     }
 
+    #[doc(hidden)]
+    pub fn stats(&self) -> Stats {
+        self.core.stats()
+    }
+
     async fn call(&self, method: &str, params: Value, on: Option<&str>) -> Result<Value, Error> {
         self.core.call(method, params, on, None).await
+    }
+
+    /// Any hc method this client doesn't wrap (`terminal.wait`,
+    /// `terminal.keys`, `terminal.interrupt`, `file.*`, `machine.rm`,
+    /// `server.status`, …), with hc's own params (`on` and `terminal`
+    /// included; see `hc schema`). `about` is the machine the call concerns,
+    /// so the too-old check and typed errors ([`Error::MachineUnreachable`],
+    /// [`Error::LineLost`], …) work as for the wrapped calls; other error
+    /// kinds come as [`Error::Rpc`]. Not for `hello`, `terminal.attach` or
+    /// `events.subscribe`, whose channels need [`Self::attach`] and
+    /// [`Self::subscribe`].
+    pub async fn call_raw(&self, method: &str, params: Value, about: &Machine) -> Result<Value, Error> {
+        if matches!(method, "hello" | "terminal.attach" | "events.subscribe") {
+            return Err(Error::Rpc(RpcError {
+                kind: "invalid_params".into(),
+                message: format!("{method} needs the client's own call"),
+                hint: Some("use Client::attach or Client::subscribe".into()),
+            }));
+        }
+        self.check(about)?;
+        self.core.call(method, params, about.on(), None).await
     }
 
     fn check(&self, m: &Machine) -> Result<(), Error> {
@@ -265,15 +336,28 @@ impl Client {
 
     /// Attach at `cols`x`rows`: the stream starts with hc's first paint (the
     /// screen as it is), then live output. The size is kept and used again
-    /// after a reconnect.
+    /// after a reconnect. This viewer's size becomes the terminal's; to type
+    /// into a terminal without resizing it, attach at its own size (from
+    /// [`Self::get`]) or use `terminal.send`/`terminal.keys`
+    /// ([`Self::send_text`], [`Self::call_raw`]).
+    ///
+    /// Dropping the future before it finishes (a view closed mid-attach)
+    /// leaves nothing behind: hc's stream is closed when its reply comes.
     pub async fn attach(&self, addr: &Addr, cols: u16, rows: u16) -> Result<Terminal, Error> {
+        self.attach_with(addr, cols, rows, AttachOptions::default()).await
+    }
+
+    /// [`Self::attach`] with options: watch only, scrollback first.
+    pub async fn attach_with(&self, addr: &Addr, cols: u16, rows: u16, opts: AttachOptions) -> Result<Terminal, Error> {
         self.check(&addr.machine)?;
         let shared = {
             let mut st = self.core.lock();
             let key = st.key();
-            TermShared::new(key, addr.clone(), (cols, rows))
+            TermShared::new(key, addr.clone(), (cols, rows), opts)
         };
+        let cancel = Undo::new(|| shared.detach(&mut self.core.lock()));
         let info = shared.attach(&self.core, false).await?;
+        cancel.disarm();
         Ok(Terminal { shared, core: self.core.clone(), info, _client: self.keep.clone() })
     }
 
@@ -294,6 +378,16 @@ impl Client {
     /// Write it if it is still at `version` (zero for a name never
     /// written). Returns the new version; [`Error::Conflict`] when someone
     /// wrote it first. `Value::Null` deletes the value and keeps the version.
+    ///
+    /// **When the outcome is unknown** ([`Error::may_have_happened`]: the
+    /// local connection ([`Error::ConnectionLost`]) or the machine's line
+    /// ([`Error::LineLost`]) went while the write was out), don't assume
+    /// either way. Once the line is back ([`crate::Event::Machine`]
+    /// connected, or a [`crate::Event::Resync`]), read it again: at
+    /// `version + 1` with your value, it went in; still at `version`, it
+    /// didn't (write again); anything else, someone else wrote it (merge as
+    /// for a conflict). [`Error::MachineUnreachable`] means it was refused
+    /// before it went: it did not happen.
     pub async fn doc_set(&self, machine: &Machine, name: &str, value: &Value, version: u64) -> Result<u64, Error> {
         self.check(machine)?;
         let mut p = json!({"name": name, "value": value, "version": version});
@@ -312,19 +406,21 @@ impl Client {
     /// Hear about changes. The first event is a [`Event::Resync`] with
     /// [`Resync::Start`] and the snapshot; subscriptions are made again
     /// after a reconnect. See [`Event`] for what can arrive.
+    ///
+    /// Dropping the future before it finishes leaves nothing behind.
     pub async fn subscribe(&self, filter: Filter) -> Result<Subscription, Error> {
         let shared = {
             let mut st = self.core.lock();
             let key = st.key();
-            let (tx, rx) = async_channel::unbounded();
-            Arc::new(SubShared { key, filter, tx, rx, st: Default::default() })
+            SubShared::new(key, filter)
         };
+        let cancel = Undo::new(|| shared.close(&mut self.core.lock()));
         let me = shared.clone();
         let hook: Hook = Box::new(move |v, st, epoch| {
             me.started(v, st, epoch, Resync::Start);
-            st.subs.insert(me.key, me.clone());
         });
         self.core.call("events.subscribe", shared.filter.params(), None, Some(hook)).await?;
+        cancel.disarm();
         Ok(Subscription { shared, core: self.core.clone(), _client: self.keep.clone() })
     }
 
@@ -362,49 +458,19 @@ impl Client {
             Ok(v) => Some(v),
             // Someone added it meanwhile.
             Err(Error::Rpc(e)) if e.kind == "name_taken" => None,
-            Err(Error::Rpc(e)) if e.kind == "already_added" => return Err(Error::AlreadyAdded { machine: name.into(), message: e.message }),
+            Err(Error::Rpc(e)) if e.kind == "already_added" => {
+                return Err(Error::AlreadyAdded { machine: name.into(), message: e.message });
+            }
             Err(e) => return Err(e),
         };
         let listed = self.machines().await?.into_iter().find(|m| m.name == name);
         match (added, listed) {
             (Some(_), Some(m)) => Ok(Ensured::Added(m)),
             (None, Some(m)) => Ok(Ensured::Existing(m)),
-            (Some(v), None) => MachineInfo::from_value(&v, self.core.opts.min_version)
-                .map(Ensured::Added)
-                .ok_or_else(|| Error::Protocol("machine.add: no machine".into())),
+            (Some(v), None) => {
+                MachineInfo::from_value(&v, self.core.opts.min_version).map(Ensured::Added).ok_or_else(|| Error::Protocol("machine.add: no machine".into()))
+            }
             (None, None) => Err(Error::MachineUnknown { machine: name.into(), hint: None }),
         }
-    }
-}
-
-/// A stream of [`Event`]s. Dropping it unsubscribes.
-pub struct Subscription {
-    shared: Arc<SubShared>,
-    core: Arc<Core>,
-    _client: Keep,
-}
-
-impl Subscription {
-    /// The next event; `None` once the client is closed. Events queue
-    /// without bound until taken.
-    pub async fn recv(&self) -> Option<Event> {
-        self.shared.rx.recv().await.ok()
-    }
-
-    pub fn try_recv(&self) -> Option<Event> {
-        self.shared.rx.try_recv().ok()
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        let mut st = self.core.lock();
-        st.subs.remove(&self.shared.key);
-        let mut s = self.shared.st.lock().unwrap();
-        if let Some(ch) = s.channel.take() {
-            if let Some(Route::Sub(_)) = st.routes.remove(&ch) {}
-            st.send(s.epoch, crate::frame::encode(ch, crate::frame::CLOSE, b""));
-        }
-        self.shared.tx.close();
     }
 }

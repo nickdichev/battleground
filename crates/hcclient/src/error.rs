@@ -35,6 +35,8 @@ impl fmt::Display for RpcError {
     }
 }
 
+/// Strings in errors (`message`, `why`) can come from another machine's
+/// core: strip control characters before printing them to a terminal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     /// The transport couldn't start (see [`battleground_transport::Error`]):
@@ -56,11 +58,18 @@ pub enum Error {
     ConnectionLost,
     /// The client was closed.
     Closed,
-    /// The local core can't reach this machine right now. For input, nothing
+    /// The local core can't reach this machine right now, and the call was
+    /// refused before it went there: it did not happen. For input, nothing
     /// was sent (hc would have dropped it silently).
     MachineUnreachable { machine: String, why: Option<String> },
-    /// The machine's hc is older than the minimum: nothing is sent to it.
-    /// `hc machine update NAME` fixes it.
+    /// The local core lost its line to this machine while the call was out:
+    /// like [`Error::ConnectionLost`], **it may or may not have happened
+    /// there**. A write that matters has to be checked once the line is back
+    /// (see [`crate::Client::doc_set`]).
+    LineLost { machine: String, why: Option<String> },
+    /// The machine's hc is older than the minimum, or its version isn't one
+    /// ([`crate::Compat::Unknown`]): nothing is sent to it. `hc machine update
+    /// NAME` fixes it.
     MachineTooOld { machine: String, version: String, minimum: Version },
     /// The local core has no machine by that name.
     MachineUnknown { machine: String, hint: Option<String> },
@@ -73,6 +82,8 @@ pub enum Error {
     NotFound { what: String, message: String },
     /// The terminal's stream has ended (it exited, was killed, or was lost).
     Ended { addr: Addr },
+    /// Input to a terminal attached with [`crate::AttachOptions::observe`].
+    ObserveOnly { addr: Addr },
     /// Anything else herdr-core refused.
     Rpc(RpcError),
     /// The core sent something this client can't read.
@@ -81,19 +92,38 @@ pub enum Error {
 
 impl Error {
     /// Map an error reply to a typed error, given what the call was about.
-    pub(crate) fn from_rpc(e: RpcError, on: Option<&str>, what: Option<&str>) -> Self {
-        let machine = || on.map(String::from).unwrap_or_else(|| "local".into());
+    ///
+    /// `sent_usable`: the client believed the machine usable when it sent the
+    /// call. An `unavailable` reply then means the line went during the call
+    /// (hc also says "during the call"; either sign is enough), so the call
+    /// may have happened there.
+    pub(crate) fn from_rpc(e: RpcError, on: Option<&str>, what: Option<&str>, sent_usable: bool) -> Self {
+        match (e.kind.as_str(), on) {
+            ("unavailable", Some(m)) if sent_usable || e.message.contains("during the call") => Error::LineLost { machine: m.into(), why: Some(e.message) },
+            ("unavailable", Some(m)) => Error::MachineUnreachable { machine: m.into(), why: Some(e.message) },
+            _ => Self::from_rpc_kind(e, on, what),
+        }
+    }
+
+    fn from_rpc_kind(e: RpcError, on: Option<&str>, what: Option<&str>) -> Self {
         match e.kind.as_str() {
-            "unavailable" if on.is_some() => Error::MachineUnreachable { machine: machine(), why: Some(e.message) },
             "machine_unknown" => Error::MachineUnknown { machine: on.map(String::from).unwrap_or_default(), hint: e.hint },
             "not_found" | "finished" => Error::NotFound { what: what.unwrap_or("").into(), message: e.message },
             _ => Error::Rpc(e),
         }
     }
 
-    /// True when this error says the machine is unreachable.
+    /// True when this error says the machine is unreachable (whether or not
+    /// the call got there).
     pub fn is_unreachable(&self) -> bool {
-        matches!(self, Error::MachineUnreachable { .. })
+        matches!(self, Error::MachineUnreachable { .. } | Error::LineLost { .. })
+    }
+
+    /// True when the call may have happened although it failed: the
+    /// connection ([`Error::ConnectionLost`]) or the machine's line
+    /// ([`Error::LineLost`]) went while it was out.
+    pub fn may_have_happened(&self) -> bool {
+        matches!(self, Error::ConnectionLost | Error::LineLost { .. })
     }
 }
 
@@ -116,6 +146,19 @@ impl fmt::Display for Error {
                 }
                 Ok(())
             }
+            Error::LineLost { machine, why } => {
+                write!(f, "the line to {machine} was lost during the call; it may or may not have happened")?;
+                if let Some(w) = why {
+                    write!(f, " ({w})")?;
+                }
+                Ok(())
+            }
+            Error::MachineTooOld { machine, version, minimum } if Version::parse(version).is_none() => {
+                write!(
+                    f,
+                    "{machine} reports no hc version this client can read ({version:?}); Battleground needs {minimum} or newer (hc machine update {machine})"
+                )
+            }
             Error::MachineTooOld { machine, version, minimum } => {
                 write!(f, "{machine} runs hc {version}; Battleground needs {minimum} or newer (hc machine update {machine})")
             }
@@ -130,6 +173,7 @@ impl fmt::Display for Error {
             Error::Conflict { message, .. } => f.write_str(message),
             Error::NotFound { message, .. } => f.write_str(message),
             Error::Ended { addr } => write!(f, "{addr} has ended"),
+            Error::ObserveOnly { addr } => write!(f, "{addr} is attached to watch only"),
             Error::Rpc(e) => write!(f, "{e}"),
             Error::Protocol(m) => write!(f, "protocol: {m}"),
         }
@@ -141,5 +185,36 @@ impl std::error::Error for Error {}
 impl From<battleground_transport::Error> for Error {
     fn from(e: battleground_transport::Error) -> Self {
         Error::Transport { permanent: e.is_permanent(), message: e.to_string() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unavailable(message: &str) -> RpcError {
+        RpcError { kind: "unavailable".into(), message: message.into(), hint: None }
+    }
+
+    #[test]
+    fn a_line_lost_during_a_call_may_have_happened() {
+        // Sent while the machine looked usable: hc's wording doesn't matter.
+        let e = Error::from_rpc(unavailable("b is unreachable"), Some("b"), None, true);
+        assert!(matches!(&e, Error::LineLost { machine, .. } if machine == "b"), "{e:?}");
+        assert!(e.may_have_happened() && e.is_unreachable());
+        // hc says so although the client thought the line was down.
+        let e = Error::from_rpc(unavailable("lost the line to b during the call"), Some("b"), None, false);
+        assert!(matches!(e, Error::LineLost { .. }), "{e:?}");
+        // Refused before sending.
+        let e = Error::from_rpc(unavailable("b is unreachable"), Some("b"), None, false);
+        assert!(matches!(&e, Error::MachineUnreachable { .. }) && !e.may_have_happened(), "{e:?}");
+        // Not about a machine: hc's own.
+        assert!(matches!(Error::from_rpc(unavailable("x"), None, None, true), Error::Rpc(_)));
+    }
+
+    #[test]
+    fn an_unreadable_version_says_so() {
+        let e = Error::MachineTooOld { machine: "c".into(), version: "".into(), minimum: Version(0, 1, 23) };
+        assert!(e.to_string().contains("no hc version"), "{e}");
     }
 }
