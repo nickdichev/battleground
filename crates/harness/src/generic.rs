@@ -26,8 +26,9 @@ impl Harness for Generic {
         let prompt = req.prompt.as_ref().map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
         let (in_argv, typed) = if req.type_prompt { (None, prompt) } else { (prompt, None) };
         let mut argv = req.argv.clone();
-        if let Some(p) = in_argv {
-            argv.insert(1.min(argv.len()), p);
+        // With no program there is nothing to give the prompt to.
+        if let (Some(p), false) = (in_argv, argv.is_empty()) {
+            argv.insert(1, p);
         }
         Launch { argv, env: Vec::new(), type_prompt: typed }
     }
@@ -59,6 +60,12 @@ mod tests {
         let l = Generic.launch(&req);
         assert_eq!(l.argv, ["codex", "--model", "x"]);
         assert_eq!(l.type_prompt.as_deref(), Some("make test"));
+    }
+
+    #[test]
+    fn an_empty_argv_does_not_run_the_prompt_as_the_program() {
+        let req = LaunchRequest { argv: vec![], prompt: Some("hi".into()), ..Default::default() };
+        assert!(Generic.launch(&req).argv.is_empty());
     }
 
     #[test]
