@@ -8,14 +8,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use battleground_proto::{AgentState, CreateSpec, DaemonMsg, ENV_SESSION_ID, ENV_SOCKET, SessionId, SessionInfo, socket_path};
 use libghostty_vt::{
-    Terminal, TerminalOptions,
-    fmt::{Format, Formatter, FormatterOptions},
-    render::{CellIterator, CursorVisualStyle, RenderState, RowIterator},
-    terminal::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
-        Mode, ModeKind,
-        PrimaryDeviceAttributes, SecondaryDeviceAttributes, SizeReportSize,
+    Terminal,
+    effect::{
+        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes, OnPtyWrite, OnSize,
+        OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
     },
+    fmt::{Extras, Format, Formatter},
+    mode::{Kind, Mode},
+    render::{CellIterator, RenderState, RowIterator},
+    report::SizeReportSize,
+    terminal::CursorStyle,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
@@ -131,6 +133,49 @@ pub fn spawn(id: SessionId, spec: CreateSpec, shared: Shared) -> Result<SessionH
 /// Bytes of Kitty images a session may hold.
 const KITTY_STORAGE: u64 = 128 * 1024 * 1024;
 
+/// Answers the VT queries a program sends (see `run`).
+struct QueryReplies {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    cell: Arc<Mutex<(u16, u16)>>,
+}
+
+impl OnPtyWrite for QueryReplies {
+    fn on_pty_write<'t>(&mut self, _t: &'t Terminal<'_>, data: &'t [u8]) {
+        let _ = self.writer.lock().unwrap().write_all(data);
+    }
+}
+
+impl OnSize for QueryReplies {
+    fn on_size(&mut self, t: &Terminal<'_>) -> Option<SizeReportSize> {
+        let (cw, ch) = *self.cell.lock().unwrap();
+        Some(SizeReportSize {
+            rows: t.rows().unwrap_or(0),
+            columns: t.cols().unwrap_or(0),
+            cell_width: cw as u32,
+            cell_height: ch as u32,
+        })
+    }
+}
+
+impl OnDeviceAttributes for QueryReplies {
+    fn on_device_attributes(&mut self, _t: &Terminal<'_>) -> Option<DeviceAttributes> {
+        Some(DeviceAttributes {
+            primary: PrimaryDeviceAttributes::new(
+                ConformanceLevel::VT220,
+                &[DeviceAttributeFeature::COLUMNS_132, DeviceAttributeFeature::SELECTIVE_ERASE, DeviceAttributeFeature::ANSI_COLOR],
+            ),
+            secondary: SecondaryDeviceAttributes { device_type: DeviceType::VT220, firmware_version: 1, rom_cartridge: 0 },
+            tertiary: Default::default(),
+        })
+    }
+}
+
+impl OnXtversion for QueryReplies {
+    fn on_xtversion<'t>(&mut self, _t: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(b"battleground")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     id: SessionId,
@@ -145,43 +190,16 @@ fn run(
 ) -> Result<()> {
     let writer = Arc::new(Mutex::new(writer));
     let cell = Arc::new(Mutex::new((8u16, 17u16)));
-    let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: battleground_config::load().config.scrollback })?;
+    let mut term = Terminal::new(cols, rows)?;
+    term.set_scrollback_max_lines(battleground_config::load().config.scrollback)?;
     {
         // The daemon answers VT queries itself, so programs get replies even
         // while no app is attached. (Attached apps don't answer for remote sessions.)
-        let w = writer.clone();
-        let c = cell.clone();
-        term.on_pty_write(move |_t, data| {
-            let _ = w.lock().unwrap().write_all(data);
-        })?
-        .on_size(move |t| {
-            let (cw, ch) = *c.lock().unwrap();
-            Some(SizeReportSize {
-                rows: t.rows().unwrap_or(0),
-                columns: t.cols().unwrap_or(0),
-                cell_width: cw as u32,
-                cell_height: ch as u32,
-            })
-        })?
-        .on_device_attributes(|_t| {
-            Some(DeviceAttributes {
-                primary: PrimaryDeviceAttributes::new(
-                    ConformanceLevel::VT220,
-                    &[
-                        DeviceAttributeFeature::COLUMNS_132,
-                        DeviceAttributeFeature::SELECTIVE_ERASE,
-                        DeviceAttributeFeature::ANSI_COLOR,
-                    ],
-                ),
-                secondary: SecondaryDeviceAttributes {
-                    device_type: DeviceType::VT220,
-                    firmware_version: 1,
-                    rom_cartridge: 0,
-                },
-                tertiary: Default::default(),
-            })
-        })?
-        .on_xtversion(|_t| Some("battleground"))?;
+        term.register_effects(QueryReplies { writer: writer.clone(), cell: cell.clone() })?
+            .with_on_pty_write()?
+            .with_on_size()?
+            .with_on_device_attributes()?
+            .with_on_xtversion()?;
     }
     // Kitty graphics: on, so image queries (`a=q`) get "OK" and programs like
     // terminal-browser draw. The app keeps its own copy of the images to render.
@@ -192,7 +210,7 @@ fn run(
             "session {id}: kitty limit {:?} file {:?} temp {:?} shm {:?}",
             term.kitty_image_storage_limit(),
             term.is_kitty_image_from_file_allowed(),
-            term.is_kitty_image_from_temp_file_allowed(),
+            term.kitty_image_temp_file_dir(),
             term.is_kitty_image_from_shared_mem_allowed()
         );
     }
@@ -225,7 +243,7 @@ fn run(
             && tracker.attention().state != AgentState::Blocked
             && let Some((mail, text)) = inject_queue.pop_front()
         {
-            let paste = term.mode(Mode::new(2004, ModeKind::Dec)).unwrap_or(false);
+            let paste = term.mode(Mode::new(2004, Kind::Dec)).unwrap_or(false);
             let mut w = writer.lock().unwrap();
             if paste {
                 let _ = w.write_all(b"\x1b[200~");
@@ -283,14 +301,16 @@ fn run(
                 let changed = {
                     let mut i = info.lock().unwrap();
                     let mut changed = false;
-                    if let Ok(t) = term.title()
+                    if let Ok(t) = term.title().map(std::str::from_utf8)
+                        && let Ok(t) = t
                         && i.title != t
                     {
                         i.title = t.to_string();
                         attention_changed |= tracker.on_title(t);
                         changed = true;
                     }
-                    if let Ok(p) = term.pwd()
+                    if let Ok(p) = term.pwd().map(std::str::from_utf8)
+                        && let Ok(p) = p
                         && i.pwd != p
                     {
                         i.pwd = p.to_string();
@@ -382,40 +402,30 @@ fn run(
 }
 
 /// VT bytes that rebuild this terminal's screen, cursor, modes and colors.
-pub fn snapshot(term: &Terminal<'_, '_>) -> Result<Vec<u8>> {
-    let opts = FormatterOptions::new()
-        .with_format(Format::Vt)
-        .with_unwrap(false)
-        .with_trim(false)
-        .with_palette(true)
-        .with_modes(true)
-        .with_scrolling_region(true)
-        // Tabstops are emitted after the cursor position and moving to each
-        // stop leaves the cursor at the last one. Default 8-column stops are
-        // almost always what's in use, so skip them.
-        .with_tabstops(false)
-        .with_pwd(true)
-        .with_keyboard(true)
-        .with_cursor(true)
-        .with_style(true)
-        .with_hyperlink(true)
-        .with_protection(true)
-        .with_kitty_keyboard(true)
-        .with_charsets(true);
-    let mut f = Formatter::new(term, opts)?;
+pub fn snapshot(term: &Terminal<'_>) -> Result<Vec<u8>> {
+    // Every extra but tab stops: they are emitted after the cursor position and moving to
+    // each stop leaves the cursor at the last one. Default 8-column stops are almost
+    // always what's in use, so skip them.
+    let mut f = Formatter::new(term)?;
+    f.set_format(Format::Vt)?
+        .set_unwrap(false)?
+        .set_trim(false)?
+        .set_extras(Extras::ALL - Extras::TABSTOPS)?;
     let mut out = f.format_alloc(None)?.to_vec();
 
     // State the formatter doesn't carry.
     if let Ok(title) = term.title()
         && !title.is_empty()
     {
-        out.extend_from_slice(format!("\x1b]2;{title}\x1b\\").as_bytes());
+        out.extend_from_slice(b"\x1b]2;");
+        out.extend_from_slice(title);
+        out.extend_from_slice(b"\x1b\\");
     }
     let mut rs = RenderState::new()?;
     let snap = rs.update(term)?;
     let shape = match snap.cursor_visual_style()? {
-        CursorVisualStyle::Underline => 4,
-        CursorVisualStyle::Bar => 6,
+        CursorStyle::Underline => 4,
+        CursorStyle::Bar => 6,
         _ => 2,
     } - u8::from(snap.cursor_blinking()?);
     out.extend_from_slice(format!("\x1b[{shape} q").as_bytes());
@@ -427,10 +437,10 @@ pub fn snapshot(term: &Terminal<'_, '_>) -> Result<Vec<u8>> {
 
 /// The screen as plain text: the visible rows (trailing blank lines dropped),
 /// or with `scrollback`, all history plus the screen.
-pub fn screen_text(term: &Terminal<'_, '_>, scrollback: bool) -> Result<String> {
+pub fn screen_text(term: &Terminal<'_>, scrollback: bool) -> Result<String> {
     if scrollback {
-        let opts = FormatterOptions::new().with_format(Format::Plain).with_unwrap(true).with_trim(true);
-        let mut f = Formatter::new(term, opts)?;
+        let mut f = Formatter::new(term)?;
+        f.set_format(Format::Plain)?.set_unwrap(true)?.set_trim(true)?;
         let out = String::from_utf8_lossy(&f.format_alloc(None)?).trim_end().to_string();
         return Ok(out + "\n");
     }
@@ -460,7 +470,7 @@ pub fn screen_text(term: &Terminal<'_, '_>, scrollback: bool) -> Result<String> 
 }
 
 /// Whether any Kitty graphics image is placed on the active screen.
-fn has_images(term: &Terminal<'_, '_>) -> bool {
+fn has_images(term: &Terminal<'_>) -> bool {
     use libghostty_vt::kitty::graphics::PlacementIterator;
     let Ok(storage) = term.kitty_graphics() else { return false };
     let Ok(mut it) = PlacementIterator::new() else { return false };

@@ -101,6 +101,7 @@ impl HostSpec {
 
 /// Events from a host connection, delivered to the UI thread.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum HostEvent {
     Msg(DaemonMsg),
     Closed(String),

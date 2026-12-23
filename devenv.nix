@@ -10,6 +10,9 @@
   # Rust for the app (gpui wants recent stable).
   languages.rust = {
     enable = true;
+    channel = "stable";
+    # Pinned: "stable" alone moves whenever the overlay lock is updated.
+    version = "1.100.1";
     components = [
       "rustc"
       "cargo"
@@ -21,14 +24,19 @@
 
   packages = [
     pkgs.git
-    # libghostty-vt-sys 0.2.2 builds its pinned Ghostty commit with Zig 0.15.2.
-    # (libghostty-rs main has moved to Zig 0.16; bump together.)
-    pkgs.zig_0_15
+    # libghostty-vt 1.1.0 (vendored build via libghostty-rs) needs Zig 0.17.
+    pkgs.zig_0_17
     pkgs.python3
   ]
   ++ lib.optionals pkgs.stdenv.isDarwin [
     # Metal, AppKit, CoreText, etc. for gpui.
     pkgs.apple-sdk_15
+    # libghostty-vt's zig build post-processes its archive with `xcrun nmedit`; the Nix SDK
+    # has no cctools, and xcrun falls back to PATH. Expose just nmedit, not cctools' ar/ld.
+    (pkgs.runCommand "nmedit-only" { } ''
+      mkdir -p $out/bin
+      ln -s ${pkgs.cctools}/bin/nmedit $out/bin/nmedit
+    '')
   ];
 
   enterShell = ''
