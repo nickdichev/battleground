@@ -116,7 +116,9 @@ impl<F: FnOnce()> Drop for Undo<F> {
     }
 }
 
-/// Counts of what the client holds, for tests.
+/// Counts of what the client holds, for this crate's tests. Not API: public
+/// only because integration tests can't see `cfg(test)` items; it may change
+/// or go at any time.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
@@ -210,6 +212,7 @@ impl Client {
         }
     }
 
+    /// For this crate's tests; not API (see [`Stats`]).
     #[doc(hidden)]
     pub fn stats(&self) -> Stats {
         self.core.stats()
@@ -374,7 +377,7 @@ impl Client {
     // ----- documents -----
 
     /// A document and its version (zero when never written), here or on a
-    /// machine.
+    /// machine. At most 1 MiB.
     pub async fn doc_get(&self, machine: &Machine, name: &str) -> Result<Doc, Error> {
         self.check(machine)?;
         let mut p = json!({"name": name});
@@ -388,6 +391,8 @@ impl Client {
     /// Write it if it is still at `version` (zero for a name never
     /// written). Returns the new version; [`Error::Conflict`] when someone
     /// wrote it first. `Value::Null` deletes the value and keeps the version.
+    /// hc refuses a value over 1 MiB. Subscribers, this client's included,
+    /// get an [`crate::Event::Doc`] for the write.
     ///
     /// **When the outcome is unknown** ([`Error::may_have_happened`]: the
     /// local connection ([`Error::ConnectionLost`]) or the machine's line

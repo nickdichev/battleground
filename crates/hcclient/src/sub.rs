@@ -228,8 +228,10 @@ impl SubShared {
 /// A stream of [`Event`]s. Dropping it unsubscribes.
 ///
 /// Events wait here until taken, at most hc's 256 KiB window of them plus a
-/// few the client makes itself: a reader that stops makes hc hold the rest,
-/// and a reader that falls far behind gets `Resync { Missed }`.
+/// few the client makes itself and up to one large `missed` snapshot (a
+/// line over 64 KiB is credited before it is whole, so it can't stall its
+/// own channel): a reader that stops makes hc hold the rest, and a reader
+/// that falls far behind gets `Resync { Missed }`.
 pub struct Subscription {
     pub(crate) shared: Arc<SubShared>,
     pub(crate) core: Arc<Core>,

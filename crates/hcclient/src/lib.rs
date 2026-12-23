@@ -59,7 +59,11 @@
 //!   [`Error::Conflict`]; see its docs for a write whose outcome is
 //!   unknown), [`Event::Doc`] (name and version only; read it). A
 //!   `doc_get` after an `Event::Doc { version }` returns at least that
-//!   version.
+//!   version. A document holds at most 1 MiB of JSON (hc refuses more).
+//!   A subscriber also gets `Event::Doc` for its own writes (seen on
+//!   0.1.23): compare the version with the one `doc_set` returned to tell
+//!   them apart. The name `hcclient-probe` is taken on every machine (the
+//!   probe reads it; see below): don't use it.
 //! - **Anything else** hc has: [`Client::call_raw`] (`terminal.wait`,
 //!   `terminal.keys`, `file.*`, `machine.rm`, `server.status`, …).
 //! - **Machines:** [`Client::machines`], [`Client::ensure_machine`]
@@ -198,9 +202,12 @@
 //!
 //! A [`Subscription`] holds at most hc's 256 KiB window of events plus a
 //! few the client makes (the latest [`Event::Machine`] per machine, one
-//! `Disconnected`, one `Resync`): credit goes back as you take events, so a
-//! reader that stops makes hc hold the rest, and one that falls far behind
-//! gets `Resync { Missed }`. A [`Terminal`] likewise holds at most 256 KiB
+//! `Disconnected`, one `Resync`), and up to one large `missed` snapshot: a
+//! line over 64 KiB gets its credit before it is whole, so it sits outside
+//! the window (hc needs window to send one, and a stalled reader leaves
+//! none, so a second doesn't follow). Credit goes back as you take events,
+//! so a reader that stops makes hc hold the rest, and one that falls far
+//! behind gets `Resync { Missed }`. A [`Terminal`] likewise holds at most 256 KiB
 //! of output. Neither grows because a reader is slow.
 
 mod addr;
