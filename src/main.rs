@@ -21,6 +21,10 @@ fn main() {
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // gpui 0.3 caps an inactive window at 30 fps by default. A canvas full of
+                // busy terminals must stay at the display rate while another app has focus.
+                // low_power_frame_interval stays at gpui's default (30 fps in Low Power Mode).
+                inactive_frame_interval: None,
                 ..Default::default()
             },
             |window, cx| {
