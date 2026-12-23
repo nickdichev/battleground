@@ -944,6 +944,19 @@ fn options_raw_calls_and_concurrency() {
     assert_eq!(status["version"], "0.1.23");
     assert!(matches!(within(T, client.call_raw("terminal.attach", json!({}), &Machine::Local)), Err(Error::Rpc(_))));
     assert!(matches!(within(T, client.call_raw("terminal.get", json!({"terminal": "t99"}), &Machine::Local)), Err(Error::NotFound { .. })));
+    // R3: `about` must be the machine the params name; refused before it goes.
+    let b = Machine::named("b");
+    for (method, params, about) in [
+        ("doc.get", json!({"name": "d", "on": "b"}), &Machine::Local),
+        ("doc.get", json!({"name": "d"}), &b),
+        ("terminal.get", json!({"terminal": "b/t1"}), &Machine::Local),
+        ("terminal.get", json!({"terminal": "t1", "on": "b"}), &b),
+    ] {
+        match within(T, client.call_raw(method, params.clone(), about)) {
+            Err(Error::Rpc(e)) if e.kind == "invalid_params" => {}
+            other => panic!("{method} {params} about {about}: {other:?}"),
+        }
+    }
 
     let lines = "i=1; while [ $i -le 200 ]; do echo \"h-$i\"; i=$((i+1)); done; exec cat";
     let info = within(T, client.create(&Spec { argv: vec!["sh".into(), "-c".into(), lines.into()], size: Some((80, 24)), ..Spec::default() })).unwrap();

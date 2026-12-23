@@ -225,16 +225,26 @@ impl Client {
     /// included; see `hc schema`). `about` is the machine the call concerns,
     /// so the too-old check and typed errors ([`Error::MachineUnreachable`],
     /// [`Error::LineLost`], …) work as for the wrapped calls; other error
-    /// kinds come as [`Error::Rpc`]. Not for `hello`, `terminal.attach` or
-    /// `events.subscribe`, whose channels need [`Self::attach`] and
-    /// [`Self::subscribe`].
+    /// kinds come as [`Error::Rpc`]. `about` must be the machine the params
+    /// name (`on`, or the machine in `terminal`; neither: [`Machine::Local`]),
+    /// or the call is refused (`invalid_params`) before it goes. Not for
+    /// `hello`, `terminal.attach` or `events.subscribe`, whose channels need
+    /// [`Self::attach`] and [`Self::subscribe`].
     pub async fn call_raw(&self, method: &str, params: Value, about: &Machine) -> Result<Value, Error> {
+        let refuse = |message: String, hint: &str| Err(Error::Rpc(RpcError { kind: "invalid_params".into(), message, hint: Some(hint.into()) }));
         if matches!(method, "hello" | "terminal.attach" | "events.subscribe") {
-            return Err(Error::Rpc(RpcError {
-                kind: "invalid_params".into(),
-                message: format!("{method} needs the client's own call"),
-                hint: Some("use Client::attach or Client::subscribe".into()),
-            }));
+            return refuse(format!("{method} needs the client's own call"), "use Client::attach or Client::subscribe");
+        }
+        let on = params.get("on").and_then(Value::as_str).map(|m| Machine::from_field(Some(m)));
+        let of_terminal = params.get("terminal").and_then(Value::as_str).and_then(Addr::parse).map(|a| a.machine);
+        let mut named: Vec<Machine> = [on, of_terminal].into_iter().flatten().collect();
+        if named.is_empty() {
+            named.push(Machine::Local);
+        }
+        for named in named {
+            if named != *about {
+                return refuse(format!("the call is about {about}, but its params name {named}"), "pass the machine the params name as `about`");
+            }
         }
         self.check(about)?;
         self.core.call(method, params, about.on(), None).await
