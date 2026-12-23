@@ -11,6 +11,8 @@
   languages.rust = {
     enable = true;
     channel = "stable";
+    # Pinned: "stable" alone moves whenever the overlay lock is updated.
+    version = "1.100.1";
     components = [
       "rustc"
       "cargo"
