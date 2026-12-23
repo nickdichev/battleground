@@ -1,0 +1,578 @@
+//! The client against real herdr-cores, each isolated (own state, config,
+//! session and socket; never the user's core). Remote cases join two cores
+//! on this machine with `hc machine add --via`. Skipped when `herdr-core`
+//! isn't on PATH.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use battleground_hcclient::*;
+use battleground_transport::{Target, Transports};
+use futures_lite::future::block_on;
+use serde_json::json;
+
+fn hc_bin() -> Option<PathBuf> {
+    Transports::new().find("herdr-core")
+}
+
+macro_rules! need_hc {
+    () => {
+        match hc_bin() {
+            Some(b) => b,
+            None => {
+                eprintln!("skipped: herdr-core isn't on PATH");
+                return;
+            }
+        }
+    };
+}
+
+/// A private temp dir, removed on drop (after the cores in it stop).
+struct Root(PathBuf);
+
+impl Root {
+    fn new(tag: &str) -> Self {
+        // Under /tmp, to keep socket paths short.
+        let template = std::ffi::CString::new(format!("/tmp/bghcc-{tag}-XXXXXX")).unwrap();
+        let mut buf = template.into_bytes_with_nul();
+        // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
+        let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+        assert!(!p.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
+        buf.pop();
+        Root(PathBuf::from(String::from_utf8(buf).unwrap()))
+    }
+
+    fn script(&self, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.0.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One isolated core, named `core-NAME` (so its name is never this
+/// machine's host name). Stopped on drop.
+struct Core {
+    dir: PathBuf,
+    hc: PathBuf,
+    session: String,
+}
+
+impl Core {
+    fn new(root: &Root, hc: &Path, tag: &str) -> Self {
+        let dir = root.0.join(tag);
+        let session = format!("bghcc{tag}");
+        // Seed its identity: a name of its own.
+        let state = dir.join("state/herdr-core").join(&session);
+        std::fs::create_dir_all(&state).unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let id = format!("{:016x}{:016x}", nanos as u64, (std::process::id() as u64) << 8 | tag.len() as u64);
+        let name = format!("core-{tag}");
+        std::fs::write(state.join("core.json"), json!({"id": id, "name": name}).to_string()).unwrap();
+        Core { dir, hc: hc.into(), session }
+    }
+
+    fn env(&self) -> Vec<(String, Option<String>)> {
+        vec![
+            ("XDG_STATE_HOME".into(), Some(self.dir.join("state").display().to_string())),
+            ("XDG_CONFIG_HOME".into(), Some(self.dir.join("config").display().to_string())),
+            ("HC_SESSION".into(), Some(self.session.clone())),
+            ("HC_SOCKET".into(), Some(self.dir.join("hc.sock").display().to_string())),
+            ("XDG_RUNTIME_DIR".into(), None),
+            ("HC_TERMINAL_SOCKET".into(), None),
+            ("HC_TERMINAL_ID".into(), None),
+        ]
+    }
+
+    fn hc(&self, args: &[&str]) -> std::process::Output {
+        let mut c = Command::new(&self.hc);
+        c.args(args).stdin(Stdio::null());
+        for (k, v) in self.env() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        c.output().unwrap()
+    }
+
+    fn transports(&self) -> Transports {
+        Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() }
+    }
+
+    fn target(&self) -> Target {
+        Target::new("local", "local", &[("service", &format!("{} connect", self.hc.display()))])
+    }
+
+    fn options(&self) -> Options {
+        Options::new(self.transports(), self.target())
+    }
+
+    fn client(&self) -> Client {
+        within(Duration::from_secs(20), Client::connect(self.options())).expect("connect")
+    }
+
+    /// A `--via` command that runs hc's remote line against this core.
+    /// While `down` exists in its dir it refuses; it adds its pid to
+    /// `via.pids`, so a test can cut the line.
+    fn via(&self, root: &Root, filter: Option<&str>) -> PathBuf {
+        let mut exports = String::new();
+        for (k, v) in self.env() {
+            match v {
+                Some(v) => exports.push_str(&format!("export {k}='{v}'\n")),
+                None => exports.push_str(&format!("unset {k}\n")),
+            }
+        }
+        let bin = self.hc.parent().unwrap().display();
+        let run = match filter {
+            Some(f) => format!("sh -c \"$last\" | {f}"),
+            None => "exec sh -c \"$last\"".into(),
+        };
+        let d = self.dir.display();
+        root.script(
+            &format!("via-{}", self.session),
+            &format!(
+                "for last; do :; done\n[ -d '{d}' ] || exit 1\n[ -e '{d}/down' ] && {{ echo 'via: down' >&2; exit 1; }}\necho $$ >> '{d}/via.pids'\n{exports}PATH='{bin}':$PATH\n{run}"
+            ),
+        )
+    }
+
+    /// Cut the line to this core and keep it down until `up`: kill every
+    /// link the via script started that is still running (hc dials more than
+    /// once: `machine.add` checks, then the line itself).
+    fn cut(&self) {
+        std::fs::write(self.dir.join("down"), "").unwrap();
+        let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap();
+        let mut killed = 0;
+        for pid in pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+            // Still the link (the script execs into `herdr-core connect`), not a reused pid.
+            let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
+            let cmd = String::from_utf8_lossy(&out.stdout);
+            if cmd.contains("herdr-core") && cmd.contains("connect") {
+                // SAFETY: a plain kill of a link process this test's script started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                killed += 1;
+            }
+        }
+        assert!(killed > 0, "no link to cut: {pids:?}");
+    }
+
+    fn up(&self) {
+        let _ = std::fs::remove_file(self.dir.join("down"));
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // A core that added this one would dial it again, and `connect`
+        // starts a stopped core: refuse those dials first.
+        let _ = std::fs::write(self.dir.join("down"), "");
+        let _ = self.hc(&["server", "stop"]);
+    }
+}
+
+/// `f`, or a panic after `d`.
+fn within<T>(d: Duration, f: impl Future<Output = T>) -> T {
+    block_on(futures_lite::future::or(async { Some(f.await) }, async {
+        async_io::Timer::after(d).await;
+        None
+    }))
+    .unwrap_or_else(|| panic!("timed out after {d:?}"))
+}
+
+/// The next event matching `want`, skipping others.
+fn expect(sub: &Subscription, d: Duration, what: &str, mut want: impl FnMut(&Event) -> bool) -> Event {
+    let until = Instant::now() + d;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no event: {what}");
+        let e = block_on(futures_lite::future::or(async { sub.recv().await }, async {
+            async_io::Timer::after(left).await;
+            None
+        }));
+        match e {
+            Some(e) if want(&e) => return e,
+            Some(_) => {}
+            None => panic!("no event: {what}"),
+        }
+    }
+}
+
+/// Output until `needle` shows up in the data; returns everything that
+/// wasn't data, in order.
+fn output_until(t: &Terminal, needle: &str, d: Duration) -> (String, Vec<Output>) {
+    let until = Instant::now() + d;
+    let (mut text, mut other) = (String::new(), Vec::new());
+    while !text.contains(needle) {
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "never saw {needle:?}; got {text:?} and {other:?}");
+        let o = block_on(futures_lite::future::or(async { t.recv().await }, async {
+            async_io::Timer::after(left).await;
+            None
+        }));
+        match o {
+            Some(Output::Data(b)) => text.push_str(&String::from_utf8_lossy(&b)),
+            Some(o) => other.push(o),
+            None => panic!("stream ended before {needle:?}; got {text:?} and {other:?}"),
+        }
+    }
+    (text, other)
+}
+
+/// The next non-data output.
+fn next_signal(t: &Terminal, d: Duration) -> Output {
+    let until = Instant::now() + d;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no signal on the stream");
+        let o = block_on(futures_lite::future::or(async { t.recv().await }, async {
+            async_io::Timer::after(left).await;
+            None
+        }));
+        match o {
+            Some(Output::Data(_)) => {}
+            Some(o) => return o,
+            None => panic!("stream ended"),
+        }
+    }
+}
+
+fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + d;
+    while !f() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const T: Duration = Duration::from_secs(15);
+
+fn cat_on(machine: Machine, size: (u16, u16)) -> Spec {
+    Spec { machine, argv: vec!["sh".into(), "-c".into(), "printf 'ready-%s\\n' mark; exec cat".into()], size: Some(size), ..Spec::default() }
+}
+
+#[test]
+fn sessions_on_the_local_core() {
+    let hc = need_hc!();
+    let root = Root::new("sess");
+    let a = Core::new(&root, &hc, "a");
+    let client = a.client();
+
+    // The core's own name, not this machine's host name.
+    assert_eq!(client.core().unwrap().name, "core-a");
+    assert_eq!(client.host_name(&Machine::Local).as_deref(), Some("core-a"));
+    assert_eq!(client.core().unwrap().version, "0.1.23");
+
+    let sub = within(T, client.subscribe(Filter::all())).unwrap();
+    expect(&sub, T, "start", |e| matches!(e, Event::Resync { why: Resync::Start, .. }));
+
+    let mut spec = cat_on(Machine::Local, (80, 24));
+    spec.labels.insert("bg.name".into(), "first".into());
+    let info = within(T, client.create(&spec)).unwrap();
+    assert_eq!((info.cols, info.rows, info.addr.machine.clone()), (80, 24, Machine::Local));
+    assert_eq!(info.labels.get("bg.name").map(String::as_str), Some("first"));
+    let addr = info.addr.clone();
+    expect(&sub, T, "created", |e| matches!(e, Event::Terminal { addr: a, change: Change::Created(_) } if *a == addr));
+
+    // Screen restore: the line printed before we attached is in the first paint.
+    until(T, "printed", || within(T, client.read(&addr, 0)).unwrap().text.contains("ready-mark"));
+    let term = within(T, client.attach(&addr, 90, 28)).unwrap();
+    assert_eq!(term.addr(), &addr);
+    output_until(&term, "ready-mark", T);
+
+    term.input(b"hello-input\r").unwrap();
+    output_until(&term, "hello-input", T);
+
+    term.resize(100, 30).unwrap();
+    expect(&sub, T, "size", |e| matches!(e, Event::Terminal { change: Change::Size { cols: 100, rows: 30 }, .. }));
+    let got = within(T, client.get(&addr)).unwrap();
+    assert_eq!((got.cols, got.rows), (100, 30));
+
+    let labels = within(T, client.label(&addr, &BTreeMap::from([("k".to_string(), "v".to_string())]))).unwrap();
+    assert_eq!(labels.get("k").map(String::as_str), Some("v"));
+    expect(&sub, T, "labels", |e| matches!(e, Event::Terminal { change: Change::Labels(l), .. } if l.get("k").is_some_and(|v| v == "v")));
+
+    let listing = within(T, client.list()).unwrap();
+    assert!(listing.terminals.iter().any(|t| t.addr == addr && t.is_live()));
+
+    within(T, client.kill(&addr)).unwrap();
+    let Output::Ended(exit) = next_signal(&term, T) else { panic!("not ended") };
+    assert_eq!(exit.reason.as_deref(), Some("killed"));
+    assert!(within(T, term.recv()).is_none());
+    assert_eq!(term.input(b"x"), Err(Error::Ended { addr: addr.clone() }));
+    expect(&sub, T, "finished", |e| matches!(e, Event::Terminal { change: Change::Finished(x), .. } if x.reason.as_deref() == Some("killed")));
+
+    within(T, client.remove(&addr)).unwrap();
+    expect(&sub, T, "removed", |e| matches!(e, Event::Terminal { addr: a, change: Change::Removed } if *a == addr));
+    assert!(matches!(within(T, client.get(&Addr::local("t99"))), Err(Error::NotFound { .. })));
+
+    // An exit code, and a stream that ends on its own.
+    let info = within(
+        T,
+        client.create(&Spec { argv: vec!["sh".into(), "-c".into(), "read x; exit 7".into()], size: Some((80, 24)), ..Spec::default() }),
+    )
+    .unwrap();
+    let t2 = within(T, client.attach(&info.addr, 80, 24)).unwrap();
+    t2.input(b"go\r").unwrap();
+    let Output::Ended(exit) = next_signal(&t2, T) else { panic!("not ended") };
+    assert_eq!((exit.exit_code, exit.reason.as_deref()), (Some(7), Some("exited")));
+    drop((t2, term, sub));
+    client.close();
+}
+
+#[test]
+fn documents_on_the_local_core() {
+    let hc = need_hc!();
+    let root = Root::new("docs");
+    let a = Core::new(&root, &hc, "a");
+    let client = a.client();
+    let here = Machine::Local;
+
+    let d = within(T, client.doc_get(&here, "bg-test")).unwrap();
+    assert_eq!((d.version, d.value.clone()), (0, serde_json::Value::Null));
+
+    let sub = within(T, client.subscribe(Filter::docs(["bg-*"]))).unwrap();
+    let Event::Resync { why: Resync::Start, terminals } = expect(&sub, T, "start", |_| true) else { panic!() };
+    assert!(terminals.is_empty());
+
+    assert_eq!(within(T, client.doc_set(&here, "bg-test", &json!({"a": 1}), 0)).unwrap(), 1);
+    expect(&sub, T, "doc", |e| *e == Event::Doc { machine: Machine::Local, name: "bg-test".into(), version: 1 });
+
+    match within(T, client.doc_set(&here, "bg-test", &json!({"a": 2}), 0)) {
+        Err(Error::Conflict { machine, name, .. }) => assert_eq!((machine, name.as_str()), (Machine::Local, "bg-test")),
+        other => panic!("{other:?}"),
+    }
+    let d = within(T, client.doc_get(&here, "bg-test")).unwrap();
+    assert_eq!((d.version, d.value), (1, json!({"a": 1})));
+
+    // Outside the filter: not heard.
+    within(T, client.doc_set(&here, "other", &json!(1), 0)).unwrap();
+    within(T, client.doc_set(&here, "bg-two", &json!(1), 0)).unwrap();
+    let e = expect(&sub, T, "next doc", |e| matches!(e, Event::Doc { .. }));
+    assert_eq!(e, Event::Doc { machine: Machine::Local, name: "bg-two".into(), version: 1 });
+}
+
+#[test]
+fn a_machine_through_the_local_core() {
+    let hc = need_hc!();
+    let root = Root::new("remote");
+    let b = Core::new(&root, &hc, "b");
+    let a = Core::new(&root, &hc, "a");
+    let via = b.via(&root, None);
+    let client = a.client();
+    let sub = within(T, client.subscribe(Filter::all())).unwrap();
+
+    // Added once; idempotent after.
+    let reach = Reach::Via(via.display().to_string());
+    let added = within(Duration::from_secs(30), client.ensure_machine("b", &reach, None)).unwrap();
+    assert!(matches!(added, Ensured::Added(_)), "{added:?}");
+    let again = within(T, client.ensure_machine("b", &reach, None)).unwrap();
+    assert!(matches!(again, Ensured::Existing(_)), "{again:?}");
+    // The same core under another name.
+    assert!(matches!(within(Duration::from_secs(30), client.ensure_machine("b2", &reach, None)), Err(Error::AlreadyAdded { .. })));
+    expect(&sub, T, "b connected", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && m.link == Link::Connected));
+    let m = client.machine("b").unwrap();
+    assert_eq!((m.version.as_str(), &m.compat, m.host.as_str()), ("0.1.23", &Compat::Ok, "core-b"));
+    // Its own name, not this machine's (and not the local core's).
+    assert_eq!(client.host_name(&Machine::named("b")).as_deref(), Some("core-b"));
+    assert_eq!(client.host_name(&Machine::Local).as_deref(), Some("core-a"));
+
+    // Sessions on b.
+    let bm = Machine::named("b");
+    let info = within(T, client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    assert_eq!(info.addr.machine, bm);
+    let addr = info.addr.clone();
+    assert_eq!(addr.to_string(), format!("b/{}", addr.id));
+    let term = within(T, client.attach(&addr, 80, 24)).unwrap();
+    output_until(&term, "ready-mark", T);
+    term.input(b"one-b\r").unwrap();
+    output_until(&term, "one-b", T);
+    term.resize(101, 31).unwrap();
+    until(T, "resized on b", || {
+        let g = within(T, client.get(&addr)).unwrap();
+        (g.cols, g.rows) == (101, 31)
+    });
+    let labels = within(T, client.label(&addr, &BTreeMap::from([("on".to_string(), "b".to_string())]))).unwrap();
+    assert_eq!(labels.get("on").map(String::as_str), Some("b"));
+
+    // Documents on b: separate from the local one of the same name.
+    assert_eq!(within(T, client.doc_set(&bm, "bg-cards", &json!(["b"]), 0)).unwrap(), 1);
+    expect(&sub, T, "doc on b", |e| *e == Event::Doc { machine: bm.clone(), name: "bg-cards".into(), version: 1 });
+    assert_eq!(within(T, client.doc_get(&Machine::Local, "bg-cards")).unwrap().version, 0);
+    match within(T, client.doc_set(&bm, "bg-cards", &json!(["stale"]), 0)) {
+        Err(Error::Conflict { machine, .. }) => assert_eq!(machine, bm),
+        other => panic!("{other:?}"),
+    }
+
+    // The line drops.
+    let cut = Instant::now();
+    b.cut();
+    expect(&sub, Duration::from_secs(5), "b unreachable", |e| {
+        matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. }))
+    });
+    let noticed = cut.elapsed();
+    eprintln!("drop noticed after {noticed:?}");
+    assert!(noticed < Duration::from_secs(2), "{noticed:?}");
+    assert!(matches!(next_signal(&term, T), Output::LinkLost { .. }));
+    // Input is refused, not swallowed.
+    assert!(matches!(term.input(b"lost-keys\r"), Err(Error::MachineUnreachable { machine, .. }) if machine == "b"));
+    assert!(matches!(within(T, client.doc_get(&bm, "bg-cards")), Err(Error::MachineUnreachable { .. })));
+
+    // b takes a write while the line is down (a client of its own).
+    let direct = b.client();
+    assert_eq!(within(T, direct.doc_set(&Machine::Local, "bg-cards", &json!(["during"]), 1)).unwrap(), 2);
+    drop(direct);
+
+    // The line returns (hc redials by itself).
+    b.up();
+    // Both, in either order: hc's `missed` comes as soon as it has redialled,
+    // the machine event at the next poll. The write made meanwhile isn't
+    // replayed: the resync says re-read.
+    let (mut back, mut missed) = (false, false);
+    expect(&sub, Duration::from_secs(20), "b back and missed", |e| {
+        match e {
+            Event::Machine { name, after: Some(m) } if name == "b" && m.link == Link::Connected => back = true,
+            Event::Resync { why: Resync::Missed, .. } => missed = true,
+            Event::Doc { machine, .. } if *machine == bm => panic!("a replayed doc event: {e:?}"),
+            _ => {}
+        }
+        back && missed
+    });
+    assert_eq!(next_signal(&term, T), Output::LinkBack);
+    assert_eq!(within(T, client.doc_get(&bm, "bg-cards")).unwrap().value, json!(["during"]));
+    // The same stream works again.
+    term.input(b"two-b\r").unwrap();
+    let (text, _) = output_until(&term, "two-b", T);
+    assert!(!text.contains("lost-keys"));
+
+    within(T, client.kill(&addr)).unwrap();
+    assert!(matches!(next_signal(&term, T), Output::Ended(_)));
+    expect(&sub, T, "finished on b", |e| matches!(e, Event::Terminal { addr: a, change: Change::Finished(_) } if *a == addr));
+    drop(term);
+
+    // Again with nothing attached, so no banner: the poll alone notices.
+    let cut = Instant::now();
+    b.cut();
+    expect(&sub, Duration::from_secs(5), "b unreachable (poll)", |e| {
+        matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. }))
+    });
+    let noticed = cut.elapsed();
+    eprintln!("drop noticed by the poll after {noticed:?}");
+    assert!(noticed < Duration::from_millis(1500), "{noticed:?}");
+    b.up();
+    expect(&sub, Duration::from_secs(20), "b back again", |e| {
+        matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && m.link == Link::Connected)
+    });
+    drop(sub);
+    client.close();
+}
+
+#[test]
+fn a_machine_too_old_is_refused() {
+    let hc = need_hc!();
+    let root = Root::new("old");
+    // Declared first, so it stops last: a stopped first can't dial it again.
+    let c = Core::new(&root, &hc, "c");
+    let a = Core::new(&root, &hc, "a");
+    // c's hello says 0.1.5.
+    let via = c.via(&root, Some(r#"awk '{gsub(/"version":"0\.1\.23"/, "\"version\":\"0.1.5\""); print; fflush()}'"#));
+    let client = a.client();
+    let ensured = within(Duration::from_secs(30), client.ensure_machine("c", &Reach::Via(via.display().to_string()), None)).unwrap();
+    assert_eq!(ensured.machine().version, "0.1.5");
+    let m = within(T, client.machines()).unwrap().into_iter().find(|m| m.name == "c").unwrap();
+    assert_eq!(m.compat, Compat::TooOld { minimum: MIN_VERSION });
+    assert!(!m.usable());
+    let cm = Machine::named("c");
+    assert!(matches!(within(T, client.create(&cat_on(cm.clone(), (80, 24)))), Err(Error::MachineTooOld { version, .. }) if version == "0.1.5"));
+    assert!(matches!(within(T, client.doc_get(&cm, "bg-cards")), Err(Error::MachineTooOld { .. })));
+    assert!(matches!(within(T, client.attach(&Addr::on(cm, "t1"), 80, 24)), Err(Error::MachineTooOld { .. })));
+
+    // The same check for the local core.
+    let mut opts = a.options();
+    opts.min_version = Version(0, 2, 0);
+    assert!(matches!(within(T, Client::connect(opts)), Err(Error::CoreTooOld { version, .. }) if version == "0.1.23"));
+}
+
+#[test]
+fn reconnects_after_the_local_connection_is_killed() {
+    let hc = need_hc!();
+    let root = Root::new("reconn");
+    let a = Core::new(&root, &hc, "a");
+    // A dialer that can be held down, so "while disconnected" is testable.
+    let allow = Arc::new(AtomicBool::new(true));
+    let (transports, target, gate) = (a.transports(), a.target(), allow.clone());
+    let mut opts = Options::with_dialer(Arc::new(move || {
+        if !gate.load(Ordering::SeqCst) {
+            return Err(battleground_transport::Error::Spawn(std::io::Error::other("test: held down")));
+        }
+        transports.connect(&target)
+    }));
+    opts.backoff.first = Duration::from_millis(50);
+    let client = within(T, Client::connect(opts)).unwrap();
+    let sub = within(T, client.subscribe(Filter::all())).unwrap();
+    expect(&sub, T, "start", |e| matches!(e, Event::Resync { why: Resync::Start, .. }));
+    let info = within(T, client.create(&cat_on(Machine::Local, (80, 24)))).unwrap();
+    let term = within(T, client.attach(&info.addr, 91, 27)).unwrap();
+    output_until(&term, "ready-mark", T);
+    term.input(b"before\r").unwrap();
+    output_until(&term, "before", T);
+
+    let pid = client.connection().unwrap().pid;
+    allow.store(false, Ordering::SeqCst);
+    // SAFETY: kill the `hc connect` this client started.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    expect(&sub, T, "disconnected", |e| matches!(e, Event::Disconnected { .. }));
+    assert!(!client.is_connected());
+    assert_eq!(term.input(b"x"), Err(Error::NotConnected));
+    assert_eq!(within(T, client.doc_get(&Machine::Local, "x")), Err(Error::NotConnected));
+    // Its size is still what we gave it, for the reattach.
+    term.resize(92, 26).unwrap();
+
+    allow.store(true, Ordering::SeqCst);
+    assert!(within(T, client.wait_connected(T)));
+    assert_ne!(client.connection().unwrap().pid, pid);
+    expect(&sub, T, "reconnected", |e| matches!(e, Event::Resync { why: Resync::Reconnected, terminals } if terminals.iter().any(|t| t.addr == info.addr)));
+    assert_eq!(next_signal(&term, T), Output::Restored);
+    // A fresh first paint with the screen.
+    output_until(&term, "before", T);
+    until(T, "size kept", || {
+        let g = within(T, client.get(&info.addr)).unwrap();
+        (g.cols, g.rows) == (92, 26)
+    });
+    term.input(b"after\r").unwrap();
+    output_until(&term, "after", T);
+    // Events flow on the new subscription.
+    within(T, client.doc_set(&Machine::Local, "bg-after", &json!(1), 0)).unwrap();
+    expect(&sub, T, "doc after reconnect", |e| matches!(e, Event::Doc { name, .. } if name == "bg-after"));
+}
+
+#[test]
+fn hello_has_its_own_timeout() {
+    let root = Root::new("hello");
+    let silent = root.script("silent", "exec sleep 30");
+    let junk = root.script("junk", "echo 'not json'; exec sleep 30");
+    let t = Transports { forward_stderr: false, grace: Duration::from_millis(200), ..Transports::new() };
+    let target = |p: &Path| Target { host: "x".into(), transport: "command".into(), command: vec![p.display().to_string()], ..Target::default() };
+
+    let mut opts = Options::new(t.clone(), target(&silent));
+    opts.hello_timeout = Duration::from_millis(300);
+    let started = Instant::now();
+    assert_eq!(within(T, Client::connect(opts)).err(), Some(Error::HelloTimeout(Duration::from_millis(300))));
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    assert!(matches!(within(T, Client::connect(Options::new(t.clone(), target(&junk)))), Err(Error::Handshake(_))));
+    let missing = within(T, Client::connect(Options::new(t, target(Path::new("/nonexistent/hc"))))).err().unwrap();
+    assert!(matches!(missing, Error::Transport { permanent: true, .. }), "{missing:?}");
+}

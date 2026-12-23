@@ -1,0 +1,19 @@
+[package]
+name = "battleground-hcclient"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+battleground-transport = { path = "../transport" }
+# Runtime-neutral, like the transport: works on gpui's executor and under
+# `futures_lite::future::block_on` in `bgr`. No tokio.
+async-channel = "2"
+async-io = "2"
+event-listener = "5"
+futures-lite = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+libc = "0.2"
