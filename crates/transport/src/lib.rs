@@ -12,7 +12,7 @@
 //! | `command` | the entry's `command=`, as written |
 //! | anything else, `foo` | `battleground-net-foo connect HOST SERVICE [KEY=VALUE]...` |
 //!
-//! [`Transports::connect`] starts it in its own process group, watched by a
+//! [`Transports::connect`] starts it in its own session and group, watched by a
 //! small `sh` that kills the group when this process dies, so nothing is left
 //! running even after a SIGKILL. The stream is a pair of `futures-io` halves,
 //! usable from any executor.
