@@ -12,7 +12,7 @@ Named transports are built in and each one only decides which command to run:
 | `transport=` | runs | settings |
 |---|---|---|
 | `local` (this machine) | `hc connect` | `service`, `session` |
-| `ssh` | `ssh -T -o BatchMode=yes -o ServerAlive… [-p PORT] -- TARGET 'hc connect'` | `target` (default: the host name), `port`, `service`, `session` |
+| `ssh` | `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAlive… [-p PORT] -- TARGET 'hc connect'` | `target` (default: the host name), `port`, `service`, `session` |
 | `iroh` | `battleground-link proxy ID`, unchanged | `id` |
 | *(none: `command=`)* | the command as written | none |
 | any other name `foo` | `battleground-net-foo connect HOST SERVICE [KEY=VALUE]...` | anything; passed on |
@@ -136,10 +136,18 @@ clone is alive, and dropping the last one stops it.
    the command's stderr. stderr is also copied to ours, as `Stdio::inherit`
    did before. It displays as one line for the status bar:
    `box (ssh) lost after 12.3s: exit code 255: ssh: connect to host box port 22: Connection refused`.
-3. A dead network with no error: ssh's `ServerAliveInterval=15`,
-   `ServerAliveCountMax=3` end it within about 45 s instead of TCP's hours.
-   For iroh it is QUIC's idle timeout inside the link (not tuned, not
-   measured). The protocol's own pings (T3) can be faster than both.
+3. A dead network with no error:
+   - while connecting, ssh's `ConnectTimeout=10` gives up on a host that
+     doesn't answer, instead of TCP's connect timeout (about 75 s on macOS,
+     2 min or more on Linux);
+   - once connected, ssh's `ServerAliveInterval=15` and
+     `ServerAliveCountMax=3` end it within about 45 s instead of TCP's
+     hours;
+   - for iroh it is QUIC's idle timeout inside the link (not tuned, not
+     measured);
+   - for `command=` and external transports the crate knows nothing, so
+     **T3's `hello` needs its own timeout**, and its pings can be faster
+     than all of these.
 
 ## Child cleanup
 

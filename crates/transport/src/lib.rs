@@ -203,8 +203,10 @@ impl Transport for Local {
     }
 }
 
-/// `ssh TARGET 'hc connect'`. Never prompts (`BatchMode`), and notices a
-/// dead network in about 45 s (`ServerAlive*`) instead of TCP's hours.
+/// `ssh TARGET 'hc connect'`. Never prompts (`BatchMode`), gives up on a
+/// host that doesn't answer in 10 s (`ConnectTimeout`) instead of TCP's
+/// 75 s or more, and notices a dead network in about 45 s (`ServerAlive*`)
+/// instead of TCP's hours.
 pub struct Ssh;
 
 impl Transport for Ssh {
@@ -218,7 +220,7 @@ impl Transport for Ssh {
             return Err(Error::Config(format!("host {:?}: ssh target {dest:?} isn't a destination", target.host)));
         }
         let mut args: Vec<String> =
-            ["-T", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec();
+            ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"].map(String::from).to_vec();
         if let Some(port) = target.option("port") {
             if port.parse::<u16>().is_err() {
                 return Err(Error::Config(format!("host {:?}: port {port:?} isn't a port number", target.host)));
@@ -422,7 +424,7 @@ mod tests {
         let l = Ssh.launch(&Target::new("box", "ssh", &[]), &env()).unwrap();
         assert_eq!(l.program, "ssh");
         assert_eq!(l.args[l.args.len() - 3..], ["--", "box", "hc connect"]);
-        assert!(l.args.contains(&"BatchMode=yes".to_string()));
+        assert!(l.args.contains(&"BatchMode=yes".to_string()) && l.args.contains(&"ConnectTimeout=10".to_string()));
 
         let t = Target::new("box", "ssh", &[("target", "me@10.0.0.2"), ("port", "2222"), ("service", "~/bin/hc connect"), ("session", "bg test")]);
         let l = Ssh.launch(&t, &env()).unwrap();
