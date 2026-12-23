@@ -191,7 +191,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:342-380` hook-versus-7501 merge with the `bg.pid` same-program check. **Moves** to `pick()` (newest wins) plus the caller dropping a hook report whose pid is gone.
 - `:369-375` Claude's title-spinner fallback. **Dropped,** as the plan says.
 - `:823-828` the nudge/inject rule, `hooked_and_busy`. **Moves** to `MailPolicy.hooks` plus `pick().source == Hook`.
-- `:984-…` typing the restore command into the new shell. **Dropped:** OSC 7577.
+- `:984-…` typing the restore command into the new shell. **Replaced** by OSC 7577 as the main path; kept as the fallback when 7577 can't be sent, if OQ2 keeps it (the recommendation).
 
 `crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status. Fine for Claude 2.1.333, which reports blocked natively. **A behaviour change.**
 
