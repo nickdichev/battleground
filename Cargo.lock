@@ -701,7 +701,7 @@ name = "battleground-transport"
 version = "0.0.1"
 dependencies = [
  "async-channel 2.5.0",
- "async-process",
+ "async-io",
  "battleground-config",
  "battleground-proto",
  "fastrand 2.5.0",

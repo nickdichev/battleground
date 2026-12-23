@@ -92,14 +92,16 @@ host "box2"    command="docker exec -i dev hc connect"   // a container on this 
 running. Whether the far side answers is for the protocol's `hello` to find
 out (T3).
 
-**The halves are `futures-io` `AsyncRead`/`AsyncWrite`, built by
-`async-process` on `async-io`.** I picked these with T3's async JSON-RPC
+**The halves are `futures-io` `AsyncRead`/`AsyncWrite`: the child's pipes
+in `async-io`'s `Async`.** I picked these with T3's async JSON-RPC
 client in mind:
 
 - The app runs on gpui's executor, not tokio, and the smol family is
   already in its dependency tree: gpui → `util` → `smol`, with
   `async-process` 2.5 and `async-io` 2.6 in `Cargo.lock`. The new crate adds
-  no runtime and no new versions.
+  no runtime and no new versions. (It spawns with `std::process` rather
+  than `async-process`, so that it reaps the command itself; see [child
+  cleanup](#child-cleanup).)
 - `async-io` drives its own reactor, so the halves work on gpui's executor,
   and `bgr` (synchronous) uses them under `futures_lite::future::block_on`.
 - tokio code can adapt the halves with `tokio-util::compat`. tokio streams
@@ -150,7 +152,19 @@ killed client left `battleground-link proxy` running).
 - **A watchdog `sh`** in another process group ignores ^C and HUP. It reads
   the group id, then blocks on a pipe that only we hold the write end of.
   When we die for any reason, the pipe hits EOF. The watchdog sends the
-  group SIGTERM, then SIGKILL after the grace time (1 s).
+  group SIGTERM, then SIGKILL after the grace time (1 s, whole seconds).
+  It is plain POSIX sh (`kill -s TERM -- -PG`) and is tested under
+  `/bin/sh`, dash and bash (busybox too when it's on `PATH`); `/bin/sh` is
+  dash on Debian and Ubuntu.
+- **No unwatched moment at startup.** The watchdog starts first. The
+  command, between fork and exec, calls `setsid` and writes its own pid to
+  the watchdog's pipe, so if we die at any point after the fork, the
+  watchdog already has the group, or the child still holds the pipe open
+  until it has written it.
+- **No signal to a reused group id from here.** We reap the command
+  ourselves, and only after killing the rest of its group: we wait with
+  `WNOWAIT`, so the leader is still a zombie and its id can't be reused,
+  and nothing signals the group once it has been reaped.
 - **Closing normally** (`handle.close()` or dropping the last half) does the
   same from inside the process, on a background thread so the UI never
   blocks. When the command exits on its own, anything left in its group is
@@ -177,6 +191,19 @@ killed client left `battleground-link proxy` running).
     crate (T5), those entries can no longer prompt. Use `transport="ssh"`
     with a key in the agent, or run `ssh HOST` once by hand for a new host
     key.
+  - **After we die**, the leader is reaped by init. The watchdog's SIGKILL,
+    a grace time after its SIGTERM, could then reach a new process group
+    that reused the id. That needs the pid counter to wrap around within
+    1 s, and a group leader to land on that exact id. Making the watchdog
+    the command's parent would close it, but `sh` can't start a process in
+    a new session portably, so it would need a helper program.
+  - **Inherited pipe ends.** std makes pipes with `pipe()` and then sets
+    close-on-exec in a second step on macOS. A fork on another thread in
+    between can inherit the watchdog's write end, and the watchdog then
+    sees EOF only when that process exits too. Cleanup is late, not lost.
+  - **Why not `PR_SET_PDEATHSIG` on Linux:** it signals only the leader,
+    not the group, and fires when the spawning *thread* exits, not the
+    process. It is not on macOS either.
 
 ## What a transport reports about itself
 
