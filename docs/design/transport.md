@@ -49,8 +49,10 @@ plugin is a command.** A network plugin is a program called
 - **Connecting to the local core's unix socket directly:** this saves one
   process, but finding the socket (`HC_SOCKET`, `HC_SESSION`,
   `XDG_RUNTIME_DIR`, starting the server) is hc's job, and `hc connect`
-  already does it. It can still be added later as an in-process transport,
-  because `Reader`/`Writer` are boxed.
+  already does it. Adding it later means changing the crate: the
+  `Transport` trait only returns a command (`Launch`), and
+  `Transports::get` is a fixed list. The boxed `Reader`/`Writer` mean the
+  callers would not change.
 - **Recognising transports by parsing command strings**, as
   `HostSpec::link_id` and `ssh_target` do today. The transport name says
   which one it is.
@@ -110,7 +112,9 @@ client in mind:
 
 Closing the `Writer` closes the pipe, so the far side sees EOF while reading
 continues. The connection lives while the reader, the writer or any `Handle`
-clone is alive, and dropping the last one stops it.
+clone is alive, and dropping the last one stops it. A task that only waits
+for the end should hold `handle.watch()`, which doesn't keep it alive; a
+`Handle` waiting in `closed()` does.
 
 ## Connect errors and reconnect policy
 
@@ -130,7 +134,9 @@ clone is alive, and dropping the last one stops it.
 ## How a dropped connection is reported
 
 1. The `Reader` hits EOF or an error. This is how the protocol layer
-   notices.
+   notices, and **it then calls `handle.close()`**: a command can close
+   its stdout and keep running, and then `closed()` never resolves on its
+   own.
 2. `handle.closed().await`, or `try_closed()`, returns `Closed { code,
    signal, by_us, lasted, stderr }`, where `stderr` is the last 20 lines of
    the command's stderr. stderr is also copied to ours, as `Stdio::inherit`

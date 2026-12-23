@@ -183,20 +183,47 @@ impl Handle {
 
     /// Set once the command has exited.
     pub fn try_closed(&self) -> Option<Closed> {
-        self.inner.shared.closed.lock().unwrap().clone()
+        self.watch().try_closed()
     }
 
-    /// Wait until the command has exited, and say why.
+    /// Wait until the command has exited, and say why. This `Handle` keeps
+    /// the connection alive meanwhile; use [`Self::watch`] for a watcher
+    /// that doesn't.
     pub async fn closed(&self) -> Closed {
-        // Nothing is ever sent: the channel closing is the signal.
-        let _ = self.inner.shared.done.recv().await;
-        self.try_closed().expect("set before the channel closes")
+        self.watch().closed().await
     }
 
     /// Stop it now: SIGTERM to its process group, SIGKILL after the grace
     /// time. Returns at once; [`Self::closed`] reports the end.
     pub fn close(&self) {
         self.inner.stop();
+    }
+
+    /// Something that waits for the end without keeping the connection
+    /// alive (a `Handle` does: a task waiting on [`Self::closed`] would stop
+    /// "drop the last half to close" from ever happening).
+    pub fn watch(&self) -> Watch {
+        Watch { shared: self.inner.shared.clone() }
+    }
+}
+
+/// Reports a connection's end without keeping it alive. From [`Handle::watch`].
+#[derive(Clone)]
+pub struct Watch {
+    shared: Arc<Shared>,
+}
+
+impl Watch {
+    /// Set once the command has exited.
+    pub fn try_closed(&self) -> Option<Closed> {
+        self.shared.closed.lock().unwrap().clone()
+    }
+
+    /// Wait until the command has exited, and say why.
+    pub async fn closed(&self) -> Closed {
+        // Nothing is ever sent: the channel closing is the signal.
+        let _ = self.shared.done.recv().await;
+        self.try_closed().expect("set before the channel closes")
     }
 }
 

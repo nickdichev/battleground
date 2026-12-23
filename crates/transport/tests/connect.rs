@@ -247,6 +247,19 @@ fn a_client_with_a_terminal_doesnt_lend_it_to_the_command() {
     assert_eq!(got.trim(), "no-tty");
 }
 
+#[test]
+fn a_watch_doesnt_keep_the_connection_alive() {
+    let dir = Dir::new("watch");
+    let conn = dir.transports().connect(&command(&["cat"])).unwrap();
+    let pid = conn.handle.info().pid as i32;
+    let watch = conn.handle.watch();
+    let waiter = std::thread::spawn(move || block_on(watch.closed()));
+    drop(conn);
+    let closed = waiter.join().unwrap();
+    assert!(closed.by_us, "{closed:?}");
+    assert!(!alive(pid));
+}
+
 /// Not a test on its own: `killed_client_leaves_nothing_running` runs this
 /// binary again with BG_TRANSPORT_HELPER set, to be a client it can SIGKILL.
 #[test]

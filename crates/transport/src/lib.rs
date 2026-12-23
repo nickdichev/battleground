@@ -27,7 +27,7 @@ use std::time::Duration;
 
 pub use backoff::Backoff;
 pub use battleground_config::{Host, HostTransport};
-pub use process::{Closed, Connection, Handle, Info, Reader, Writer};
+pub use process::{Closed, Connection, Handle, Info, Reader, Watch, Writer};
 
 /// What runs on the far side when an entry doesn't say (`service=`).
 pub const DEFAULT_SERVICE: &str = "hc connect";
