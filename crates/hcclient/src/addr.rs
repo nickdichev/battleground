@@ -39,10 +39,13 @@ impl Machine {
     }
 }
 
+/// For messages. `Local` shows as `this machine`, which no machine name can
+/// be (hc's names are `a-z 0-9 - _ .`), so a machine named `local` stays
+/// apart. Key state by the value, never by this text.
 impl fmt::Display for Machine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Machine::Local => f.write_str("local"),
+            Machine::Local => f.write_str("this machine"),
             Machine::Named(n) => f.write_str(n),
         }
     }
@@ -105,5 +108,6 @@ mod tests {
         }
         assert_eq!(Machine::from_field(None), Machine::Local);
         assert_eq!(Machine::named("b").on(), Some("b"));
+        assert_ne!(Machine::Local.to_string(), Machine::named("local").to_string());
     }
 }
