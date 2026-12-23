@@ -111,7 +111,7 @@ clone is alive, and dropping the last one stops it.
   battleground-net-foo") are **permanent**. The client doesn't retry until
   the config or the install changes, or the user asks.
 - `Error::Spawn` and dropped connections are retried by **`Backoff`**: 250 ms,
-  doubling to 30 s, ±20 % jitter, and reset once a connection has stayed up
+  doubling to 30 s, ±20 % jitter (`fastrand`), and reset once a connection has stayed up
   for 20 s.
 - The client that owns the protocol drives reconnecting (T3), because
   reconnecting means redoing hello, subscriptions and terminal sizes, which

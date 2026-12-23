@@ -58,9 +58,7 @@ impl Backoff {
 
 /// ±20%, so a machine's clients don't all retry in step after it comes back.
 fn jitter(d: Duration) -> Duration {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.subsec_nanos()).unwrap_or(0);
-    let unit = (nanos % 1000) as f64 / 1000.0; // 0..1
-    d.mul_f64(0.8 + 0.4 * unit)
+    d.mul_f64(0.8 + 0.4 * fastrand::f64())
 }
 
 #[cfg(test)]
@@ -86,5 +84,20 @@ mod tests {
         b.next(None);
         b.reset();
         near(b.next(None), 250);
+    }
+
+    /// Real spread, not a clock's low digits (zero on macOS, which counts
+    /// microseconds).
+    #[test]
+    fn jitter_spreads_the_waits() {
+        let base = Duration::from_secs(1);
+        let waits: Vec<Duration> = (0..200).map(|_| jitter(base)).collect();
+        assert!(waits.iter().all(|w| *w >= base.mul_f64(0.8) && *w <= base.mul_f64(1.2)));
+        let mut ms: Vec<u128> = waits.iter().map(|w| w.as_millis()).collect();
+        ms.sort();
+        ms.dedup();
+        assert!(ms.len() > 50, "only {} distinct waits", ms.len());
+        let (lo, hi) = (waits.iter().min().unwrap(), waits.iter().max().unwrap());
+        assert!(*lo < base.mul_f64(0.9) && *hi > base.mul_f64(1.1), "{lo:?}..{hi:?}");
     }
 }

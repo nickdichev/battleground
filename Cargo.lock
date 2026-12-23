@@ -704,6 +704,7 @@ dependencies = [
  "async-process",
  "battleground-config",
  "battleground-proto",
+ "fastrand 2.5.0",
  "futures-lite 2.6.1",
  "libc",
 ]

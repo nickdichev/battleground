@@ -13,6 +13,7 @@ async-process = "2"
 futures-lite = "2"
 async-channel = "2"
 libc = "0.2"
+fastrand = "2"
 
 [dev-dependencies]
 libc = "0.2"
