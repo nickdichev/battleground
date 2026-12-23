@@ -1,0 +1,34 @@
+# Rune spike (plan T8). Its own workspace, so the root manifest and lockfile stay untouched.
+[package]
+name = "rune-spike"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# anomalyco/rune `dev`, pinned. Rune asks downstream users to pin a dev rev; `dev` is never rewritten.
+rune = { git = "https://github.com/anomalyco/rune", rev = "60692252b953373ac66b1322550544fcb3999d4f", default-features = false, features = [
+    "full-runtime",
+    "text-full",
+    "embedded-fonts",
+    "aat",
+    "metal-backend",
+    "terminal-grid",
+    # Apple Color Emoji glyphs are PNGs (sbix).
+    "png",
+    "retained-paint",
+    "partial-damage",
+    "uber-shaders",
+    # --snap / --scene in release builds.
+    "tooling",
+    # update_ms / encode_ms per frame.
+    "frame-profile",
+] }
+# Same terminal core and version as the app on state-layer.
+libghostty-vt = "0.2.2"
+portable-pty = "0.9"
+
+# No `debug` on the release profile: cargo then sets DEBUG=true for build scripts and
+# libghostty-vt-sys builds Ghostty in Zig Debug mode (Page.verifyIntegrity on every scroll).
