@@ -1,0 +1,18 @@
+[package]
+name = "battleground-transport"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+battleground-config = { path = "../config" }
+battleground-proto = { path = "../proto" }
+# Runtime-neutral async pipes (futures-io traits, async-io reactor): they run
+# on gpui's executor in the app and under `block_on` in `bgr`. No tokio.
+async-process = "2"
+futures-lite = "2"
+async-channel = "2"
+libc = "0.2"
+
+[dev-dependencies]
+libc = "0.2"

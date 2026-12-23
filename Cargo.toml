@@ -33,4 +33,4 @@ async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [workspace]
-members = [".", "crates/proto", "crates/daemon", "crates/cli", "crates/config", "crates/link", "crates/hc"]
+members = [".", "crates/proto", "crates/daemon", "crates/cli", "crates/config", "crates/link", "crates/hc", "crates/transport"]

@@ -1,0 +1,220 @@
+# Transport
+
+How Battleground gets from a `host` entry in the config to a byte stream
+connected to that host's herdr-core. Code: `crates/transport`. Status: T1 of
+`plan-state-layer.md`; nothing uses it yet (T5 moves `bgr` and T6 moves the app).
+
+## Decision
+
+**A host is reached through a command whose stdin/stdout are the stream.**
+Named transports are built in and each one only decides which command to run:
+
+| `transport=` | runs | settings |
+|---|---|---|
+| `local` (this machine) | `hc connect` | `service`, `session` |
+| `ssh` | `ssh -T -o BatchMode=yes -o ServerAlive… [-p PORT] -- TARGET 'hc connect'` | `target` (default: the host name), `port`, `service`, `session` |
+| `iroh` | `battleground-link proxy ID`, unchanged | `id` |
+| *(none: `command=`)* | the command as written | none |
+| any other name `foo` | `battleground-net-foo connect HOST SERVICE [KEY=VALUE]...` | anything; passed on |
+
+This settles "host as a command, or named network plugins": **both, because a
+plugin is a command.** A network plugin is a program called
+`battleground-net-NAME`, found next to the Battleground binaries or on `PATH`.
+
+`service=` names what runs on the far side (default `hc connect`), and
+`session=` adds `--session S`. This replaces the link's hard-wired
+`battleground-daemon proxy` (findings §19) for every transport except iroh
+(see [iroh today](#iroh-what-it-can-and-cant-reach-today)).
+
+## Why
+
+- **It already works.** ssh through a command measured at network round trip
+  plus nothing (findings §19: p50 6.8 ms against a 7 ms ping). herdr-core
+  publishes its API on stdio for this purpose (`hc connect`), and its own
+  `hc machine add --via CMD` works the same way.
+- **Auth and encryption stay in ssh or iroh.** Battleground never listens on
+  a port.
+- **Plugins need no ABI.** Write one in any language, or as a shell script; a
+  crash takes down one connection, not the app; and it can be tested with a
+  fake script (the tests do this).
+- **Cost:** one process per connection plus a small `sh` watchdog, and a few
+  ms to spawn them. A client should keep one connection per host (open
+  question 4).
+
+### Rejected
+
+- **In-process plugins** (dylibs or linked crates for iroh, Tailscale and so
+  on): an unstable Rust ABI, iroh+tokio linked into the app, and a plugin
+  crash kills the app.
+- **Connecting to the local core's unix socket directly:** this saves one
+  process, but finding the socket (`HC_SOCKET`, `HC_SESSION`,
+  `XDG_RUNTIME_DIR`, starting the server) is hc's job, and `hc connect`
+  already does it. It can still be added later as an in-process transport,
+  because `Reader`/`Writer` are boxed.
+- **Recognising transports by parsing command strings**, as
+  `HostSpec::link_id` and `ssh_target` do today. The transport name says
+  which one it is.
+
+## Config (KDL, `crates/config`)
+
+```kdl
+host "box"     transport="ssh" target="me@box.tail" port=2222
+host "nixdev"  transport="ssh" service="~/.nix-profile/bin/hc connect" session="bg"
+host "mini"    transport="iroh" id="9f3c…"            // see "iroh today"
+host "lab"     transport="tailscale" machine="lab"     // runs battleground-net-tailscale
+host "scratch" transport="local" session="scratch"     // a second core on this machine
+host "fly"     command="fly ssh console -a dev -C 'hc connect'"
+```
+
+- **Existing configs parse exactly as before.** `Host.name` and
+  `Host.command` keep their values, and the old app and `bgr` keep using
+  `command`. A new field, `Host.transport`, holds what the new stack reads:
+  - `host "mini"` and `daemon=` set it to plain `ssh` (the daemon path
+    means nothing to herdr-core);
+  - `command=` leaves it unset, and the command is used as written;
+  - a `transport=` entry has an empty `command`, so until T5/T6 the old app
+    and `bgr` report "empty host command" for it.
+- `bgr config check` reports unknown settings for the built-in transports,
+  iroh without `id=`, `transport=` together with `command=`, and
+  `transport="command"`. Settings for external transports are not checked
+  here; their program checks them, and exits 2 when one is wrong.
+
+## The stream
+
+`Transports::connect(&Target) -> Result<Connection, Error>`, where
+`Connection { reader, writer, handle }`. It returns as soon as the command is
+running. Whether the far side answers is for the protocol's `hello` to find
+out (T3).
+
+**The halves are `futures-io` `AsyncRead`/`AsyncWrite`, built by
+`async-process` on `async-io`.** I picked these with T3's async JSON-RPC
+client in mind:
+
+- The app runs on gpui's executor, not tokio, and the smol family is
+  already in its dependency tree: gpui → `util` → `smol`, with
+  `async-process` 2.5 and `async-io` 2.6 in `Cargo.lock`. The new crate adds
+  no runtime and no new versions.
+- `async-io` drives its own reactor, so the halves work on gpui's executor,
+  and `bgr` (synchronous) uses them under `futures_lite::future::block_on`.
+- tokio code can adapt the halves with `tokio-util::compat`. tokio streams
+  would have forced a tokio runtime thread into the app.
+- Plain blocking pipes would only have been wrapped again by T3.
+
+Closing the `Writer` closes the pipe, so the far side sees EOF while reading
+continues. The connection lives while the reader, the writer or any `Handle`
+clone is alive, and dropping the last one stops it.
+
+## Connect errors and reconnect policy
+
+- `Error::Config` (the entry is wrong) and `Error::NotFound` (a program is
+  missing; for `foo`: "no transport "foo"; it would be the program
+  battleground-net-foo") are **permanent**. The client doesn't retry until
+  the config or the install changes, or the user asks.
+- `Error::Spawn` and dropped connections are retried by **`Backoff`**: 250 ms,
+  doubling to 30 s, ±20 % jitter, and reset once a connection has stayed up
+  for 20 s.
+- The client that owns the protocol drives reconnecting (T3), because
+  reconnecting means redoing hello, subscriptions and terminal sizes, which
+  the byte stream knows nothing about. It does not reconnect after
+  `Closed.by_us`, or after `Closed::is_permanent()` (an external transport
+  exited 2).
+
+## How a dropped connection is reported
+
+1. The `Reader` hits EOF or an error. This is how the protocol layer
+   notices.
+2. `handle.closed().await`, or `try_closed()`, returns `Closed { code,
+   signal, by_us, lasted, stderr }`, where `stderr` is the last 20 lines of
+   the command's stderr. stderr is also copied to ours, as `Stdio::inherit`
+   did before. It displays as one line for the status bar:
+   `box (ssh) lost after 12.3s: exit code 255: ssh: connect to host box port 22: Connection refused`.
+3. A dead network with no error: ssh's `ServerAliveInterval=15`,
+   `ServerAliveCountMax=3` end it within about 45 s instead of TCP's hours.
+   For iroh it is QUIC's idle timeout inside the link (not tuned, not
+   measured). The protocol's own pings (T3) can be faster than both.
+
+## Child cleanup
+
+The command must not outlive us, even if we are SIGKILLed (findings §19: a
+killed client left `battleground-link proxy` running).
+
+- The command runs in **its own process group**, so its children (ssh's
+  ProxyCommand and so on) go with it.
+- **A watchdog `sh`** in another process group ignores ^C and HUP. It reads
+  the group id, then blocks on a pipe that only we hold the write end of.
+  When we die for any reason, the pipe hits EOF. The watchdog sends the
+  group SIGTERM, then SIGKILL after the grace time (1 s).
+- **Closing normally** (`handle.close()` or dropping the last half) does the
+  same from inside the process, on a background thread so the UI never
+  blocks. When the command exits on its own, anything left in its group is
+  killed and the watchdog is retired.
+- **Tests** (`crates/transport/tests/connect.rs`) use a fake host that
+  ignores stdin EOF and SIGTERM and has a child:
+  - dropping the connection kills both;
+  - SIGKILLing a client process (the test binary run again as a helper)
+    kills both within the grace time;
+  - with the watchdog disabled, the SIGKILL test fails.
+- **Limits:**
+  - A process that leaves the group on purpose (`setsid`, ssh's
+    ControlPersist master) is not killed. That is intended.
+  - The command has no terminal, so it must never prompt. ssh runs with
+    `BatchMode=yes` (open question 5).
+
+## What a transport reports about itself
+
+`handle.info()` returns `Info { host, transport, argv, pid, started,
+latency, facts }`. Latency comes from one of two places:
+
+- an external transport prints `bg-net: latency-ms=7 path=relay` on stderr.
+  These lines are parsed into `latency` and `facts` and are not copied to
+  our stderr;
+- the protocol layer calls `handle.note_round_trip(rtt)` for each request
+  and reply. The result is a moving average.
+
+The built-in transports report nothing themselves, so their latency is
+whatever T3 measures.
+
+## iroh: what it can and can't reach today
+
+`battleground-link` is unchanged. `proxy <id>` opens a `daemon` stream, and
+the remote link answers it by running `battleground-daemon proxy`, found
+beside itself or on `PATH`.
+
+- **What it can reach:**
+  - whatever is called `battleground-daemon` on the remote. That is the
+    real daemon, whose old protocol is useless to the new stack, or a
+    wrapper with that name that runs `hc connect`, as in the §19 test;
+  - `tcp HOST:PORT` streams, which `socks` uses for the browser. This is no
+    way to reach herdr-core, which doesn't listen on TCP.
+- **What it can't do:** choose the service. The iroh transport refuses
+  `service=` and `session=` with a config error, instead of silently
+  reaching the daemon. The 5 s stall (§19) is untouched.
+- **What would fix it** (a change to `battleground-link`, not part of T1): a
+  `run NAME` header, where NAME is looked up in a list on the remote
+  (`link-services`, for example `hc = hc connect`) and is never a command
+  line sent by the peer. The iroh transport would then pass `service`
+  through.
+
+## Open questions for Nick
+
+1. **Does `host "mini"` mean herdr-core after the cutover?** Today it means
+   `ssh mini battleground-daemon proxy`. The new stack reads it as
+   `transport="ssh"` running `hc connect`, and `daemon=` stops meaning
+   anything. *Recommendation:* yes, and `bgr config check` warns that
+   `daemon=` is ignored.
+2. **What happens to old `command=` entries?** Entries such as
+   `command="battleground-link proxy <id>"` or `… battleground-daemon proxy`
+   reach the old daemon, so they will fail hc's `hello` once the stack
+   switches. *Recommendation:* at T5/T6, `bgr config check` flags commands
+   that end in `battleground-daemon proxy` and suggests the `transport=`
+   form.
+3. **When does iroh get a service header?** *Recommendation:* together with
+   the stall investigation, since both need the remote machine.
+4. **One connection per host?** T3 should run sessions, documents and
+   events over a single connection per host, using hc's framed channels,
+   instead of one process per use. This matters most for iroh, where each
+   connection costs a 0.4–1 s handshake. *Recommendation:* yes; confirm.
+5. **Can ssh go through Battleground without prompts?** With
+   `BatchMode=yes` there are never password or host-key prompts, so the
+   first contact with a new host is a plain `ssh box` once. The app has no
+   terminal to prompt in anyway. *Recommendation:* keep it.
