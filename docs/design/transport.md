@@ -17,9 +17,13 @@ Named transports are built in and each one only decides which command to run:
 | *(none: `command=`)* | the command as written | none |
 | any other name `foo` | `battleground-net-foo connect HOST SERVICE [KEY=VALUE]...` | anything; passed on. HOST, `foo` and each KEY are refused when they start with `-` |
 
-This settles "host as a command, or named network plugins": **both, because a
-plugin is a command.** A network plugin is a program called
-`battleground-net-NAME`, found next to the Battleground binaries or on `PATH`.
+For Battleground's own transports this answers "host as a command, or named
+network plugins": **both, because a plugin is a command.** A network plugin
+is a program called `battleground-net-NAME`, found next to the Battleground
+binaries or on `PATH`. It does **not** settle the question before it:
+herdr-core 0.1.23 reaches other machines itself, so Battleground may not need
+per-host transports at all. See [Who reaches the hosts](#who-reaches-the-hosts-battleground-or-hc)
+first; it is the main decision for the gate.
 
 `service=` names what runs on the far side (default `hc connect`), and
 `session=` adds `--session S`. How `service=` is read depends on the
@@ -41,12 +45,81 @@ This replaces the link's hard-wired
 `battleground-daemon proxy` (findings §19) for every transport except iroh
 (see [iroh today](#iroh-what-it-can-and-cant-reach-today)).
 
-## Why
+## Who reaches the hosts: Battleground or hc?
+
+- **A (this branch):** Battleground opens one transport per host and
+  speaks to each host's core.
+- **B:** Battleground opens one connection, to the local core. The local
+  core reaches the hosts: `hc machine add --via CMD --name box`, terminals
+  as `box/t7`, and `on: "box"` for `doc.*`, `terminal.run`, `file.*` and
+  `machine.exec`.
+
+**Tested 2026-12-23 with hc 0.1.23** on this machine: two isolated cores
+(own state, config, session and socket; never the default core), joined
+with `hc machine add --via <script> --name b` on core A, where the script
+runs the remote line against core B. A Python client spoke framed
+JSON-RPC to core A only, and to B directly for comparison.
+
+| Check, through core A | Result |
+|---|---|
+| Join | Works. hc runs `CMD 'sh -c "…exec herdr-core connect"'`: the remote line is the **last argument**. The list is kept in A's state (`machines.json`). |
+| `terminal.run on=b`, list | `b/t1` in A's list, with B's labels and size |
+| Attach + screen restore | Works. First paint has the screen; reattach in 2.7 ms, screen restored |
+| Input | Works (echo) |
+| Resize | A RESIZE frame on A's channel resizes the terminal on B |
+| Labels | `terminal.label b/t2` sets them on B |
+| Exit | The attached channel gets CLOSE; A's subscription gets `finished` with `exit_code: 7` |
+| `doc.get`/`doc.set` with `on` | Works, including a stale version: `conflict`, the same error as direct |
+| B's **document** events on A's `events.subscribe` | **Yes**, also on a docs-only subscription, both for writes made on B directly and through A. Tagged `"machine": "b"`, name and version only (then `doc.get on=b`). `docs: ["b/…"]` matches nothing: the filter is by name across all machines |
+| B's terminal events | `created`, `foreground`, `size`, `finished` for `b/tN` |
+| Link drops | The attached channel **stays open**, and hc writes `[line to b lost; reconnecting...]` into the terminal stream itself. The subscription gets nothing. Calls `on=b` fail at once with `unavailable` and a hint. `terminal.list` leaves B's terminals out and shows `b` as `unreachable` |
+| Link returns | hc redials by itself (waits of 1, 1, 2, 4 s seen). The **same** attached channel repaints and takes input again, with no reattach. The subscription gets `missed` and a fresh snapshot |
+| Keystroke echo, 400 keys (probe floor about 2.5 ms) | Local terminal p50 2.72 / p95 4.53 ms. Through A to B 2.73 / 5.19. B direct 2.56 / 4.35. **The extra hop adds nothing at p50 and under 1 ms at p95** on one machine; over a network the hop is local, so the network adds what ssh adds in A |
+| Local core always running? | **Yes for B.** `hc connect` starts a stopped core (113 ms), and it redials `b` from `machines.json` within 0.4 s |
+
+Not tested (needs a remote machine): hc's own ssh dialing and its login
+flow (`hc machine login`), a real network, and iroh.
+
+**Recommendation: B, with this crate kept for the one local hop.**
+
+- Everything Battleground needs works through the local core. That
+  includes the document events that the canvas layout (T2's backend
+  documents) depends on, and reconnecting, which hc does better than T3
+  would. The attached stream survives the drop, so T3 needs no per-host
+  reconnect, resubscribe or reattach logic.
+- One connection, one subscription and one address space (`box/t7`) for
+  every host, instead of N of each merged in the app.
+- What B costs, and what T3 must handle:
+  - the local core must run (it starts itself on connect);
+  - the link-lost banner arrives as text inside the terminal stream;
+  - there is no machine-state event, so the app learns of a drop from
+    `machine.list` (poll it) or from the `missed` snapshot;
+  - hc owns the network policy: ssh, or any `--via` command.
+- **iroh under B** needs `--via battleground-link …` to run the remote line
+  that hc passes. That is exactly the "peer sends a command line" design
+  the link avoids. So iroh stays a question either way (open question 3).
+- **Where the host list lives:** in hc (`machines.json` of the local core),
+  so `hc machine ls` and the canvas agree. Battleground's `host` entries
+  could stay as a declaration that the app adds with `machine.add` when it
+  is missing (`already_added` / `name_taken` make that idempotent), or go
+  away. Open question 7.
+- **What stays useful from this crate:** the process layer (SIGKILL-proof
+  cleanup, its own session, the stderr tail, `Closed`), the futures-io
+  stream for T3, `Backoff`, and `local`, which is B's only transport.
+  `ssh`, `iroh` and external plugins become `--via` commands for hc, which
+  is a reason to give plugins hc's calling convention now (open question
+  6). Nothing is rebuilt on this branch.
+- **A mix stays possible:** a client can talk to a host's core directly and
+  through the local core at the same time (the test did). So A remains the
+  fallback for a host hc can't reach.
+
+## Why (for Battleground's own transports)
 
 - **It already works.** ssh through a command measured at network round trip
   plus nothing (findings §19: p50 6.8 ms against a 7 ms ping). herdr-core
-  publishes its API on stdio for this purpose (`hc connect`), and its own
-  `hc machine add --via CMD` works the same way.
+  publishes its API on stdio for this purpose (`hc connect`). hc's own
+  `hc machine add --via CMD` is also a command, with a different calling
+  convention (see open question 6).
 - **Auth and encryption stay in ssh or iroh.** Battleground never listens on
   a port.
 - **Plugins need no ABI.** Write one in any language, or as a shell script; a
@@ -273,6 +346,8 @@ beside itself or on `PATH`.
 
 ## Open questions for Nick
 
+0. **A or B** ([above](#who-reaches-the-hosts-battleground-or-hc))?
+   *Recommendation:* B, with `local` from this crate as the only hop.
 1. **Does `host "mini"` mean herdr-core after the cutover?** Today it means
    `ssh mini battleground-daemon proxy`. The new stack reads it as
    `transport="ssh"` running `hc connect`, and `daemon=` stops meaning
@@ -292,5 +367,20 @@ beside itself or on `PATH`.
    connection costs a 0.4–1 s handshake. *Recommendation:* yes; confirm.
 5. **Can ssh go through Battleground without prompts?** With
    `BatchMode=yes` there are never password or host-key prompts, so the
-   first contact with a new host is a plain `ssh box` once. The app has no
-   terminal to prompt in anyway. *Recommendation:* keep it.
+   first contact with a new host is a plain `ssh box` once. The command
+   has no terminal either way (its own session), so a prompt fails at
+   once. Under B, hc asks for passwords and codes itself
+   (`hc machine login`). *Recommendation:* keep it.
+6. **Should `battleground-net-NAME` take hc's `--via` convention?** hc runs
+   `VIA… 'REMOTE LINE'`, with the line as the last argument (like ssh).
+   This crate runs `battleground-net-NAME connect HOST SERVICE KEY=VALUE…`.
+   With hc's convention, `battleground-net-NAME [KEY=VALUE]… HOST LINE`,
+   one plugin works both here and as
+   `hc machine add --via 'battleground-net-tailscale lab' --name lab`.
+   Nothing uses the contract yet, so changing it costs a few lines.
+   *Recommendation:* match hc, whichever of A and B is chosen. Not done on
+   this branch, so the gate can decide first.
+7. **Under B, who owns the host list?** hc keeps it (`machines.json`).
+   *Recommendation:* hc owns it. Battleground's `host` entries become
+   optional declarations, added with `machine.add` when they are missing
+   and never removed by the app.
