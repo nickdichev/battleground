@@ -669,6 +669,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-harness"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "battleground-hc"
 version = "0.0.1"
 dependencies = [
