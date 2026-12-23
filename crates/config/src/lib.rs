@@ -224,6 +224,11 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
             "host" => {
                 let Some(host) = p.arg_str(node, 0) else { continue };
                 let host = host.to_string();
+                // `transport=5`: reported by prop_str; not an ssh host with its settings unchecked.
+                if node.get("transport").is_some_and(|v| v.as_string().is_none()) {
+                    let _ = p.prop_str(node, "transport");
+                    continue;
+                }
                 let entry = match (p.prop_str(node, "transport"), p.prop_str(node, "command"), p.prop_str(node, "daemon")) {
                     (Some(t), cmd, daemon) => {
                         if cmd.is_some() || daemon.is_some() {
@@ -309,6 +314,10 @@ impl Problems<'_> {
                 continue;
             };
             if ["transport", "command", "daemon"].contains(&key) {
+                continue;
+            }
+            if name == "iroh" && SERVICE_KEYS.contains(&key) {
+                self.at(node, format!("transport \"iroh\" can't choose what runs on the far side yet (drop {key}=)"));
                 continue;
             }
             if let Some(keys) = builtin
@@ -436,7 +445,7 @@ host "dev" command="fly ssh console -C 'hc connect'"
         assert_eq!(c.hosts[4].command, ["fly", "ssh", "console", "-C", "'hc", "connect'"]);
 
         let (_, problems) = parse(
-            "host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" transport=\"iroh\"\nhost \"c\" transport=\"ssh\" command=\"ssh c\"\nhost \"d\" transport=\"command\"\n",
+            "host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" transport=\"iroh\"\nhost \"c\" transport=\"ssh\" command=\"ssh c\"\nhost \"d\" transport=\"command\"\nhost \"e\" transport=\"iroh\" id=\"x\" session=\"s\"\nhost \"f\" transport=5 bogus=1\n",
         );
         assert_eq!(
             problems,
@@ -445,6 +454,8 @@ host "dev" command="fly ssh console -C 'hc connect'"
                 "line 2: transport \"iroh\" needs id= (the remote's `battleground-link id`)",
                 "line 3: host takes transport= or command=/daemon=, not both",
                 "line 4: transport \"command\" isn't a transport name (for a command, use command=)",
+                "line 5: transport \"iroh\" can't choose what runs on the far side yet (drop session=)",
+                "line 6: transport wants text, got 5",
             ]
         );
     }

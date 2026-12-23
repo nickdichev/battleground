@@ -22,7 +22,22 @@ plugin is a command.** A network plugin is a program called
 `battleground-net-NAME`, found next to the Battleground binaries or on `PATH`.
 
 `service=` names what runs on the far side (default `hc connect`), and
-`session=` adds `--session S`. This replaces the link's hard-wired
+`session=` adds `--session S`. How `service=` is read depends on the
+transport:
+
+- `local`: a command line on this machine, split on whitespace like
+  `command=` (no shell);
+- `ssh`: a shell line, run by the remote shell, so `~/bin/hc connect`
+  works;
+- external `foo`: one argument (`SERVICE`), meant as a shell line for the
+  far side. The program decides how to run it there;
+- `iroh`: refused (see below).
+
+Programs (`hc`, `ssh`, `battleground-link`, `battleground-net-NAME`) are
+looked up beside this executable first, then on `PATH`. That is a change
+for `ssh`, which `command=` entries used to find on `PATH` alone.
+
+This replaces the link's hard-wired
 `battleground-daemon proxy` (findings §19) for every transport except iroh
 (see [iroh today](#iroh-what-it-can-and-cant-reach-today)).
 
@@ -83,8 +98,9 @@ host "box2"    command="docker exec -i dev hc connect"   // a container on this 
   - a `transport=` entry has an empty `command`, so until T5/T6 the old app
     and `bgr` report "empty host command" for it.
 - `bgr config check` reports unknown settings for the built-in transports,
-  iroh without `id=`, `transport=` together with `command=`, and
-  `transport="command"`. Settings for external transports are not checked
+  iroh without `id=` or with `service=`/`session=`, `transport=` together
+  with `command=`, `transport="command"`, and a `transport=` that isn't
+  text (that entry is dropped). Settings for external transports are not checked
   here; their program checks them, and exits 2 when one is wrong.
 
 ## The stream
