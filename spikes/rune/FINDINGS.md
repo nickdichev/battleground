@@ -12,14 +12,15 @@ Machine: the M4 Pro used for spike-findings §4 and T7. Done in one session, 202
   Kitty image, then 24 busy terminals. Every step worked on the first or second build, with no
   patches to Rune.
 - Its per-frame cost is in the same range as the gpui app. Statically it is about 1 ms
-  cheaper at 0.5× and about 1 ms dearer at 1×. Neither renderer comes near the frame budget at
+  cheaper at 0.5× and about 1 ms (at most) dearer at 1×. Neither renderer comes near the frame budget at
   60 Hz. Speed is no reason to switch.
 - Switching now would mean rewriting the renderer, input and canvas code while T3–T6 rebuild
   the state layer underneath them. It would also add a pre-release framework with daily
   commits, a newer toolchain and one vendor that accepts no pull requests.
 - **When to revisit:** look again in either of two cases.
-  - gpui 0.3's 33 ms redraw pacing (T7's open question) turns out to be unfixable. Rune held
-    60 Hz here.
+  - gpui stops holding the display rate. (The 33 ms pacing in the table below was only gpui
+    0.3's default cap for *inactive* windows. T7's review measured 16.7 ms with the window
+    active, or with the cap off, so this is not a reason today.)
   - We start the terminal-renderer backlog from §5: selection, box drawing, level of detail and
     accessibility. Rune already ships much of that in `grid()`. Before then, spend one or two
     days on an input spike in Rune (keys through `key::Encoder`, mouse, selection, IME,
@@ -65,7 +66,7 @@ root manifest and lockfile are untouched. About 900 lines in `src/main.rs` and `
    builds segments, runs and background spans. The port was mechanical.
 2. **Pan and pinch zoom.** A scripted headless run drives the real handlers
    (`scripts/pan-pinch.json`: three wheel pans, then two pinches of +0.4). Rune's element tree
-   afterwards puts node 0 at the drawn rect `(-601.6, -388.0)` at scale 1.96, which is exactly
+   afterwards puts node 0 at the drawn rect `(130.4, -72.4)` at scale 1.96, which is exactly
    what the camera math gives. Text is crisp at 1.96× (`shots/after-pan-pinch-1.96x.png`).
    Rune rasterizes at 2^(1/4) scale steps while the scale changes, then re-rasterizes at the
    exact scale 0.1 s after it stops.
@@ -124,7 +125,7 @@ camera scenarios, over 5 s each. Figures are p50, except intervals (p50 / p95).
   view, layout and paint. It is a superset of what gpui's two numbers cover.
 - **Rune `encode`**: `encode_ms`, which covers uploads, draw encode and submit. gpui's
   equivalent is not instrumented.
-- **gpui**: the T7 report's `render()` + terminal paint, which leaves out gpui's own layout,
+- **gpui**: the T7 report's `render()` + terminal paint, which leaves out VT parsing and gpui's own layout,
   scene and Metal encode. Neither side counts GPU time.
 
 | Scenario | Visible | gpui 0.3 (T7): interval / render / paint | gpui render+paint | Rune: interval | Rune update (of which grid rows) | Rune encode |
