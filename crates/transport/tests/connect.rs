@@ -124,6 +124,21 @@ fn a_dropped_connection_says_why() {
 }
 
 #[test]
+fn stderr_that_isnt_utf8_doesnt_end_the_connection() {
+    let dir = Dir::new("latin1");
+    // A Latin-1 banner, then more stderr: an early close of our end would
+    // kill it with SIGPIPE on the second write.
+    dir.script("latin1", "printf 'caf\\351\\n' >&2\nsleep 0.2\necho 'second line' >&2\necho alive\nexec cat");
+    let conn = dir.transports().connect(&command(&["latin1"])).unwrap();
+    let mut r = BufReader::new(conn.reader);
+    assert_eq!(read_line(&mut r), "alive");
+    assert!(conn.handle.try_closed().is_none());
+    conn.handle.close();
+    let closed = block_on(conn.handle.closed());
+    assert!(closed.stderr.contains("caf\u{fffd}") && closed.stderr.contains("second line"), "{closed:?}");
+}
+
+#[test]
 fn unknown_transports_run_battleground_net_programs() {
     let dir = Dir::new("ext");
     dir.script(

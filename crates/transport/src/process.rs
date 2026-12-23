@@ -336,13 +336,22 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
             .name(format!("bg-transport-err-{}", target.host))
             .spawn(move || {
                 let mut r = BufReader::new(stderr);
-                let mut line = String::new();
+                let mut line = Vec::new();
                 loop {
                     line.clear();
-                    match futures_lite::future::block_on(r.read_line(&mut line)) {
-                        Ok(0) | Err(_) => break,
+                    match futures_lite::future::block_on(r.read_until(b'\n', &mut line)) {
+                        Ok(0) => break,
                         Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            // Never close the pipe while the command lives: its next
+                            // write would get SIGPIPE. Swallow the rest.
+                            let _ = futures_lite::future::block_on(futures_lite::io::copy(r, futures_lite::io::sink()));
+                            break;
+                        }
                     }
+                    // Not every program writes UTF-8 (a Latin-1 banner, a plugin's junk).
+                    let line = String::from_utf8_lossy(&line);
                     let text = line.trim_end();
                     if let Some(facts) = text.strip_prefix(FACT_PREFIX) {
                         let mut info = shared.info.lock().unwrap();
@@ -357,7 +366,8 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
                         continue;
                     }
                     if forward {
-                        eprintln!("{text}");
+                        // Our own stderr may be a closed pipe (`bgr … 2>&1 | head`).
+                        let _ = writeln!(std::io::stderr(), "{text}");
                     }
                     let mut t = tail.lock().unwrap();
                     if t.len() == STDERR_LINES {
