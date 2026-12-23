@@ -15,6 +15,20 @@
 //! the core's clock. The core accepts it from any process in the terminal's
 //! tree and rejects a pid outside it (checked by hand against 0.1.23, see
 //! the design doc); a hook writing to `/dev/tty` works.
+//!
+//! # Which pid
+//!
+//! A record **belongs to the pid in it** (herdr-core `src/resume.rs`, v0.1.23).
+//! The core drops it 2 s after that process exits (`EXIT_GRACE_MS`), and uses
+//! it only once its owner is gone. So the pid must be the **agent's own
+//! long-lived process** (Claude), never the hook's own pid and never a shell
+//! the agent started to run the hook: a record owned by a `sh -c` that
+//! exits with the hook is gone 2 s later and the resume silently never
+//! happens. `getppid()` is the agent only when the agent runs the hook with
+//! no shell in between, which a compound hook command does not guarantee.
+//! Get it with [`agent_pid`], or from hc: `Terminal.pid` of `$HC_TERMINAL_ID`
+//! (the agent when it is the terminal's root, which is how Battleground
+//! launches it).
 
 use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -99,9 +113,42 @@ pub fn token_from_env() -> Option<String> {
     std::env::var(ENV_TOKEN).ok().filter(|t| !t.is_empty())
 }
 
+/// The nearest ancestor of this process whose command (`ps comm`, a name or a
+/// path) satisfies `is_agent`: the agent a hook runs under, however many
+/// shells sit between. None when there isn't one (or `ps` is missing).
+///
+/// Uses `ps`; the command name can be truncated (Linux, 15 characters) and
+/// is the real executable, which for a node-based agent may be `node`. Check
+/// what the agent shows up as before relying on it; hc's `Terminal.pid` is the
+/// other way.
+pub fn ancestor_pid(is_agent: impl Fn(&str) -> bool) -> Option<u32> {
+    let mut pid = std::os::unix::process::parent_id();
+    for _ in 0..32 {
+        if pid <= 1 {
+            return None;
+        }
+        let out = std::process::Command::new("ps").args(["-o", "ppid=,comm=", "-p", &pid.to_string()]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (ppid, comm) = text.trim().split_once(char::is_whitespace)?;
+        if is_agent(comm.trim()) {
+            return Some(pid);
+        }
+        pid = ppid.trim().parse().ok()?;
+    }
+    None
+}
+
+/// [`ancestor_pid`] for a program by file name (`"claude"`).
+pub fn agent_pid(program: &str) -> Option<u32> {
+    ancestor_pid(|comm| crate::program_name(comm) == program)
+}
+
 /// Send `resume` for process `pid` to the controlling terminal. A hook's
 /// stdout goes to its program, not the terminal, so this opens `/dev/tty`.
 /// Errors when there is no token (not under herdr-core) or no terminal.
+///
+/// **`pid` must be the agent's own process** (see the module docs), not the
+/// hook's parent: the core drops the record 2 s after its owner exits.
 pub fn send(resume: &Resume, pid: u32) -> Result<()> {
     let token = token_from_env().context("no OSC7577_TOKEN: not in a herdr-core terminal")?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
