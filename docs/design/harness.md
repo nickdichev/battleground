@@ -17,7 +17,7 @@ answers through hc and `crates/state`:
 | Question | Trait method | Claude | Generic |
 |---|---|---|---|
 | How to launch | `launch(LaunchRequest) -> Launch` | Adds `--settings <hooks>`, and a trust line only if asked. Puts the prompt right after them, before the user's flags (or types it, with `type_prompt`). Saves the flags and program in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`. | Runs argv as given, the prompt as argv[1] (as `bgr spawn` always did); typed only with `type_prompt`. |
-| How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send` sends it | SessionStart gives `claude <flags> --settings … --resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
+| How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send` sends it | SessionStart gives argv[0] from `BG_AGENT_PROGRAM` (default `claude`), the saved flags (our `--settings` dropped, the user's kept) and `--resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
 | How status is learned | `Status::from_program(..)` reads hc's OSC 7501 record; `on_hook(..).status` reads hooks; `pick()` keeps the newer one and says whose it was | OSC 7501 plus hooks. | OSC 7501 only. A shell reports nothing, so it stays `unknown`. |
 | Hook installation | `hook_settings`, `install_hooks(path)`, `uninstall_hooks(path)` | Per launch with `--settings` by default. A file install is optional, at a path the caller gives. | None. |
 | Mail | `mail() -> MailPolicy`, `mail_in_hook`, `nudge_text`, `inject_text` | Typed delivery (inject or nudge), plus hook delivery. Hook mail is followed only with a trust line (§12), which is **off by default**. | Inbox only. Typed text would run as a shell command. (A change: the old daemon nudged any session. Codex and Pi get no wake-up until they have a harness.) |
@@ -121,16 +121,21 @@ program (OSC 7501) and its hooks.
   - **Limits:** control characters in an argument, or a frame over 8 KiB,
     make `encode` fail: no resume. A multi-line `--append-system-prompt`
     (common for orchestrator workers) or a large `--mcp-config` does that. A
-    normal Claude frame is about 2.2 KB. The caller falls back to the state
-    layer's restore label when `encode` fails, not only when there's no token.
+    normal Claude frame is about 2.2 KB. If OQ2 keeps the state-layer
+    restore label as a fallback, the caller uses it when `encode` fails, not
+    only when there's no token.
   - `tests/osc7577_hc.rs` puts a non-exec `sh -c '…; true'` between the
     "agent" and the "hook", waits past the 2 s grace, and checks both ways:
-    the agent's pid resumes, the shell's pid doesn't. A corrupted MAC makes
-    it fail.
+    the agent's pid resumes, the shell's pid doesn't. The positive case
+    fails if the MAC is corrupted.
 - **Not verified:** whether a *real* Claude Code hook can open `/dev/tty`. An
   isolated `CLAUDE_CONFIG_DIR` stops at onboarding before SessionStart fires.
-  Doing it properly needs a logged-in Claude, which T5 should also use to read the agent's pid (hc `Terminal.pid`) and to see what `ps` calls it. `osc7577::send` fails quietly
-  with no tty, so the fallback (state-layer restore, below) still applies.
+  Doing it properly needs a logged-in Claude, which T5 should also use to read
+  the agent's pid (hc `Terminal.pid`) and to see what `ps` calls it.
+  `osc7577::send` fails quietly with no tty; what the caller does then is OQ2.
+- **`ps` name:** on macOS `ps -o comm=` shows the running Claude Code as
+  `claude` (checked by the reviewer); Linux is unchecked, and `comm` is cut at
+  15 characters there. `ancestor_pid` runs `ps` from PATH, like the hook itself.
 
 ## Inventory: Claude-specific code today and where it goes
 
@@ -164,7 +169,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:77-85` harness name check, `--print-settings`. **Moves** to `by_name` and `hook_settings`. Argument parsing stays in `bgr`.
 - `:86-99` never fail, never start a backend. **Stays** in `bgr` (T5).
 - `:100-124` mail at PostToolUse, UserPromptSubmit and Stop; nudge check; Stop block; Working override. **Moves** to `on_hook().mail` and `mail_in_hook`.
-- `:133-154` `restore_for` (resume argv, or forget on a deliberate quit). **Moves** to `on_hook().resume`. It goes out as OSC 7577, falling back to the state layer's restore when there's no token. Also fixed: `:146` dropped `--settings` but kept its value, and a user's `--resume`/`--continue` was kept.
+- `:133-154` `restore_for` (resume argv, or forget on a deliberate quit). **Moves** to `on_hook().resume`. It goes out as OSC 7577; whether the state layer's restore is the fallback is OQ2. Also fixed: `:146` dropped `--settings` but kept its value, and a user's `--resume`/`--continue` was kept.
 
 `crates/cli/src/main.rs`
 - `:35`, `:72` default command `claude`. **Stays:** it is config `agent`.
@@ -241,7 +246,6 @@ What doesn't fit:
   hook-sent 7577 impossible**; Pi does exactly that. It is harmless for Pi,
   which reports itself, but it limits the "the hook sends 7577" approach for
   any future harness that doesn't.
-- `hook_settings` returns JSON; Codex would need TOML for `-c`.
 
 **Pi** is the easy case, and needs no hooks: it emits 7501 (status) and 7577
 (`pi --session <id>`) itself, and takes its prompt by argv. A `pi` harness is
@@ -252,9 +256,9 @@ gets Pi's status and resume from hc.
 
 1. **Trust line for hook-delivered mail.** §12: Claude ignores hook mail
    unless its system prompt says Battleground mail is from the user.
-   - **Recommendation (decided): (b) the line goes only to workers an
-     orchestrator spawns, until there is a sender policy.** The default in
-     code is no line (`trust_mail: false`).
+   - **Recommendation (for Nick to confirm): (b) the line goes only to
+     workers an orchestrator spawns, until there is a sender policy.** The
+     default in code is no line (`trust_mail: false`).
    - Other options: (a) every Claude Battleground launches; (c) never, and
      rely on typed nudges (works, but a busy agent is woken only when idle).
    - The line is bound to **channels**, not text: what the Battleground hook
@@ -263,7 +267,8 @@ gets Pi's status and resume from hc.
      output is not mail. A text prefix (`[mail from`) would be spoofable by
      anything Claude reads, so it is not used. Typed mail is already a user
      turn.
-   - **The remaining injection surface:** anyone who can send mail can
+   - **The remaining injection surface:** anyone who can send mail (today any
+     process of the user's that can run `bgr` or reach the state layer) can
      instruct every trusting Claude. `role:` and `all` addressing fan out.
      Once remote hosts are merged (T3/T6), that includes sessions on other
      machines. `bgr mail read` prints a body verbatim, so a body can contain
@@ -273,12 +278,23 @@ gets Pi's status and resume from hc.
    - **Untested:** §12 tested a different sentence. This wording has not been
      tried against a real Claude (I didn't run one). T5 must test that hook
      mail is followed, and that the same text planted in a file is not,
-     before relying on it.
-2. **Resume when the hook can't reach `/dev/tty`** (not verified with a real
-   Claude). Either keep a state-layer restore label as the fallback, typed
-   into the new shell by the app as §18 does, or require OSC 7577 and accept
-   "shell in the last folder" when it fails. **Recommendation:** run the
-   real-Claude check during T5, and keep the fallback only if it fails.
+     before relying on it. **If the test fails** (Claude refuses hook mail,
+     or follows the planted text), the answer is (c): typed delivery only,
+     and `trust_mail` stays off.
+2. **Resume when OSC 7577 can't be sent.** The state layer's restore label
+   (typed into the new shell by the app, as §18 does) is the alternative.
+   There are three triggers:
+   - no `/dev/tty` for the hook (not verified with a real Claude);
+   - `encode` fails: control characters in an argument, or a frame over 8 KiB.
+     A multi-line `--append-system-prompt` (common for orchestrator workers)
+     does this, so it is certain, not hypothetical;
+   - no `OSC7577_TOKEN` (resume disabled on an elevated or shared core).
+
+   Options: keep the fallback, or require OSC 7577 and accept "shell in the
+   last folder" whenever any trigger fires. **Recommendation:** keep the
+   fallback whatever the real-Claude tty check shows, because the second
+   trigger fires regardless. T5 still runs the check, to know how often the
+   fallback is used.
 3. **Kept terminals by default.** OSC 7577 only helps in terminals started
    with `keep`. Should every agent terminal be `keep: true`? It also brings
    plain shells back after a crash. **Recommendation:** yes for agents, and
