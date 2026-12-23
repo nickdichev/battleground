@@ -708,6 +708,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-transport"
+version = "0.0.1"
+dependencies = [
+ "async-channel 2.5.0",
+ "async-io",
+ "battleground-config",
+ "battleground-proto",
+ "fastrand 2.5.0",
+ "futures-lite 2.6.1",
+ "libc",
+]
+
+[[package]]
 name = "bindgen"
 version = "0.71.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
