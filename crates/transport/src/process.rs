@@ -4,8 +4,9 @@
 //! Cleanup has to hold when this process is SIGKILLed and no destructor runs
 //! (spike-findings §19: a killed client left `battleground-link proxy`
 //! running). So:
-//! - the command runs in its own process group, which takes its children
-//!   (ssh's ProxyCommand, …) with it;
+//! - the command runs in its own session and process group, which takes its
+//!   children (ssh's ProxyCommand, …) with it, and has no controlling
+//!   terminal, so it can't stop on a prompt;
 //! - a watchdog `sh`, in another group and deaf to ^C, holds the read end of
 //!   a pipe only we can write to. When we die, for any reason, the pipe hits
 //!   EOF and it sends the group SIGTERM, then SIGKILL after the grace time;
@@ -283,7 +284,15 @@ fn watchdog_in(shell: &str, pgid: i32, grace: Duration) -> std::io::Result<std::
 
 pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result<Connection, Error> {
     let mut cmd = std::process::Command::new(&launch.program);
-    cmd.args(&launch.args).process_group(0);
+    cmd.args(&launch.args);
+    // A session of its own: its group leader (so the group can be killed
+    // whole) with no controlling terminal, so anything that would prompt
+    // (ssh's password or host-key question) fails at once instead of
+    // stopping on SIGTTIN in a background group of ours.
+    // SAFETY: setsid is async-signal-safe; it can't fail in a fresh child.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
     for (k, v) in &launch.env {
         match v {
             Some(v) => cmd.env(k, v),

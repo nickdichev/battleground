@@ -199,6 +199,54 @@ fn closing_kills_the_whole_group_even_if_it_ignores_sigterm() {
     wait_until("the host and its child to die", 5, || pids.iter().all(|p| !alive(*p)));
 }
 
+/// Prints `tty` when it can open a controlling terminal, else `no-tty`, to
+/// stdout and to `out` when given.
+fn tty_probe(dir: &Dir, out: Option<&Path>) -> PathBuf {
+    let save = out.map(|o| format!("echo \"$r\" > {p}.tmp && mv {p}.tmp {p}\n", p = o.display())).unwrap_or_default();
+    dir.script("ttyprobe", &format!("if (exec 3</dev/tty) 2>/dev/null; then r=tty; else r=no-tty; fi\n{save}echo \"$r\"\nexec cat"))
+}
+
+#[test]
+fn the_command_has_no_terminal_and_leads_its_own_session() {
+    let dir = Dir::new("tty");
+    let probe = tty_probe(&dir, None);
+    let conn = dir.transports().connect(&command(&[probe.to_str().unwrap()])).unwrap();
+    let mut r = BufReader::new(conn.reader);
+    assert_eq!(read_line(&mut r), "no-tty");
+    let pid = conn.handle.info().pid as i32;
+    // SAFETY: plain queries.
+    let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+    assert_eq!((sid, pgid), (pid, pid));
+}
+
+/// The same from a client that has a terminal (`bgr` in a shell): before,
+/// the command shared it and a prompt stopped it on SIGTTIN.
+#[test]
+fn a_client_with_a_terminal_doesnt_lend_it_to_the_command() {
+    let script = ["/usr/bin/script", "/bin/script"].into_iter().find(|p| Path::new(p).exists());
+    let Some(script) = script else {
+        eprintln!("skipped: no script(1) to give the client a terminal");
+        return;
+    };
+    let dir = Dir::new("ctty");
+    let out = dir.0.join("result");
+    let probe = tty_probe(&dir, Some(&out));
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    let helper = format!("{exe} helper_client --exact --nocapture --test-threads=1");
+    let mut c = Command::new(script);
+    if cfg!(target_os = "macos") {
+        c.args(["-q", "/dev/null", "/bin/sh", "-c", &helper]);
+    } else {
+        c.args(["-q", "-e", "-c", &helper, "/dev/null"]);
+    }
+    let mut client = c.env("BG_TRANSPORT_HELPER", &probe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    wait_until("the probe to run", 10, || out.exists());
+    let got = std::fs::read_to_string(&out).unwrap();
+    let _ = client.kill();
+    let _ = client.wait();
+    assert_eq!(got.trim(), "no-tty");
+}
+
 /// Not a test on its own: `killed_client_leaves_nothing_running` runs this
 /// binary again with BG_TRANSPORT_HELPER set, to be a client it can SIGKILL.
 #[test]

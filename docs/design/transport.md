@@ -138,8 +138,9 @@ clone is alive, and dropping the last one stops it.
 The command must not outlive us, even if we are SIGKILLed (findings §19: a
 killed client left `battleground-link proxy` running).
 
-- The command runs in **its own process group**, so its children (ssh's
-  ProxyCommand and so on) go with it.
+- The command runs in **its own session** (`setsid`): it leads its own
+  process group, so its children (ssh's ProxyCommand and so on) go with it,
+  and it has **no controlling terminal**.
 - **A watchdog `sh`** in another process group ignores ^C and HUP. It reads
   the group id, then blocks on a pipe that only we hold the write end of.
   When we die for any reason, the pipe hits EOF. The watchdog sends the
@@ -153,12 +154,23 @@ killed client left `battleground-link proxy` running).
   - dropping the connection kills both;
   - SIGKILLing a client process (the test binary run again as a helper)
     kills both within the grace time;
-  - with the watchdog disabled, the SIGKILL test fails.
+  - with the watchdog disabled, the SIGKILL test fails;
+  - the command leads its own session and can't open `/dev/tty`, also when
+    the client has a terminal (run under `script`).
 - **Limits:**
   - A process that leaves the group on purpose (`setsid`, ssh's
     ControlPersist master) is not killed. That is intended.
-  - The command has no terminal, so it must never prompt. ssh runs with
-    `BatchMode=yes` (open question 5).
+  - The command has no terminal, so nothing it runs can prompt. A prompt
+    fails at once (`/dev/tty: Device not configured`), and the message is
+    in `Closed.stderr`, instead of the command stopping on SIGTTIN and the
+    connection hanging. ssh runs with `BatchMode=yes` as well (open
+    question 5).
+  - **This is a change for `bgr`.** Today `bgr` runs a `command="ssh …"`
+    host in its own foreground group, so ssh can ask for a password, a key
+    passphrase or a new host key in the shell. Once `bgr` moves onto this
+    crate (T5), those entries can no longer prompt. Use `transport="ssh"`
+    with a key in the agent, or run `ssh HOST` once by hand for a new host
+    key.
 
 ## What a transport reports about itself
 
