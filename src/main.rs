@@ -17,19 +17,22 @@ use canvas::CanvasView;
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(CanvasView::new);
-                    window.focus(&view.focus_handle(cx), cx);
-                    view
-                },
-            )
-            .unwrap();
+        // open_window is async in gpui 0.3: the handle arrives when the task resolves.
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // gpui 0.3 caps an inactive window at 30 fps by default. A canvas full of
+                // busy terminals must stay at the display rate while another app has focus.
+                // low_power_frame_interval stays at gpui's default (30 fps in Low Power Mode).
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = cx.new(CanvasView::new);
+                window.focus(&view.focus_handle(cx), cx);
+                view
+            },
+        );
         cx.activate(true);
 
         // Cmd-Q quits; closing the window quits too.
@@ -42,17 +45,23 @@ fn main() {
         })
         .detach();
 
-        #[cfg(feature = "screenshot")]
-        if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
-            if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
-                screenshot::run_scene(window, dir.into(), scene, cx);
-            } else if std::env::var("BG_STRESS").is_ok() {
-                screenshot::run_stress(window, dir.into(), cx);
-            } else {
-                screenshot::run_demo(window, dir.into(), cx);
-            }
-        }
-        let _ = window;
+        cx.spawn(async move |cx| {
+            let window = opening.await.unwrap();
+            cx.update(|cx| {
+                #[cfg(feature = "screenshot")]
+                if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
+                    if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
+                        screenshot::run_scene(window, dir.into(), scene, cx);
+                    } else if std::env::var("BG_STRESS").is_ok() {
+                        screenshot::run_stress(window, dir.into(), cx);
+                    } else {
+                        screenshot::run_demo(window, dir.into(), cx);
+                    }
+                }
+                let _ = (window, cx);
+            })
+        })
+        .detach();
     });
 }
 
@@ -150,7 +159,8 @@ mod screenshot {
                 executor.timer(Duration::from_secs(5)).await;
                 window
                     .update(cx, |view, window, _| {
-                        eprintln!("{name}: {}", view.frame_stats.summary());
+                        let active = window.is_window_active();
+                        eprintln!("{name}: {}", view.frame_stats.summary(5.0, active));
                         let img = window.render_to_image().expect("render_to_image");
                         img.save(dir.join(format!("{name}.png"))).unwrap();
                     })

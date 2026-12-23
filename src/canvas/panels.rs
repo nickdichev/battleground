@@ -223,7 +223,7 @@ impl CanvasView {
                 .text_size(px(12.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -317,7 +317,7 @@ impl CanvasView {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(canvas(|_, _, _| {}, paint).absolute().size_full())
                 .into_any_element(),
         )

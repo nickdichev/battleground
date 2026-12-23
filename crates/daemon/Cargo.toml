@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 battleground-proto = { path = "../proto" }
 battleground-config = { path = "../config" }
-libghostty-vt = "0.2.2"
+libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["vendored"] }
 portable-pty = "0.9"
 anyhow = "1"
 libc = "0.2"
