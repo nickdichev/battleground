@@ -1,0 +1,10 @@
+[
+  {"t": 0.10, "type": "wheel", "x": 600, "y": 350, "dx": 40, "dy": 30, "phase": "began"},
+  {"t": 0.12, "type": "wheel", "x": 600, "y": 350, "dx": 40, "dy": 30, "phase": "moved"},
+  {"t": 0.14, "type": "wheel", "x": 600, "y": 350, "dx": 40, "dy": 30, "phase": "moved"},
+  {"t": 0.16, "type": "wheel", "x": 600, "y": 350, "dx": 0, "dy": 0, "phase": "ended"},
+  {"t": 0.30, "type": "magnify", "x": 150, "y": 300, "delta": 0.0, "phase": "began"},
+  {"t": 0.32, "type": "magnify", "x": 150, "y": 300, "delta": 0.4, "phase": "moved"},
+  {"t": 0.34, "type": "magnify", "x": 150, "y": 300, "delta": 0.4, "phase": "moved"},
+  {"t": 0.36, "type": "magnify", "x": 150, "y": 300, "delta": 0.0, "phase": "ended"}
+]
