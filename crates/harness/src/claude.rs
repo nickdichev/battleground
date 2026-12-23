@@ -199,8 +199,14 @@ fn write_settings(path: &Path, v: &Value) -> Result<()> {
         path.display()
     );
     let tmp = path.with_extension("json.bg-tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v)? + "\n")?;
-    // The new file would get the umask's mode; settings can hold secrets in `env`.
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // 0600 from the start: settings can hold secrets in `env`.
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all((serde_json::to_string_pretty(v)? + "\n").as_bytes())?;
+    }
+    // Then the original's mode, if there was one.
     if let Some(m) = meta {
         std::fs::set_permissions(&tmp, m.permissions())?;
     }
