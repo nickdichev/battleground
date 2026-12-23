@@ -18,14 +18,9 @@ serde_json = "1"
 # Kitty images become gpui images (BGRA frames); png for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
-# gpui from Zed's repo, pinned to a release tag. crates.io `gpui` is a year stale.
-gpui = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10" }
+gpui = "0.3.0"
 # runtime_shaders: compile Metal shaders at startup, so the build doesn't need Xcode's `metal` tool.
-gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10", features = ["font-kit", "runtime_shaders"] }
-
-[patch.crates-io]
-# Copied from Zed's workspace Cargo.toml; git dependents don't inherit it.
-async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [features]
 # Dev-only: BG_SHOT_DIR=dir cargo run --features screenshot

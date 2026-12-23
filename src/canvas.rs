@@ -6,7 +6,7 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla,
     InputHandler, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, UTF16Selection,
+    MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size, UTF16Selection,
     Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
@@ -730,7 +730,7 @@ impl CanvasView {
     }
 
     /// Scroll over the focused terminal goes to the terminal (scrollback, or the app).
-    fn scroll_terminal(&mut self, ev: &ScrollWheelEvent) -> bool {
+    fn scroll_terminal(&mut self, ev: &ScrollEvent) -> bool {
         if ev.modifiers.platform || ev.modifiers.control {
             return false;
         }
@@ -754,7 +754,7 @@ impl CanvasView {
         true
     }
 
-    fn on_scroll(&mut self, ev: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.scroll_terminal(ev) {
             cx.notify();
             return;
@@ -1081,12 +1081,14 @@ impl CanvasView {
                 offset: point(px(0.), px(0.)),
                 blur_radius: px((24. * z).max(6.)),
                 spread_radius: px((4. * z).max(2.)),
+                inset: false,
             }],
             _ => vec![gpui::BoxShadow {
                 color: Hsla::from(rgb(0x000000)).opacity(0.3),
                 offset: point(px(0.), px(2.)),
                 blur_radius: px(6.),
                 spread_radius: px(0.),
+                inset: false,
             }],
         };
         let attn_chip = attn.and_then(|(s, k)| Some((attention::state_label(s, k.as_deref())?, attention::state_color(s)?, s.needs_user())));
@@ -1372,7 +1374,7 @@ impl Render for CanvasView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_pinch(cx.listener(Self::on_pinch))
             .child(
                 canvas(|_, _, _| {}, move |bounds, _, window, _| paint_grid(bounds, cam, window))

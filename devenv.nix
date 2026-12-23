@@ -10,6 +10,7 @@
   # Rust for the app (gpui wants recent stable).
   languages.rust = {
     enable = true;
+    channel = "stable";
     components = [
       "rustc"
       "cargo"

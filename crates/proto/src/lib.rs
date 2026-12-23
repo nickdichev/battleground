@@ -318,6 +318,7 @@ pub enum ClientMsg {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonMsg {
     Hello { version: u32, hostname: String },
     Sessions(Vec<SessionInfo>),

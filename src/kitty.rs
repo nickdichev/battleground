@@ -167,7 +167,7 @@ pub fn paint(placed: &[Placed], below_text: bool, origin: gpui::Point<Pixels>, s
                 px((p.row as f32 * cell.1 + p.offset.1 as f32) * scale.1),
             );
         let bounds = Bounds::new(at, size(px(p.pixels.0 as f32 * scale.0), px(p.pixels.1 as f32 * scale.1)));
-        let _ = window.paint_image(bounds, Default::default(), p.image.clone(), 0, false);
+        let _ = window.paint_image(bounds, bounds, Default::default(), p.image.clone(), 0, false);
     }
 }
 

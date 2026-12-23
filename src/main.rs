@@ -17,19 +17,18 @@ use canvas::CanvasView;
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(CanvasView::new);
-                    window.focus(&view.focus_handle(cx), cx);
-                    view
-                },
-            )
-            .unwrap();
+        // open_window is async in gpui 0.3: the handle arrives when the task resolves.
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = cx.new(CanvasView::new);
+                window.focus(&view.focus_handle(cx), cx);
+                view
+            },
+        );
         cx.activate(true);
 
         // Cmd-Q quits; closing the window quits too.
@@ -42,17 +41,23 @@ fn main() {
         })
         .detach();
 
-        #[cfg(feature = "screenshot")]
-        if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
-            if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
-                screenshot::run_scene(window, dir.into(), scene, cx);
-            } else if std::env::var("BG_STRESS").is_ok() {
-                screenshot::run_stress(window, dir.into(), cx);
-            } else {
-                screenshot::run_demo(window, dir.into(), cx);
-            }
-        }
-        let _ = window;
+        cx.spawn(async move |cx| {
+            let window = opening.await.unwrap();
+            cx.update(|cx| {
+                #[cfg(feature = "screenshot")]
+                if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
+                    if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
+                        screenshot::run_scene(window, dir.into(), scene, cx);
+                    } else if std::env::var("BG_STRESS").is_ok() {
+                        screenshot::run_stress(window, dir.into(), cx);
+                    } else {
+                        screenshot::run_demo(window, dir.into(), cx);
+                    }
+                }
+                let _ = (window, cx);
+            })
+        })
+        .detach();
     });
 }
 
