@@ -38,11 +38,16 @@ pub struct Options {
     pub ping_timeout: Duration,
     /// A connected machine that hasn't answered a probe for this long, and
     /// sent nothing else meanwhile, is shown [`crate::Link::Silent`] until
-    /// it answers (`None`: no probes; a call out holds it off up to 30 s). This bounds how long a silent line (a frozen
-    /// network, a sleeping laptop, a `--via` command without keepalive)
-    /// goes unnoticed: about this plus `poll_interval`. Default 5 s; see
-    /// the crate docs for why.
+    /// it answers (`None`: no probes). This bounds how long a silent line
+    /// (a frozen network, a sleeping laptop, a `--via` command without
+    /// keepalive) goes unnoticed: about this plus `poll_interval`, or up to
+    /// 20 s after the machine was last heard while a call of this client's
+    /// to it is out. Default 5 s; see the crate docs for why.
     pub probe_timeout: Option<Duration>,
+    /// How long a call out holds the probe's verdict off, counted from the
+    /// last thing heard from the machine. For this crate's tests; not API.
+    #[doc(hidden)]
+    pub busy_cap: Duration,
     /// Machines (and the local core) older than this are refused.
     pub min_version: Version,
     pub backoff: Backoff,
@@ -70,6 +75,7 @@ impl Options {
             poll_interval: Duration::from_millis(500),
             ping_timeout: Duration::from_secs(5),
             probe_timeout: Some(Duration::from_secs(5)),
+            busy_cap: conn::BUSY_CAP,
             min_version: MIN_VERSION,
             backoff: Backoff::new(),
         }
@@ -233,6 +239,18 @@ impl Client {
     /// or the call is refused (`invalid_params`) before it goes. Not for
     /// `hello`, `terminal.attach` or `events.subscribe`, whose channels need
     /// [`Self::attach`] and [`Self::subscribe`].
+    ///
+    /// hc answers some methods itself, whatever `on` says: `server.*`,
+    /// `machine.*`, `templates.list`, `rpc.discover`, an unknown method
+    /// (`unknown_method`), and `terminal.list` (from its own view of each
+    /// machine). `server.status` "on b" is the local core's status, not
+    /// b's. Such a reply says nothing about the machine, so it isn't heard
+    /// from it (see the crate docs, "A silent line"); only the methods hc
+    /// forwards are (`doc.*`, `file.*`, `machine.exec`, `terminal.run`, and
+    /// the `terminal.*` calls on one of its terminals), and not even those
+    /// when the local core rejects the call itself with `invalid_params`
+    /// (a `terminal.*` call with no string `terminal`, a `terminal.put`
+    /// whose `data` isn't base64): that reply never reached the machine.
     pub async fn call_raw(&self, method: &str, params: Value, about: &Machine) -> Result<Value, Error> {
         let refuse = |message: String, hint: &str| Err(Error::Rpc(RpcError { kind: "invalid_params".into(), message, hint: Some(hint.into()) }));
         if matches!(method, "hello" | "terminal.attach" | "events.subscribe") {

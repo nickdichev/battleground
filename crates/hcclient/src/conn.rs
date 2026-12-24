@@ -12,7 +12,7 @@
 //!   connected machine, notices a dead connection, and reconnects with
 //!   [`Backoff`], subscribing and attaching again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -44,22 +44,72 @@ const PROBE_DOC: &str = "hcclient-probe";
 
 /// While a call of this client's to a machine is out, its probe waiting
 /// behind the call says nothing: a big reply on a slow line takes long. Up
-/// to this long without hearing from the machine, so a hung core is still
-/// caught.
-const BUSY_CAP: Duration = Duration::from_secs(30);
+/// to this long since the machine was last heard, however the calls come
+/// and go, so a hung core is still caught. Below hc's own 30 s call
+/// timeout, so the verdict lands before hc answers the probe and the calls
+/// `unavailable` (which would show the line down and up again).
+pub(crate) const BUSY_CAP: Duration = Duration::from_secs(20);
 
 /// Calls that wait on purpose (for a program, a quiet pause, a command):
 /// their being out is no sign of traffic on the line.
 const WAITS: &[&str] = &["terminal.wait", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.run", "machine.exec"];
+
+/// The methods hc forwards to the machine their `on` or `terminal` names:
+/// only a reply to one of these can have come from that machine. hc
+/// answers the rest itself, whatever `on` says, so they never count as
+/// heard from it (nor as traffic on its line).
+///
+/// Measured with hc 0.1.23 against two isolated cores, b added to a with
+/// `--via` and its link stopped (SIGSTOP), one call each about b:
+/// - these waited for b (no reply in 8 s), including with bad params
+///   (`doc.get` with no, empty or numeric `name`, `file.read` with no
+///   `path`, `doc.set` with no or a stale `version`, a terminal b doesn't
+///   have, an unknown param), except the ones the local core rejects
+///   itself with `invalid_params` (below).
+/// - answered at once by a: `server.status`, `templates.list`,
+///   `machine.list`, `.connect`, `.rename`, `.rm`, `.add`, `rpc.discover`,
+///   `events.subscribe`, the between-core `terminal.put_begin`, `_chunk`,
+///   `_finish`, `_abort`, and unknown methods (`unknown_method`).
+///   `terminal.list` answered after 3 s, from a's view of b. Not sent:
+///   `hello` (its own), `server.stop`, `server.restart`.
+/// - also answered at once by a, `invalid_params`, though listed: a
+///   `terminal.*` call with no or a non-string `terminal`, `terminal.wait`
+///   with neither `terminal` nor valid `children`, and `terminal.put` with
+///   no `name`, `data` that isn't base64, or over 8 MB. So an
+///   `invalid_params` reply never counts as heard.
+const FORWARDED: &[&str] = &[
+    "doc.get",
+    "doc.set",
+    "file.read",
+    "file.write",
+    "file.edit",
+    "machine.exec",
+    "terminal.run",
+    "terminal.get",
+    "terminal.read",
+    "terminal.label",
+    "terminal.keep",
+    "terminal.kill",
+    "terminal.rm",
+    "terminal.send",
+    "terminal.wait",
+    "terminal.keys",
+    "terminal.interrupt",
+    "terminal.put",
+    "terminal.attach",
+];
 
 struct Pending {
     tx: Sender<Reply>,
     hook: Option<Hook>,
     /// The machine it is about.
     about: Option<String>,
-    /// When it went, if its being out explains a late probe (not a probe,
-    /// not one of [`WAITS`]).
-    busy: Option<Instant>,
+    /// hc forwards it to that machine ([`FORWARDED`]): its reply is heard
+    /// from it.
+    forwarded: bool,
+    /// Its being out explains a late probe (forwarded, not a probe, not
+    /// one of [`WAITS`]).
+    busy: bool,
 }
 
 pub(crate) struct Live {
@@ -94,9 +144,10 @@ pub(crate) struct State {
     /// Machines hc calls connected that haven't answered a probe in time:
     /// how long the probe had waited.
     silent: BTreeMap<String, u64>,
-    /// When something last came from each machine (any reply about it, any
-    /// of its terminals' frames, events about it): a busy line whose probe
-    /// waits behind them is alive.
+    /// When something last came from each machine (any reply to a call hc
+    /// forwards to it, any of its terminals' frames, events about it, hc
+    /// newly calling it connected): a busy line whose probe waits behind
+    /// them is alive.
     heard: HashMap<String, Instant>,
     /// Probes on: input is confirmed by probe answers, not by polls.
     probing: bool,
@@ -137,6 +188,13 @@ impl State {
 
     /// Take in a fresh `machine.list` (or `terminal.list`'s machines).
     pub fn apply_machines(&mut self, fresh: Vec<MachineInfo>) {
+        let now = Instant::now();
+        for m in &fresh {
+            // hc has just (re)made the line: heard now, not when it went.
+            if m.link.is_connected() && !self.reported.get(&m.name).is_some_and(|o| o.link.is_connected()) {
+                self.heard.insert(m.name.clone(), now);
+            }
+        }
         self.reported = fresh.into_iter().map(|m| (m.name.clone(), m)).collect();
         // A machine hc no longer calls connected is hc's to report again.
         let reported = &self.reported;
@@ -493,10 +551,12 @@ impl Core {
             let Some(p) = st.pending.remove(&id) else {
                 return;
             };
-            // Anything but `unavailable` (the local core answering for it)
-            // came from the machine.
+            // A forwarded call's reply came from the machine, unless it is
+            // `unavailable` or `invalid_params` (the local core answering:
+            // it rejects some bad params itself, before forwarding).
             if let Some(m) = &p.about
-                && !matches!(&reply, Err(e) if e.kind == "unavailable")
+                && p.forwarded
+                && !matches!(&reply, Err(e) if e.kind == "unavailable" || e.kind == "invalid_params")
             {
                 st.heard_from(m, Instant::now());
             }
@@ -608,8 +668,9 @@ impl Core {
         st.next_id += 1;
         let id = st.next_id;
         let (tx, rx) = async_channel::bounded(1);
-        let busy = (!probe && !WAITS.contains(&method)).then(Instant::now);
-        st.pending.insert(id, Pending { tx, hook, about: on.map(String::from), busy });
+        let forwarded = FORWARDED.contains(&method);
+        let busy = forwarded && !probe && !WAITS.contains(&method);
+        st.pending.insert(id, Pending { tx, hook, about: on.map(String::from), forwarded, busy });
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if !st.send(epoch, frame::encode(0, frame::DATA, msg.to_string().as_bytes())) {
             st.pending.remove(&id);
@@ -794,13 +855,8 @@ impl Core {
             let st = self.lock();
             let connected: Vec<String> = st.reported.values().filter(|m| m.usable()).map(|m| m.name.clone()).collect();
             let heard: HashMap<String, Instant> = connected.iter().filter_map(|n| Some((n.clone(), *st.heard.get(n)?))).collect();
-            // Each machine's oldest call out.
-            let mut busy: HashMap<String, Instant> = HashMap::new();
-            for p in st.pending.values() {
-                if let (Some(m), Some(at)) = (&p.about, p.busy) {
-                    busy.entry(m.clone()).and_modify(|t| *t = (*t).min(at)).or_insert(at);
-                }
-            }
+            // The machines with a call of ours out.
+            let busy: HashSet<String> = st.pending.values().filter(|p| p.busy).filter_map(|p| p.about.clone()).collect();
             (connected, heard, busy)
         };
         // A line hc calls down (or a machine removed): hc reports it; a new
@@ -826,11 +882,8 @@ impl Core {
                 Some(Err(TryRecvError::Closed)) => p.rx = None,
                 Some(Err(TryRecvError::Empty)) => {
                     let waited = p.sent.map_or(Duration::ZERO, |s| now - s);
-                    let heard = heard.get(name).copied();
-                    let quiet = heard.map(|h| now - h);
-                    // Out since the call went or since last heard, if later.
-                    let busy = busy.get(name).map(|&b| now - heard.map_or(b, |h| h.max(b)));
-                    if silent(waited, quiet, busy, limit) {
+                    let quiet = heard.get(name).map(|&h| now - h);
+                    if silent(waited, quiet, busy.contains(name), limit, self.opts.busy_cap) {
                         verdicts.push((name.clone(), Some(waited.as_millis() as u64)));
                     }
                 }
@@ -972,12 +1025,13 @@ impl Core {
 }
 
 /// The probe's verdict: its probe has waited `waited`, nothing came from
-/// the machine for `quiet` (`None`: never), and a call of ours to it has
-/// been out, with nothing heard, for `busy` (`None`: none out). Silent when
-/// the probe and the machine are quiet for `limit`, unless a call out
-/// explains it, and that only up to [`BUSY_CAP`].
-fn silent(waited: Duration, quiet: Option<Duration>, busy: Option<Duration>, limit: Duration) -> bool {
-    let explained = busy.is_some_and(|b| b < BUSY_CAP);
+/// the machine for `quiet` (`None`: never), and `busy` if a call of ours to
+/// it is out. Silent when the probe and the machine are quiet for `limit`,
+/// unless a call out explains it, and that only while the machine is quiet
+/// for less than `cap` ([`BUSY_CAP`]): counted from the last thing heard,
+/// not from any call, so calls that come and go can't renew it.
+fn silent(waited: Duration, quiet: Option<Duration>, busy: bool, limit: Duration, cap: Duration) -> bool {
+    let explained = busy && quiet.is_some_and(|q| q < cap);
     waited >= limit && quiet.is_none_or(|q| q >= limit) && !explained
 }
 
@@ -1008,16 +1062,19 @@ mod tests {
     #[test]
     fn a_call_out_holds_off_silence_up_to_the_cap() {
         let s = Duration::from_secs;
-        let limit = s(5);
+        let (limit, cap) = (s(5), BUSY_CAP);
         // Nothing out, nothing heard: silent once the probe waited 5 s.
-        assert!(silent(s(6), None, None, limit));
-        assert!(silent(s(6), Some(s(6)), None, limit));
-        assert!(!silent(s(4), None, None, limit));
+        assert!(silent(s(6), None, false, limit, cap));
+        assert!(silent(s(6), Some(s(6)), false, limit, cap));
+        assert!(!silent(s(4), None, false, limit, cap));
         // Heard from lately: alive.
-        assert!(!silent(s(6), Some(s(1)), None, limit));
-        // A big reply on its way: alive, up to the cap.
-        assert!(!silent(s(20), Some(s(20)), Some(s(20)), limit));
-        assert!(silent(s(31), Some(s(31)), Some(s(31)), limit));
+        assert!(!silent(s(6), Some(s(1)), false, limit, cap));
+        // A big reply on its way: alive, up to the cap since last heard,
+        // however young the call out is (R1-a: calls that come and go).
+        assert!(!silent(s(19), Some(s(19)), true, limit, cap));
+        assert!(silent(s(21), Some(s(21)), true, limit, cap));
+        // Below hc's own 30 s call timeout.
+        assert!(BUSY_CAP < s(30));
     }
 
     /// R2: a call sent while hc calls the machine connected, though the
@@ -1035,5 +1092,35 @@ mod tests {
         // hc's own word that the line is down: refused before it went.
         st.apply_machines(vec![info("b", Link::Unreachable { since_ms: None, why: None })]);
         assert!(!st.hc_calls_usable("b"));
+    }
+
+    /// N-a: the same through a real call. hc forwards a write to a machine
+    /// it calls connected even while the probe shows it silent, then answers
+    /// `unavailable` after its own 30 s, worded without "during the call".
+    /// That must say "may have happened": it was seen applied after a thaw.
+    #[test]
+    fn a_call_to_a_silent_machine_may_have_happened() {
+        use battleground_transport::{Target, Transports};
+        // A connection nothing reads: the client's frames go to `out`.
+        let conn = Transports::new().connect(&Target::new("t", "local", &[("service", "cat")])).unwrap();
+        let core = Core::new(Options::with_dialer(Arc::new(|| Err(battleground_transport::Error::Config("unused".into())))));
+        let (out, sent) = async_channel::unbounded();
+        {
+            let mut st = core.lock();
+            st.live = Some(Live { epoch: 1, out, handle: conn.handle.clone() });
+            st.apply_machines(vec![info("b", Link::Connected)]);
+            st.set_silent("b", Some(5000));
+            assert!(!st.machines["b"].usable());
+        }
+        let mut call = Box::pin(core.call("doc.set", json!({"name": "bg-x", "on": "b"}), Some("b"), None));
+        assert!(future::block_on(future::poll_once(&mut call)).is_none());
+        assert!(sent.try_recv().is_ok(), "the call went");
+        let id = core.lock().pending.keys().copied().next().unwrap();
+        let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "b didn't answer within 30 s", "data": {"kind": "unavailable"}}});
+        core.dispatch(1, frame::Frame { channel: 0, kind: frame::DATA, payload: reply.to_string().into_bytes() });
+        let e = future::block_on(call).unwrap_err();
+        assert!(matches!(e, Error::LineLost { ref machine, .. } if machine == "b"), "{e:?}");
+        assert!(e.may_have_happened());
+        conn.handle.close();
     }
 }
