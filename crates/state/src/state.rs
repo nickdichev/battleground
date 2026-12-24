@@ -355,6 +355,23 @@ pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
     (t.status.as_ref()?.state == "idle").then_some("idle")
 }
 
+/// Test hook (`BGR_TEST_HOLD=FILE`, for `crates/cli/tests/cli.rs`):
+/// before `send_mail` reads a recipient again to type into it, say so
+/// (`FILE.at`) and wait while FILE exists (at most 60 s), so a test can
+/// change the recipient in between. Only in debug builds: a release build
+/// ignores the variable.
+async fn test_hold() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(f) = std::env::var_os("BGR_TEST_HOLD").map(PathBuf::from) else { return };
+        let _ = std::fs::write(f.with_extension("at"), "");
+        let end = Instant::now() + Duration::from_secs(60);
+        while f.exists() && Instant::now() < end {
+            async_io::Timer::after(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 pub(crate) fn name_of(t: &TerminalInfo) -> String {
     if let Some(n) = t.labels.get(labels::NAME).filter(|n| !n.is_empty()) {
         return clean(n);
@@ -885,6 +902,7 @@ impl State {
                 _ => None,
             };
             let Some(text) = text else { continue };
+            test_hold().await;
             // The record can be stale: read the recipient again, and type
             // only into the same live program, never into a bare shell.
             let Ok(now) = self.inner.term(&t.addr, self.inner.client.get(&t.addr)).await else { continue };
@@ -895,6 +913,11 @@ impl State {
             // record read before, or now): the Enter would answer its
             // dialog. The mail waits in the inbox; its hooks hand it over.
             if att.state == Shown::Blocked || self.typing_held(&now).is_some() {
+                continue;
+            }
+            // Read again: a turn may have begun since the listing (the hold
+            // above looked at the listing's record).
+            if policy.hooks && attention::hook_live(&now) && self.attention_of(&now, now_ms()).state == Shown::Working {
                 continue;
             }
             // hc types only once the program is quiet, and then re-checks

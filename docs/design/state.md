@@ -720,7 +720,8 @@ inbox. That hold covers every signal **at the check**; hc types later, once
 the program is quiet (up to ~60 s for a person's draft), and then re-checks
 only its own 7501 status. So two more rules cover a dialog that opens in that
 wait: a `working` Claude whose hooks run (its hook's report is for the
-program running now, in any state: `attention::hook_live`) gets neither a
+program running now, in any state: `attention::hook_live`), at the listing
+or on the record read again just before typing, gets neither a
 nudge nor an injection, whichever of its hook and its 7501 status is newer
 (the two come within ~0.1 s of each other at a turn's start, and a hook-only
 dialog leaves 7501 at `working`); its next PostToolUse or Stop hook hands

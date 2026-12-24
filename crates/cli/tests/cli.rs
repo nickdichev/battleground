@@ -1021,6 +1021,67 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(2));
 }
 
+/// B3: mail is held on the record read again just before typing, not only
+/// on the listing's. The recipient (on b, 1 s a round trip) is done at the
+/// listing, then starts a turn (hook and its own status `working`) before
+/// `send_mail` reads it again (held there by `BGR_TEST_HOLD`), and opens a
+/// hook-only dialog while hc would wait for quiet: nothing is typed into it.
+#[test]
+fn a_turn_that_starts_during_a_send_is_not_typed_into() {
+    let hc = need_hc!();
+    let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    };
+    let b = Core::new("turnb", hc.clone());
+    let a = Core::new("turn", hc);
+    let delay = a.dir.join("delay");
+    std::fs::write(&delay, "0.5").unwrap();
+    let out = a.hc(&["machine", "add", "--via", b.slow_via(&python, &delay).to_str().unwrap(), "--name", "b"]);
+    assert!(out.status.success(), "machine add: {}", err(&out));
+    wait_for("b connected", || a.machine_state("b") == "connected");
+
+    let bgr = env!("CARGO_BIN_EXE_bgr");
+    let d = b.dir.display();
+    // Done by its hook and idle by its own status until `go`; then working
+    // by both, a spinner for 2.5 s, and a question by its hook (an
+    // ExitPlanMode: an Enter approves the plan), read from the keyboard.
+    let agent = b.script(
+        "turn-agent",
+        &format!("'{bgr}' status done\nprintf '\\033]7501;state=idle:app=x\\007'; echo started\nwhile [ ! -e '{d}/go' ]; do sleep 0.05; done\n'{bgr}' status working\nprintf '\\033]7501;state=working:app=x\\007'; : > '{d}/switched'\ni=0; while [ $i -lt 25 ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve the plan?'\nstty -icanon min 0 time 1; cat > '{d}/drained'; stty icanon\necho; echo 'Approve the plan?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog'\nexec cat"),
+    );
+    let dir = b.dir.join("turn");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&agent, dir.join("claude")).unwrap();
+    let t = b.spawn(&["--name", "ag", "--", dir.join("claude").to_str().unwrap()]);
+    wait_for("done and idle", || b.bgr(&["read", "ag"]).contains("started") && matches!(b.attention(&t)["state"].as_str(), Some("done" | "idle")));
+    // Past hc's startup age (~5 s), so hc would type at once.
+    std::thread::sleep(Duration::from_secs(6));
+
+    let hold = a.dir.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    let send = a.isolate(&mut cmd).env("BGR_TEST_HOLD", &hold).args(["--host", "b", "mail", "send", "ag", "MSG-ag", "--via", "inject"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // Listed (done) and written to its inbox; now it starts a turn.
+    wait_for("the send held before its re-read", || hold.with_extension("at").exists());
+    std::fs::write(b.dir.join("go"), "").unwrap();
+    wait_for("the turn began", || b.dir.join("switched").exists() && b.attention(&t)["state"] == "working");
+    std::fs::remove_file(&hold).unwrap();
+    let out = send.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
+
+    wait_for("the dialog", || b.bgr(&["read", "ag"]).contains("Approve the plan?") && b.attention(&t)["state"] == "blocked");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!b.dir.join("dialog").exists(), "typed into the dialog: {:?}", std::fs::read_to_string(b.dir.join("dialog")));
+    assert_eq!(b.info(&t)["unread"], 1);
+    // The dialog answered, the tool ran: its next hook hands the mail over.
+    let (stdout, _, _) = hook(&b, &t, &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
+    assert!(stdout.contains("MSG-ag"), "{stdout}");
+    assert_eq!(b.info(&t)["unread"], 0);
+}
+
 /// B4: a hook in a local terminal needs only that terminal, so it doesn't
 /// wait on another machine: with b's line frozen (hc lists it only after
 /// ~3 s), a PostToolUse that hands over mail, and `bgr status`, stay fast.
