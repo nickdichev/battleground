@@ -96,6 +96,11 @@ pub fn terminal_line(t: &TerminalInfo, a: &Attention) -> String {
     let name = name_of(t);
     let role = label(t, "bg.role").unwrap_or_else(|| "-".into());
     let title = if t.title.is_empty() { clean(&t.argv.join(" ")) } else { clean(&t.title) };
+    // An agent's argv carries its hook settings: the start is enough.
+    let title = match title.char_indices().nth(60) {
+        Some((i, _)) => format!("{}…", &title[..i]),
+        None => title,
+    };
     format!(
         "{:>6} {} {:<12} {:<13} {:<24} {:<20} {}",
         t.addr.to_string(),

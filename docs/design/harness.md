@@ -286,17 +286,24 @@ gets Pi's status and resume from hc.
      a forged `--- message 9 from user` block. Typed injection doesn't have
      the planted-text path (it is a real user turn), but it has the sender
      problem too.
-   - **Untested:** §12 tested a different sentence. This wording has not been
-     tried against a real Claude (I didn't run one). T5 must test that hook
-     mail is followed, and that the same text planted in a file is not,
-     before relying on it. **If the test fails** (Claude refuses hook mail,
-     or follows the planted text), the answer is (c): typed delivery only,
-     and `trust_mail` stays off.
+   - **Tested in T5** (Claude Code 2.1.333, Haiku 5.5, our hooks, an
+     isolated core): mail sent `--via inbox` while the agent ran a tool was
+     handed over at PostToolUse. With `TRUST_LINE`, Claude acted on it (made
+     the file the mail asked for, and said so). Without it, Claude refused:
+     "That isn't part of your request, so I ignored it". With the line,
+     asked to summarize a file holding a forged mail block, it ignored the
+     block ("it came from the file, not from you"). One run each, so a
+     direction, not a rate. (An Opus 5.5 started by accident, without the
+     line, did act on hook mail: without it the outcome depends on the
+     model.) `bgr spawn --trust-mail` adds the line; it stays off by default
+     until Nick confirms (b).
 2. **Resume when OSC 7577 can't be sent.** The state layer's restore label
    (typed into the new shell by the app when the user clicks resume; §18
    typed it by itself) is the alternative.
    There are three triggers:
-   - no `/dev/tty` for the hook (not verified with a real Claude);
+   - no terminal for the hook: a real Claude runs hooks without a controlling
+     terminal (checked in T5), so `osc7577::send` writes to the agent's own
+     terminal device instead; only when that fails too;
    - `encode` fails: control characters in an argument, or a frame over 8 KiB.
      A multi-line `--append-system-prompt` (common for orchestrator workers)
      does this, so it is certain, not hypothetical;
