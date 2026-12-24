@@ -78,6 +78,11 @@ impl Core {
             .env_remove("BG_HOSTS")
             .env_remove("BG_CONFIG")
             .env_remove("OSC7577_TOKEN")
+            // A hook's resume command starts with BG_AGENT_PROGRAM (default
+            // `claude`, the user's real one): set it by absolute path where
+            // a test needs a resume.
+            .env_remove("BG_AGENT_PROGRAM")
+            .env_remove("BG_CLAUDE_FLAGS")
             .stdin(Stdio::null())
     }
 
@@ -710,9 +715,10 @@ fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
     let wrapper = c.dir.join("nested.py");
     std::fs::write(&wrapper, NESTED).unwrap();
     std::fs::write(c.dir.join("start.json"), json!({"hook_event_name": "SessionStart", "session_id": "s-9", "cwd": "/tmp"}).to_string()).unwrap();
+    // The resume it registers runs the stand-in, never the user's `claude`.
     let run_hook = |name: &str| {
         let d = c.dir.display();
-        format!("'{}' hook claude < '{d}/start.json' 2> '{d}/{name}.err'; echo HOOK-RAN; exec cat", env!("CARGO_BIN_EXE_bgr"))
+        format!("BG_AGENT_PROGRAM='{}' '{}' hook claude < '{d}/start.json' 2> '{d}/{name}.err'; echo HOOK-RAN; exec cat", claude.display(), env!("CARGO_BIN_EXE_bgr"))
     };
     let restore = |t: &str| -> Option<String> {
         let out = c.hc(&["get", t, "--json"]);
@@ -721,7 +727,7 @@ fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
 
     // By hc itself: `bgr spawn` would give the stand-in Claude's flags.
     let run = |name: &str, argv: &[&str]| {
-        let mut a = vec!["run", "--bg", "--keep", "--name", name, "--"];
+        let mut a = vec!["run", "--bg", "--name", name, "--"];
         a.extend_from_slice(argv);
         let out = c.hc(&a);
         assert!(out.status.success(), "hc run: {}", err(&out));
@@ -739,6 +745,7 @@ fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
     let r: Value = serde_json::from_str(&restore(&nested).unwrap_or_else(|| panic!("no bg.restore: {e}"))).unwrap();
     let argv: Vec<&str> = r["argv"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
     assert_eq!(&argv[argv.len() - 2..], &["--resume", "s-9"][..], "{r}");
+    assert!(argv[0].starts_with('/'), "{r}");
 }
 
 /// B2: `--host b` when b's line is frozen, hc isn't installed on b, or the
