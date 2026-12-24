@@ -514,6 +514,15 @@ fn nothing_is_typed_into_a_blocked_agent() {
     assert!(out.status.success(), "{}", err(&out));
     assert!(err(&out).contains("is blocked") && err(&out).contains("anyway"), "{}", err(&out));
     wait_for("typed", || c.bgr(&["read", "ag"]).contains("typed-anyway"));
+
+    // `spawn --type` into a program that opens with a dialog (a
+    // folder-trust prompt, by its OSC 7501): not typed, the id still
+    // printed, and one line saying so.
+    let out = c.run(&["spawn", "--name", "trust", "--type", "-p", "do-the-task", "--", "/bin/sh", "-c", "printf '\\033]7501;state=blocked:app=x:kind=permission\\007'; echo 'Trust this folder?'; exec cat"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    let id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["id"].as_str().unwrap().to_string();
+    assert!(err(&out).contains("is blocked") && err(&out).contains("wasn't typed"), "{}", err(&out));
+    assert!(!c.bgr(&["read", &id]).contains("do-the-task"));
 }
 
 #[test]
