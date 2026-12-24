@@ -172,3 +172,38 @@ fn a_pending_write_to_a_frozen_line_expires_on_time() {
     within(T, s.add_card(&b(), card())).unwrap();
     assert_eq!(count(), 1);
 }
+
+/// b freezes (the app's probe on: b is shown silent), and one of b's
+/// terminals is removed on b meanwhile. Its `removed` arrives when b
+/// thaws, while b is still silent, so nobody can say yet that it is gone:
+/// its record is kept, and once b answers again the next look asks and
+/// cleans it up, without waiting for a resync. b's live terminal stays.
+#[test]
+fn a_terminal_removed_while_its_machine_is_silent_is_cleaned_when_it_answers() {
+    let hc = need_hc!();
+    let p = pair("frzrm", &hc);
+    let ca = p.a.logged_client(&p.root, true);
+    p.add_b(&ca);
+    let cb = p.b.client();
+    let setup = within(T, State::once(ca.clone(), opts())).unwrap();
+    let ra = within(T, setup.create_region(&Machine::Local, NewRegion { name: "here".into(), rect: (0.0, 0.0, 1000.0, 600.0), ..NewRegion::default() })).unwrap();
+    let (tb, nb, _) = furnish(&setup, &ca, b(), &ra, 10.0);
+    let (tb2, nb2, _) = furnish(&setup, &ca, b(), &ra, 300.0);
+    drop(setup);
+    let (w, _e) = within(T, State::watch(ca.clone(), opts())).unwrap();
+    until(T, "watched", || w.terminals().iter().any(|t| t.addr == tb2));
+
+    p.b.freeze();
+    until(Duration::from_secs(20), "b silent", || ca.machine("b").is_some_and(|m| !m.usable()));
+    let on_b = Addr::local(tb2.id.clone());
+    within(T, cb.kill(&on_b)).unwrap();
+    within(T, cb.remove(&on_b)).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    p.b.thaw();
+    let thawed = Instant::now();
+    until(Duration::from_secs(15), "b's removed terminal's entry cleaned", || !has_entry(&ca, &ra, &nb2));
+    eprintln!("cleaned {:?} after the thaw", thawed.elapsed());
+    assert!(!w.terminals().iter().any(|t| t.addr == tb2), "its record went once b said not_found");
+    assert!(has_entry(&ca, &ra, &nb), "b's live terminal stays");
+    assert!(w.terminals().iter().any(|t| t.addr == tb));
+}

@@ -50,6 +50,9 @@ pub(crate) struct Shared {
     pub cards_seen: BTreeMap<Machine, BTreeSet<u64>>,
     /// Repair and cleanup run once documents have been quiet this long.
     pub look_due: Option<Instant>,
+    /// The next look also asks about terminals that may be gone: one heard
+    /// removed while its machine couldn't say, or a machine back.
+    pub look_gone: bool,
     /// Documents whose change was heard but whose read failed (watch): read
     /// again from this time, once their machine is usable.
     pub dirty: BTreeMap<(Machine, String), Instant>,
