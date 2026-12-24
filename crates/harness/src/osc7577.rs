@@ -143,9 +143,16 @@ pub fn agent_pid(program: &str) -> Option<u32> {
     ancestor_pid(|comm| crate::program_name(comm) == program)
 }
 
-/// Send `resume` for process `pid` to the controlling terminal. A hook's
-/// stdout goes to its program, not the terminal, so this opens `/dev/tty`.
-/// Errors when there is no token (not under herdr-core) or no terminal.
+/// Send `resume` for process `pid` to its terminal. A hook's stdout goes to
+/// its program, not the terminal, so this opens `/dev/tty`, else the
+/// terminal device of `pid` ([`tty_of`]).
+///
+/// Claude Code 2.1.333 runs its hooks in a session of their own, without a
+/// controlling terminal (`/dev/tty`: "Device not configured"; checked with a
+/// real Claude in T5), so for a hook the second way is the one that works:
+/// the agent's own terminal, written to as any program of the user's can.
+/// Errors when there is no token (not under herdr-core) or neither terminal
+/// can be opened.
 ///
 /// **`pid` must be the agent's own process** (see the module docs), not the
 /// hook's parent: the core drops the record 2 s after its owner exits.
@@ -153,9 +160,35 @@ pub fn send(resume: &Resume, pid: u32) -> Result<()> {
     let token = token_from_env().context("no OSC7577_TOKEN: not in a herdr-core terminal")?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let frame = encode(resume, pid, &token, now)?;
-    let mut tty = std::fs::OpenOptions::new().write(true).open("/dev/tty").context("open /dev/tty")?;
+    let open = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).open(p);
+    let mut tty = match open(std::path::Path::new("/dev/tty")) {
+        Ok(t) => t,
+        Err(e) => {
+            let dev = tty_of(pid).with_context(|| format!("open /dev/tty: {e}; and process {pid} has no terminal"))?;
+            open(&dev).with_context(|| format!("open /dev/tty: {e}; open {}", dev.display()))?
+        }
+    };
     tty.write_all(&frame)?;
     Ok(())
+}
+
+/// The terminal device of process `pid` (`ps -o tty=`): `/dev/ttys054` on
+/// macOS, `/dev/pts/3` on Linux. None when it has none (`??`, `?`) or `ps`
+/// says something else.
+pub fn tty_of(pid: u32) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("ps").args(["-o", "tty=", "-p", &pid.to_string()]).output().ok()?;
+    tty_path(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+fn tty_path(name: &str) -> Option<std::path::PathBuf> {
+    let name = name.strip_prefix("/dev/").unwrap_or(name);
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let ok = match name.split_once('/') {
+        Some(("pts", n)) => plain(n),
+        None => name.starts_with("tty") && plain(name),
+        _ => false,
+    };
+    ok.then(|| std::path::Path::new("/dev").join(name))
 }
 
 #[cfg(test)]
@@ -180,6 +213,20 @@ mod tests {
         let frame = encode(&Resume::Clear, 7, TOKEN, 100).unwrap();
         assert!(String::from_utf8_lossy(&frame).contains("pid=7:time=100:clear=1:mac="));
         assert_eq!(decode(&frame, TOKEN, 100).unwrap(), (7, Resume::Clear));
+    }
+
+    #[test]
+    fn terminal_devices_from_ps() {
+        assert_eq!(tty_path("ttys054"), Some("/dev/ttys054".into()));
+        assert_eq!(tty_path("pts/3"), Some("/dev/pts/3".into()));
+        assert_eq!(tty_path("/dev/pts/3"), Some("/dev/pts/3".into()));
+        for bad in ["??", "?", "", "pts/../x", "../etc/passwd", "console", "tty/../../x"] {
+            assert_eq!(tty_path(bad), None, "{bad}");
+        }
+        // This test process: whatever ps says is a device or nothing.
+        if let Some(p) = tty_of(std::process::id()) {
+            assert!(p.starts_with("/dev"), "{}", p.display());
+        }
     }
 
     #[test]

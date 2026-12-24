@@ -128,15 +128,25 @@ program (OSC 7501) and its hooks.
     "agent" and the "hook", waits past the 2 s grace, and checks both ways:
     the agent's pid resumes, the shell's pid doesn't. The positive case
     fails if the MAC is corrupted.
-- **Not verified:** whether a *real* Claude Code hook can open `/dev/tty`. An
-  isolated `CLAUDE_CONFIG_DIR` stops at onboarding before SessionStart fires.
-  Doing it properly needs a logged-in Claude, which T5 should also use to read
-  the agent's pid (hc `Terminal.pid`) and to see what `ps` calls it.
-  `osc7577::send` fails quietly with no tty; the caller then writes the
-  fallback label (`state.md`, "Resume fallback").
-- **`ps` name:** on macOS `ps -o comm=` shows the running Claude Code as
-  `claude` (checked by the reviewer); Linux is unchecked, and `comm` is cut at
-  15 characters there. `ancestor_pid` runs `ps` from PATH, like the hook itself.
+- **Checked with a real Claude Code 2.1.333 (T5), on an isolated core:**
+  - **A hook has no controlling terminal.** Claude runs each hook in a
+    session of its own (`ps` shows tty `??`), so `/dev/tty` fails ("Device
+    not configured"). `osc7577::send` therefore falls back to the agent's
+    own terminal device (`ps -o tty=` of the pid: `/dev/ttys054`), which any
+    program of the user's may write to. With that, the hook's 7577 frame is
+    taken: after `hc server stop` and start, the kept terminal came back
+    running `claude … --resume <id>` and remembered the conversation.
+  - **The pid.** hc's `Terminal.pid` is Claude itself when `bgr spawn`
+    started it; `ps -o comm=` calls it `claude` (hc's `foreground.name` is
+    `.claude-wrapped`, the Nix wrapper's exec name), so
+    `osc7577::agent_pid("claude")` finds it. Linux is unchecked, and `comm`
+    is cut at 15 characters there. `ancestor_pid` runs `ps` from PATH, like
+    the hook itself.
+  - **SIGTERM is not a loss for Claude:** it catches the signal and exits
+    normally (printing its own "Resume this session with"), which hc treats
+    as final. A loss is the holder or core going away.
+  - When the send fails anyway (no token, no terminal, `encode` refuses),
+    the caller writes the fallback label (`state.md`, "Resume fallback").
 
 ## Inventory: Claude-specific code today and where it goes
 
