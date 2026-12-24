@@ -1106,8 +1106,8 @@ impl State {
     }
 
     /// Until `t`'s attention is one of `until` (`bgr wait`; `waiting` isn't
-    /// done), or `timeout`: the attention then. While `t`'s machine is
-    /// [`State::unlisted`], `done` and `idle` don't count (its children
+    /// done), or `timeout`: the attention then. While any machine is
+    /// [`State::unlisted`], `done` and `idle` don't count (`t`'s children
     /// there can't be seen; [`State::settled`]).
     pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error> {
         let end = Instant::now() + timeout;
@@ -1129,10 +1129,11 @@ impl State {
     }
 
     /// Whether `t`'s attention `a` can be trusted for a `wait`: not a
-    /// `done` or `idle` while `t`'s machine is [`State::unlisted`] (a
-    /// child there that holds it wouldn't be seen).
-    pub fn settled(&self, t: &Addr, a: &Attention) -> bool {
-        !(self.unlisted(&t.machine) && matches!(a.state, Shown::Done | Shown::Idle))
+    /// `done` or `idle` while any machine is [`State::unlisted`] (a child
+    /// of `t` there that holds it wouldn't be seen; hc keeps a parent on
+    /// another machine, so a child can be on any of them).
+    pub fn settled(&self, _t: &Addr, a: &Attention) -> bool {
+        !(matches!(a.state, Shown::Done | Shown::Idle) && !self.inner.lock().unlisted.is_empty())
     }
 
     /// Attention for `t` as just read (`once`: the record is taken in

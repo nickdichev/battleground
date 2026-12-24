@@ -817,11 +817,20 @@ fn run(cli: Cli) -> Result<()> {
                 if !info.is_live() {
                     bail!("{a} has ended");
                 }
-                if Instant::now() >= end && c.state.unlisted(&a.machine) {
-                    // Whether it is done can't be told: its children there weren't listed.
-                    return Err(state::Error::Unlisted { machine: a.machine.clone() }.into());
-                }
                 if Instant::now() >= end {
+                    // Whether it is done can't be told while a machine its
+                    // children may be on wasn't listed.
+                    let slow = if c.state.unlisted(&a.machine) {
+                        vec![a.machine.clone()]
+                    } else if until.contains(&att.state) {
+                        c.state.unlisted_machines()
+                    } else {
+                        vec![]
+                    };
+                    if !slow.is_empty() {
+                        let m = slow.iter().map(|m| ctx::one_line(&m.to_string())).collect::<Vec<_>>().join(", ");
+                        bail!("{m} answered too slowly to be listed, so a child of {a} there can't be seen; {a} itself is {}", out::attention_words(&att));
+                    }
                     bail!("timed out; {a} is {}", out::attention_words(&att));
                 }
             }

@@ -980,6 +980,14 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     wait_for("b connected", || a.machine_state("b") == "connected");
     let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
 
+    // A local parent, done by its hook, whose worker on b works.
+    let orch = a.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let spawned = ok(a.run_as(&orch, &["--host", "b", "spawn", "--name", "w", "--", "/bin/cat"]), &["spawn w"]);
+    let w = serde_json::from_str::<Value>(&spawned).unwrap()["id"].as_str().unwrap().to_string();
+    a.bgr(&["--host", "b", "status", "working", "--on", &w]);
+    a.bgr(&["status", "done", "--on", "orch"]);
+    assert_eq!(a.attention("orch")["state"], "waiting", "{:#}", a.attention("orch"));
+
     // 1 s a round trip: within hc's wait.
     std::fs::write(&delay, "0.5").unwrap();
     assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
@@ -1001,6 +1009,12 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     let out = a.run(&["--host", "b", "wait", &t, "--until", "idle", "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
     assert!(err(&out).contains("b answered too slowly to be listed"), "{}", err(&out));
+    // Its local parent isn't taken as done: its worker there can't be seen.
+    let out = a.run(&["wait", "orch", "--until", "done", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{} {}", err(&out), String::from_utf8_lossy(&out.stdout));
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    let e = err(&out);
+    assert!(e.contains(&format!("b answered too slowly to be listed, so a child of {orch} there can't be seen; {orch} itself is done")), "{e}");
     std::fs::write(&delay, "0").unwrap();
     // `b/t1` names b without --host too (N-g).
     a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"]);

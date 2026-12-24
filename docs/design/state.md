@@ -933,8 +933,11 @@ which can't be told apart then). Nothing acts on an unlisted machine's
 absent terminals: `--host NAME list`, a name, a role or `all` there is
 `Error::Unlisted` (exit 1, one line: address its terminals by id); by id,
 `send_mail`, `mark_seen` and `wait` read the record itself; `wait` doesn't
-take a `done` or `idle` there (a child it didn't see may hold it), and at
-its timeout says why; `resume_all` there refuses; and `list` or a printed
+take a `done` or `idle` of any terminal while any machine is unlisted (a
+child it didn't see may hold it, and hc keeps a parent on another machine,
+so a child can be on any), and at its timeout says why ("b answered too
+slowly to be listed, so a child of t3 there can't be seen; t3 itself is
+done"); `resume_all` there refuses; and `list` or a printed
 terminal says on stderr that a parent or child on an unlisted machine isn't
 counted. Region members aren't affected: a node of a usable machine is
 drawn as its terminal whether listed or not. The real fix is hc's (a
