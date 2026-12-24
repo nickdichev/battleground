@@ -49,12 +49,43 @@ fn to_point(p: (f64, f64)) -> Point<f32> {
 }
 
 impl CanvasView {
+    /// Rebuild now if the documents changed. Called after every event, so
+    /// the canvas (and attaching) doesn't wait for a frame to be drawn.
+    pub(super) fn sync_if_dirty(&mut self, cx: &mut Context<Self>) {
+        if self.canvas_dirty {
+            self.sync_from_state(cx);
+        }
+    }
+
     /// Rebuild from the documents read (after a change event).
     pub(super) fn sync_from_state(&mut self, cx: &mut Context<Self>) {
         self.canvas_dirty = false;
-        let Some(s) = self.state.clone() else { return };
-        let canvas = s.canvas();
+        let canvas = match self.state.clone() {
+            Some(s) => s.canvas(),
+            None => self.early_canvas(),
+        };
         self.sync_canvas(&canvas, cx);
+    }
+
+    /// Before the state is read: this machine's terminals, unplaced.
+    fn early_canvas(&self) -> Canvas {
+        let mut canvas = Canvas::default();
+        let Some(core) = self.hc.as_ref().and_then(|c| c.core()).map(|c| c.id) else { return canvas };
+        let mut ours: Vec<&battleground_hcclient::TerminalInfo> =
+            self.records.values().filter(|t| t.addr.machine.is_local() && t.labels.get("bg").is_some_and(|v| v == "1")).collect();
+        ours.sort_by_key(|t| t.created_ms);
+        for t in ours {
+            canvas.unplaced.push(NodeView {
+                r: st::NodeRef::terminal(core.clone(), t.addr.id.clone()),
+                region: None,
+                pos: None,
+                layout: Default::default(),
+                label: None,
+                placed: 0,
+                what: NodeWhat::Terminal(t.addr.clone()),
+            });
+        }
+        canvas
     }
 
     pub(super) fn sync_canvas(&mut self, canvas: &Canvas, cx: &mut Context<Self>) {

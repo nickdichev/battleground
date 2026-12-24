@@ -382,6 +382,7 @@ impl CanvasView {
             while let Ok((node, line)) = refused.recv().await {
                 if this.update(cx, |v, cx| {
                     v.on_write_error(node, line);
+                    v.sync_if_dirty(cx);
                     cx.notify();
                 })
                 .is_err()
@@ -2001,8 +2002,115 @@ impl CanvasView {
                 self.demo_fit_all(viewport);
                 Some(("after", 400))
             }
+            // The state layer, first run: type, make things, move and resize them.
+            ("state", 0) => {
+                self.demo_fit_all(viewport);
+                eprintln!("scene: {}", self.scene_report());
+                Some(("start", 1500))
+            }
+            ("state", 1) => {
+                if let Some(s) = self.focused_terminal() {
+                    self.terminals[s].commit_text("echo hello-from-t6", None);
+                    let enter = Self::synth_key("enter", Some("\n"), false).keystroke;
+                    self.terminals[s].key_down(&enter);
+                }
+                self.camera.pos = point(-200., 900.);
+                self.create_workspace("made-here".into(), cx);
+                self.camera.pos = point(0., 0.);
+                self.add_card("yellow", "a note".into(), false, cx);
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x + 500., c.y + 300.)), cx);
+                Some(("made", 2000))
+            }
+            ("state", 2) => {
+                // Move the first terminal into the new workspace, and resize it.
+                let i = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let target = self.regions.iter().find(|r| r.label == "made-here").map(|r| point(r.pos.x + 60., r.pos.y + 60.));
+                if let Some(p) = target {
+                    self.nodes[i].pos = p;
+                }
+                if let NodeKind::Terminal { session } = self.nodes[i].kind {
+                    self.terminals[session].resize(100, 20);
+                    let (c, r) = self.terminals[session].grid_size();
+                    self.nodes[i].size = self.terminal_node_size(c, r);
+                }
+                self.save_layout(i);
+                self.demo_fit_all(viewport);
+                Some(("moved", 2500))
+            }
+            ("state", 3) => {
+                self.demo_fit_all(viewport);
+                eprintln!("scene: {}", self.scene_report());
+                Some(("end", 800))
+            }
+            // The state layer, next start: what came back.
+            ("restored", 0) => {
+                // For the shot only (not saved): the sidebar would cover the left.
+                self.show_sidebar = false;
+                self.show_minimap = false;
+                self.demo_fit_all(viewport);
+                Some(("restored", 3000))
+            }
+            ("restored", 1) => {
+                self.demo_fit_all(viewport);
+                eprintln!("scene: {}", self.scene_report());
+                Some(("restored-fit", 500))
+            }
+            // Watch the canvas while a machine's line goes and comes back.
+            ("link", k) if k < 40 => {
+                if k == 0 {
+                    self.demo_fit_all(viewport);
+                }
+                // Type into the remote terminal every step.
+                if let Some(i) = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| !a.machine.is_local()))
+                    && let NodeKind::Terminal { session } = self.nodes[i].kind
+                {
+                    let id = self.nodes[i].id;
+                    self.set_focused_node(Some(id));
+                    self.terminals[session].commit_text(&format!("{k} "), None);
+                    self.after_input();
+                }
+                if k % 5 == 0 {
+                    eprintln!("scene {k}: {} | {}", self.status, self.scene_report());
+                }
+                Some(("link", 500))
+            }
             _ => None,
         }
+    }
+
+    /// What the canvas holds, in one line (for scripted runs).
+    fn scene_report(&self) -> String {
+        let nodes: Vec<String> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let what = match &n.kind {
+                    NodeKind::Terminal { session } => {
+                        let (c, r) = self.terminals[*session].grid_size();
+                        format!("term {}x{}", c, r)
+                    }
+                    NodeKind::Card { .. } => "card".into(),
+                    NodeKind::Placeholder { text } => format!("placeholder {text:?}"),
+                };
+                let down = n.addr.as_ref().and_then(|a| self.down_word(a)).map(|w| format!(" DOWN:{w}")).unwrap_or_default();
+                let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|b| format!(" LOST:{b}")).unwrap_or_default();
+                format!(
+                    "[{} {} at ({:.0},{:.0}) in {}{}{}{}]",
+                    n.addr.as_ref().map(|a| a.to_string()).unwrap_or_else(|| n.title.clone()),
+                    what,
+                    n.pos.x,
+                    n.pos.y,
+                    n.region.as_ref().map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
+                    if n.auto { " auto" } else { "" },
+                    down,
+                    lost
+                )
+            })
+            .collect();
+        let regions: Vec<String> = self.regions.iter().map(|r| format!("{:?}@({:.0},{:.0} {:.0}x{:.0})", r.label, r.pos.x, r.pos.y, r.size.width, r.size.height)).collect();
+        format!("state={} regions={regions:?} nodes={}", self.state.is_some(), nodes.join(" "))
     }
 }
 

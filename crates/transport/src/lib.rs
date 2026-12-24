@@ -187,9 +187,7 @@ impl Transport for Local {
         // terminal that launched us, or inside a battleground-daemon session.
         for (k, _) in std::env::vars_os() {
             if let Some(k) = k.to_str()
-                && (battleground_proto::is_outer_terminal_var(k)
-                    || k == battleground_proto::ENV_SESSION_ID
-                    || k == battleground_proto::ENV_SOCKET)
+                && (is_outer_terminal_var(k) || k == OLD_SESSION_ID || k == OLD_SOCKET)
             {
                 l.env.push((k.into(), None));
             }
@@ -404,6 +402,17 @@ fn is_name(s: &str) -> bool {
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// The old daemon's session variables (`battleground-daemon`).
+const OLD_SESSION_ID: &str = "BG_SESSION_ID";
+const OLD_SOCKET: &str = "BATTLEGROUND_SOCKET";
+
+/// Environment variables that describe the terminal that launched us.
+fn is_outer_terminal_var(name: &str) -> bool {
+    const PREFIXES: &[&str] = &["HERDR_", "GHOSTTY_", "KITTY_", "WEZTERM_", "CMUX_", "SUPACODE_", "ITERM_", "TMUX", "VSCODE_", "ZELLIJ"];
+    const NAMES: &[&str] = &["TERM_PROGRAM_VERSION", "TERMINFO", "LC_TERMINAL", "LC_TERMINAL_VERSION", "STY", "WINDOWID", "TERM_SESSION_ID"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// One shell word.

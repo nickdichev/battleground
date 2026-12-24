@@ -69,7 +69,7 @@ fn main() {
 mod screenshot {
     use std::{path::PathBuf, time::Duration};
 
-    use gpui::{App, WindowHandle, size};
+    use gpui::{App, AppContext, WindowHandle, size};
 
     use crate::canvas::CanvasView;
 
@@ -119,6 +119,8 @@ mod screenshot {
                     .unwrap();
                 let Some((name, wait_ms)) = shot else { break };
                 executor.timer(Duration::from_millis(wait_ms)).await;
+                // Draw now: with the display asleep no frame comes by itself.
+                let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
                 window
                     .update(cx, |view, window, _| {
                         let img = window.render_to_image().expect("render_to_image");

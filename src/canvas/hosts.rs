@@ -119,6 +119,7 @@ impl CanvasView {
             let r = ex.spawn(fut).await;
             let _ = this.update(cx, |v, cx| {
                 done(v, r, cx);
+                v.sync_if_dirty(cx);
                 cx.notify();
             });
         })
@@ -131,6 +132,7 @@ impl CanvasView {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |v, cx| {
                 then(v, cx);
+                v.sync_if_dirty(cx);
                 cx.notify();
             });
         })
@@ -173,26 +175,15 @@ impl CanvasView {
         if self.state.is_some() {
             return;
         }
-        let Some(core) = self.hc.as_ref().and_then(|c| c.core()).map(|c| c.id) else { return };
         let ours: Vec<TerminalInfo> = list.into_iter().filter(|t| t.addr.machine.is_local() && t.labels.get("bg").is_some_and(|v| v == "1")).collect();
-        let mut canvas = st::Canvas::default();
-        for t in &ours {
-            canvas.unplaced.push(st::NodeView {
-                r: st::NodeRef::terminal(core.clone(), t.addr.id.clone()),
-                region: None,
-                pos: None,
-                layout: Default::default(),
-                label: None,
-                placed: 0,
-                what: st::NodeWhat::Terminal(t.addr.clone()),
-            });
-            self.records.insert(t.addr.clone(), t.clone());
-        }
         if !ours.iter().any(|t| t.is_live()) && !self.created_default {
             self.created_default = true;
             self.create_session(Machine::Local, None, cx);
         }
-        self.sync_canvas(&canvas, cx);
+        for t in ours {
+            self.records.insert(t.addr.clone(), t);
+        }
+        self.canvas_dirty = true;
     }
 
     fn start_watch(&mut self, c: Arc<Client>, cx: &mut Context<Self>) {
@@ -500,6 +491,7 @@ impl CanvasView {
                 }
             }
         }
+        self.sync_if_dirty(cx);
         cx.notify();
     }
 
@@ -834,12 +826,6 @@ impl CanvasView {
         }
         if spec.machine.is_local() {
             spec.cwd = spec.cwd.or_else(|| std::env::var("HOME").ok());
-            // The terminal that started the app isn't the one its programs run in.
-            for (k, _) in std::env::vars() {
-                if crate::pty::is_outer_terminal_var(&k) {
-                    spec.env.entry(k).or_default();
-                }
-            }
             // `bgr` is built next to the app.
             if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
                 let path = std::env::var("PATH").unwrap_or_default();
