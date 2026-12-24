@@ -1041,4 +1041,34 @@ mod tests {
         st.apply_machines(vec![info("b", Link::Unreachable { since_ms: None, why: None })]);
         assert!(!st.hc_calls_usable("b"));
     }
+
+    /// N-a: the same through a real call. hc forwards a write to a machine
+    /// it calls connected even while the probe shows it silent, then answers
+    /// `unavailable` after its own 30 s, worded without "during the call".
+    /// That must say "may have happened": it was seen applied after a thaw.
+    #[test]
+    fn a_call_to_a_silent_machine_may_have_happened() {
+        use battleground_transport::{Target, Transports};
+        // A connection nothing reads: the client's frames go to `out`.
+        let conn = Transports::new().connect(&Target::new("t", "local", &[("service", "cat")])).unwrap();
+        let core = Core::new(Options::with_dialer(Arc::new(|| Err(battleground_transport::Error::Config("unused".into())))));
+        let (out, sent) = async_channel::unbounded();
+        {
+            let mut st = core.lock();
+            st.live = Some(Live { epoch: 1, out, handle: conn.handle.clone() });
+            st.apply_machines(vec![info("b", Link::Connected)]);
+            st.set_silent("b", Some(5000));
+            assert!(!st.machines["b"].usable());
+        }
+        let mut call = Box::pin(core.call("doc.set", json!({"name": "bg-x", "on": "b"}), Some("b"), None));
+        assert!(future::block_on(future::poll_once(&mut call)).is_none());
+        assert!(sent.try_recv().is_ok(), "the call went");
+        let id = core.lock().pending.keys().copied().next().unwrap();
+        let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "b didn't answer within 30 s", "data": {"kind": "unavailable"}}});
+        core.dispatch(1, frame::Frame { channel: 0, kind: frame::DATA, payload: reply.to_string().into_bytes() });
+        let e = future::block_on(call).unwrap_err();
+        assert!(matches!(e, Error::LineLost { ref machine, .. } if machine == "b"), "{e:?}");
+        assert!(e.may_have_happened());
+        conn.handle.close();
+    }
 }
