@@ -441,18 +441,35 @@ async fn look(inner: &Inner, gone_too: bool) {
                 }
             }
         }
-        // Free cards whose card is gone from its (read, usable, readable)
-        // bg-cards. A document of a newer schema, or not ours, says nothing.
+        // Free cards whose card is gone from its machine's bg-cards. The
+        // cached copy only picks whom to check (it can be older than the
+        // entry: a card made on b and placed in a local region, with the
+        // local event first); a fresh read of our schema decides (card
+        // numbers are never reused). One of a newer `v`, or not ours, says
+        // nothing.
+        let mut by_machine: BTreeMap<Machine, Vec<(NodeRef, u64)>> = BTreeMap::new();
         for n in all_nodes(inner) {
             let NodeRef::Card { core, n: num } = &n else { continue };
-            let gone = {
-                let st = inner.lock();
-                let Some(m) = st.cores.machine_of(core) else { continue };
-                st.cores.reach(&m) == Reach::Usable
-                    && st.docs.get(&(m.clone(), keys::CARDS.to_string())).is_some_and(|c| doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok && !doc::cards(&c.value).iter().any(|c| c.n == *num))
-            };
-            if gone {
-                remove_entries(inner, &n).await;
+            let st = inner.lock();
+            let Some(m) = st.cores.machine_of(core) else { continue };
+            let missing = st.cores.reach(&m) == Reach::Usable
+                && st.docs.get(&(m.clone(), keys::CARDS.to_string())).is_some_and(|c| doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok && !doc::cards(&c.value).iter().any(|c| c.n == *num));
+            if missing {
+                let num = *num;
+                drop(st);
+                by_machine.entry(m).or_default().push((n, num));
+            }
+        }
+        for (m, cands) in by_machine {
+            let Ok(c) = inner.read(&m, keys::CARDS).await else { continue };
+            if doc::envelope(Kind::Cards, &c.value) != doc::Envelope::Ok {
+                continue;
+            }
+            let there: BTreeSet<u64> = doc::cards(&c.value).iter().map(|c| c.n).collect();
+            for (n, num) in cands {
+                if !there.contains(&num) {
+                    remove_entries(inner, &n).await;
+                }
             }
         }
     }

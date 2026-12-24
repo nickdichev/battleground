@@ -620,9 +620,10 @@ fails, or no `OSC7577_TOKEN`).
   to be complete. Until a `get` confirms, the terminal's record is kept.
   Then a `watch` client removes its usable entries, clears its mailbox and
   claim, and removes the cards pinned to it. A gone free card loses its
-  entries the same way, but only when its `bg-cards` was read with our
-  schema (one of a newer `v`, or not ours, says nothing about which cards
-  are gone). `once` clients never clean up, and nothing is removed because a
+  entries the same way, but only when a fresh read of its `bg-cards`, of our
+  schema, lacks it (card numbers are never reused); the cached copy can be
+  older than the entry, and one of a newer `v`, or not ours, says nothing
+  about which cards are gone. `once` clients never clean up, and nothing is removed because a
   machine is unreachable, not added, too old, or didn't answer the `get`.
 - **Browser nodes** are local terminals (tag `browser`). **Free cards** are
   `c/<core id>/<n>`; pinned ones are found from their `pin`. The hard-coded
