@@ -111,12 +111,44 @@ impl Core {
     }
 
     pub fn options(&self) -> HcOptions {
+        self.options_with(&format!("{} connect", self.hc.display()))
+    }
+
+    fn options_with(&self, service: &str) -> HcOptions {
         let t = Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() };
-        HcOptions::new(t, Target::new("local", "local", &[("service", &format!("{} connect", self.hc.display()))]))
+        HcOptions::new(t, Target::new("local", "local", &[("service", service)]))
     }
 
     pub fn client(&self) -> Arc<Client> {
         Arc::new(within(T, Client::connect(self.options())).expect("connect"))
+    }
+
+    /// A client whose local connection is a script that records its pid,
+    /// so a test can drop that connection ([`Self::drop_local`]); hcclient
+    /// reconnects and its subscriptions resync.
+    pub fn logged_client(&self, root: &Root, probe: bool) -> Arc<Client> {
+        let pids = self.dir.join("local.pids");
+        let script = root.script(&format!("local-{}", self.session), &format!("echo $$ >> '{}'\nexec '{}' connect", pids.display(), self.hc.display()));
+        let mut o = self.options_with(&script.display().to_string());
+        if !probe {
+            o.probe_timeout = None;
+        }
+        Arc::new(within(T, Client::connect(o)).expect("connect"))
+    }
+
+    /// How many local connections [`Self::logged_client`] has started.
+    pub fn local_dials(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("local.pids")).unwrap_or_default().lines().count()
+    }
+
+    /// Kill the local connections [`Self::logged_client`] started (each
+    /// pid it recorded that is still a `herdr-core connect`).
+    pub fn drop_local(&self) {
+        let pids = std::fs::read_to_string(self.dir.join("local.pids")).unwrap_or_default();
+        for pid in pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&p| is_link(p)) {
+            // SAFETY: a plain kill of a connection this test's script started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 
     /// A `--via` command that runs hc's remote line against this core;
@@ -156,6 +188,23 @@ impl Core {
     pub fn up(&self) {
         let _ = std::fs::remove_file(self.dir.join("down"));
     }
+
+    /// Freeze the line to this core (SIGSTOP its link processes): hc still
+    /// calls it connected, but nothing comes back. Thawed on drop.
+    pub fn freeze(&self) {
+        self.signal(libc::SIGSTOP);
+    }
+
+    pub fn thaw(&self) {
+        self.signal(libc::SIGCONT);
+    }
+
+    fn signal(&self, sig: i32) {
+        for pid in self.links() {
+            // SAFETY: a signal to a link process this test's script started.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
 }
 
 fn is_link(pid: i32) -> bool {
@@ -166,6 +215,7 @@ fn is_link(pid: i32) -> bool {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        self.thaw();
         let _ = std::fs::write(self.dir.join("down"), "");
         let _ = self.hc(&["server", "stop"]);
     }

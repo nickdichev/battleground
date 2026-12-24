@@ -347,15 +347,16 @@ impl State {
     pub async fn refresh(&self) -> Result<(), Error> {
         let l = self.inner.client.list_all().await.map_err(Error::Client)?;
         let mut st = self.inner.lock();
-        for m in &l.machines {
-            st.cores.set_machine(&m.name, Some(m.clone()));
+        crate::watch::set_machines(&self.inner, &mut st, &l.machines);
+        // Kept: the records of a machine that isn't usable, and of one
+        // listed without any terminals (hc lists a machine that doesn't
+        // answer within ~3 s as connected, without its terminals).
+        let listed: BTreeSet<Machine> = l.terminals.iter().map(|t| t.addr.machine.clone()).collect();
+        let cores = st.cores.clone();
+        st.terminals.retain(|a, _| !a.machine.is_local() && (cores.reach(&a.machine) != keys::Reach::Usable || !listed.contains(&a.machine)));
+        for t in l.terminals {
+            st.terminals.insert(t.addr.clone(), t);
         }
-        let names: BTreeSet<&str> = l.machines.iter().map(|m| m.name.as_str()).collect();
-        let gone: Vec<String> = st.cores.machines().filter(|m| !names.contains(m.name.as_str())).map(|m| m.name.clone()).collect();
-        for g in gone {
-            st.cores.set_machine(&g, None);
-        }
-        st.terminals = l.terminals.into_iter().map(|t| (t.addr.clone(), t)).collect();
         Ok(())
     }
 

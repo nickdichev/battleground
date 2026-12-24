@@ -85,19 +85,10 @@ fn look_soon(inner: &Inner) {
 async fn resync(inner: &Inner, tell: bool) {
     if let Ok(l) = inner.client.list_all().await {
         let mut st = inner.lock();
-        for m in &l.machines {
-            st.cores.set_machine(&m.name, Some(m.clone()));
-        }
-        let names: BTreeSet<String> = l.machines.iter().map(|m| m.name.clone()).collect();
-        let gone: Vec<String> = st.cores.machines().map(|m| m.name.clone()).filter(|n| !names.contains(n)).collect();
-        for g in gone {
-            st.cores.set_machine(&g, None);
-        }
-        // Keep the records of machines that are down (drawn dimmed).
-        let usable: BTreeSet<Machine> = std::iter::once(Machine::Local)
-            .chain(st.cores.machines().filter(|m| m.usable()).map(|m| Machine::Named(m.name.clone())))
-            .collect();
-        st.terminals.retain(|a, _| !usable.contains(&a.machine));
+        set_machines(inner, &mut st, &l.machines);
+        // A record missing from the listing is kept: hc lists a machine
+        // that doesn't answer within ~3 s as connected, without its
+        // terminals. `look` asks `terminal.get` about each.
         for t in l.terminals {
             st.terminals.insert(t.addr.clone(), t);
         }
@@ -111,10 +102,26 @@ async fn resync(inner: &Inner, tell: bool) {
     look(inner, true).await;
 }
 
+/// Take in a listing's machines with their effective link (hcclient's
+/// `Silent` verdict included), not hc's own report.
+pub(crate) fn set_machines(inner: &Inner, st: &mut crate::engine::Shared, listed: &[hc::MachineInfo]) {
+    for m in listed {
+        let info = inner.client.machine(&m.name).unwrap_or_else(|| m.clone());
+        st.cores.set_machine(&m.name, Some(info));
+    }
+    let names: BTreeSet<&str> = listed.iter().map(|m| m.name.as_str()).collect();
+    let gone: Vec<String> = st.cores.machines().map(|m| m.name.clone()).filter(|n| !names.contains(n.as_str())).collect();
+    for g in gone {
+        st.cores.set_machine(&g, None);
+    }
+}
+
 /// Read one machine's documents: regions, cards, claims, mailboxes.
 async fn load_machine(inner: &Inner, m: &Machine, tell: bool) {
     let _ = inner.load_regions(m).await;
-    if let Ok(c) = inner.read(m, keys::CARDS).await {
+    if let Ok(c) = inner.read(m, keys::CARDS).await
+        && doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok
+    {
         let ns = doc::cards(&c.value).iter().map(|c| c.n).collect();
         inner.lock().cards_seen.insert(m.clone(), ns);
     }
@@ -176,7 +183,15 @@ async fn handle(inner: &Inner, e: Event) {
             inner.lock().cores.set_machine(&name, after);
             inner.emit(Change::Machine { name: name.clone(), link });
             if usable {
-                load_machine(inner, &Machine::Named(name), false).await;
+                let m = Machine::Named(name);
+                // Its records may be missing (it was frozen when listed).
+                if let Ok(l) = inner.client.list_all().await {
+                    let mut st = inner.lock();
+                    for t in l.terminals.into_iter().filter(|t| t.addr.machine == m) {
+                        st.terminals.insert(t.addr.clone(), t);
+                    }
+                }
+                load_machine(inner, &m, false).await;
                 look_soon(inner);
             }
         }
@@ -204,9 +219,12 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             look_soon(inner);
         }
         Some(Kind::Cards) => {
-            let now: BTreeSet<u64> = inner.cached(m, name).map(|c| doc::cards(&c.value).iter().map(|c| c.n).collect()).unwrap_or_default();
-            let was = inner.lock().cards_seen.insert(m.clone(), now.clone()).unwrap_or_default();
             inner.emit(Change::Cards { machine: m.clone() });
+            // Only a bg-cards of our schema lists the cards; another (newer,
+            // not ours) says nothing about which are gone.
+            let Some(c) = inner.cached(m, name).filter(|c| doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok) else { return };
+            let now: BTreeSet<u64> = doc::cards(&c.value).iter().map(|c| c.n).collect();
+            let was = inner.lock().cards_seen.insert(m.clone(), now.clone()).unwrap_or_default();
             let core = inner.lock().cores.core_of(m).map(String::from);
             if let Some(core) = core {
                 for n in was.difference(&now) {
@@ -236,9 +254,7 @@ async fn on_terminal(inner: &Inner, addr: &Addr, change: &hc::Change) {
             // hc also says `removed` for every terminal of a machine taken
             // off with `hc machine rm`: clean up only when the machine is
             // still here and says it has no such terminal.
-            inner.refresh_machine(&addr.machine);
-            let usable = inner.lock().cores.reach(&addr.machine) == Reach::Usable;
-            if usable && matches!(inner.client.get(addr).await, Err(hc::Error::NotFound { .. })) {
+            if gone(inner, addr).await == Some(true) {
                 cleanup_terminal(inner, addr).await;
             }
         }
@@ -259,7 +275,7 @@ async fn on_terminal(inner: &Inner, addr: &Addr, change: &hc::Change) {
         }
         // Status, foreground, turn, an exit: read the record again.
         _ => {
-            if let Ok(t) = inner.client.get(addr).await {
+            if let Ok(t) = inner.term(addr, inner.client.get(addr)).await {
                 inner.lock().terminals.insert(addr.clone(), t);
             }
         }
@@ -335,35 +351,69 @@ async fn cleanup_terminal(inner: &Inner, addr: &Addr) {
     st.saw_end.remove(addr);
 }
 
-/// Repair, and (`gone`) cleanup of terminals and free cards that are no
-/// longer listed on their connected, compatible machine.
-async fn look(inner: &Inner, gone: bool) {
-    if gone {
-        // Region documents were read before this listing, so an entry for a
-        // terminal missing from it names one that was removed (addresses are
-        // never reused).
+/// Whether `a` is gone: `Some(true)` only when its machine is usable now
+/// (the effective link) and `terminal.get` says `not_found` (addresses are
+/// never reused). `Some(false)`: it is there (its record is refreshed).
+/// `None`: unknown (the machine isn't usable, or didn't answer).
+async fn gone(inner: &Inner, a: &Addr) -> Option<bool> {
+    inner.refresh_machine(&a.machine);
+    if inner.lock().cores.reach(&a.machine) != Reach::Usable {
+        return None;
+    }
+    match inner.term(a, inner.client.get(a)).await {
+        Ok(t) => {
+            inner.lock().terminals.insert(a.clone(), t);
+            Some(false)
+        }
+        Err(Error::Client(hc::Error::NotFound { .. })) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Repair, and (`gone`) cleanup of terminals and free cards that are gone.
+/// Nothing is cleaned up because it is missing from a listing: hc lists a
+/// machine that doesn't answer within ~3 s as connected, without its
+/// terminals. A listing only picks whom to ask; `terminal.get` decides.
+async fn look(inner: &Inner, gone_too: bool) {
+    if gone_too {
         if let Ok(l) = inner.client.list_all().await {
             let listed: BTreeSet<Addr> = l.terminals.iter().map(|t| t.addr.clone()).collect();
+            let mut ask: BTreeSet<Addr> = {
+                let st = inner.lock();
+                st.terminals.keys().cloned().collect()
+            };
             for n in all_nodes(inner) {
-                let (addr, usable) = {
-                    let st = inner.lock();
-                    let a = st.cores.addr_of(&n);
-                    let usable = a.as_ref().is_some_and(|a| st.cores.reach(&a.machine) == Reach::Usable);
-                    (a, usable)
-                };
-                if let Some(a) = addr.filter(|a| usable && !listed.contains(a)) {
-                    cleanup_terminal(inner, &a).await;
+                if let Some(a) = inner.lock().cores.addr_of(&n) {
+                    ask.insert(a);
+                }
+            }
+            // One machine that doesn't answer isn't asked again this round.
+            let mut quiet: BTreeSet<Machine> = BTreeSet::new();
+            for a in ask.into_iter().filter(|a| !listed.contains(a)) {
+                if quiet.contains(&a.machine) {
+                    continue;
+                }
+                match gone(inner, &a).await {
+                    Some(true) => {
+                        inner.lock().terminals.remove(&a);
+                        cleanup_terminal(inner, &a).await;
+                    }
+                    Some(false) => {}
+                    None => {
+                        quiet.insert(a.machine.clone());
+                    }
                 }
             }
         }
-        // Free cards whose card is gone from its (read, usable) bg-cards.
+        // Free cards whose card is gone from its (read, usable, readable)
+        // bg-cards. A document of a newer schema, or not ours, says nothing.
         for n in all_nodes(inner) {
             let NodeRef::Card { core, n: num } = &n else { continue };
             let gone = {
                 let st = inner.lock();
                 let Some(m) = st.cores.machine_of(core) else { continue };
                 st.cores.reach(&m) == Reach::Usable
-                    && st.docs.get(&(m.clone(), keys::CARDS.to_string())).is_some_and(|c| doc::envelope(Kind::Cards, &c.value) != doc::Envelope::Unreadable && !doc::cards(&c.value).iter().any(|c| c.n == *num))
+                    && st.docs.get(&(m.clone(), keys::CARDS.to_string())).is_some_and(|c| doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok && !doc::cards(&c.value).iter().any(|c| c.n == *num))
             };
             if gone {
                 remove_entries(inner, &n).await;

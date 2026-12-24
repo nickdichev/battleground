@@ -602,13 +602,19 @@ fails, or no `OSC7577_TOKEN`).
   a host could make its entries for this laptop's nodes near. (Unit test.)
 - **A kept terminal hc recreates** keeps its address and node (reattach on
   `Restarted`); **a finished one** stays, marked `exited`, while hc lists it.
-- **A terminal that is gone** (`Removed` while its machine is still added
-  and `terminal.get` says `not_found`, or missing from a full `list_all`
-  of its connected, compatible machine): a `watch` client removes its usable
-  entries, clears its mailbox and claim, and removes the cards pinned to it;
-  a gone free card loses its entries the same way. `once` clients never
-  clean up, and nothing is removed because a machine is unreachable, not
-  added or too old.
+- **A terminal that is gone**: only `terminal.get` answering `not_found`,
+  while its machine is usable (the effective link, hcclient's `Silent`
+  verdict included), proves it. A `Removed` event, or a terminal missing
+  from a listing, only says whom to ask: hc lists a machine that doesn't
+  answer within ~3 s as connected, without its terminals
+  ([checked](#facts-checked-against-hc-0123)), so a listing can't be known
+  to be complete. Until a `get` confirms, the terminal's record is kept.
+  Then a `watch` client removes its usable entries, clears its mailbox and
+  claim, and removes the cards pinned to it. A gone free card loses its
+  entries the same way, but only when its `bg-cards` was read with our
+  schema (one of a newer `v`, or not ours, says nothing about which cards
+  are gone). `once` clients never clean up, and nothing is removed because a
+  machine is unreachable, not added, too old, or didn't answer the `get`.
 - **Browser nodes** are local terminals (tag `browser`). **Free cards** are
   `c/<core id>/<n>`; pinned ones are found from their `pin`. The hard-coded
   "Todo" and "Sticky" demo cards are dropped.
@@ -806,6 +812,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | `MachineSilent` | hcclient returns it only for terminal input; a document call to a silent line is sent and waits |
 | Listing documents | no method for it, so the index is needed |
 | `machine.rm` | the local core sends `removed` for each of that machine's terminals (hence the `terminal.get` check before cleaning up) |
+| `terminal.list` and a machine that doesn't answer | lists a machine that doesn't answer within ~3 s as connected, without its terminals (a `--via` line stopped with SIGSTOP: `0 terminals, b: connected` after 3.0 s). Hence nothing is cleaned up for missing from a listing |
 | OSC 7577 recovery | hc first runs its own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s, the foreground is `zsh` with `foreground.pid == pid`; the pid doesn't change across the `exec`. A recovered plain shell shows the terminal's own argv |
 
 ## Notes for the builder
