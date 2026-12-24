@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
-use battleground_hcclient::{self as hc, Addr, Client, Machine, TerminalInfo};
+use battleground_hcclient::{self as hc, Addr, Client, Link, Machine, TerminalInfo};
 use battleground_state::{self as state, State};
 use battleground_transport::Transports;
+use serde_json::json;
 
 /// Exit code for "it may not have been saved": the line went while a write
 /// was out and didn't come back in time (`EX_TEMPFAIL`).
@@ -22,6 +23,11 @@ pub const EXIT_UNKNOWN: i32 = 75;
 /// How long the core gets to answer `hello`. hc starts a stopped core
 /// itself in about 0.1 s; anything near this is a core that hangs.
 const HELLO: Duration = Duration::from_secs(5);
+
+/// How long `--host NAME` gets to answer one forwarded call before a
+/// command starts. hc keeps calling a frozen line `connected`; without this
+/// a read waits 30 s for it, and a listing shows none of its terminals.
+const LIVE: Duration = Duration::from_secs(5);
 
 pub struct Ctx {
     pub client: Arc<Client>,
@@ -61,18 +67,12 @@ impl Ctx {
         // state layer's call timeout instead.
         o.probe_timeout = None;
         let client = Arc::new(Client::connect(o).await.map_err(|e| anyhow!(connect_error(&e)))?);
-        let opts = state::Options { pending_expiry: pending, ..state::Options::default() };
-        let state = State::once(client.clone(), opts).await?;
         let machine = machine_of(host);
         if let Machine::Named(n) = &machine {
-            let Some(m) = client.machine(n) else {
-                bail!("no machine {:?} here (`hc machine ls` lists them; `hc machine add` adds one)", state::clean(n));
-            };
-            if m.compat != hc::Compat::Ok {
-                let min = hc::MIN_VERSION;
-                bail!("{}'s herdr-core is {:?}, older than {min}: run `hc machine update {}`", state::clean(n), state::clean(&m.version), state::clean(n));
-            }
+            check_machine(&client, n).await?;
         }
+        let opts = state::Options { pending_expiry: pending, ..state::Options::default() };
+        let state = State::once(client.clone(), opts).await?;
         Ok(Ctx { client, state, machine })
     }
 
@@ -107,8 +107,110 @@ impl Ctx {
     pub fn get(&self, a: &Addr) -> Result<TerminalInfo> {
         block(self.client.get(a)).map_err(|e| match e {
             hc::Error::NotFound { .. } => anyhow!("no terminal {a}"),
-            e => anyhow!(hc_error(&e)),
+            e => CallError::read(e),
         })
+    }
+}
+
+/// `--host n`, before anything is sent there: added here, new enough, its
+/// line up, and answering one forwarded call within [`LIVE`]. Else one line
+/// saying what to do.
+async fn check_machine(client: &Client, n: &str) -> Result<()> {
+    let name = state::clean(n);
+    let machines = client.machines().await.map_err(CallError::read)?;
+    let Some(m) = machines.into_iter().find(|m| m.name == n) else {
+        bail!("no machine {name:?} here (`hc machine ls` lists them; `hc machine add` adds one)");
+    };
+    if m.compat != hc::Compat::Ok {
+        let min = hc::MIN_VERSION;
+        bail!("{name}'s herdr-core is {:?}, older than {min}: run `hc machine update {name}`", state::clean(&m.version));
+    }
+    match &m.link {
+        Link::Unreachable { why, .. } => bail!(unreachable_line(n, why.as_deref())),
+        Link::NeedsLogin { .. } => bail!("{name} needs a login (a password or a code): run `hc machine login {name}`; nothing was sent"),
+        _ => {}
+    }
+    // doc.get is forwarded to the machine (terminal.list is answered by
+    // the local core from its own view), so a reply is the machine's.
+    let on = Machine::named(n);
+    let probe = client.call_raw("doc.get", json!({"name": "bg-regions", "on": n}), &on);
+    match within(LIVE, probe).await {
+        None => bail!("{name} is not answering (no reply in {} s); nothing was sent. `hc machine ls` shows its line", LIVE.as_secs()),
+        Some(Err(e)) if e.is_unreachable() || matches!(e, hc::Error::MachineUnknown { .. }) => Err(CallError::read(e)),
+        Some(_) => Ok(()),
+    }
+}
+
+/// "n is unreachable: why", with what to do when hc isn't installed there.
+fn unreachable_line(n: &str, why: Option<&str>) -> String {
+    let name = state::clean(n);
+    let mut s = match why.filter(|w| !w.trim().is_empty()) {
+        Some(w) => format!("{name} is unreachable: {}", one_line(w)),
+        None => format!("{name} is unreachable"),
+    };
+    if why.is_some_and(|w| w.contains("not installed") || w.contains("hc_missing")) {
+        s.push_str(&format!(" (run `hc machine update {name}` to install it)"));
+    }
+    s.push_str("; nothing was sent");
+    s
+}
+
+/// `f`, or `None` after `d`.
+pub async fn within<T>(d: Duration, f: impl std::future::Future<Output = T>) -> Option<T> {
+    futures_lite::future::or(async { Some(f.await) }, async {
+        async_io::Timer::after(d).await;
+        None
+    })
+    .await
+}
+
+/// An hcclient error, kept typed, with whether the call was a write: a
+/// write whose line went while it was out may have happened (exit 75); a
+/// read didn't change anything (exit 1).
+#[derive(Debug)]
+pub struct CallError {
+    pub error: hc::Error,
+    pub write: bool,
+}
+
+impl CallError {
+    pub fn read(e: hc::Error) -> anyhow::Error {
+        CallError { error: e, write: false }.into()
+    }
+
+    pub fn write(e: hc::Error) -> anyhow::Error {
+        CallError { error: e, write: true }.into()
+    }
+
+    fn line(&self) -> String {
+        match &self.error {
+            hc::Error::LineLost { machine, .. } if !self.write => format!("{} didn't answer within 30 s (its line went quiet or dropped)", one_line(machine)),
+            e if self.write && e.may_have_happened() => {
+                format!("{}: check, then run it again", hc_error(e))
+            }
+            e => hc_error(e),
+        }
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line())
+    }
+}
+
+impl std::error::Error for CallError {}
+
+/// Test hook (`BGR_TEST_HOLD=FILE`, for `tests/cli.rs`): before a write
+/// call, say so (`FILE.at`) and wait while FILE exists (at most 60 s), so
+/// a test can freeze or cut a machine's line while the call is out.
+#[doc(hidden)]
+pub fn test_hold() {
+    let Some(f) = std::env::var_os("BGR_TEST_HOLD").map(std::path::PathBuf::from) else { return };
+    let _ = std::fs::write(f.with_extension("at"), "");
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while f.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -151,7 +253,7 @@ pub fn hc_error(e: &hc::Error) -> String {
         hc::Error::Rpc(r) if r.kind == "hc_missing" => {
             format!("herdr-core isn't installed on that machine: {} (`hc machine update NAME` installs it)", one_line(&r.to_string()))
         }
-        hc::Error::MachineUnreachable { machine, .. } => format!("{} is unreachable; nothing was sent", one_line(machine)),
+        hc::Error::MachineUnreachable { machine, why } => unreachable_line(machine, why.as_deref()),
         hc::Error::MachineSilent { machine, .. } => format!("{} is not answering; nothing was sent", one_line(machine)),
         hc::Error::NotConnected => "lost the connection to herdr-core; nothing was sent".into(),
         e => one_line(&e.to_string()),
@@ -176,9 +278,37 @@ pub fn failure(e: &anyhow::Error) -> (i32, String) {
             let top = one_line(&e.to_string());
             return (code, if top == one_line(&se.to_string()) { msg } else { top.replace(&one_line(&se.to_string()), &msg) });
         }
+        if let Some(ce) = c.downcast_ref::<CallError>() {
+            let code = if ce.write && ce.error.may_have_happened() { EXIT_UNKNOWN } else { 1 };
+            return (code, one_line(&format!("{e:#}")));
+        }
         if let Some(h) = c.downcast_ref::<hc::Error>() {
             return (1, hc_error(h));
         }
     }
     (1, one_line(&format!("{e:#}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_line_is_75_for_a_write_and_1_for_a_read() {
+        let lost = || hc::Error::LineLost { machine: "b".into(), why: Some("x\u{1b}[2J".into()) };
+        let (code, msg) = failure(&CallError::write(lost()));
+        assert_eq!(code, EXIT_UNKNOWN);
+        assert!(msg.contains("may or may not have happened") && msg.contains("run it again") && !msg.contains('\u{1b}'), "{msg}");
+        let (code, msg) = failure(&CallError::read(lost()));
+        assert_eq!(code, 1);
+        assert!(msg.contains("b didn't answer within 30 s"), "{msg}");
+        // Context on top is kept.
+        let (code, msg) = failure(&CallError::write(lost()).context("t3 started, but typing the prompt failed"));
+        assert!(code == EXIT_UNKNOWN && msg.starts_with("t3 started") && msg.contains("may or may not"), "{msg}");
+        // Refused before it went: nothing happened, and why is said.
+        let e = hc::Error::MachineUnreachable { machine: "n".into(), why: Some("hc is not installed on n".into()) };
+        let (code, msg) = failure(&CallError::write(e));
+        assert_eq!(code, 1);
+        assert!(msg.contains("n is unreachable: hc is not installed on n") && msg.contains("hc machine update n") && msg.contains("nothing was sent"), "{msg}");
+    }
 }

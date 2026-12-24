@@ -29,7 +29,7 @@ use battleground_state::{
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
-use ctx::{Ctx, block, need_me};
+use ctx::{CallError, Ctx, block, need_me};
 use out::print_json;
 
 /// How long a write whose outcome is unknown waits for the line (then
@@ -658,7 +658,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Read { target, scrollback, lines } => {
             let a = c.resolve(&target)?;
-            let screen = block(c.client.read(&a, if scrollback { 100_000 } else { 0 })).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
+            let screen = block(c.client.read(&a, if scrollback { 100_000 } else { 0 })).map_err(CallError::read)?;
             let text = out::clean_text(&screen.text);
             let mut all: Vec<&str> = text.lines().collect();
             while all.last().is_some_and(|l| l.trim().is_empty()) {
@@ -697,7 +697,7 @@ fn run(cli: Cli) -> Result<()> {
                 set.insert("bg.tags".to_string(), now.join(","));
             }
             if !set.is_empty() {
-                block(c.client.label(&a, &set)).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
+                block(c.client.label(&a, &set)).map_err(CallError::write)?;
             }
             print_terminal(&c, &a)
         }
@@ -743,14 +743,15 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Kill { target } => {
             let a = c.resolve(&target)?;
+            ctx::test_hold();
             match block(c.client.kill(&a)) {
                 Ok(_) | Err(battleground_hcclient::Error::NotFound { .. }) => {}
-                Err(e) => bail!(ctx::hc_error(&e)),
+                Err(e) => return Err(CallError::write(e)),
             }
             match block(c.client.remove(&a)) {
                 Ok(()) => Ok(()),
                 Err(battleground_hcclient::Error::NotFound { .. }) => bail!("no terminal {a}"),
-                Err(e) => bail!(ctx::hc_error(&e)),
+                Err(e) => Err(CallError::write(e)),
             }
         }
         Cmd::Status { state, kind, message, on } => {
@@ -911,7 +912,7 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         outlive_parent: !s.die_with_parent,
         ..Spec::default()
     };
-    let info = block(c.client.create(&spec)).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
+    let info = block(c.client.create(&spec)).map_err(CallError::write)?;
     Ok((info.addr, launch.type_prompt))
 }
 
@@ -923,7 +924,7 @@ fn type_prompt_in(c: &Ctx, a: &Addr, prompt: &str) -> Result<()> {
     if let Some(why) = c.state.typing_held(&now) {
         bail!("{a} started, but it is blocked ({why}), so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
     }
-    block(c.client.send_text(a, prompt, false)).map_err(|e| anyhow!("{a} started, but typing the prompt failed: {}", ctx::hc_error(&e)))
+    block(c.client.send_text(a, prompt, false)).map_err(|e| CallError::write(e).context(format!("{a} started, but typing the prompt failed")))
 }
 
 /// One line for a worker's system prompt.
@@ -958,11 +959,11 @@ fn type_text(c: &Ctx, a: &Addr, text: &str, enter: bool) -> Result<()> {
         eprintln!("bgr: {a} is blocked ({why}); typed into it anyway, which may answer its dialog");
     }
     let opts = AttachOptions::default();
-    let t = block(c.client.attach_with(a, info.cols.max(2), info.rows.max(2), opts)).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
-    t.input(text.as_bytes()).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
+    let t = block(c.client.attach_with(a, info.cols.max(2), info.rows.max(2), opts)).map_err(CallError::read)?;
+    t.input(text.as_bytes()).map_err(CallError::write)?;
     if enter {
         std::thread::sleep(Duration::from_millis(150));
-        t.input(b"\r").map_err(|e| anyhow!(ctx::hc_error(&e)))?;
+        t.input(b"\r").map_err(CallError::write)?;
     }
     // A round trip after the input, so it has reached the core before we go.
     let _ = block(c.client.get(a));
@@ -990,7 +991,7 @@ fn machine_of_node(c: &Ctx, n: &NodeRef) -> Result<Machine> {
     if core == c.state.core_id() {
         return Ok(Machine::Local);
     }
-    let machines = block(c.client.machines()).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
+    let machines = block(c.client.machines()).map_err(CallError::read)?;
     machines.into_iter().find(|m| m.id == core).map(|m| Machine::Named(m.name)).with_context(|| format!("no machine here has core {}", clean(core)))
 }
 

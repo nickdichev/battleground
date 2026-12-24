@@ -883,7 +883,11 @@ as a dev server; `--no-parent` is passed through. `bgr list` shows
 `waiting` as not done; `bgr region` lists foreign members by key and label
 and moves or removes their entries; the agent instructions say when to
 declare (a wait as the last action of a turn) and tell workers to `hc send`
-their parent when done. hcclient now types `parent`, `die_with_parent`,
+their parent when done. `bgr --host NAME` first checks NAME (added,
+new enough, its line up, one forwarded `doc.get` answered within 5 s), so
+a silent or unreachable machine is one line in seconds (with `hc machine
+update NAME` when hc isn't installed there), never an empty listing; a
+write whose line goes while it is out exits 75, a read exits 1. hcclient now types `parent`, `die_with_parent`,
 `turn`, `reported`, and `Spec::parent` (`Parent::Caller`/`Of`) with
 `outlive_parent` (T4).
 

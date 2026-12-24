@@ -204,7 +204,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:823-828` the nudge/inject rule, `hooked_and_busy`. **Moves** to `MailPolicy.hooks` plus `pick().source == Hook`.
 - `:984-…` typing the restore command into the new shell. **Replaced** by OSC 7577 as the main path; kept as the fallback when 7577 can't be sent (OQ2); `state.md`, "Resume fallback", owns it.
 
-`crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status, which doesn't cover Claude's hook-only blocks (AskUserQuestion, ExitPlanMode, elicitation reach us only through hooks). **Kept:** the state layer holds every typed delivery (nudge, inject), the resume click and `bgr spawn --type` while any signal (attention, 7501, the hook's report) says blocked; `bgr type` types anyway and says so (`state.md`, "Mail").
+`crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status, which doesn't cover Claude's hook-only blocks (AskUserQuestion, ExitPlanMode, elicitation reach us only through hooks). **Kept:** the state layer holds every typed delivery (nudge, inject), the resume click and `bgr spawn --type` while any signal (attention, 7501, the hook's report) says blocked; `bgr type` types anyway and says so (`state.md`, "`crates/state` API", `send_mail`).
 
 `crates/daemon/src/attention.rs:142-164`: base64 decode of the 7501 `msg`/`title`. **Dropped:** hc decodes them.
 

@@ -126,8 +126,82 @@ impl Core {
     }
 }
 
+impl Core {
+    /// A `--via` command that reaches this core as another machine: it
+    /// records its pids, and with `nohc` in this core's dir it runs the
+    /// remote line without hc on PATH (as on a machine hc isn't installed on).
+    pub fn via(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let d = self.dir.display();
+        let p = self.dir.join("via");
+        let body = format!(
+            "#!/bin/sh\nfor last; do :; done\necho $$ >> '{d}/via.pids'\nexport XDG_STATE_HOME='{d}/state' XDG_CONFIG_HOME='{d}/config' HC_SESSION=bgcli HC_SOCKET='{d}/hc.sock'\nunset XDG_RUNTIME_DIR HC_TERMINAL_SOCKET HC_TERMINAL_ID OSC7577_TOKEN\nif [ -e '{d}/nohc' ]; then PATH=/bin:/usr/bin; else PATH='{}':/bin:/usr/bin; fi\nexport PATH\nexec sh -c \"$last\"\n",
+            self.hc_dir.display()
+        );
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// The live `herdr-core connect` processes [`Self::via`] started.
+    fn links(&self) -> Vec<i32> {
+        let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap_or_default();
+        pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&pid| is_link(pid)).collect()
+    }
+
+    /// A signal to each of this core's link processes (exact pids).
+    fn signal_links(&self, sig: i32) {
+        for pid in self.links() {
+            // SAFETY: a signal to a link process this test's script started.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+
+    /// Freeze the line to this core: hc still calls it connected, but
+    /// nothing comes back.
+    pub fn freeze(&self) {
+        self.signal_links(libc::SIGSTOP);
+    }
+
+    pub fn thaw(&self) {
+        self.signal_links(libc::SIGCONT);
+    }
+
+    /// Drop the line (it is dialled again).
+    pub fn cut(&self) {
+        self.signal_links(libc::SIGKILL);
+    }
+}
+
+fn is_link(pid: i32) -> bool {
+    let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
+    let cmd = String::from_utf8_lossy(&out.stdout);
+    cmd.contains("herdr-core") && cmd.contains("connect")
+}
+
+/// `a`, with `b` added to it as machine `b` (`--via`). Drop order: a's
+/// handle first, then b.
+pub fn joined(tag: &str, hc: PathBuf) -> (Core, Core) {
+    let b = Core::new(&format!("{tag}b"), hc.clone());
+    let a = Core::new(tag, hc);
+    let out = a.hc(&["machine", "add", "--via", b.via().to_str().unwrap(), "--name", "b"]);
+    assert!(out.status.success(), "machine add: {}", err(&out));
+    wait_for("b connected", || a.machine_state("b") == "connected");
+    (a, b)
+}
+
+impl Core {
+    /// What `hc machine ls` says of machine `m`'s line.
+    pub fn machine_state(&self, m: &str) -> String {
+        let v: Value = serde_json::from_slice(&self.hc(&["machine", "ls", "--json"]).stdout).unwrap_or_default();
+        v["machines"].as_array().into_iter().flatten().find(|x| x["name"] == m).and_then(|x| x["state"].as_str()).unwrap_or("").to_string()
+    }
+}
+
 impl Drop for Core {
     fn drop(&mut self) {
+        self.thaw();
+        let _ = std::fs::write(self.dir.join("nohc"), "");
         let _ = self.hc(&["server", "stop"]);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -518,6 +592,56 @@ fn hooks_report_status_turns_mail_and_resume() {
     assert!(out.status.success());
     assert!(c.bgr(&["hook", "claude", "--print-settings"]).contains("hook claude"));
     assert!(!c.run(&["hook", "codex"]).status.success(), "an unknown harness is a usage error");
+}
+
+/// B2: `--host b` when b's line is frozen, hc isn't installed on b, or the
+/// line goes while a write is out: one line saying so, in seconds, with
+/// the right exit code, never an empty listing that looks like "nothing
+/// there".
+#[test]
+fn a_silent_unreachable_or_lost_machine_is_said_so() {
+    let hc = need_hc!();
+    let (a, b) = joined("host", hc);
+    let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
+
+    // The line goes while a kill is out: it may have happened, exit 75.
+    let hold = a.dir.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    let child = a.isolate(&mut cmd).env("BGR_TEST_HOLD", &hold).args(["--host", "b", "kill", &t]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    wait_for("kill about to go", || hold.with_extension("at").exists());
+    b.freeze();
+    std::fs::remove_file(&hold).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    b.cut();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(75), "{}", err(&out));
+    assert!(err(&out).contains("may or may not have happened"), "{}", err(&out));
+    assert_eq!(err(&out).trim().lines().count(), 1, "{}", err(&out));
+    wait_for("b again", || a.machine_state("b") == "connected");
+
+    // b frozen (hc still calls it connected): not "[]", but one line, fast.
+    b.freeze();
+    for args in [&["--host", "b", "list"][..], &["--host", "b", "read", "rb"], &["--host", "b", "mail", "send", "rb", "hi"]] {
+        let started = Instant::now();
+        let out = a.run(args);
+        let took = started.elapsed();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
+        assert!(err(&out).contains("b is not answering") && err(&out).contains("hc machine ls"), "{args:?}: {}", err(&out));
+        assert!(took < Duration::from_secs(8), "{args:?} took {took:?}");
+    }
+    b.thaw();
+
+    // hc isn't installed on b any more: the line says what to do.
+    std::fs::write(b.dir.join("nohc"), "").unwrap();
+    b.cut();
+    wait_for("b unreachable", || a.machine_state("b") == "unreachable");
+    let out = a.run(&["--host", "b", "list"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    let e = err(&out);
+    assert!(e.contains("b is unreachable") && e.contains("not installed") && e.contains("hc machine update b"), "{e}");
+    assert_eq!(e.trim().lines().count(), 1, "{e}");
 }
 
 /// Strings from labels and documents are printed without control
