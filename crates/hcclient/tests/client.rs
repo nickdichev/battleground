@@ -934,6 +934,38 @@ fn calls_that_come_and_go_dont_hide_a_frozen_line() {
     drop(p.a);
 }
 
+/// B1: calls about a frozen machine that the local core answers itself
+/// (`server.status` "on b", an unknown method "on b") are not heard from
+/// it, nor traffic on its line: b is shown silent as with nothing out.
+#[test]
+fn local_answers_dont_hide_a_frozen_line() {
+    let hc = need_hc!();
+    let probe = Duration::from_millis(1500);
+    let p = pair("local", &hc, None, |o| o.probe_timeout = Some(probe));
+    let bm = Machine::named("b");
+    let info = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
+    output_until(&term, "ready-mark", T);
+
+    let frozen = p.b.freeze();
+    let froze = Instant::now();
+    // Silent within probe + poll + slack, well before the 20 s cap.
+    let silent_at = frozen_with_calls(&p, &term, froze, probe + Duration::from_secs(3), Duration::from_secs(8), move |client, stop| {
+        let b = Machine::named("b");
+        while !stop.load(Ordering::SeqCst) {
+            let status = within(T, client.call_raw("server.status", json!({"on": "b"}), &b));
+            assert!(status.is_ok(), "{status:?}");
+            let unknown = within(T, client.call_raw("nonsense.method", json!({"on": "b"}), &b));
+            assert!(matches!(unknown, Err(Error::Rpc(ref e)) if e.kind == "unknown_method"), "{unknown:?}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    eprintln!("silent after {silent_at:?}");
+    assert!(silent_at.is_some(), "b never shown silent");
+    drop(frozen);
+    drop(p.a);
+}
+
 /// R1-a with the defaults (probe 5 s, cap 20 s) and a plain retry loop: b
 /// is shown silent before hc's own 30 s call timeout, and stays down
 /// through it (no LinkBack blip when hc answers the calls `unavailable`).

@@ -239,6 +239,15 @@ impl Client {
     /// or the call is refused (`invalid_params`) before it goes. Not for
     /// `hello`, `terminal.attach` or `events.subscribe`, whose channels need
     /// [`Self::attach`] and [`Self::subscribe`].
+    ///
+    /// hc answers some methods itself, whatever `on` says: `server.*`,
+    /// `machine.*`, `templates.list`, `rpc.discover`, an unknown method
+    /// (`unknown_method`), and `terminal.list` (from its own view of each
+    /// machine). `server.status` "on b" is the local core's status, not
+    /// b's. Such a reply says nothing about the machine, so it isn't heard
+    /// from it (see the crate docs, "A silent line"); only the methods hc
+    /// forwards are (`doc.*`, `file.*`, `machine.exec`, `terminal.run`, and
+    /// the `terminal.*` calls on one of its terminals).
     pub async fn call_raw(&self, method: &str, params: Value, about: &Machine) -> Result<Value, Error> {
         let refuse = |message: String, hint: &str| Err(Error::Rpc(RpcError { kind: "invalid_params".into(), message, hint: Some(hint.into()) }));
         if matches!(method, "hello" | "terminal.attach" | "events.subscribe") {

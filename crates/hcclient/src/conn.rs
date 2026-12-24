@@ -54,13 +54,55 @@ pub(crate) const BUSY_CAP: Duration = Duration::from_secs(20);
 /// their being out is no sign of traffic on the line.
 const WAITS: &[&str] = &["terminal.wait", "terminal.send", "terminal.keys", "terminal.interrupt", "terminal.run", "machine.exec"];
 
+/// The methods hc forwards to the machine their `on` or `terminal` names:
+/// only a reply to one of these can have come from that machine. hc
+/// answers the rest itself, whatever `on` says, so they never count as
+/// heard from it (nor as traffic on its line).
+///
+/// Measured with hc 0.1.23 against two isolated cores, b added to a with
+/// `--via` and its link stopped (SIGSTOP), one call each about b:
+/// - these waited for b (no reply in 8 s), including with bad params
+///   (`doc.get` with no, empty or numeric `name`, `file.read` with no
+///   `path`, `doc.set` with no or a stale `version`, a terminal b doesn't
+///   have, an unknown param).
+/// - answered at once by a: `server.status`, `templates.list`,
+///   `machine.list`, `.connect`, `.rename`, `.rm`, `.add`, `rpc.discover`,
+///   `events.subscribe`, the between-core `terminal.put_begin`, `_chunk`,
+///   `_finish`, `_abort`, and unknown methods (`unknown_method`).
+///   `terminal.list` answered after 3 s, from a's view of b. Not sent:
+///   `hello` (its own), `server.stop`, `server.restart`.
+const FORWARDED: &[&str] = &[
+    "doc.get",
+    "doc.set",
+    "file.read",
+    "file.write",
+    "file.edit",
+    "machine.exec",
+    "terminal.run",
+    "terminal.get",
+    "terminal.read",
+    "terminal.label",
+    "terminal.keep",
+    "terminal.kill",
+    "terminal.rm",
+    "terminal.send",
+    "terminal.wait",
+    "terminal.keys",
+    "terminal.interrupt",
+    "terminal.put",
+    "terminal.attach",
+];
+
 struct Pending {
     tx: Sender<Reply>,
     hook: Option<Hook>,
     /// The machine it is about.
     about: Option<String>,
-    /// Its being out explains a late probe (not a probe, not one of
-    /// [`WAITS`]).
+    /// hc forwards it to that machine ([`FORWARDED`]): its reply is heard
+    /// from it.
+    forwarded: bool,
+    /// Its being out explains a late probe (forwarded, not a probe, not
+    /// one of [`WAITS`]).
     busy: bool,
 }
 
@@ -96,9 +138,10 @@ pub(crate) struct State {
     /// Machines hc calls connected that haven't answered a probe in time:
     /// how long the probe had waited.
     silent: BTreeMap<String, u64>,
-    /// When something last came from each machine (any reply about it, any
-    /// of its terminals' frames, events about it, hc newly calling it
-    /// connected): a busy line whose probe waits behind them is alive.
+    /// When something last came from each machine (any reply to a call hc
+    /// forwards to it, any of its terminals' frames, events about it, hc
+    /// newly calling it connected): a busy line whose probe waits behind
+    /// them is alive.
     heard: HashMap<String, Instant>,
     /// Probes on: input is confirmed by probe answers, not by polls.
     probing: bool,
@@ -502,9 +545,10 @@ impl Core {
             let Some(p) = st.pending.remove(&id) else {
                 return;
             };
-            // Anything but `unavailable` (the local core answering for it)
-            // came from the machine.
+            // A forwarded call's reply came from the machine, unless it is
+            // `unavailable` (the local core answering for it).
             if let Some(m) = &p.about
+                && p.forwarded
                 && !matches!(&reply, Err(e) if e.kind == "unavailable")
             {
                 st.heard_from(m, Instant::now());
@@ -617,8 +661,9 @@ impl Core {
         st.next_id += 1;
         let id = st.next_id;
         let (tx, rx) = async_channel::bounded(1);
-        let busy = !probe && !WAITS.contains(&method);
-        st.pending.insert(id, Pending { tx, hook, about: on.map(String::from), busy });
+        let forwarded = FORWARDED.contains(&method);
+        let busy = forwarded && !probe && !WAITS.contains(&method);
+        st.pending.insert(id, Pending { tx, hook, about: on.map(String::from), forwarded, busy });
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if !st.send(epoch, frame::encode(0, frame::DATA, msg.to_string().as_bytes())) {
             st.pending.remove(&id);
