@@ -24,6 +24,8 @@ use crate::{Change, Error, resume};
 const TICK: Duration = Duration::from_millis(100);
 /// Repair and cleanup wait for documents to be quiet this long.
 const LOOK_AFTER: Duration = Duration::from_millis(500);
+/// A document whose read failed is tried again after this.
+const DIRTY_AFTER: Duration = Duration::from_secs(2);
 
 pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
     let sub = inner.client.subscribe(Filter::all()).await.map_err(Error::Client)?;
@@ -64,6 +66,9 @@ async fn run(inner: Arc<Inner>, sub: Subscription) {
             None => {}
         }
         let _ = inner.flush_layout(false).await;
+        if reread_dirty(&inner).await {
+            next_recheck = recompute(&inner, true);
+        }
         if next_recheck.is_some_and(|r| now_ms() >= r) {
             next_recheck = recompute(&inner, true);
         }
@@ -73,6 +78,33 @@ async fn run(inner: Arc<Inner>, sub: Subscription) {
             look(&inner, false).await;
         }
     }
+}
+
+/// Read again the documents whose change was heard but whose read failed,
+/// when due and their machine is usable. True if any was read.
+async fn reread_dirty(inner: &Inner) -> bool {
+    let due: Vec<(Machine, String)> = {
+        let st = inner.lock();
+        let now = Instant::now();
+        st.dirty.iter().filter(|((m, _), at)| **at <= now && st.cores.reach(m) == Reach::Usable).map(|(k, _)| k.clone()).collect()
+    };
+    let mut any = false;
+    for (m, name) in due {
+        if inner.closed.load(Ordering::SeqCst) {
+            break;
+        }
+        match inner.read(&m, &name).await {
+            Ok(_) => {
+                inner.lock().dirty.remove(&(m.clone(), name.clone()));
+                on_doc(inner, &m, &name).await;
+                any = true;
+            }
+            Err(_) => {
+                inner.lock().dirty.insert((m, name), Instant::now() + DIRTY_AFTER);
+            }
+        }
+    }
+    any
 }
 
 fn look_soon(inner: &Inner) {
@@ -167,10 +199,14 @@ async fn handle(inner: &Inner, e: Event) {
     match e {
         Event::Doc { machine, name, version } => {
             // Our own write (or one already read) is in the cache at that
-            // version: not read again, but still told.
+            // version: not read again, but still told. A read that fails is
+            // tried again (`reread_dirty`), so the change isn't lost.
+            let key = (machine.clone(), name.clone());
             if !inner.cached(&machine, &name).is_some_and(|c| c.version >= version) && inner.read(&machine, &name).await.is_err() {
+                inner.lock().dirty.insert(key, Instant::now() + DIRTY_AFTER);
                 return;
             }
+            inner.lock().dirty.remove(&key);
             on_doc(inner, &machine, &name).await;
         }
         Event::Terminal { addr, change } => {
