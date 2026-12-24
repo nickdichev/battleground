@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use gpui::Context;
 
 use super::CanvasView;
-use crate::remote;
 
 /// Lanes, and the writes in flight.
 #[derive(Default)]
@@ -161,14 +160,12 @@ impl CanvasView {
         if cam.is_some() {
             self.view_saved = (self.camera, Instant::now());
         }
-        let tx = self.write_errors.clone();
-        // After every write in flight now.
+        // After every write in flight now. A failed flush says so itself
+        // (`Change::WriteFailed`), which stops the quit.
         let mut lanes = self.writes.lanes();
         lanes.extend([VIEW_LANE.to_string(), FLUSH_LANE.to_string()]);
         self.write_thread("bg-quit-flush", &lanes, async move {
-            if let Err(e) = s.flush().await {
-                let _ = tx.send((None, format!("Layout not saved: {}", remote::clean(&e.to_string())))).await;
-            }
+            let _ = s.flush().await;
             if let Some(cam) = cam {
                 let _ = s.set_view("camera", super::hosts::camera_json(cam)).await;
             }
@@ -194,7 +191,7 @@ impl CanvasView {
         } else {
             self.quit_settle = None;
         }
-        if since.elapsed() > Duration::from_millis(300) {
+        if left > 0 && since.elapsed() > Duration::from_millis(300) {
             let line = format!("Saving your last change{} before quitting… (⌘Q again quits now and loses {})", if left == 1 { "" } else { "s" }, if left == 1 { "it" } else { "them" });
             #[cfg(feature = "screenshot")]
             if self.status != line {

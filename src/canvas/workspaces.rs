@@ -60,7 +60,11 @@ impl CanvasView {
                 _ => None,
             })
             .collect();
-        let lanes: Vec<String> = inside.iter().map(|(r, _)| super::writes::node_lane(r)).collect();
+        let mut lanes: Vec<String> = inside.iter().map(|(r, _)| super::writes::node_lane(r)).collect();
+        if !lanes.is_empty() {
+            // Moves: not while a layout flush is out.
+            lanes.push(super::writes::FLUSH_LANE.to_string());
+        }
         self.run_write(
             cx,
             &lanes,
@@ -77,7 +81,10 @@ impl CanvasView {
             |v, r, _| match r {
                 Ok(0) => {}
                 Ok(n) => v.status = format!("Workspace made; {n} node(s) inside it couldn't be put in it (drag them in)"),
-                Err(e) => v.status = format!("workspace: {}", remote::clean(&e.to_string())),
+                Err(e) => {
+                    v.status = format!("workspace: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
             },
         );
     }
@@ -93,7 +100,8 @@ impl CanvasView {
                 let label = self.regions[k].label.clone();
                 self.selected_regions.clear();
                 self.status = format!("Deleted workspace {label:?}");
-                let lanes = [super::writes::region_lane(&key)];
+                // Its members move to home: not while a layout flush is out.
+                let lanes = [super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
                 self.run_write(cx, &lanes, async move { s.delete_region(&key).await }, |v, r, _| {
                     if let Err(e) = r {
                         v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));

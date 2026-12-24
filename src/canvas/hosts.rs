@@ -921,7 +921,7 @@ impl CanvasView {
         let Some(r) = s.node_of(&a) else { return };
         let (w, h) = (DEFAULT_GRID.0 as f32 * self.cell.0, DEFAULT_GRID.1 as f32 * self.cell.1);
         let center = (p.x as f64 + w as f64 / 2., p.y as f64 + h as f64 / 2.);
-        let lanes = [writes::node_lane(&r)];
+        let lanes = [writes::node_lane(&r), writes::FLUSH_LANE.to_string()];
         self.run_write(
             cx,
             &lanes,
@@ -1079,6 +1079,7 @@ impl CanvasView {
         self.run_write(cx, &[], async move { s.add_card(&on, new).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("card: {}", remote::clean(&e.to_string()));
+                v.stop_quitting();
             }
         });
     }

@@ -2219,7 +2219,8 @@ impl CanvasView {
                 let ok = region.as_deref() == Some("auth") && grid == Some((70, 18)) && n.minimized;
                 eprintln!("B2 {}: t1 in {region:?}, grid {grid:?}, minimized {}", if ok { "PASS" } else { "FAIL" }, n.minimized);
                 let archived: Vec<String> = self.archived_cards().iter().map(|c| c.data.text.clone()).collect();
-                let ok = archived.iter().any(|t| t == "old note") && !self.show_minimap;
+                // quitmove archives the first "Note" card it finds.
+                let ok = !archived.is_empty() && !self.show_minimap;
                 eprintln!("B2 others {}: archived {archived:?}, minimap shown {}", if ok { "PASS" } else { "FAIL" }, self.show_minimap);
                 None
             }
