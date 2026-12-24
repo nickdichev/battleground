@@ -567,11 +567,12 @@ end.
 
 ## Resume fallback
 
-For when OSC 7577 can't be sent (harness.md OQ2: no `/dev/tty`, `encode`
-fails, or no `OSC7577_TOKEN`).
+For when OSC 7577 can't be sent (harness.md OQ2: no terminal device of the
+herdr terminal's own to write to, as under tmux or screen; `encode` fails;
+or no `OSC7577_TOKEN`).
 
-- **The hook** gets `Resume::Set { argv, cwd }`. If `osc7577::send`
-  succeeds, it removes `bg.restore`; if not, it sends a 7577 `Clear` (so an
+- **The hook** gets `Resume::Set { argv, cwd }`. If `osc7577::send_in`
+  (into the terminal of hc's root process only) succeeds, it removes `bg.restore`; if not, it sends a 7577 `Clear` (so an
   older registration doesn't recover the terminal too) and writes
   `bg.restore` with `pid = Terminal.pid`. `Resume::Clear` removes it.
 - **Offered** when a live terminal's `bg.restore.pid` isn't its current

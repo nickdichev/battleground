@@ -143,9 +143,11 @@ pub fn agent_pid(program: &str) -> Option<u32> {
     ancestor_pid(|comm| crate::program_name(comm) == program)
 }
 
-/// Send `resume` for process `pid` to its terminal. A hook's stdout goes to
-/// its program, not the terminal, so this opens `/dev/tty`, else the
-/// terminal device of `pid` ([`tty_of`]).
+/// Send `resume` for process `pid` to its terminal, unchecked. Prefer
+/// [`send_in`], which makes sure the frame reaches the herdr-core terminal
+/// and not a multiplexer nested in it. A hook's stdout goes to its program,
+/// not the terminal, so this opens `/dev/tty`, else the terminal device of
+/// `pid` ([`tty_of`]).
 ///
 /// Claude Code 2.1.333 runs its hooks in a session of their own, without a
 /// controlling terminal (`/dev/tty`: "Device not configured"; checked with a
@@ -169,6 +171,64 @@ pub fn send(resume: &Resume, pid: u32) -> Result<()> {
         }
     };
     tty.write_all(&frame)?;
+    Ok(())
+}
+
+/// [`send`], but only into the herdr-core terminal itself, whose root
+/// process is `terminal_root` (hc's `Terminal.pid`): the device written to
+/// is `pid`'s own terminal ([`tty_of`]), and it must be the root's. When the
+/// agent runs inside tmux, screen or any terminal nested in the herdr one,
+/// its device is the multiplexer's, which swallows the frame, and nothing
+/// would be registered while the write "worked": that is an error here, so
+/// the caller keeps the fallback (`bg.restore`).
+///
+/// The device is opened without becoming a controlling terminal and
+/// without blocking (`O_NOCTTY | O_NONBLOCK`: a stopped terminal fails the
+/// write instead of hanging the hook), and must be a character device this
+/// user owns.
+pub fn send_in(resume: &Resume, pid: u32, terminal_root: u32) -> Result<()> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+    let token = token_from_env().context("no OSC7577_TOKEN: not in a herdr-core terminal")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let frame = encode(resume, pid, &token, now)?;
+    let dev = tty_of(pid).with_context(|| format!("process {pid} has no terminal"))?;
+    let want = tty_of(terminal_root).with_context(|| format!("the terminal's process {terminal_root} has no terminal"))?;
+    ensure!(dev == want, "process {pid} runs in {}, not this terminal's {} (tmux, screen?)", dev.display(), want.display());
+    let mut tty = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(&dev)
+        .with_context(|| format!("open {}", dev.display()))?;
+    let meta = tty.metadata()?;
+    // SAFETY: getuid has no preconditions and can't fail.
+    let me = unsafe { libc::getuid() };
+    ensure!(meta.file_type().is_char_device(), "{} isn't a terminal device", dev.display());
+    ensure!(meta.uid() == me, "{} isn't this user's", dev.display());
+    write_within(&mut tty, &frame, std::time::Duration::from_secs(2)).with_context(|| format!("write to {}", dev.display()))
+}
+
+/// Write all of `buf` to a non-blocking `f` (a terminal takes about 1 KiB
+/// at a time), waiting for room at most `d` in all.
+fn write_within(f: &mut std::fs::File, buf: &[u8], d: std::time::Duration) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let end = std::time::Instant::now() + d;
+    let mut off = 0;
+    while off < buf.len() {
+        match f.write(&buf[off..]) {
+            Ok(0) => bail!("the terminal took nothing"),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                ensure!(!left.is_zero(), "the terminal took only {off} of {} bytes in {d:?} (stopped?)", buf.len());
+                let mut p = libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                // SAFETY: one valid pollfd, for an fd `f` keeps open.
+                unsafe { libc::poll(&mut p, 1, left.as_millis().min(100) as i32) };
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 

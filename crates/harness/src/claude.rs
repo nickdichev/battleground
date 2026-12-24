@@ -6,7 +6,7 @@
 //! - Status: OSC 7501 (Claude Code 2.1.295+, herdr-core parses it) and hooks.
 //! - Resume: the SessionStart hook knows the session id; it becomes
 //!   `claude <flags> --resume <id>`. Claude Code 2.1.333 sends no OSC 7577
-//!   itself, so the hook sends it ([`crate::osc7577::send`]).
+//!   itself, so the hook sends it ([`crate::osc7577::send_in`]).
 //! - Mail: typed text is a user turn; hook-delivered mail is followed only
 //!   with the trust line in the system prompt (spike §12). The line is off
 //!   unless the caller asks (`LaunchRequest.trust_mail`).

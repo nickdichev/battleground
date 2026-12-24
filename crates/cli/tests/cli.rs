@@ -594,6 +594,98 @@ fn hooks_report_status_turns_mail_and_resume() {
     assert!(!c.run(&["hook", "codex"]).status.success(), "an unknown harness is a usage error");
 }
 
+/// A terminal nested in the herdr one, like tmux: runs its argv in a pty
+/// of its own, passes the output through, and drops OSC 7577 frames.
+const NESTED: &str = r#"
+import os, pty, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+OPEN = b"\x1b]7577;"
+buf, ins = b"", [fd, 0]
+while True:
+    r, _, _ = select.select(ins, [], [])
+    if 0 in r:
+        d = os.read(0, 4096)
+        if d:
+            os.write(fd, d)
+        else:
+            ins.remove(0)
+    if fd in r:
+        try:
+            d = os.read(fd, 4096)
+        except OSError:
+            break
+        if not d:
+            break
+        buf += d
+        out = b""
+        while True:
+            i = buf.find(OPEN)
+            if i < 0:
+                keep = max([k for k in range(1, len(OPEN)) if buf.endswith(OPEN[:k])] or [0])
+                out, buf = out + buf[:len(buf) - keep], buf[len(buf) - keep:]
+                break
+            j = buf.find(b"\x07", i)
+            if j < 0:
+                out, buf = out + buf[:i], buf[i:]
+                break
+            out, buf = out + buf[:i], buf[j + 1:]
+        if out:
+            os.write(1, out)
+os.waitpid(pid, 0)
+"#;
+
+/// B3: a Claude hook in a terminal nested in the herdr one (tmux, screen)
+/// can't reach hc with OSC 7577 (the nested terminal swallows it), so it
+/// keeps the resume command as the `bg.restore` label. Run straight in the
+/// herdr terminal, the same hook sends 7577 and writes no label.
+#[test]
+fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
+    let hc = need_hc!();
+    let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    };
+    let c = Core::new("nested", hc);
+    // A stand-in agent whose `ps comm` is `claude` (a link to bash), so the
+    // hook finds it as the agent; it runs the hook as Claude would.
+    let claude = c.dir.join("bin/claude");
+    std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+    let wrapper = c.dir.join("nested.py");
+    std::fs::write(&wrapper, NESTED).unwrap();
+    std::fs::write(c.dir.join("start.json"), json!({"hook_event_name": "SessionStart", "session_id": "s-9", "cwd": "/tmp"}).to_string()).unwrap();
+    let run_hook = |name: &str| {
+        let d = c.dir.display();
+        format!("'{}' hook claude < '{d}/start.json' 2> '{d}/{name}.err'; echo HOOK-RAN; exec cat", env!("CARGO_BIN_EXE_bgr"))
+    };
+    let restore = |t: &str| -> Option<String> {
+        let out = c.hc(&["get", t, "--json"]);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["labels"]["bg.restore"].as_str().filter(|v| !v.is_empty()).map(String::from)
+    };
+
+    // By hc itself: `bgr spawn` would give the stand-in Claude's flags.
+    let run = |name: &str, argv: &[&str]| {
+        let mut a = vec!["run", "--bg", "--keep", "--name", name, "--"];
+        a.extend_from_slice(argv);
+        let out = c.hc(&a);
+        assert!(out.status.success(), "hc run: {}", err(&out));
+        name.to_string()
+    };
+    let direct = run("direct", &[claude.to_str().unwrap(), "-c", &run_hook("direct")]);
+    wait_for("the direct hook", || c.bgr(&["read", &direct]).contains("HOOK-RAN"));
+    let e = std::fs::read_to_string(c.dir.join("direct.err")).unwrap();
+    assert_eq!(restore(&direct), None, "7577 went straight to hc: {e}");
+
+    let nested = run("nested", &[python.to_str().unwrap(), "-I", wrapper.to_str().unwrap(), claude.to_str().unwrap(), "-c", &run_hook("nested")]);
+    wait_for("the nested hook", || c.bgr(&["read", &nested]).contains("HOOK-RAN"));
+    let e = std::fs::read_to_string(c.dir.join("nested.err")).unwrap();
+    assert!(e.contains("not this terminal's") && e.contains("keeping it as a label"), "{e}");
+    let r: Value = serde_json::from_str(&restore(&nested).unwrap_or_else(|| panic!("no bg.restore: {e}"))).unwrap();
+    let argv: Vec<&str> = r["argv"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!(&argv[argv.len() - 2..], &["--resume", "s-9"][..], "{r}");
+}
+
 /// B2: `--host b` when b's line is frozen, hc isn't installed on b, or the
 /// line goes while a write is out: one line saying so, in seconds, with
 /// the right exit code, never an empty listing that looks like "nothing

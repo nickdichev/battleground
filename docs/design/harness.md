@@ -17,7 +17,7 @@ answers through hc and `crates/state`:
 | Question | Trait method | Claude | Generic |
 |---|---|---|---|
 | How to launch | `launch(LaunchRequest) -> Launch` | Adds `--settings <hooks>`, and a trust line only if asked. Puts the prompt right after them, before the user's flags (or types it, with `type_prompt`). Saves the flags and program in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`. | Runs argv as given, the prompt as argv[1] (as `bgr spawn` always did); typed only with `type_prompt`. |
-| How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send` sends it | SessionStart gives argv[0] from `BG_AGENT_PROGRAM` (default `claude`), the saved flags (our `--settings` dropped, the user's kept) and `--resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
+| How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send_in` sends it | SessionStart gives argv[0] from `BG_AGENT_PROGRAM` (default `claude`), the saved flags (our `--settings` dropped, the user's kept) and `--resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
 | How status is learned | `Status::from_program(..)` reads hc's OSC 7501 record; `on_hook(..).status` reads hooks; `pick()` keeps the newer one and says whose it was | OSC 7501 plus hooks. | OSC 7501 only. A shell reports nothing, so it stays `unknown`. |
 | Hook installation | `hook_settings`, `install_hooks(path)`, `uninstall_hooks(path)` | Per launch with `--settings` by default. A file install is optional, at a path the caller gives. | None. |
 | Mail | `mail() -> MailPolicy`, `mail_in_hook`, `nudge_text`, `inject_text` | Typed delivery (inject or nudge), plus hook delivery. Hook mail is followed only with a trust line (§12), which is **off by default**. | Inbox only. Typed text would run as a shell command. (A change: the old daemon nudged any session. Codex and Pi get no wake-up until they have a harness.) |
@@ -131,11 +131,23 @@ program (OSC 7501) and its hooks.
 - **Checked with a real Claude Code 2.1.333 (T5), on an isolated core:**
   - **A hook has no controlling terminal.** Claude runs each hook in a
     session of its own (`ps` shows tty `??`), so `/dev/tty` fails ("Device
-    not configured"). `osc7577::send` therefore falls back to the agent's
+    not configured"). `osc7577::send_in` therefore writes to the agent's
     own terminal device (`ps -o tty=` of the pid: `/dev/ttys054`), which any
     program of the user's may write to. With that, the hook's 7577 frame is
     taken: after `hc server stop` and start, the kept terminal came back
     running `claude … --resume <id>` and remembered the conversation.
+  - **Only into the herdr terminal itself** (T5 fix B3). When the agent
+    runs in tmux, screen or any terminal nested in the herdr one, its device
+    is the nested terminal's, which swallows the unknown OSC: the write
+    "works" and nothing is registered. So `send_in(resume, pid,
+    terminal_root)` requires `pid`'s device to be the device of hc's root
+    process (`Terminal.pid`), opens it `O_NOCTTY | O_NONBLOCK`, checks it is
+    a character device this user owns, and writes in a bounded loop (2 s:
+    a stopped terminal fails instead of hanging the hook; a pty takes about
+    1 KiB at a time, and a frame with Claude's `--settings` is about 4 KiB).
+    Otherwise the hook keeps `bg.restore`. Tested with a Python pty wrapper
+    that drops 7577 frames (`osc7577_hc.rs`, and `cli.rs` for the label).
+    `osc7577::send` stays, unchecked, for API compatibility.
   - **The pid.** hc's `Terminal.pid` is Claude itself when `bgr spawn`
     started it; `ps -o comm=` calls it `claude` (hc's `foreground.name` is
     `.claude-wrapped`, the Nix wrapper's exec name), so
@@ -302,8 +314,9 @@ gets Pi's status and resume from hc.
    typed it by itself) is the alternative.
    There are three triggers:
    - no terminal for the hook: a real Claude runs hooks without a controlling
-     terminal (checked in T5), so `osc7577::send` writes to the agent's own
-     terminal device instead; only when that fails too;
+     terminal (checked in T5), so `osc7577::send_in` writes to the agent's own
+     terminal device instead; only when that fails, or when that device
+     isn't the herdr terminal's (the agent runs in tmux or screen);
    - `encode` fails: control characters in an argument, or a frame over 8 KiB.
      A multi-line `--append-system-prompt` (common for orchestrator workers)
      does this, so it is certain, not hypothetical;

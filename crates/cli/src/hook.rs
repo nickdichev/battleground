@@ -5,8 +5,9 @@
 //!   start (`bg.turn`) at `UserPromptSubmit` and at a `Stop` that hands
 //!   over mail;
 //! - **resume**: OSC 7577 to the terminal, for the agent's own process, and
-//!   the `bg.restore` label only when 7577 can't be sent (`state.md`,
-//!   "Resume fallback");
+//!   the `bg.restore` label only when 7577 can't be sent into this herdr
+//!   terminal's own device (`osc7577::send_in`; not under tmux or screen)
+//!   (`state.md`, "Resume fallback");
 //! - **mail**: unread mail handed over where the harness takes it, printed
 //!   on stdout for the agent.
 //!
@@ -113,16 +114,22 @@ fn handle(h: &'static dyn harness::Harness, me: &Addr, payload: &Value) -> Resul
 fn resume(c: &Ctx, h: &dyn harness::Harness, me: &Addr, r: &Resume) {
     let info = c.get(me).ok();
     let had_label = info.as_ref().is_some_and(|i| i.labels.get("bg.restore").is_some_and(|v| !v.is_empty()));
-    let pid = agent_pid(h, info.as_ref().and_then(|i| i.pid));
-    let sent = pid.ok_or_else(|| anyhow::anyhow!("no agent pid")).and_then(|p| osc7577::send(r, p));
+    let root = info.as_ref().and_then(|i| i.pid).and_then(|p| u32::try_from(p).ok());
+    let pid = agent_pid(h, root.map(u64::from));
+    // Only into this herdr terminal's own device: under tmux or screen the
+    // frame would be swallowed while the write "worked".
+    let send = |r: &Resume| match (pid, root) {
+        (Some(p), Some(root)) => osc7577::send_in(r, p, root),
+        (None, _) => Err(anyhow::anyhow!("no agent pid")),
+        (_, None) => Err(anyhow::anyhow!("no record of this terminal")),
+    };
+    let sent = send(r);
     let label = match (r, &sent) {
         (Resume::Set { .. }, Ok(())) | (Resume::Clear, _) => had_label.then_some(None),
         (Resume::Set { argv, cwd }, Err(e)) => {
-            eprintln!("bgr hook: resume through OSC 7577 isn't possible here ({}); keeping it as a label", ctx::one_line(&e.to_string()));
+            eprintln!("bgr hook: resume through OSC 7577 isn't possible here ({}); keeping it as a label", ctx::one_line(&format!("{e:#}")));
             // So an older registration doesn't bring the terminal back too.
-            if let Some(p) = pid {
-                let _ = osc7577::send(&Resume::Clear, p);
-            }
+            let _ = send(&Resume::Clear);
             Some(Some((argv.clone(), cwd.clone())))
         }
     };
