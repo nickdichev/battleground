@@ -129,8 +129,9 @@
 //! [`Link::Unreachable`] and [`Error::MachineUnreachable`].
 //!
 //! "Heard" is anything from or about that machine on this connection: a
-//! reply to any call hc forwards to it (other than hc's `unavailable`; not
-//! the calls hc answers itself, see [`Client::call_raw`]), any frame of one
+//! reply to any call hc forwards to it (other than hc's `unavailable` and
+//! `invalid_params`, which the local core answers itself; not the calls hc
+//! answers itself either, see [`Client::call_raw`]), any frame of one
 //! of its attached terminals, an event about one of its terminals or
 //! documents, and hc newly calling it connected (after a drop and redial,
 //! the time counts from hc's report). And while a call of this client's

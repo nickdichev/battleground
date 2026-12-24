@@ -64,13 +64,19 @@ const WAITS: &[&str] = &["terminal.wait", "terminal.send", "terminal.keys", "ter
 /// - these waited for b (no reply in 8 s), including with bad params
 ///   (`doc.get` with no, empty or numeric `name`, `file.read` with no
 ///   `path`, `doc.set` with no or a stale `version`, a terminal b doesn't
-///   have, an unknown param).
+///   have, an unknown param), except the ones the local core rejects
+///   itself with `invalid_params` (below).
 /// - answered at once by a: `server.status`, `templates.list`,
 ///   `machine.list`, `.connect`, `.rename`, `.rm`, `.add`, `rpc.discover`,
 ///   `events.subscribe`, the between-core `terminal.put_begin`, `_chunk`,
 ///   `_finish`, `_abort`, and unknown methods (`unknown_method`).
 ///   `terminal.list` answered after 3 s, from a's view of b. Not sent:
 ///   `hello` (its own), `server.stop`, `server.restart`.
+/// - also answered at once by a, `invalid_params`, though listed: a
+///   `terminal.*` call with no or a non-string `terminal`, `terminal.wait`
+///   with neither `terminal` nor valid `children`, and `terminal.put` with
+///   no `name`, `data` that isn't base64, or over 8 MB. So an
+///   `invalid_params` reply never counts as heard.
 const FORWARDED: &[&str] = &[
     "doc.get",
     "doc.set",
@@ -546,10 +552,11 @@ impl Core {
                 return;
             };
             // A forwarded call's reply came from the machine, unless it is
-            // `unavailable` (the local core answering for it).
+            // `unavailable` or `invalid_params` (the local core answering:
+            // it rejects some bad params itself, before forwarding).
             if let Some(m) = &p.about
                 && p.forwarded
-                && !matches!(&reply, Err(e) if e.kind == "unavailable")
+                && !matches!(&reply, Err(e) if e.kind == "unavailable" || e.kind == "invalid_params")
             {
                 st.heard_from(m, Instant::now());
             }

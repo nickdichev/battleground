@@ -947,6 +947,7 @@ fn local_answers_dont_hide_a_frozen_line() {
     let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
     output_until(&term, "ready-mark", T);
 
+    let addr = info.addr.to_string();
     let frozen = p.b.freeze();
     let froze = Instant::now();
     // Silent within probe + poll + slack, well before the 20 s cap.
@@ -957,6 +958,9 @@ fn local_answers_dont_hide_a_frozen_line() {
             assert!(status.is_ok(), "{status:?}");
             let unknown = within(T, client.call_raw("nonsense.method", json!({"on": "b"}), &b));
             assert!(matches!(unknown, Err(Error::Rpc(ref e)) if e.kind == "unknown_method"), "{unknown:?}");
+            // Listed as forwarded, but the local core rejects bad base64 itself.
+            let put = within(T, client.call_raw("terminal.put", json!({"terminal": addr, "name": "f", "data": "!!!"}), &b));
+            assert!(matches!(put, Err(Error::Rpc(ref e)) if e.kind == "invalid_params"), "{put:?}");
             std::thread::sleep(Duration::from_secs(1));
         }
     });
