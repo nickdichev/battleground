@@ -816,6 +816,22 @@ fn a_hook_out_of_time_still_prints_the_mail_and_keeps_it_unread() {
     assert_eq!(c.info(&t)["unread"], 0);
 }
 
+/// N4: a hook never starts a stopped core (a SessionEnd as it goes down);
+/// it does nothing and exits 0.
+#[test]
+fn a_hook_does_not_start_a_stopped_core() {
+    let hc = need_hc!();
+    let c = Core::new("hookdown", hc);
+    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let sock = c.dir.join("hc.sock");
+    assert!(c.hc(&["server", "stop"]).status.success());
+    wait_for("the core stopped", || std::os::unix::net::UnixStream::connect(&sock).is_err());
+    let (_, stderr, took) = hook(&c, &t, &json!({"hook_event_name": "SessionEnd", "reason": "other"}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(std::os::unix::net::UnixStream::connect(&sock).is_err(), "the hook started the core ({stderr})");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+}
+
 /// Strings from labels and documents are printed without control
 /// characters; a missing hc or machine is one clear line, fast.
 #[test]

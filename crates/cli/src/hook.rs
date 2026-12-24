@@ -59,6 +59,11 @@ pub fn run(name: &str, print_settings: bool) -> Result<()> {
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let (Some(me), Ok(payload)) = (ctx::me(), serde_json::from_str::<Value>(&input)) else { return Ok(()) };
+    if !core_is_up() {
+        // `hc connect` would start it: a hook must not bring a stopped
+        // core back (a SessionEnd as it goes down).
+        return Ok(());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let out = tx.clone();
     std::thread::spawn(move || {
@@ -87,6 +92,17 @@ pub fn run(name: &str, print_settings: bool) -> Result<()> {
     }
     // Exit at once: a call still out (past the budget) is left behind.
     std::process::exit(0);
+}
+
+/// The core's socket (`$HC_TERMINAL_SOCKET` in a terminal, else
+/// `$HC_SOCKET`) takes a connection. When neither is set, hc finds the core
+/// itself, and so does this: true.
+fn core_is_up() -> bool {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    match var("HC_TERMINAL_SOCKET").or_else(|| var("HC_SOCKET")) {
+        Some(sock) => std::os::unix::net::UnixStream::connect(sock).is_ok(),
+        None => true,
+    }
 }
 
 /// From the hook's work to its main thread.
