@@ -468,6 +468,53 @@ fn the_resume_fallback_types_only_on_a_click() {
     });
 }
 
+/// One app clicking twice (a double click, or a click while "resume all"
+/// runs): one of the calls wins the claim, so the command is typed once.
+#[test]
+fn one_app_clicking_twice_types_once() {
+    let hc = need_hc!();
+    let root = Root::new("resume2");
+    let a = Core::new(&root, &hc, "a");
+    let (w, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let count = root.0.join("count");
+    let typed = || std::fs::read_to_string(&count).unwrap_or_default().lines().count();
+    let offer = |tag: &str| {
+        let mut spec = battleground_hcclient::Spec { argv: vec!["/bin/sh".into()], size: Some((100, 30)), ..Default::default() };
+        spec.labels.insert("bg".into(), "1".into());
+        let info = within(T, w.client().create(&spec)).unwrap();
+        let t = info.addr.clone();
+        until(T, "a bare shell", || within(T, w.client().get(&t)).unwrap().foreground.is_some_and(|f| Some(f.pid) == info.pid));
+        let restore = json!({"v": 1, "argv": ["sh", "-c", format!("echo {tag} >> '{}'", count.display())], "pid": 1}).to_string();
+        within(T, w.client().label(&t, &std::collections::BTreeMap::from([("bg.restore".to_string(), restore)]))).unwrap();
+        until(T, "offered", || w.resume_offered(&t));
+        t
+    };
+    // Settled: a second typing would have been sent before both calls returned.
+    let settle = |n: usize| {
+        until(T, "typed", || typed() >= n);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(typed(), n, "typed more than once: {:?}", std::fs::read_to_string(&count));
+    };
+
+    // Two clicks on one terminal at once.
+    let t = offer("double");
+    let (w1, w2, t1, t2) = (w.clone(), w.clone(), t.clone(), t.clone());
+    let h1 = std::thread::spawn(move || within(T, w1.resume(&t1, true)));
+    let h2 = std::thread::spawn(move || within(T, w2.resume(&t2, true)));
+    let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
+    assert!(r1.is_ok() || r2.is_ok(), "{r1:?} {r2:?}");
+    settle(1);
+
+    // A click racing "resume all".
+    let t = offer("all");
+    let (w1, w2, t1) = (w.clone(), w.clone(), t.clone());
+    let h2 = std::thread::spawn(move || within(T, w2.resume_all(&Machine::Local)));
+    let h1 = std::thread::spawn(move || within(T, w1.resume(&t1, true)));
+    let (r1, r2) = (h1.join().unwrap(), h2.join().unwrap());
+    assert!(r1.is_ok() || r2.is_ok(), "{r1:?} {r2:?}");
+    settle(2);
+}
+
 /// The importer, on fixtures made here (never the user's files): regions
 /// from canvas.json, preferences into bg-view, daemon cards copied; safe to
 /// run twice; its sources unchanged.

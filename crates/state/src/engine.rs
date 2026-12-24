@@ -56,8 +56,6 @@ pub(crate) struct Inner {
     pub client: Client,
     pub o: Options,
     pub watch: bool,
-    /// Fresh per run: restore claims.
-    pub token: String,
     pub st: Mutex<Shared>,
     pub tx: Option<async_channel::Sender<Change>>,
     pub writes: AtomicUsize,

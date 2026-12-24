@@ -584,7 +584,9 @@ fails, or no `OSC7577_TOKEN`).
 - **Exactly once:** labels have no compare-and-swap, so the client first
   runs `restore.claim(addr, pid, token)` on that core's `bg-restore`,
   version-checked; one client wins, and our own token on re-apply says we
-  won. The token is fresh per app run, so two laptops clicking type once.
+  won. The token is fresh per `resume` call, so two laptops clicking, or one
+  app clicking twice (a double click, a click while "resume all" runs),
+  type once.
 - **The winner** waits for output to settle (`terminal.wait`, 5 s), reads the
   terminal again, and only if it is still the same bare shell types `cd
   <cwd> && <argv, shell-quoted>` with `terminal.send` and `force`, then emits

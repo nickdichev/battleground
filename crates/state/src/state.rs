@@ -314,7 +314,6 @@ impl State {
             client,
             o: o.clone(),
             watch,
-            token: keys::new_token(),
             st: Mutex::new(Shared { cores: Cores::new(core.id, machines), ..Shared::default() }),
             tx,
             writes: AtomicUsize::new(0),
@@ -892,14 +891,18 @@ impl State {
         st.terminals.get(t).and_then(|i| resume::offered(i, claims.get(&t.id))).is_some()
     }
 
-    /// A click on the resume button: claim it (one client wins), then
-    /// type the command (`go`), or type nothing (dismiss).
+    /// A click on the resume button: claim it (one call wins, also of two
+    /// in this app), then type the command (`go`), or type nothing
+    /// (dismiss).
     pub async fn resume(&self, t: &Addr, go: bool) -> Result<(), Error> {
         let info = self.inner.term(t, self.inner.client.get(t)).await?;
         let claims = doc::claims(&self.inner.read(&t.machine, keys::RESTORE).await?.value);
         let r = resume::offered(&info, claims.get(&t.id)).ok_or_else(|| Error::NotFound { what: format!("a resume for {t}") })?;
         let pid = info.pid.unwrap_or(0);
-        let token = self.inner.token.clone();
+        // Fresh per call: the version-checked claim picks exactly one call
+        // (a double click, a click while "resume all" runs), and the same
+        // call's retry still finds it won.
+        let token = keys::new_token();
         let id = t.id.clone();
         let won = self.inner.update(&t.machine, keys::RESTORE, |c| Ok(ops::restore_claim(c, &id, pid, &token, now_ms()))).await?;
         self.inner.lock().offered.remove(t);
