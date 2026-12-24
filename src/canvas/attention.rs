@@ -149,6 +149,7 @@ impl CanvasView {
         self.nodes.push(node);
         self.set_focused_node(Some(nid));
         self.user_focused = true;
+        self.target_machine = None;
         self.mark_seen(nid, cx);
     }
 }

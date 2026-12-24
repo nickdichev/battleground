@@ -19,6 +19,8 @@ battleground-state = { path = "crates/state" }
 battleground-harness = { path = "crates/harness" }
 futures-lite = "2"
 serde_json = "1"
+# Counting the old daemon's sessions, from a copy of its database (first run).
+rusqlite = { version = "0.37", features = ["bundled"] }
 # Kitty images become gpui images (BGRA frames); png for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"

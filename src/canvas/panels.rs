@@ -139,7 +139,8 @@ impl CanvasView {
     }
 
     /// MACHINES: each one hc reaches, its line, what to do when it can't be
-    /// used, and "resume all" when terminals there are offered a resume.
+    /// used, "+ terminal", and "resume all" when terminals there are
+    /// offered a resume. Clicking a row sends ⌘T and new agents there.
     fn render_machines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let dim: Hsla = rgb(0x6c7086).into();
         let text: Hsla = rgb(0xcdd6f4).into();
@@ -149,15 +150,30 @@ impl CanvasView {
             rows.push((Machine::Named(name.clone()), crate::remote::clean(name), word, row.problem.clone()));
         }
         let mut out = Vec::new();
+        let chip = |label: String, bg: Hsla| {
+            div().px_1().rounded(px(3.)).bg(bg).text_color(rgb(0x11111b)).text_size(px(10.)).cursor_pointer().child(label)
+        };
         for (m, name, word, problem) in rows {
             let offered = self.offered.iter().filter(|a| a.machine == m).count();
             let ok = word.is_none();
+            let usable = ok && self.hc.is_some();
+            let picked = self.target_machine.as_ref() == Some(&m);
+            let pick = m.clone();
+            let new_on = m.clone();
             out.push(
                 div()
                     .flex()
                     .flex_col()
                     .px_3()
                     .py_1()
+                    .cursor_pointer()
+                    .when(picked, |d| d.bg(rgb(0x313244)))
+                    .hover(|d| d.bg(rgb(0x313244)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.pick_machine(pick.clone());
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
@@ -166,28 +182,35 @@ impl CanvasView {
                             .child(div().size(px(8.)).flex_none().rounded_full().bg(if ok { rgb(0xa6e3a1) } else { rgb(0xf38ba8) }))
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(name))
                             .children(word.map(|w| div().text_color(rgb(0xf38ba8)).child(w)))
+                            .when(usable, |d| {
+                                d.child(chip("+ terminal".into(), Hsla::from(rgb(0x89b4fa)).opacity(0.85)).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.new_terminal_on(new_on.clone(), cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .when(offered > 0, |d| {
                                 let m = m.clone();
-                                d.child(
-                                    div()
-                                        .px_1()
-                                        .rounded(px(3.))
-                                        .bg(Hsla::from(rgb(0xa6e3a1)).opacity(0.85))
-                                        .text_color(rgb(0x11111b))
-                                        .text_size(px(10.))
-                                        .cursor_pointer()
-                                        .child(format!("⟲ resume all ({offered})"))
-                                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                            v.resume_all(m.clone(), cx);
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        })),
-                                )
+                                d.child(chip(format!("⟲ resume all ({offered})"), Hsla::from(rgb(0xa6e3a1)).opacity(0.85)).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.resume_all(m.clone(), cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ))
                             }),
                     )
                     .children(problem.map(|p| div().pl(px(16.)).text_size(px(11.)).text_color(dim).child(p)))
                     .into_any_element(),
             );
+        }
+        // A broken config file stays in view (status lines come and go).
+        if let Some(note) = &self.config_note {
+            out.push(div().px_3().py_1().text_size(px(11.)).text_color(rgb(0xfab387)).child(format!("config: {note}")).into_any_element());
         }
         out
     }
@@ -413,6 +436,53 @@ impl CanvasView {
                 }))
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(canvas(|_, _, _| {}, paint).absolute().size_full())
+                .into_any_element(),
+        )
+    }
+}
+
+impl CanvasView {
+    /// What the first-run import did, above the status bar until dismissed.
+    pub(super) fn render_import_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let note = self.import_note.as_ref()?;
+        // Wrapped, between the sidebar and the minimap.
+        let left = self.sidebar_width() + MINIMAP_MARGIN;
+        let right = if self.minimap_xf.is_some() { MINIMAP.0 + 2. * MINIMAP_MARGIN } else { MINIMAP_MARGIN };
+        let w = (self.last_viewport.0 - left - right).clamp(240., 620.);
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .bottom(px(STATUS_H + MINIMAP_MARGIN))
+                .w(px(w))
+                .p_3()
+                .rounded(px(8.))
+                .bg(rgb(0x181825))
+                .border_1()
+                .border_color(rgb(0x89b4fa))
+                .shadow_lg()
+                .text_size(px(12.))
+                .text_color(rgb(0xcdd6f4))
+                .flex()
+                .gap_3()
+                .items_start()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().flex_1().child(note.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_2()
+                        .rounded(px(4.))
+                        .bg(rgb(0x313244))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(0x45475a)))
+                        .child("OK")
+                        .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.import_note = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
                 .into_any_element(),
         )
     }

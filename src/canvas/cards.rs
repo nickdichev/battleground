@@ -29,14 +29,18 @@ impl CanvasView {
         node_ids.iter().filter_map(|&id| self.nodes[self.node_index(id)?].card.clone()).collect()
     }
 
-    /// Change cards; the canvas follows the documents.
+    /// Change cards; the canvas follows the documents (and is read again
+    /// if a change is refused, so nothing drawn early stays).
     fn change_cards(&mut self, cards: Vec<(CardRef, Option<CardChange>)>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
         };
-        self.run(
+        let lanes: Vec<String> = cards.iter().map(|(c, _)| super::writes::card_lane(c)).collect();
+        let machines: Vec<battleground_hcclient::Machine> = cards.iter().map(|(c, _)| c.machine.clone()).collect();
+        self.run_write(
             cx,
+            &lanes,
             async move {
                 for (c, ch) in cards {
                     match ch {
@@ -46,9 +50,18 @@ impl CanvasView {
                 }
                 Ok::<(), battleground_state::Error>(())
             },
-            |v, r, _| {
+            move |v, r, cx| {
                 if let Err(e) = r {
                     v.status = format!("card: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                    v.canvas_dirty = true;
+                    let mut done = Vec::new();
+                    for m in machines {
+                        if !done.contains(&m) {
+                            done.push(m.clone());
+                            v.refresh_cards(m, cx);
+                        }
+                    }
                 }
             },
         );

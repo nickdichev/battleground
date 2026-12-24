@@ -1,6 +1,7 @@
 mod camera;
 mod canvas;
 mod kitty;
+mod olddaemon;
 mod pty;
 mod remote;
 mod settings;
@@ -30,13 +31,16 @@ fn main() {
             |window, cx| {
                 let view = cx.new(CanvasView::new);
                 window.focus(&view.focus_handle(cx), cx);
+                // The close button waits for the last writes, like ⌘Q.
+                let v = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| v.update(cx, |v, cx| v.request_quit(cx)).unwrap_or(true));
                 view
             },
         );
         cx.activate(true);
 
-        // Cmd-Q quits; closing the window quits too.
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Cmd-Q quits once the last writes are saved (again: at once);
+        // closing the window quits too.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -48,6 +52,11 @@ fn main() {
         cx.spawn(async move |cx| {
             let window = opening.await.unwrap();
             cx.update(|cx| {
+                cx.on_action(move |_: &Quit, cx| {
+                    if window.update(cx, |v, _, cx| v.request_quit(cx)).unwrap_or(true) {
+                        cx.quit();
+                    }
+                });
                 #[cfg(feature = "screenshot")]
                 if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
                     if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
@@ -117,7 +126,15 @@ mod screenshot {
                         view.scene_step(&scene, step, size(vp.width.into(), vp.height.into()), cx)
                     })
                     .unwrap();
-                let Some((name, wait_ms)) = shot else { break };
+                let Some((name, wait_ms)) = shot else {
+                    // Quit as ⌘Q does: after the last writes.
+                    let _ = window.update(cx, |v, _, cx| {
+                        if v.request_quit(cx) {
+                            cx.quit();
+                        }
+                    });
+                    return;
+                };
                 executor.timer(Duration::from_millis(wait_ms)).await;
                 // Draw now: with the display asleep no frame comes by itself.
                 let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));

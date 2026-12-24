@@ -5,10 +5,10 @@
 //! drawn.
 
 use battleground_hcclient::Machine;
-use battleground_state::NewRegion;
+use battleground_state::{self as st, NewRegion};
 use gpui::{Context, Hsla, Point, point};
 
-use super::{CanvasView, Region};
+use super::{CanvasView, Key, Region};
 use crate::camera::CameraFlight;
 use crate::remote;
 
@@ -44,11 +44,42 @@ impl CanvasView {
             ..Default::default()
         };
         self.status = format!("Created workspace {label:?} (drag its label to move it, its corner to resize)");
-        self.run(cx, async move { s.create_region(&Machine::Local, new).await }, |v, r, _| {
-            if let Err(e) = r {
-                v.status = format!("workspace: {}", remote::clean(&e.to_string()));
-            }
-        });
+        // What lies inside it and is in no workspace yet goes in, where it is.
+        let rect = (point(c.x - NEW_SIZE.0 / 2., c.y - NEW_SIZE.1 / 2.), (NEW_SIZE.0, NEW_SIZE.1));
+        let inside: Vec<(st::NodeRef, (f64, f64))> = self
+            .nodes
+            .iter()
+            .filter(|n| n.pin.is_none() && n.region.as_ref().is_none_or(|r| r.is_home()))
+            .filter(|n| {
+                let s = n.shown_size();
+                let m = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
+                m.x >= rect.0.x && m.x <= rect.0.x + rect.1.0 && m.y >= rect.0.y && m.y <= rect.0.y + rect.1.1
+            })
+            .filter_map(|n| match &n.key {
+                Some(Key::Node(r)) if n.addr.is_some() || n.card.is_some() => Some((r.clone(), (n.pos.x as f64, n.pos.y as f64))),
+                _ => None,
+            })
+            .collect();
+        let lanes: Vec<String> = inside.iter().map(|(r, _)| super::writes::node_lane(r)).collect();
+        self.run_write(
+            cx,
+            &lanes,
+            async move {
+                let key = s.create_region(&Machine::Local, new).await?;
+                let mut failed = 0;
+                for (r, at) in inside {
+                    if s.place(&r, &key, Some(at)).await.is_err() {
+                        failed += 1;
+                    }
+                }
+                Ok::<usize, st::Error>(failed)
+            },
+            |v, r, _| match r {
+                Ok(0) => {}
+                Ok(n) => v.status = format!("Workspace made; {n} node(s) inside it couldn't be put in it (drag them in)"),
+                Err(e) => v.status = format!("workspace: {}", remote::clean(&e.to_string())),
+            },
+        );
     }
 
     /// Delete the workspace under the view center (its members stay where they are).
@@ -62,7 +93,8 @@ impl CanvasView {
                 let label = self.regions[k].label.clone();
                 self.selected_regions.clear();
                 self.status = format!("Deleted workspace {label:?}");
-                self.run(cx, async move { s.delete_region(&key).await }, |v, r, _| {
+                let lanes = [super::writes::region_lane(&key)];
+                self.run_write(cx, &lanes, async move { s.delete_region(&key).await }, |v, r, _| {
                     if let Err(e) = r {
                         v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));
                     }

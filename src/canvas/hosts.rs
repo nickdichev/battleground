@@ -20,7 +20,7 @@ use battleground_transport::Transports;
 use gpui::{Context, Hsla, Keystroke, Point, point, rgb};
 use serde_json::{Value, json};
 
-use super::{CanvasView, Key, NodeKind};
+use super::{CanvasView, Key, NodeKind, writes};
 use crate::remote::{self, HcPty, HostPlan};
 use crate::terminal::TerminalSession;
 
@@ -89,6 +89,8 @@ pub struct MachineRow {
     pub problem: Option<String>,
     /// From the user's config.
     pub configured: bool,
+    /// Its ssh destination and port, from the config (the browser's `--ssh`).
+    pub ssh: Option<(String, Option<String>)>,
 }
 
 /// An attached terminal: its input side, and the generation its reader
@@ -140,7 +142,9 @@ impl CanvasView {
     }
 
     pub(super) fn init_hosts(&mut self, cx: &mut Context<Self>) {
-        self.status = "Connecting to herdr-core…".into();
+        if self.config_note.is_none() {
+            self.status = "Connecting to herdr-core…".into();
+        }
         cx.on_app_quit(|v: &mut Self, cx| v.on_quit(cx)).detach();
         self.connect(cx);
     }
@@ -157,7 +161,9 @@ impl CanvasView {
 
     fn connected(&mut self, c: Arc<Client>, cx: &mut Context<Self>) {
         self.hc = Some(c.clone());
-        self.status = "Connected to herdr-core · reading the canvas…".into();
+        if self.config_note.is_none() || self.status.starts_with("herdr-core:") {
+            self.status = "Connected to herdr-core · reading the canvas…".into();
+        }
         // This machine's terminals at once: they work while the state is read.
         let c2 = c.clone();
         self.run(cx, async move { c2.list().await }, |v, r, cx| {
@@ -175,12 +181,14 @@ impl CanvasView {
         if self.state.is_some() {
             return;
         }
-        let ours: Vec<TerminalInfo> = list.into_iter().filter(|t| t.addr.machine.is_local() && t.labels.get("bg").is_some_and(|v| v == "1")).collect();
-        if !ours.iter().any(|t| t.is_live()) && !self.created_default {
+        let local: Vec<TerminalInfo> = list.into_iter().filter(|t| t.addr.machine.is_local()).collect();
+        let ours = local.iter().filter(|t| t.labels.get("bg").is_some_and(|v| v == "1")).map(|t| t.addr.clone()).collect();
+        let shown = shown_terminals(local.iter(), ours);
+        if !local.iter().any(|t| t.is_live() && shown.contains(&t.addr)) && !self.created_default && self.last_canvas.is_none() {
             self.created_default = true;
             self.create_session(Machine::Local, None, cx);
         }
-        for t in ours {
+        for t in local {
             self.records.insert(t.addr.clone(), t);
         }
         self.canvas_dirty = true;
@@ -188,7 +196,9 @@ impl CanvasView {
 
     fn start_watch(&mut self, c: Arc<Client>, cx: &mut Context<Self>) {
         let c2 = c.clone();
-        self.run(cx, async move { State::watch(c2, st::Options::default()).await }, move |v, r, cx| match r {
+        // Layout is flushed by the app (`flush_layout_soon`), so quitting knows of every write.
+        let o = st::Options { debounce: writes::NEVER, ..Default::default() };
+        self.run(cx, async move { State::watch(c2, o).await }, move |v, r, cx| match r {
             Ok((state, events)) => v.watching(state, events, cx),
             Err(e) => {
                 v.status = format!("reading the canvas: {}; trying again", remote::clean(&e.to_string()));
@@ -210,6 +220,10 @@ impl CanvasView {
         }
         self.state = Some(state.clone());
         self.canvas_dirty = true;
+        // Terminals made here before the documents were read.
+        for (a, p) in std::mem::take(&mut self.place_later) {
+            self.place_new(a, p, cx);
+        }
         if self.status.starts_with("Connected to herdr-core") {
             self.status = "Click a terminal to type · scroll or drag to pan · pinch to zoom · ⌘/ for all keys".into();
         }
@@ -239,23 +253,17 @@ impl CanvasView {
             cx,
             async move {
                 let src = ImportSources::defaults();
+                let db = src.daemon_db.clone();
                 match s.import_needed(&src).await {
-                    Ok(true) => s.import(src).await.map(Some),
+                    // The old daemon's sessions aren't carried over: count
+                    // the ones still running there, from a copy.
+                    Ok(true) => s.import(src).await.map(|rep| Some((rep, db.and_then(|p| crate::olddaemon::running_sessions(&p))))),
                     Ok(false) => Ok(None),
                     Err(e) => Err(e),
                 }
             },
             |v, r, _| match r {
-                Ok(Some(rep)) if !rep.already => {
-                    let mut line = format!("Imported {} workspace(s) and {} card(s)", rep.regions.len(), rep.cards);
-                    if rep.mail_left > 0 {
-                        line.push_str(&format!("; {} unread old message(s) were left behind", rep.mail_left));
-                    }
-                    if let Some(p) = rep.problems.first() {
-                        line.push_str(&format!("; {}", remote::clean(p)));
-                    }
-                    v.status = line;
-                }
+                Ok(Some((rep, old))) if !rep.already => v.import_note = Some(import_summary(&rep, old)),
                 Ok(_) => {}
                 Err(e) => v.status = format!("import: {}", remote::clean(&e.to_string())),
             },
@@ -298,16 +306,20 @@ impl CanvasView {
             }
             v.view_saved = (v.camera, Instant::now());
             let cam = v.camera;
-            v.run(cx, async move { s.set_view("camera", camera_json(cam)).await }, |_, _, _| {});
+            v.run_write(cx, &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |_, _, _| {});
         });
     }
 
     /// minimap and sidebar into `bg-view`.
-    pub(super) fn save_prefs(&self, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+    pub(super) fn save_prefs(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = super::sync::STILL_READING.into();
+            return;
+        };
         let (m, b) = (self.show_minimap, self.show_sidebar);
-        self.run(
+        self.run_write(
             cx,
+            &[writes::VIEW_LANE.to_string()],
             async move {
                 s.set_view("minimap", m.into()).await?;
                 s.set_view("sidebar", b.into()).await
@@ -336,13 +348,22 @@ impl CanvasView {
     /// ever installed on a host.
     fn ensure_hosts(&mut self, cx: &mut Context<Self>) {
         for plan in HostPlan::configured() {
-            self.machines.entry(plan.name.clone()).or_default().configured = true;
-            self.ensure_host(plan, cx);
+            let row = self.machines.entry(plan.name.clone()).or_default();
+            row.configured = true;
+            row.ssh = plan.ssh.clone();
+            // One attempt (or retry chain) per host, across reconnects.
+            if self.adding.insert(plan.name.clone()) {
+                self.ensure_host(plan, cx);
+            }
         }
     }
 
     fn ensure_host(&mut self, plan: HostPlan, cx: &mut Context<Self>) {
-        let Some(c) = self.hc.clone() else { return };
+        let Some(c) = self.hc.clone() else {
+            // Not connected: `connected` starts it again.
+            self.adding.remove(&plan.name);
+            return;
+        };
         let name = plan.name.clone();
         let reach = plan.reach.clone();
         self.run(
@@ -359,10 +380,15 @@ impl CanvasView {
             },
             move |v, r, cx| {
                 let row = v.machines.entry(plan.name.clone()).or_default();
+                let with_note = |line: String| match &plan.note {
+                    Some(n) => format!("{line} {n}"),
+                    None => line,
+                };
+                let mut retry = false;
                 match r {
                     Ok(e) => {
                         let info = e.machine().clone();
-                        row.problem = remote::machine_problem(&info);
+                        row.problem = remote::machine_problem(&info).map(with_note);
                         if let hc::Ensured::Added(_) = e {
                             v.status = format!("Added {} to herdr-core", plan.name);
                         }
@@ -370,13 +396,16 @@ impl CanvasView {
                     }
                     Err(Err(why)) => row.problem = Some(format!("{}: {why}", plan.name)),
                     Err(Ok(e)) => {
-                        let line = remote::add_problem(&plan.name, &e);
+                        let line = with_note(remote::add_problem(&plan.name, &e));
                         row.problem = Some(line.clone());
                         v.status = line;
-                        if remote::add_retries(&e) {
-                            v.later(cx, ADD_RETRY, move |v, cx| v.ensure_host(plan, cx));
-                        }
+                        retry = remote::add_retries(&e);
                     }
+                }
+                if retry {
+                    v.later(cx, ADD_RETRY, move |v, cx| v.ensure_host(plan, cx));
+                } else {
+                    v.adding.remove(&plan.name);
                 }
                 v.canvas_dirty = true;
             },
@@ -410,6 +439,9 @@ impl CanvasView {
     /// How a terminal's machine reads when it can't take input: `None`
     /// when it can.
     pub(super) fn down_word(&self, a: &Addr) -> Option<&'static str> {
+        if self.hc.is_none() {
+            return Some("reconnecting…");
+        }
         let name = a.machine.on()?;
         let info = self.hc.as_ref().and_then(|c| c.machine(name)).or_else(|| self.machines.get(name).and_then(|r| r.info.clone()));
         match remote::link_word(info.as_ref()) {
@@ -428,7 +460,7 @@ impl CanvasView {
 
     // ----- changes from the documents -----
 
-    fn on_changes(&mut self, batch: Vec<Change>, cx: &mut Context<Self>) {
+    pub(super) fn on_changes(&mut self, batch: Vec<Change>, cx: &mut Context<Self>) {
         for c in batch {
             match c {
                 Change::Regions { .. } | Change::Region { .. } => self.canvas_dirty = true,
@@ -468,8 +500,16 @@ impl CanvasView {
                     }
                 }
                 Change::WriteFailed { what, error } => {
-                    self.status = format!("Not saved: {}: {}", remote::clean(&what), remote::clean(&error.to_string()));
+                    // "layout of <node key>": named as the canvas names it.
+                    let what = match what.strip_prefix("layout of ").map(|k| Key::Node(st::NodeRef::parse(k))).and_then(|k| self.node_by_key(&k)).and_then(|id| self.node_index(id)) {
+                        Some(i) => format!("the layout of {}", self.nodes[i].addr.as_ref().map(|a| self.addr_name(a)).unwrap_or_else(|| self.nodes[i].title.clone())),
+                        None => remote::clean(&what),
+                    };
+                    self.status = format!("Not saved: {what}: {}", remote::clean(&error.to_string()));
+                    #[cfg(feature = "screenshot")]
+                    eprintln!("write refused: {}", self.status);
                     self.release_holds();
+                    self.stop_quitting();
                 }
                 Change::Resynced => {
                     if let Some(s) = &self.state {
@@ -487,6 +527,8 @@ impl CanvasView {
                     self.state = None;
                     self.hc = None;
                     self.links.clear();
+                    // Drawn from the last read, dimmed, until it is read again.
+                    self.canvas_dirty = true;
                     self.later(cx, RETRY, |v, cx| v.connect(cx));
                 }
             }
@@ -501,7 +543,8 @@ impl CanvasView {
         let seen = looking && att.needs_user && att.state == Shown::Done;
         self.attn.insert(a.clone(), att);
         if seen && let Some(s) = self.state.clone() {
-            self.run(cx, async move { s.mark_seen(&a).await }, |_, _, _| {});
+            let lanes = [writes::terminal_lane(&a)];
+            self.run_write(cx, &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
         }
     }
 
@@ -520,8 +563,12 @@ impl CanvasView {
                 self.canvas_dirty = true;
             }
             hc::Change::Removed => {
-                self.records.remove(&addr);
+                // The record goes once the state agrees it is gone (it may
+                // ask hc first: a machine taken off says `removed` too).
                 self.links.remove(&addr);
+                if self.state.as_ref().is_none_or(|s| !s.terminals().iter().any(|t| t.addr == addr)) {
+                    self.records.remove(&addr);
+                }
                 self.canvas_dirty = true;
             }
             hc::Change::Labels(l) => {
@@ -560,7 +607,7 @@ impl CanvasView {
     }
 
     /// Read a machine's cards (archived ones too) for drawing.
-    fn refresh_cards(&mut self, m: Machine, cx: &mut Context<Self>) {
+    pub(super) fn refresh_cards(&mut self, m: Machine, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
         let m2 = m.clone();
         self.run(cx, async move { s.cards(&m2, true).await }, move |v, r, _| {
@@ -594,6 +641,8 @@ impl CanvasView {
                     self.status = format!("attach {addr}: {}", remote::clean(&e.to_string()));
                 }
                 self.canvas_dirty = true;
+                // Tried again after the pause, even if nothing else happens.
+                self.later(cx, Duration::from_secs(5) + Duration::from_millis(100), |v, _| v.canvas_dirty = true);
                 return;
             }
         };
@@ -721,8 +770,12 @@ impl CanvasView {
     pub(super) fn after_input(&mut self) {
         let Some(a) = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.nodes[i].addr.clone()) else { return };
         let Some(l) = self.links.get(&a) else {
-            if self.records.get(&a).is_some_and(|t| !t.is_live()) {
-                self.status = "The program has ended (⌘W removes it)".into();
+            match self.records.get(&a) {
+                Some(t) if !t.is_live() => self.status = "The program has ended (⌘W removes it)".into(),
+                _ => {
+                    self.status = format!("{} isn't attached yet (reconnecting): keys not sent", self.addr_name(&a));
+                    self.refused_shown = true;
+                }
             }
             return;
         };
@@ -860,12 +913,18 @@ impl CanvasView {
 
     /// Give a terminal made here a real entry where it was put.
     fn place_new(&mut self, a: Addr, p: Point<f32>, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            // Placed once the documents are read (`watching`).
+            self.place_later.insert(a, p);
+            return;
+        };
         let Some(r) = s.node_of(&a) else { return };
         let (w, h) = (DEFAULT_GRID.0 as f32 * self.cell.0, DEFAULT_GRID.1 as f32 * self.cell.1);
         let center = (p.x as f64 + w as f64 / 2., p.y as f64 + h as f64 / 2.);
-        self.run(
+        let lanes = [writes::node_lane(&r)];
+        self.run_write(
             cx,
+            &lanes,
             async move {
                 let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
                 s.place(&r, &target, Some((p.x as f64, p.y as f64))).await
@@ -954,7 +1013,14 @@ impl CanvasView {
             u => u.to_string(),
         };
         let remote = self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].addr.clone()).and_then(|a| a.machine.on().map(String::from));
-        let via = remote.and_then(|m| self.hc.as_ref().and_then(|c| c.machine(&m))).filter(|m| !m.via && !m.target.is_empty()).map(|m| m.target);
+        // The ssh destination: from the config, else the one hc dials.
+        let dest = remote.and_then(|m| {
+            self.machines.get(&m).and_then(|r| r.ssh.clone()).or_else(|| self.hc.as_ref().and_then(|c| c.machine(&m)).filter(|i| !i.via && !i.target.is_empty()).map(|i| (i.target, None)))
+        });
+        let (via, port) = match dest {
+            Some((d, p)) => (Some(d), p),
+            None => (None, None),
+        };
         let mut argv = vec![
             "/bin/sh".to_string(),
             "-c".into(),
@@ -973,9 +1039,11 @@ impl CanvasView {
         let spec = Spec { machine: Machine::Local, argv, labels, size: Some((b.cols, b.rows)), ..Default::default() };
         let (w, h) = self.last_viewport;
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
-        self.status = match via {
-            Some(t) => format!("Opening {url} (through {})…", remote::clean(&t)),
-            None => format!("Opening {url}…"),
+        self.status = match (via, port) {
+            // terminal-browser's --ssh takes user@host only.
+            (Some(t), Some(p)) => format!("Opening {url} (through {}; its port {} isn't passed: terminal-browser takes no port, so set it in ~/.ssh/config)…", remote::clean(&t), remote::clean(&p)),
+            (Some(t), None) => format!("Opening {url} (through {})…", remote::clean(&t)),
+            (None, _) => format!("Opening {url}…"),
         };
         self.create(Some(point(c.x - 480., c.y - 300.)), spec, cx);
     }
@@ -1008,7 +1076,7 @@ impl CanvasView {
                 m
             }
         };
-        self.run(cx, async move { s.add_card(&on, new).await }, |v, r, _| {
+        self.run_write(cx, &[], async move { s.add_card(&on, new).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("card: {}", remote::clean(&e.to_string()));
             }
@@ -1020,7 +1088,7 @@ impl CanvasView {
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(super) fn send_mail(&mut self, from: Addr, to: Address, body: String, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
-        self.run(cx, async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
+        self.run_write(cx, &[], async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("mail: {}", remote::clean(&e.to_string()));
             }
@@ -1047,9 +1115,13 @@ impl CanvasView {
         }
     }
 
-    /// The machine a new thing should go on: the focused node's, else the
+    /// The machine a new thing should go on: the one picked in the
+    /// sidebar (until a node is clicked), else the focused node's, else the
     /// one whose region is under the view center, else this machine.
     pub(super) fn current_machine(&self) -> Machine {
+        if let Some(m) = &self.target_machine {
+            return m.clone();
+        }
         let focused = self.focused_node.and_then(|id| self.node_index(id));
         let (w, h) = self.last_viewport;
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
@@ -1059,19 +1131,35 @@ impl CanvasView {
             .unwrap_or(Machine::Local)
     }
 
+    /// A MACHINES row clicked: new terminals and agents go there.
+    pub(super) fn pick_machine(&mut self, m: Machine) {
+        self.status = format!("⌘T and new agents go to {} until you focus a node", self.machine_label(&m));
+        self.target_machine = Some(m);
+    }
+
+    /// "+ terminal" on a MACHINES row: a shell there, in the middle of the view.
+    pub(super) fn new_terminal_on(&mut self, m: Machine, cx: &mut Context<Self>) {
+        let (w, h) = self.last_viewport;
+        let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+        self.target_machine = Some(m.clone());
+        self.create_session(m, Some(point(c.x - 300., c.y - 200.)), cx);
+    }
+
     /// The user saw this node: a counted `done` becomes idle.
     pub(super) fn mark_seen(&mut self, node_id: usize, cx: &mut Context<Self>) {
         let Some(a) = self.node_index(node_id).and_then(|i| self.nodes[i].addr.clone()) else { return };
         let counted = self.attn.get(&a).is_some_and(|x| x.needs_user && x.state == Shown::Done);
         let Some(s) = self.state.clone().filter(|_| counted) else { return };
-        self.run(cx, async move { s.mark_seen(&a).await }, |_, _, _| {});
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
     }
 
     /// Dismiss an agent's `bgr need-user`.
     pub(super) fn dismiss_need_user(&mut self, a: &Addr, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
         let a = a.clone();
-        self.run(cx, async move { s.declare(&a, None).await }, |v, r, _| {
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, &lanes, async move { s.declare(&a, None).await }, |v, r, _| {
             v.status = match r {
                 Ok(()) => "Dismissed".into(),
                 Err(e) => format!("dismiss: {}", remote::clean(&e.to_string())),
@@ -1084,7 +1172,8 @@ impl CanvasView {
         let Some(s) = self.state.clone() else { return };
         let a = a.clone();
         self.status = if go { format!("Resuming in {a}…") } else { "Resume dismissed".into() };
-        self.run(cx, async move { s.resume(&a, go).await }, |v, r, _| {
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, &lanes, async move { s.resume(&a, go).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("resume: {}", remote::clean(&e.to_string()));
             }
@@ -1095,7 +1184,7 @@ impl CanvasView {
     pub(super) fn resume_all(&mut self, m: Machine, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
         self.status = format!("Resuming every offered terminal on {}…", self.machine_label(&m));
-        self.run(cx, async move { s.resume_all(&m).await }, |v, r, _| {
+        self.run_write(cx, &[], async move { s.resume_all(&m).await }, |v, r, _| {
             v.status = match r {
                 Ok(done) => {
                     let failed = done.iter().filter(|(_, r)| r.is_err()).count();
@@ -1196,8 +1285,10 @@ impl CanvasView {
     pub(super) fn close_terminal(&mut self, a: Addr, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else { return };
         let a2 = a.clone();
-        self.run(
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(
             cx,
+            &lanes,
             async move {
                 match c.kill(&a2).await {
                     Ok(_) | Err(hc::Error::NotFound { .. }) => {}
@@ -1220,6 +1311,18 @@ impl CanvasView {
         );
     }
 
+    /// Every terminal whose program has ended: closed like ⌘W.
+    pub(super) fn remove_exited(&mut self, cx: &mut Context<Self>) {
+        let ended: Vec<Addr> = self.nodes.iter().filter_map(|n| n.addr.clone()).filter(|a| self.records.get(a).is_some_and(|t| !t.is_live())).collect();
+        self.status = match ended.len() {
+            0 => "No exited terminals".into(),
+            n => format!("Removing {n} exited terminal(s)…"),
+        };
+        for a in ended {
+            self.close_terminal(a, cx);
+        }
+    }
+
     /// The archived cards, newest first, with their machine.
     pub(super) fn archived_cards(&self) -> Vec<&st::CardView> {
         let mut all: Vec<&st::CardView> = self.card_data.values().flatten().filter(|c| c.data.archived).collect();
@@ -1233,7 +1336,47 @@ impl CanvasView {
     }
 }
 
-fn camera_json(c: crate::camera::Camera) -> Value {
+/// The terminals Battleground shows from a listing: the ones it shows
+/// already, and any terminal started by one of them, at any depth (an
+/// orchestrator's plain `hc run`).
+/// `shown` starts as the ones shown already.
+pub(super) fn shown_terminals<'a>(all: impl Iterator<Item = &'a TerminalInfo> + Clone, mut shown: std::collections::HashSet<Addr>) -> std::collections::HashSet<Addr> {
+    loop {
+        let more: Vec<Addr> = all
+            .clone()
+            .filter(|t| !shown.contains(&t.addr) && t.parent.as_deref().and_then(Addr::parse).is_some_and(|p| shown.contains(&p)))
+            .map(|t| t.addr.clone())
+            .collect();
+        if more.is_empty() {
+            return shown;
+        }
+        shown.extend(more);
+    }
+}
+
+/// What the first-run import did, in words.
+fn import_summary(rep: &st::ImportReport, old_sessions: Option<u64>) -> String {
+    let mut line = format!("Imported {} workspace(s) and {} card(s) from the old Battleground", rep.regions.len(), rep.cards);
+    if rep.mail_left > 0 {
+        line.push_str(&format!("; {} unread old message(s) were left behind", rep.mail_left));
+    }
+    match old_sessions {
+        Some(0) | None => {}
+        Some(n) => line.push_str(&format!(
+            ". {n} old session{} still {} in battleground-daemon and {} shown here: finish or stop {} there",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "runs" } else { "run" },
+            if n == 1 { "isn't" } else { "aren't" },
+            if n == 1 { "it" } else { "them" }
+        )),
+    }
+    if let Some(p) = rep.problems.first() {
+        line.push_str(&format!("; {}", remote::clean(p)));
+    }
+    line
+}
+
+pub(super) fn camera_json(c: crate::camera::Camera) -> Value {
     json!({"x": c.pos.x as f64, "y": c.pos.y as f64, "zoom": c.zoom as f64})
 }
 

@@ -11,7 +11,7 @@ use battleground_state::{self as st, Canvas, CardChange, LayoutChange, NodeView,
 use gpui::{Context, Hsla, Point, point, rgb, size};
 
 use super::hosts::{self, CARD_SIZE};
-use super::{CanvasView, Drag, HEADER_H, Key, Node, NodeKind, Pin, Region};
+use super::{CanvasView, Drag, HEADER_H, Key, Node, NodeKind, Pin, Region, writes};
 use crate::remote;
 
 /// How long a change of ours keeps a node where the user put it while
@@ -20,6 +20,12 @@ const HOLD: Duration = Duration::from_secs(3);
 const PLACEHOLDER_SIZE: (f32, f32) = (280., HEADER_H + 64.);
 /// Where nodes in no region start (the old first shell's spot).
 const UNPLACED_AT: (f32, f32) = (80., 260.);
+/// How wide a row of automatically placed nodes gets before the next row.
+const AUTO_ROW_W: f32 = 3200.;
+
+fn unplaced_terminal(r: st::NodeRef, a: Addr) -> NodeView {
+    NodeView { r, region: None, pos: None, layout: Default::default(), label: None, placed: 0, what: NodeWhat::Terminal(a) }
+}
 
 /// Words for why a region or member can't be used.
 pub fn why_words(why: &Why, m: &Machine) -> String {
@@ -57,13 +63,29 @@ impl CanvasView {
         }
     }
 
-    /// Rebuild from the documents read (after a change event).
+    /// Rebuild from the documents read (after a change event). While
+    /// they are being read again after the connection failed: the canvas
+    /// as last read, every region dimmed.
     pub(super) fn sync_from_state(&mut self, cx: &mut Context<Self>) {
         self.canvas_dirty = false;
-        let canvas = match self.state.clone() {
-            Some(s) => s.canvas(),
-            None => self.early_canvas(),
+        let mut canvas = match self.state.clone() {
+            Some(s) => {
+                let c = s.canvas();
+                self.last_canvas = Some(c.clone());
+                c
+            }
+            None => match &self.last_canvas {
+                Some(c) => {
+                    let mut c = c.clone();
+                    for r in &mut c.regions {
+                        r.access = st::Access::Dimmed(Why::Unreachable { silent: false });
+                    }
+                    c
+                }
+                None => self.early_canvas(),
+            },
         };
+        self.add_children(&mut canvas);
         self.sync_canvas(&canvas, cx);
     }
 
@@ -75,17 +97,34 @@ impl CanvasView {
             self.records.values().filter(|t| t.addr.machine.is_local() && t.labels.get("bg").is_some_and(|v| v == "1")).collect();
         ours.sort_by_key(|t| t.created_ms);
         for t in ours {
-            canvas.unplaced.push(NodeView {
-                r: st::NodeRef::terminal(core.clone(), t.addr.id.clone()),
-                region: None,
-                pos: None,
-                layout: Default::default(),
-                label: None,
-                placed: 0,
-                what: NodeWhat::Terminal(t.addr.clone()),
-            });
+            canvas.unplaced.push(unplaced_terminal(st::NodeRef::terminal(core.clone(), t.addr.id.clone()), t.addr.clone()));
         }
         canvas
+    }
+
+    /// Terminals without `bg=1` that a shown terminal started (an
+    /// orchestrator's plain `hc run`): shown too, unplaced until moved.
+    fn add_children(&self, canvas: &mut Canvas) {
+        let mut shown: HashSet<Addr> = HashSet::new();
+        for nv in canvas.regions.iter().flat_map(|r| r.nodes.iter()).chain(canvas.unplaced.iter()) {
+            if let NodeWhat::Terminal(a) = &nv.what {
+                shown.insert(a.clone());
+            }
+        }
+        let before = shown.clone();
+        let shown = hosts::shown_terminals(self.records.values(), shown);
+        let mut kids: Vec<&battleground_hcclient::TerminalInfo> = self.records.values().filter(|t| shown.contains(&t.addr) && !before.contains(&t.addr)).collect();
+        kids.sort_by_key(|t| t.created_ms);
+        let local_core = self.hc.as_ref().and_then(|c| c.core()).map(|c| c.id);
+        for t in kids {
+            let r = match &self.state {
+                Some(s) => s.node_of(&t.addr),
+                None => local_core.clone().filter(|_| t.addr.machine.is_local()).map(|c| st::NodeRef::terminal(c, t.addr.id.clone())),
+            };
+            if let Some(r) = r {
+                canvas.unplaced.push(unplaced_terminal(r, t.addr.clone()));
+            }
+        }
     }
 
     pub(super) fn sync_canvas(&mut self, canvas: &Canvas, cx: &mut Context<Self>) {
@@ -93,7 +132,8 @@ impl CanvasView {
         self.sync_regions(canvas, now);
 
         let mut seen: HashSet<Key> = HashSet::new();
-        let mut fresh: Vec<usize> = Vec::new();
+        // New nodes by id (removals below shift indices), with their layout.
+        let mut fresh: Vec<(usize, Option<st::Layout>)> = Vec::new();
         for nv in canvas.regions.iter().flat_map(|r| r.nodes.iter()).chain(canvas.unplaced.iter()) {
             if let NodeWhat::Terminal(a) = &nv.what
                 && self.killed.contains(a)
@@ -103,7 +143,8 @@ impl CanvasView {
             let key = Key::Node(nv.r.clone());
             seen.insert(key.clone());
             if let Some(ni) = self.sync_node(key, nv, now) {
-                fresh.push(ni);
+                let terminal = matches!(nv.what, NodeWhat::Terminal(_));
+                fresh.push((self.nodes[ni].id, terminal.then(|| nv.layout.clone())));
             }
         }
         for cv in &canvas.pinned {
@@ -115,6 +156,8 @@ impl CanvasView {
         for id in gone {
             self.remove_node(id);
         }
+        self.first_layouts(&fresh);
+        let fresh: Vec<usize> = fresh.iter().filter_map(|(id, _)| self.node_index(*id)).collect();
         self.place_auto(&fresh);
         self.link_pins();
         self.attach_missing(cx);
@@ -309,17 +352,29 @@ impl CanvasView {
                 n.hold_until = Some(now + HOLD);
             }
         }
-        if is_new {
-            if terminal {
-                self.first_layout(ni, &nv.layout);
-            }
-            return Some(ni);
-        }
-        None
+        is_new.then_some(ni)
     }
 
     fn addr_of(&self, ni: usize) -> Option<Addr> {
         self.nodes[ni].addr.clone()
+    }
+
+    /// New terminals laid out for the first time, parents before their
+    /// workers (a worker starts minimized if its parent minimizes its
+    /// workers, whichever order the documents list them in).
+    fn first_layouts(&mut self, fresh: &[(usize, Option<st::Layout>)]) {
+        let mut todo: Vec<(usize, &st::Layout)> = fresh.iter().filter_map(|(id, l)| Some((*id, l.as_ref()?))).collect();
+        while !todo.is_empty() {
+            let pending: HashSet<usize> = todo.iter().map(|t| t.0).collect();
+            let parent_pending = |v: &Self, id: usize| {
+                v.node_index(id).and_then(|ni| v.parent_of(&v.nodes[ni])).and_then(|p| v.terminal_node(&p)).is_some_and(|p| p != id && pending.contains(&p))
+            };
+            let ready = todo.iter().position(|t| !parent_pending(self, t.0)).unwrap_or(0);
+            let (id, l) = todo.remove(ready);
+            if let Some(ni) = self.node_index(id) {
+                self.first_layout(ni, l);
+            }
+        }
     }
 
     /// A node laid out for the first time: absent flags get the defaults
@@ -449,10 +504,27 @@ impl CanvasView {
             return point(p.pos.x + p.size.width + 80., y);
         }
         let region = me.region.as_ref().filter(|r| !r.is_home()).and_then(|k| self.regions.iter().find(|r| &r.key == k));
-        let k = self.nodes.iter().enumerate().filter(|(k, n)| *k != i && placed.contains(k) && n.auto && n.region == me.region && n.pin.is_none()).count() as f32;
-        match region {
-            Some(r) => point(r.pos.x + 40. + 30. * k, r.pos.y + 60. + 30. * k),
-            None => point(UNPLACED_AT.0 + 30. * k, UNPLACED_AT.1 + 30. * k),
+        let start = match region {
+            Some(r) => point(r.pos.x + 40., r.pos.y + 60.),
+            None => point(UNPLACED_AT.0, UNPLACED_AT.1),
+        };
+        // In rows, to the right of the ones placed automatically already
+        // (their workers included); a row starts at a parentless one.
+        let peers: Vec<&Node> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(k, n)| *k != i && placed.contains(k) && n.auto && n.region == me.region && n.pin.is_none())
+            .map(|(_, n)| n)
+            .collect();
+        let heads = peers.iter().filter(|n| self.parent_of(n).and_then(|p| self.terminal_node(&p)).is_none());
+        let Some(row_y) = heads.map(|n| n.pos.y).reduce(f32::max) else { return start };
+        let right = peers.iter().filter(|n| n.pos.y >= row_y).map(|n| n.pos.x + n.shown_size().width).fold(start.x, f32::max);
+        if right + 40. + me.size.width <= start.x + AUTO_ROW_W {
+            point(right + 40., row_y)
+        } else {
+            let bottom = peers.iter().map(|n| n.pos.y + n.shown_size().height).fold(row_y, f32::max);
+            point(start.x, bottom + 40.)
         }
     }
 
@@ -498,23 +570,38 @@ impl CanvasView {
 
     /// Save what the user changed about a node: where it is (a drop into
     /// the region under it, else its machine's `home`), its size, and its
-    /// flags. Only what differs from the documents is written.
+    /// flags. Only what differs from the documents is written, as one
+    /// write on the node's lane: a move first, then the layout, so the
+    /// layout lands where the node now is.
     pub(super) fn save_layout(&mut self, ni: usize) {
-        let Some(s) = self.state.clone() else { return };
         let Some(key) = self.nodes[ni].key.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            self.status = STILL_READING.into();
+            return;
+        };
         let n = &self.nodes[ni];
         let moved = if n.auto { n.pos != n.auto_at } else { n.saved.pos != Some(n.pos) };
-        let mut wrote = false;
+        let id = n.id;
+        let tx = self.write_errors.clone();
+        let mut lanes = Vec::new();
+        let mut card_ch: Option<(st::CardRef, Vec<CardChange>)> = None;
+        let mut layout: Vec<LayoutChange> = Vec::new();
+        let mut mv: Option<(RegionKey, (f64, f64))> = None;
         match &key {
             Key::Node(r) => {
+                lanes.push(writes::node_lane(r));
                 if moved {
-                    self.move_node(ni);
-                    wrote = true;
+                    let (target, at, name) = self.drop_target_of(ni, &s);
+                    if let Some(name) = name.filter(|_| self.nodes[ni].region.as_ref() != Some(&target)) {
+                        self.status = format!("→ {name}");
+                    }
+                    lanes.push(writes::region_lane(&target));
+                    lanes.push(writes::FLUSH_LANE.to_string());
+                    mv = Some((target, at));
                 }
                 let n = &self.nodes[ni];
                 match (&n.card, n.addr.is_some()) {
                     (Some(c), _) => {
-                        let c = c.clone();
                         let mut ch = Vec::new();
                         if n.minimized != n.saved.minimized {
                             ch.push(CardChange::Min(n.minimized));
@@ -522,38 +609,34 @@ impl CanvasView {
                         if n.saved.size != Some(n.size) {
                             ch.push(CardChange::Size { w: n.size.width as f64, h: n.size.height as f64 });
                         }
-                        wrote |= !ch.is_empty();
-                        self.card_changes(c, ch);
+                        if !ch.is_empty() {
+                            lanes.push(writes::card_lane(c));
+                            card_ch = Some((c.clone(), ch));
+                        }
                     }
                     (None, true) => {
-                        let mut ch = Vec::new();
                         if n.minimized != n.saved.minimized {
-                            ch.push(LayoutChange::Min(n.minimized));
+                            layout.push(LayoutChange::Min(n.minimized));
                         }
                         if n.minimize_workers != n.saved.minimize_workers {
-                            ch.push(LayoutChange::MinWorkers(n.minimize_workers));
+                            layout.push(LayoutChange::MinWorkers(n.minimize_workers));
                         }
                         if n.lock_workers != n.saved.lock_workers {
-                            ch.push(LayoutChange::LockWorkers(n.lock_workers));
+                            layout.push(LayoutChange::LockWorkers(n.lock_workers));
                         }
                         if let NodeKind::Terminal { session } = n.kind
                             && self.maximized.as_ref().is_none_or(|m| m.node != n.id)
                         {
                             let (cols, rows) = self.terminals[session].grid_size();
                             if n.saved.grid != Some((cols, rows)) {
-                                ch.push(LayoutChange::Size { cols, rows });
+                                layout.push(LayoutChange::Size { cols, rows });
                             }
-                        }
-                        wrote |= !ch.is_empty();
-                        for c in ch {
-                            s.set_layout(r, c);
                         }
                     }
                     _ => {}
                 }
             }
             Key::Pinned(c) => {
-                let c = c.clone();
                 let n = &self.nodes[ni];
                 let mut ch = Vec::new();
                 if let Some(p) = n.pin
@@ -573,75 +656,65 @@ impl CanvasView {
                 if n.saved.size != Some(n.size) {
                     ch.push(CardChange::Size { w: n.size.width as f64, h: n.size.height as f64 });
                 }
-                wrote |= !ch.is_empty();
-                self.card_changes(c, ch);
+                if !ch.is_empty() {
+                    lanes.push(writes::card_lane(c));
+                    card_ch = Some((c.clone(), ch));
+                }
             }
         }
-        if wrote {
-            self.nodes[ni].hold_until = Some(Instant::now() + HOLD);
-        }
-    }
-
-    fn card_changes(&mut self, c: st::CardRef, ch: Vec<CardChange>) {
-        let Some(s) = self.state.clone() else { return };
-        if ch.is_empty() {
+        if mv.is_none() && layout.is_empty() && card_ch.is_none() {
             return;
         }
-        let tx = self.write_errors.clone();
-        std::thread::Builder::new()
-            .name("bg-card-write".into())
-            .spawn(move || {
-                futures_lite::future::block_on(async {
-                    for c2 in ch {
-                        if let Err(e) = s.update_card(&c, c2).await {
-                            let _ = tx.send((None, format!("Card not saved: {}", remote::clean(&e.to_string())))).await;
-                            break;
-                        }
+        self.nodes[ni].hold_until = Some(Instant::now() + HOLD);
+        let node = match &key {
+            Key::Node(r) => Some(r.clone()),
+            Key::Pinned(_) => None,
+        };
+        let queues = node.as_ref().filter(|_| mv.is_some() || !layout.is_empty()).map(writes::node_lane);
+        self.write_thread("bg-layout", &lanes, async move {
+            if let (Some(r), Some((target, at))) = (&node, mv)
+                && let Err(e) = move_to(&s, r, &target, at).await
+            {
+                let _ = tx.send((Some(id), format!("Not moved: {}", remote::clean(&e.to_string())))).await;
+            }
+            // After the move (or its refusal): written where the node is shown then.
+            if let Some(r) = &node {
+                for c in layout {
+                    s.set_layout(r, c);
+                }
+            }
+            if let Some((c, ch)) = card_ch {
+                for c2 in ch {
+                    if let Err(e) = s.update_card(&c, c2).await {
+                        let _ = tx.send((Some(id), format!("Card not saved: {}", remote::clean(&e.to_string())))).await;
+                        break;
                     }
-                })
-            })
-            .ok();
+                }
+            }
+        });
+        if let Some(lane) = queues {
+            self.flush_layout_soon(vec![lane]);
+        }
     }
 
-    /// A node dropped where it is now: into the topmost region under its
-    /// center, else its machine's `home`.
-    fn move_node(&mut self, ni: usize) {
-        let Some(s) = self.state.clone() else { return };
+    /// Where a node dropped where it is now goes: the topmost region under
+    /// its center, else its machine's `home`; the point; the region's name.
+    fn drop_target_of(&self, ni: usize, s: &st::State) -> (RegionKey, (f64, f64), Option<String>) {
         let n = &self.nodes[ni];
-        let Some(Key::Node(r)) = n.key.clone() else { return };
         let sz = n.shown_size();
         let center = (n.pos.x as f64 + sz.width as f64 / 2., n.pos.y as f64 + sz.height as f64 / 2.);
         let machine = n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone())).or_else(|| n.region.as_ref().map(|r| r.machine.clone())).unwrap_or_default();
-        let canvas = s.canvas();
-        let target = canvas.drop_target(center.0, center.1).cloned().unwrap_or_else(|| RegionKey::home(machine));
-        let at = (n.pos.x as f64, n.pos.y as f64);
-        let same = n.region.as_ref() == Some(&target) || (n.region.is_none() && target.is_home());
-        if same {
-            s.set_layout(&r, LayoutChange::Pos { x: at.0, y: at.1 });
-            return;
-        }
-        let id = n.id;
+        let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| RegionKey::home(machine));
         let name = self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone());
-        std::thread::Builder::new()
-            .name("bg-place".into())
-            .spawn({
-                let target = target.clone();
-                let tx = self.write_errors.clone();
-                move || {
-                    if let Err(e) = futures_lite::future::block_on(s.place(&r, &target, Some(at))) {
-                        let _ = tx.send_blocking((Some(id), format!("Not moved: {}", remote::clean(&e.to_string()))));
-                    }
-                }
-            })
-            .ok();
-        if let Some(name) = name {
-            self.status = format!("→ {name}");
-        }
+        (target, (n.pos.x as f64, n.pos.y as f64), name)
     }
 
     /// Save a region's rect (moved or resized): its members move with it.
     pub(super) fn save_region(&mut self, k: usize) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            self.status = STILL_READING.into();
+            return;
+        };
         let Some(r) = self.regions.get_mut(k) else { return };
         if !r.editable() {
             return;
@@ -650,24 +723,44 @@ impl CanvasView {
         let key = r.key.clone();
         let ch = RegionChange::Rect { x: r.pos.x as f64, y: r.pos.y as f64, w: r.size.width as f64, h: r.size.height as f64 };
         let tx = self.write_errors.clone();
-        std::thread::Builder::new()
-            .name("bg-region-write".into())
-            .spawn(move || {
-                if let Err(e) = futures_lite::future::block_on(s.update_region(&key, ch)) {
-                    let _ = tx.send_blocking((None, format!("Workspace not saved: {}", remote::clean(&e.to_string()))));
-                }
-            })
-            .ok();
+        self.write_thread("bg-region-write", &[writes::region_lane(&key)], async move {
+            if let Err(e) = s.update_region(&key, ch).await {
+                let _ = tx.send((None, format!("Workspace not saved: {}", remote::clean(&e.to_string())))).await;
+            }
+        });
     }
 
     /// A refused write: say so, and put things back as the documents have them.
     pub(super) fn on_write_error(&mut self, node: Option<usize>, line: String) {
+        #[cfg(feature = "screenshot")]
+        eprintln!("write refused: {line}");
         self.status = line;
+        self.stop_quitting();
         match node.and_then(|id| self.node_index(id)) {
             Some(i) => self.nodes[i].hold_until = None,
             None => self.release_holds(),
         }
         self.canvas_dirty = true;
     }
+}
 
+/// Words for a change made before the documents are read.
+pub const STILL_READING: &str = "Still reading the canvas: that change isn't saved";
+
+/// Move a node into `target` at `at`, unless it is shown there already
+/// (then only its spot changes). Decided when the write runs, after the
+/// writes before it on the node's lane.
+async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
+    let shown = s.canvas().node(r).map(|v| v.region.clone());
+    let same = match &shown {
+        Some(Some(g)) => g == target,
+        _ => target.is_home(),
+    };
+    if same {
+        s.set_layout(r, LayoutChange::Pos { x: at.0, y: at.1 });
+        return Ok(());
+    }
+    // Queued layout goes into the source first, so the move carries it.
+    let _ = s.flush().await;
+    s.place(r, target, Some(at)).await
 }

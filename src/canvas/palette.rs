@@ -18,6 +18,7 @@ pub enum Cmd {
     NoteCard,
     NewWorkspace,
     DeleteWorkspace,
+    RemoveExited,
     ToggleSidebar,
     ToggleMinimap,
     NextNeedsYou,
@@ -65,6 +66,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
     e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
     e(Cmd::DeleteWorkspace, "Delete workspace in the middle of the view", "", None),
+    e(Cmd::RemoveExited, "Remove exited terminals", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
 ];
 
@@ -176,6 +178,7 @@ impl CanvasView {
             Cmd::BlockedCard => self.add_card("red", or(text, "Blocked: don't touch"), true, cx),
             Cmd::NewWorkspace => self.create_workspace(text, cx),
             Cmd::DeleteWorkspace => self.delete_workspace_at_center(cx),
+            Cmd::RemoveExited => self.remove_exited(cx),
             Cmd::ToggleSidebar => {
                 self.show_sidebar = !self.show_sidebar;
                 self.save_prefs(cx);

@@ -29,6 +29,7 @@ mod panels;
 mod sync;
 mod windows;
 mod workspaces;
+mod writes;
 
 const HEADER_H: f32 = 28.0;
 /// Height of the status bar along the bottom of the window, in pixels.
@@ -275,6 +276,26 @@ pub struct CanvasView {
     camera_pending: bool,
     /// Writes made off the main thread report refusals here.
     write_errors: async_channel::Sender<(Option<usize>, String)>,
+    /// Writes in order per lane, and how many are in flight.
+    writes: writes::Writes,
+    /// ⌘Q was pressed: quit once the writes are done.
+    quitting: Option<Instant>,
+    /// When the writes were first seen done while quitting.
+    quit_settle: Option<Instant>,
+    /// The first problem with the config file, kept on screen.
+    config_note: Option<String>,
+    /// The machine picked in the sidebar: ⌘T and new agents go there
+    /// (until a node is clicked).
+    target_machine: Option<battleground_hcclient::Machine>,
+    /// The canvas as last read, drawn dimmed while the connection is back
+    /// being made.
+    last_canvas: Option<battleground_state::Canvas>,
+    /// What the first-run import did, until dismissed.
+    import_note: Option<String>,
+    /// Terminals made before the documents were read, to place once they are.
+    place_later: HashMap<Addr, Point<f32>>,
+    /// Configured hosts being added (one attempt or retry at a time each).
+    adding: HashSet<String>,
     /// Window size at the last render, in pixels.
     last_viewport: (f32, f32),
     /// The node filling the window, and what to restore.
@@ -296,6 +317,9 @@ pub struct CanvasView {
     /// Where the minimap was drawn last frame (for clicks on it).
     minimap_xf: Option<panels::MinimapXf>,
     pub frame_stats: FrameStats,
+    /// Where a scripted scene is.
+    #[cfg(feature = "screenshot")]
+    fix_step: usize,
 }
 
 /// Rough frame timing: intervals between renders, and time spent building the element tree.
@@ -437,6 +461,15 @@ impl CanvasView {
             view_saved: (Camera::default(), Instant::now()),
             camera_pending: false,
             write_errors,
+            writes: writes::Writes::default(),
+            quitting: None,
+            quit_settle: None,
+            config_note: None,
+            target_machine: None,
+            last_canvas: None,
+            import_note: None,
+            place_later: HashMap::new(),
+            adding: HashSet::new(),
             last_viewport: (1200., 800.),
             maximized: None,
             show_help: false,
@@ -449,13 +482,17 @@ impl CanvasView {
             show_minimap: true,
             minimap_xf: None,
             frame_stats: FrameStats::default(),
+            #[cfg(feature = "screenshot")]
+            fix_step: 0,
         };
 
         let config = crate::settings::loaded();
         if let Some(first) = config.problems.first() {
             let more = config.problems.len() - 1;
             let more = if more > 0 { format!(" (+{more} more, see `bgr config check`)") } else { String::new() };
-            view.status = format!("{}: {first}{more}", config.path.display());
+            let line = format!("{}: {}{more}", config.path.display(), crate::remote::clean(first));
+            view.status = line.clone();
+            view.config_note = Some(line);
             eprintln!("config {}:\n  {}", config.path.display(), config.problems.join("\n  "));
         }
         if std::env::var_os("BG_NO_DAEMON").is_some() {
@@ -681,6 +718,7 @@ impl CanvasView {
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
         self.set_focused_node(Some(id));
         self.user_focused = true;
+        self.target_machine = None;
         self.mark_seen(id, cx);
 
         let maximized = self.maximized.is_some();
@@ -1658,6 +1696,7 @@ impl Render for CanvasView {
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
             .children(self.render_sidebar(cx))
             .children(minimap)
+            .children(self.render_import_note(cx))
             .when(self.show_help, |d| d.child(self.render_help()))
             .children(self.render_palette(cx))
     }
@@ -2138,6 +2177,136 @@ impl CanvasView {
                     eprintln!("todo: {body:?}");
                 }
                 eprintln!("archived: {:?}", self.archived_cards().iter().map(|c| c.data.text.clone()).collect::<Vec<_>>());
+                None
+            }
+            // The review's lost-layout case: move t1 into "auth", resize it,
+            // minimize it, and quit at once (the way ⌘Q does).
+            ("quitmove", k) if self.state.is_none() || !self.nodes.iter().any(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1") && matches!(n.kind, NodeKind::Terminal { .. })) => {
+                (k < 40).then_some(("wait", 500))
+            }
+            ("quitmove", _) => {
+                eprintln!("scene: {}", self.scene_report());
+                let i = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1"))?;
+                let id = self.nodes[i].id;
+                let r = self.regions.iter().find(|r| r.label == "auth")?;
+                self.nodes[i].pos = point(r.pos.x + 60., r.pos.y + 80.);
+                self.save_layout(i);
+                let i = self.node_index(id)?;
+                if let NodeKind::Terminal { session } = self.nodes[i].kind {
+                    self.terminals[session].resize(70, 18);
+                    let (c, r) = self.terminals[session].grid_size();
+                    self.nodes[i].size = self.terminal_node_size(c, r);
+                }
+                self.save_layout(i);
+                self.toggle_minimize(id);
+                // A card and a panel pref in the same breath.
+                if let Some(note) = self.nodes.iter().find(|n| n.title == "Note").map(|n| n.id) {
+                    self.archive_cards(vec![note], cx);
+                }
+                self.show_minimap = false;
+                self.save_prefs(cx);
+                eprintln!("quitmove: moved, resized to 70x18, minimized, archived the note, minimap off; quitting now ({} writes in flight)", self.writes.in_flight());
+                None
+            }
+            // The next start: did all three come back?
+            ("quitcheck", k) if self.state.is_none() || !self.nodes.iter().any(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1")) => (k < 40).then_some(("wait", 500)),
+            ("quitcheck", 0..=3) => Some(("settle", 500)),
+            ("quitcheck", _) => {
+                eprintln!("scene: {}", self.scene_report());
+                let n = self.nodes.iter().find(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1"))?;
+                let region = n.region.as_ref().and_then(|k| self.regions.iter().find(|r| &r.key == k)).map(|r| r.label.clone());
+                let grid = n.saved.grid;
+                let ok = region.as_deref() == Some("auth") && grid == Some((70, 18)) && n.minimized;
+                eprintln!("B2 {}: t1 in {region:?}, grid {grid:?}, minimized {}", if ok { "PASS" } else { "FAIL" }, n.minimized);
+                let archived: Vec<String> = self.archived_cards().iter().map(|c| c.data.text.clone()).collect();
+                let ok = archived.iter().any(|t| t == "old note") && !self.show_minimap;
+                eprintln!("B2 others {}: archived {archived:?}, minimap shown {}", if ok { "PASS" } else { "FAIL" }, self.show_minimap);
+                None
+            }
+            // B1 and the smaller fixes, on a core joined to machine "b".
+            ("fixcheck", k) if k < 40 && (self.state.is_none() || !self.machines.get("b").and_then(|r| r.info.as_ref()).is_some_and(|m| m.usable())) => Some(("wait", 500)),
+            ("fixcheck", 0..=40) if self.fix_step == 0 => {
+                self.fix_step = 1;
+                eprintln!("fixcheck start: {}", self.scene_report());
+                // N11: a plain child of a shown terminal is shown.
+                let child = self.nodes.iter().find(|n| self.term_name(n).is_none() && self.record_of(n).is_some_and(|t| !t.labels.contains_key("bg")));
+                eprintln!("N11 child shown: {:?}", child.and_then(|n| n.addr.as_ref()).map(|a| a.to_string()));
+                // B1: pick b in the sidebar, then ⌘T (the palette's New terminal).
+                self.pick_machine(battleground_hcclient::Machine::Named("b".into()));
+                eprintln!("B1 picked: {} -> current {:?}", self.status, self.current_machine());
+                self.run_command(palette::Cmd::NewTerminal, String::new(), cx);
+                // And "+ terminal" on b's row.
+                self.new_terminal_on(battleground_hcclient::Machine::Named("b".into()), cx);
+                // N12: remove exited terminals.
+                self.run_command(palette::Cmd::RemoveExited, String::new(), cx);
+                eprintln!("N12: {}", self.status);
+                Some(("made", 2500))
+            }
+            ("fixcheck", _) if self.fix_step == 1 => {
+                self.fix_step = 2;
+                let on_b = self.nodes.iter().filter(|n| n.addr.as_ref().is_some_and(|a| !a.machine.is_local())).count();
+                eprintln!("B1 terminals on b: {on_b} | {}", self.scene_report());
+                // A click on a local node: ⌘T follows it again.
+                let local = self.nodes.iter().find(|n| n.addr.as_ref().is_some_and(|a| a.machine.is_local()))?.id;
+                self.set_focused_node(Some(local));
+                self.target_machine = None;
+                eprintln!("B1 after focusing a local node: current {:?}", self.current_machine());
+                // N10: a workspace around the unplaced nodes takes them.
+                let (w, h) = self.last_viewport;
+                let n = self.nodes.iter().find(|n| n.addr.as_ref().is_some_and(|a| a.machine.is_local()) && n.region.as_ref().is_none_or(|r| r.is_home()))?;
+                let c = point(n.pos.x + n.shown_size().width / 2., n.pos.y + n.shown_size().height / 2.);
+                self.camera = Camera { pos: point(c.x - w / 2., c.y - h / 2.), zoom: 1.0 };
+                self.create_workspace("around".into(), cx);
+                Some(("workspace", 2500))
+            }
+            ("fixcheck", _) if self.fix_step == 2 => {
+                self.fix_step = 3;
+                self.demo_fit_all(viewport);
+                eprintln!("N10: {}", self.scene_report());
+                Some(("end", 500))
+            }
+            // The connection fails (`Change::Failed`, as the state tells it):
+            // the canvas stays, dimmed, and typing says why keys aren't sent.
+            ("failed", k) if k < 40 && self.state.is_none() && self.fix_step == 0 => Some(("wait", 500)),
+            ("failed", k) if k < 60 => {
+                if self.fix_step == 0 {
+                    self.fix_step = 1;
+                    eprintln!("failed before: {}", self.scene_report());
+                    self.on_changes(vec![battleground_state::Change::Failed { why: "scripted failure".into() }], cx);
+                }
+                let dimmed = self.regions.iter().filter(|r| matches!(r.access, Access::Dimmed(_))).count();
+                eprintln!("failed {k}: state={} hc={} regions={} dimmed={dimmed} nodes={} status={:?}", self.state.is_some(), self.hc.is_some(), self.regions.len(), self.nodes.len(), self.status);
+                if self.fix_step == 1
+                    && let Some(i) = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1" && a.machine.is_local()))
+                {
+                    self.fix_step = 2;
+                    let id = self.nodes[i].id;
+                    self.set_focused_node(Some(id));
+                    if let NodeKind::Terminal { session } = self.nodes[i].kind {
+                        self.terminals[session].commit_text("echo while-down", None);
+                    }
+                    self.after_input();
+                    eprintln!("failed: typed while down; status={:?}", self.status);
+                }
+                if self.state.is_some() && self.fix_step == 2 {
+                    self.fix_step = 3;
+                    eprintln!("failed after: {}", self.scene_report());
+                }
+                (self.fix_step < 3).then_some(("failed", 500))
+            }
+            // ⌘Q while a write to machine b is slow (its line frozen from outside).
+            ("quitslow", k) if k < 40 && (self.state.is_none() || !self.machines.get("b").and_then(|r| r.info.as_ref()).is_some_and(|m| m.usable())) => Some(("wait", 500)),
+            ("quitslow", _) if self.fix_step == 0 => {
+                self.fix_step = 1;
+                eprintln!("quitslow: FREEZE NOW");
+                Some(("freeze", 1500))
+            }
+            ("quitslow", _) => {
+                eprintln!("quitslow before: {}", self.scene_report());
+                let i = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.to_string() == "b/t1"))?;
+                self.nodes[i].pos = point(self.nodes[i].pos.x - 900., 3000.);
+                self.save_layout(i);
+                eprintln!("quitslow: moved b/t1 out to b's home; quitting ({} writes in flight)", self.writes.in_flight());
                 None
             }
             // Put the first remote terminal into the workspace "made-here".

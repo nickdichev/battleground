@@ -96,6 +96,7 @@ impl CanvasView {
         self.nodes.push(node);
         self.set_focused_node(Some(node_id));
         self.user_focused = true;
+        self.target_machine = None;
         self.fit_maximized();
     }
 

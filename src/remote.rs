@@ -19,6 +19,10 @@ pub struct HostPlan {
     pub name: String,
     /// How hc reaches it, and the remote session; or why the app can't add it.
     pub reach: Result<(Reach, Option<String>), String>,
+    /// Its ssh destination and port, for the browser's `--ssh`.
+    pub ssh: Option<(String, Option<String>)>,
+    /// Said about the entry along with any problem adding it.
+    pub note: Option<String>,
 }
 
 impl HostPlan {
@@ -39,13 +43,19 @@ impl HostPlan {
 
     pub fn from_config(h: &battleground_config::Host) -> Self {
         let name = h.name.clone();
+        let mut ssh = None;
+        let mut note = None;
         let reach = match &h.transport {
             Some(t) => match t.name.as_str() {
                 "ssh" => {
-                    let target = t.get("target").unwrap_or(&h.name).to_string();
+                    let dest = t.get("target").unwrap_or(&h.name).to_string();
+                    ssh = Some((dest.clone(), t.get("port").map(String::from)));
+                    if t.get("service").is_some() {
+                        note = Some(SERVICE_NOTE.to_string());
+                    }
                     let target = match t.get("port") {
-                        Some(p) => format!("{target}:{p}"),
-                        None => target,
+                        Some(p) => format!("{dest}:{p}"),
+                        None => dest,
                     };
                     Ok((Reach::Ssh(target), t.get("session").map(String::from)))
                 }
@@ -53,9 +63,12 @@ impl HostPlan {
                 "iroh" => Err("iroh hosts can't be reached through herdr-core yet; use transport=\"ssh\"".into()),
                 other => Err(format!("transport \"{other}\" isn't supported by the app yet; use transport=\"ssh\", or add it yourself with `hc machine add {} --via CMD`", h.name)),
             },
-            None => Self::from_command(&h.name, &h.command),
+            None => {
+                ssh = ssh_of_command(&h.command);
+                Self::from_command(&h.name, &h.command)
+            }
         };
-        HostPlan { name, reach }
+        HostPlan { name, reach, ssh, note }
     }
 
     /// An old `command=` entry. One that runs the old daemon over ssh
@@ -79,12 +92,30 @@ impl HostPlan {
                 Some((name, cmd)) => {
                     let name = name.trim().to_string();
                     let command: Vec<String> = cmd.split_whitespace().map(String::from).collect();
-                    HostPlan { reach: Self::from_command(&name, &command), name }
+                    HostPlan { reach: Self::from_command(&name, &command), ssh: ssh_of_command(&command), note: None, name }
                 }
-                None => HostPlan { name: entry.into(), reach: Ok((Reach::Ssh(entry.into()), None)) },
+                None => HostPlan { name: entry.into(), reach: Ok((Reach::Ssh(entry.into()), None)), ssh: Some((entry.into(), None)), note: None },
             })
             .collect()
     }
+}
+
+/// `service=` on an ssh host: hc starts herdr-core itself.
+pub const SERVICE_NOTE: &str = "(service= isn't used: hc runs herdr-core from the non-interactive PATH; ~/.local/bin works)";
+
+/// The destination and port of `ssh … HOST battleground-daemon proxy`:
+/// the last argument before the daemon, and `-p PORT` if given.
+fn ssh_of_command(command: &[String]) -> Option<(String, Option<String>)> {
+    if !command.first().is_some_and(|p| p.ends_with("ssh")) || command.len() < 4 {
+        return None;
+    }
+    let args = &command[1..command.len() - 2];
+    let dest = args.last()?.clone();
+    if dest.starts_with('-') {
+        return None;
+    }
+    let port = args.windows(2).find(|w| w[0] == "-p").map(|w| w[1].clone()).or_else(|| args.iter().find_map(|a| a.strip_prefix("-p").filter(|p| !p.is_empty()).map(String::from)));
+    Some((dest, port))
 }
 
 /// One clear line, with what to do, for a host hc couldn't add.
@@ -243,13 +274,19 @@ mod tests {
         assert_eq!(p.reach, Ok((Reach::Ssh("mini".into()), None)));
         let p = HostPlan::from_config(&host("box", &[], Some(("ssh", &[("target", "me@box"), ("port", "2222"), ("session", "bg")]))));
         assert_eq!(p.reach, Ok((Reach::Ssh("me@box:2222".into()), Some("bg".into()))));
+        assert_eq!(p.ssh, Some(("me@box".into(), Some("2222".into()))));
+        assert_eq!(p.note, None);
         let p = HostPlan::from_config(&host("box", &["ssh", "-p", "2222", "box", "battleground-daemon", "proxy"], None));
         assert_eq!(p.reach, Ok((Reach::Via("ssh -p 2222 box".into()), None)));
+        assert_eq!(p.ssh, Some(("box".into(), Some("2222".into()))));
+        let p = HostPlan::from_config(&host("s", &[], Some(("ssh", &[("service", "~/.nix-profile/bin/hc connect")]))));
+        assert_eq!(p.note.as_deref(), Some(SERVICE_NOTE));
         assert!(HostPlan::from_config(&host("c", &["docker", "exec", "-i", "dev", "hc", "connect"], None)).reach.is_err());
         assert!(HostPlan::from_config(&host("m", &[], Some(("iroh", &[("id", "x")])))).reach.is_err());
         let env = HostPlan::parse_env("mini; nas=ssh nas ~/bin/battleground-daemon proxy");
         assert_eq!(env[0].reach, Ok((Reach::Ssh("mini".into()), None)));
         assert_eq!(env[1].reach, Ok((Reach::Via("ssh nas".into()), None)));
+        assert_eq!((env[0].ssh.clone(), env[1].ssh.clone()), (Some(("mini".into(), None)), Some(("nas".into(), None))));
     }
 
     #[test]
