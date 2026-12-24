@@ -158,7 +158,17 @@ mod screenshot {
                         cx.notify();
                     })
                     .unwrap();
-                executor.timer(Duration::from_secs(5)).await;
+                if std::env::var_os("BG_FORCE_DRAW").is_some() {
+                    // No frames come by themselves (display asleep or session
+                    // locked): draw every 16 ms, to measure what a frame costs.
+                    let end = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::time::Instant::now() < end {
+                        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+                        executor.timer(Duration::from_millis(16)).await;
+                    }
+                } else {
+                    executor.timer(Duration::from_secs(5)).await;
+                }
                 window
                     .update(cx, |view, window, _| {
                         let active = window.is_window_active();

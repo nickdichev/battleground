@@ -682,12 +682,16 @@ impl CanvasView {
                 Output::LinkLost { maybe_lost } => {
                     self.down_terms.insert(addr.clone());
                     if maybe_lost > 0 {
-                        self.lost_keys.insert(addr.clone(), maybe_lost);
+                        let had = self.lost_keys.get(addr).map_or(0, |l| l.0);
+                        self.lost_keys.insert(addr.clone(), (had.max(maybe_lost), None));
                         self.status = format!("{}: line lost; the last {maybe_lost} typed bytes may not have arrived", self.machine_label(&addr.machine));
                     }
                 }
                 Output::LinkBack => {
                     self.down_terms.remove(addr);
+                    if let Some(l) = self.lost_keys.get_mut(addr) {
+                        l.1 = Some(Instant::now());
+                    }
                 }
                 // Another viewer resized it: follow, without resizing it back.
                 Output::Resize { cols, rows } => {
@@ -725,8 +729,17 @@ impl CanvasView {
         };
         if let Some(e) = l.pty.take_refused() {
             self.status = remote::refused_line(&e);
+            self.refused_shown = true;
         } else if l.pty.take_sent() > 0 && self.down_word(&a).is_none() {
-            self.lost_keys.remove(&a);
+            if self.refused_shown {
+                self.refused_shown = false;
+                self.status = format!("{} is back: typing goes through again", self.machine_label(&a.machine));
+            }
+            // The note stays a moment after the line is back, so it is seen;
+            // typing after that means the user has moved on.
+            if self.lost_keys.get(&a).is_some_and(|l| l.1.is_some_and(|t| t.elapsed() > Duration::from_secs(5))) {
+                self.lost_keys.remove(&a);
+            }
         }
     }
 

@@ -251,7 +251,10 @@ pub struct CanvasView {
     /// Terminals whose line is down right now (their stream said so).
     down_terms: HashSet<Addr>,
     /// Typed bytes that may not have arrived (`LinkLost { maybe_lost }`).
-    lost_keys: HashMap<Addr, usize>,
+    /// Typed bytes that may not have arrived, and when the line came back.
+    lost_keys: HashMap<Addr, (usize, Option<Instant>)>,
+    /// The status bar says keys were refused.
+    refused_shown: bool,
     /// Terminals closed here: not shown again while cleanup runs.
     killed: HashSet<Addr>,
     /// Where new terminals made here go, until the documents say.
@@ -423,6 +426,7 @@ impl CanvasView {
             attach_failed: HashMap::new(),
             down_terms: HashSet::new(),
             lost_keys: HashMap::new(),
+            refused_shown: false,
             killed: HashSet::new(),
             pending_pos: HashMap::new(),
             node_keys: HashMap::new(),
@@ -1248,7 +1252,7 @@ impl CanvasView {
         // An agent's `bgr need-user`: the user can dismiss it.
         let dismiss = attn.as_ref().is_some_and(|a| a.needs_user && a.kind.as_deref() == Some("user")).then(|| n.addr.clone()).flatten();
         let resume = n.addr.clone().filter(|a| self.offered.contains(a));
-        let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).copied().filter(|&b| b > 0);
+        let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|l| l.0).filter(|&b| b > 0);
         let bg: Hsla = if n.card.is_some() {
             // Cards read as sticky notes: tinted by their color.
             Hsla::from(rgb(0x313244)).blend(n.accent.opacity(0.22))
@@ -2057,6 +2061,64 @@ impl CanvasView {
                 eprintln!("scene: {}", self.scene_report());
                 Some(("restored-fit", 500))
             }
+            // Attention, ⌘J and the resume button (labels set from outside).
+            ("attn", 0) => {
+                self.show_sidebar = true;
+                self.demo_fit_all(viewport);
+                let att: Vec<String> = self
+                    .nodes
+                    .iter()
+                    .filter_map(|n| {
+                        let a = self.attention_of(n)?;
+                        Some(format!(
+                            "{}: {:?} needs_user={} label={:?}",
+                            n.addr.as_ref()?,
+                            a.state,
+                            a.needs_user,
+                            attention::state_label(a, |t| self.addr_name(t))
+                        ))
+                    })
+                    .collect();
+                eprintln!("attn: {att:?} queue={:?} offered={:?}", self.attention_queue().len(), self.offered);
+                Some(("chips", 800))
+            }
+            ("attn", 1) => {
+                self.jump_to_next_attention(cx);
+                eprintln!("attn ⌘J: {}", self.status);
+                Some(("jump", 800))
+            }
+            ("attn", 2) => {
+                let a = self.offered.iter().next().cloned()?;
+                self.resume(&a, true, cx);
+                Some(("resume-clicked", 7000))
+            }
+            ("attn", 3) => {
+                eprintln!("attn resume: {} offered={:?}", self.status, self.offered);
+                Some(("after-resume", 300))
+            }
+            // Start-up with a slow machine: what is usable, second by second.
+            ("watch", k) if k < 20 => {
+                let local: Vec<String> = self
+                    .nodes
+                    .iter()
+                    .filter(|n| n.addr.as_ref().is_some_and(|a| a.machine.is_local()))
+                    .map(|n| format!("{}:{}", n.addr.as_ref().map(|a| a.to_string()).unwrap_or_default(), matches!(n.kind, NodeKind::Terminal { .. })))
+                    .collect();
+                eprintln!("watch {k}s: state={} local attached={local:?} status={:?}", self.state.is_some(), self.status);
+                if k == 1
+                    && let Some(i) = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.machine.is_local()) && matches!(n.kind, NodeKind::Terminal { .. }))
+                    && let NodeKind::Terminal { session } = self.nodes[i].kind
+                {
+                    let id = self.nodes[i].id;
+                    self.set_focused_node(Some(id));
+                    self.terminals[session].commit_text("echo typed-while-reading", None);
+                    let enter = Self::synth_key("enter", Some("\n"), false).keystroke;
+                    self.terminals[session].key_down(&enter);
+                    self.after_input();
+                    eprintln!("watch: typed into a local terminal; status={:?}", self.status);
+                }
+                Some(("watch", 1000))
+            }
             // Watch the canvas while a machine's line goes and comes back.
             ("link", k) if k < 40 => {
                 if k == 0 {
@@ -2095,7 +2157,7 @@ impl CanvasView {
                     NodeKind::Placeholder { text } => format!("placeholder {text:?}"),
                 };
                 let down = n.addr.as_ref().and_then(|a| self.down_word(a)).map(|w| format!(" DOWN:{w}")).unwrap_or_default();
-                let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|b| format!(" LOST:{b}")).unwrap_or_default();
+                let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|b| format!(" LOST:{}", b.0)).unwrap_or_default();
                 format!(
                     "[{} {} at ({:.0},{:.0}) in {}{}{}{}]",
                     n.addr.as_ref().map(|a| a.to_string()).unwrap_or_else(|| n.title.clone()),
