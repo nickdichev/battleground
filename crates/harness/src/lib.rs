@@ -22,7 +22,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-pub use claude::Claude;
+pub use claude::{Claude, TRUST_LINE};
 pub use generic::Generic;
 pub use status::{Picked, Source, State, Status, pick};
 

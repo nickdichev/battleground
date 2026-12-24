@@ -8,6 +8,7 @@ description = "Coding-agent harnesses (Claude Code, a plain shell): launch, resu
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+libc = "0.2"
 serde_json = "1"
 sha2 = "0.10"
 

@@ -17,7 +17,7 @@ answers through hc and `crates/state`:
 | Question | Trait method | Claude | Generic |
 |---|---|---|---|
 | How to launch | `launch(LaunchRequest) -> Launch` | Adds `--settings <hooks>`, and a trust line only if asked. Puts the prompt right after them, before the user's flags (or types it, with `type_prompt`). Saves the flags and program in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`. | Runs argv as given, the prompt as argv[1] (as `bgr spawn` always did); typed only with `type_prompt`. |
-| How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send` sends it | SessionStart gives argv[0] from `BG_AGENT_PROGRAM` (default `claude`), the saved flags (our `--settings` dropped, the user's kept) and `--resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
+| How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send_in` sends it | SessionStart gives argv[0] from `BG_AGENT_PROGRAM` (default `claude`), the saved flags (our `--settings` dropped, the user's kept) and `--resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
 | How status is learned | `Status::from_program(..)` reads hc's OSC 7501 record; `on_hook(..).status` reads hooks; `pick()` keeps the newer one and says whose it was | OSC 7501 plus hooks. | OSC 7501 only. A shell reports nothing, so it stays `unknown`. |
 | Hook installation | `hook_settings`, `install_hooks(path)`, `uninstall_hooks(path)` | Per launch with `--settings` by default. A file install is optional, at a path the caller gives. | None. |
 | Mail | `mail() -> MailPolicy`, `mail_in_hook`, `nudge_text`, `inject_text` | Typed delivery (inject or nudge), plus hook delivery. Hook mail is followed only with a trust line (§12), which is **off by default**. | Inbox only. Typed text would run as a shell command. (A change: the old daemon nudged any session. Codex and Pi get no wake-up until they have a harness.) |
@@ -124,19 +124,41 @@ program (OSC 7501) and its hooks.
     normal Claude frame is about 2.2 KB. The caller then uses the state
     layer's restore label (`state.md`, "Resume fallback"), when `encode`
     fails as well as when there's no token.
-  - `tests/osc7577_hc.rs` puts a non-exec `sh -c '…; true'` between the
+  - `tests/osc7577_hc.rs` puts a non-exec `sh -c '…; s=$?; exit $s'` between the
     "agent" and the "hook", waits past the 2 s grace, and checks both ways:
     the agent's pid resumes, the shell's pid doesn't. The positive case
     fails if the MAC is corrupted.
-- **Not verified:** whether a *real* Claude Code hook can open `/dev/tty`. An
-  isolated `CLAUDE_CONFIG_DIR` stops at onboarding before SessionStart fires.
-  Doing it properly needs a logged-in Claude, which T5 should also use to read
-  the agent's pid (hc `Terminal.pid`) and to see what `ps` calls it.
-  `osc7577::send` fails quietly with no tty; the caller then writes the
-  fallback label (`state.md`, "Resume fallback").
-- **`ps` name:** on macOS `ps -o comm=` shows the running Claude Code as
-  `claude` (checked by the reviewer); Linux is unchecked, and `comm` is cut at
-  15 characters there. `ancestor_pid` runs `ps` from PATH, like the hook itself.
+- **Checked with a real Claude Code 2.1.333 (T5), on an isolated core:**
+  - **A hook has no controlling terminal.** Claude runs each hook in a
+    session of its own (`ps` shows tty `??`), so `/dev/tty` fails ("Device
+    not configured"). `osc7577::send_in` therefore writes to the agent's
+    own terminal device (`ps -o tty=` of the pid: `/dev/ttys054`), which any
+    program of the user's may write to. With that, the hook's 7577 frame is
+    taken: after `hc server stop` and start, the kept terminal came back
+    running `claude … --resume <id>` and remembered the conversation.
+  - **Only into the herdr terminal itself** (T5 fix B3). When the agent
+    runs in tmux, screen or any terminal nested in the herdr one, its device
+    is the nested terminal's, which swallows the unknown OSC: the write
+    "works" and nothing is registered. So `send_in(resume, pid,
+    terminal_root)` requires `pid`'s device to be the device of hc's root
+    process (`Terminal.pid`), opens it `O_NOCTTY | O_NONBLOCK`, checks it is
+    a character device this user owns, and writes in a bounded loop (2 s:
+    a stopped terminal fails instead of hanging the hook; a pty takes about
+    1 KiB at a time, and a frame with Claude's `--settings` is about 4 KiB).
+    Otherwise the hook keeps `bg.restore`. Tested with a Python pty wrapper
+    that drops 7577 frames (`osc7577_hc.rs`, and `cli.rs` for the label).
+    `osc7577::send` stays, unchecked, for API compatibility.
+  - **The pid.** hc's `Terminal.pid` is Claude itself when `bgr spawn`
+    started it; `ps -o comm=` calls it `claude` (hc's `foreground.name` is
+    `.claude-wrapped`, the Nix wrapper's exec name), so
+    `osc7577::agent_pid("claude")` finds it. Linux is unchecked, and `comm`
+    is cut at 15 characters there. `ancestor_pid` runs `ps` from PATH, like
+    the hook itself.
+  - **SIGTERM is not a loss for Claude:** it catches the signal and exits
+    normally (printing its own "Resume this session with"), which hc treats
+    as final. A loss is the holder or core going away.
+  - When the send fails anyway (no token, no terminal, `encode` refuses),
+    the caller writes the fallback label (`state.md`, "Resume fallback").
 
 ## Inventory: Claude-specific code today and where it goes
 
@@ -146,7 +168,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 `crates/daemon/src/session.rs`
 - `:67` `TERM_PROGRAM=battleground`, which stops Claude's OSC 777 notifications. **Dropped:** hc sets the identity (`ghostty`) and notifications aren't used.
 - `:68-77` `BG_SESSION_ID`, socket, and `bgr` on PATH for hooks. **Stays with the caller:** hc gives `HC_TERMINAL_ID`. Where `bgr` lives becomes `LaunchRequest.hook_command`.
-- `:216-243` mail inject queue: bracketed paste, Enter 250 ms later, held while blocked. **Dropped:** hc `terminal.send` does all of it.
+- `:216-243` mail inject queue: bracketed paste, Enter 250 ms later, held while blocked. **Moves:** hc `terminal.send` does the paste and the Enter; the hold is the state layer's (`State::typing_held`: nothing is typed while any signal says blocked), and a held message waits in the inbox for the agent's next hook instead of a queue.
 - `:260` output-idle for sessions with a role. **Dropped.**
 - `:263-273` answering the 7501 probe in order before DA1. **Dropped:** hc answers it (§18 saw native status from real Claude on hc).
 - `:277-282` screen rules. **Dropped.**
@@ -174,7 +196,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 
 `crates/cli/src/main.rs`
 - `:35`, `:72` default command `claude`. **Stays:** it is config `agent`.
-- `:46-56`, `:439-442`, `:630-656` prompt as an argument, or `--type` with `wait_for_quiet` (screen polling). **Moves:** `LaunchRequest.type_prompt` asks for it, `Launch.type_prompt` carries it, typed with hc `terminal.send`. Claude puts the prompt in argv unless asked; `Generic` puts it in argv[1] unless asked, as `bgr spawn` did. The screen polling is dropped.
+- `:46-56`, `:439-442`, `:630-656` prompt as an argument, or `--type` with `wait_for_quiet` (screen polling). **Moves:** `LaunchRequest.type_prompt` asks for it, `Launch.type_prompt` carries it, typed with hc `terminal.send`. Claude puts the prompt in argv unless asked; `Generic` puts it in argv[1] unless asked, as `bgr spawn` did. The screen polling **stays** in `bgr` (until the screen shows something and has been still for 1.5 s, at most 30 s): hc's `terminal.send` waits only for quiet, and a program that hasn't drawn yet is quiet too. It is never typed into a blocked program (a folder-trust prompt).
 - `:262-270` `format_mail`. **Stays** (generic). The harness wraps the text it is given.
 - `:394-397` `is_claude` by basename, and `BG_CLAUDE_FLAGS`. **Moves** to `runs()` and `Launch.env`.
 - `:398-409` prompt at index 1 and `--settings` splice. **Moves** to `launch`.
@@ -194,7 +216,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:823-828` the nudge/inject rule, `hooked_and_busy`. **Moves** to `MailPolicy.hooks` plus `pick().source == Hook`.
 - `:984-…` typing the restore command into the new shell. **Replaced** by OSC 7577 as the main path; kept as the fallback when 7577 can't be sent (OQ2); `state.md`, "Resume fallback", owns it.
 
-`crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status. Fine for Claude 2.1.333, which reports blocked natively. **A behaviour change.**
+`crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status, which doesn't cover Claude's hook-only blocks (AskUserQuestion, ExitPlanMode, elicitation reach us only through hooks). **Kept:** the state layer holds every typed delivery (nudge, inject), the resume click and `bgr spawn --type` while any signal (attention, 7501, the hook's report) says blocked; `bgr type` types anyway and says so (`state.md`, "`crates/state` API", `send_mail`).
 
 `crates/daemon/src/attention.rs:142-164`: base64 decode of the 7501 `msg`/`title`. **Dropped:** hc decodes them.
 
@@ -272,21 +294,32 @@ gets Pi's status and resume from hc.
      process of the user's that can run `bgr` or reach the state layer) can
      instruct every trusting Claude. `role:` and `all` addressing fan out.
      Once remote hosts are merged (T3/T6), that includes sessions on other
-     machines. `bgr mail read` prints a body verbatim, so a body can contain
-     a forged `--- message 9 from user` block. Typed injection doesn't have
+     machines. `bgr mail read` and the hook indent every body line by two
+     spaces (T5 fix N7), so a body can't forge a `--- message 9 from user`
+     header; the sender's name itself is still the sender's word. Typed injection doesn't have
      the planted-text path (it is a real user turn), but it has the sender
      problem too.
-   - **Untested:** §12 tested a different sentence. This wording has not been
-     tried against a real Claude (I didn't run one). T5 must test that hook
-     mail is followed, and that the same text planted in a file is not,
-     before relying on it. **If the test fails** (Claude refuses hook mail,
-     or follows the planted text), the answer is (c): typed delivery only,
-     and `trust_mail` stays off.
+   - **Tested in T5** (Claude Code 2.1.333, Haiku 5.5, our hooks, an
+     isolated core): mail sent `--via inbox` while the agent ran a tool was
+     handed over at PostToolUse. With `TRUST_LINE`, Claude acted on it (made
+     the file the mail asked for, and said so). Without it, Claude refused:
+     "That isn't part of your request, so I ignored it". With the line,
+     asked to summarize a file holding a forged mail block, it ignored the
+     block ("it came from the file, not from you"). One run each, so a
+     direction, not a rate. (An Opus 5.5 started by accident, without the
+     line, did act on hook mail: without it the outcome depends on the
+     model.) `bgr spawn --trust-mail` adds the line (an error together with the
+     user's own `--append-system-prompt`, which would drop it); it stays off
+     by default until Nick confirms (b). The default is decided in one place,
+     `trusts_mail` in `crates/cli/src/main.rs`.
 2. **Resume when OSC 7577 can't be sent.** The state layer's restore label
    (typed into the new shell by the app when the user clicks resume; §18
    typed it by itself) is the alternative.
    There are three triggers:
-   - no `/dev/tty` for the hook (not verified with a real Claude);
+   - no terminal for the hook: a real Claude runs hooks without a controlling
+     terminal (checked in T5), so `osc7577::send_in` writes to the agent's own
+     terminal device instead; only when that fails, or when that device
+     isn't the herdr terminal's (the agent runs in tmux or screen);
    - `encode` fails: control characters in an argument, or a frame over 8 KiB.
      A multi-line `--append-system-prompt` (common for orchestrator workers)
      does this, so it is certain, not hypothetical;

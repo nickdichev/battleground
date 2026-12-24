@@ -188,6 +188,17 @@ fn temp_dir() -> Result<PathBuf, String> {
     Err("temp dir: no free name".into())
 }
 
+/// Whether a workspace's failed write is a lasting problem (its document
+/// refused, or something not ours holding its id): it goes into the
+/// report's problems and the rest go on. Anything else (a dropped
+/// connection or line, a timeout, unknown outcome, busy) may yet work, so
+/// it fails the import, nothing is recorded, and the next start tries
+/// again.
+pub(crate) fn lasting(e: &crate::Error) -> bool {
+    use crate::Error;
+    matches!(e, Error::Unreadable { .. } | Error::ReadOnly { .. } | Error::Invalid(_) | Error::Client(battleground_hcclient::Error::Rpc(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +245,26 @@ mod tests {
         let f = card_fields(&DaemonCard { id: 3, text: "[ ] x".into(), color: "\"blue\"".into(), archived: true });
         assert_eq!(Value::Object(f), json!({"text": "[ ] x", "color": "blue", "min": false, "archived": true}));
         assert_eq!(card_fields(&DaemonCard { id: 3, text: String::new(), color: "\"mauve\"".into(), archived: false })["color"], "yellow");
+    }
+
+    #[test]
+    fn only_a_refused_document_is_a_lasting_problem() {
+        use crate::Error;
+        use battleground_hcclient::{Error as Hc, Machine, RpcError};
+        for e in [Error::Unreadable { doc: "bg-r-x".into() }, Error::ReadOnly { doc: "bg-r-x".into(), v: 2 }, Error::Invalid("x".into()), Error::Client(Hc::Rpc(RpcError { kind: "too_large".into(), message: "x".into(), hint: None }))] {
+            assert!(lasting(&e), "{e:?}");
+        }
+        for e in [
+            Error::Client(Hc::ConnectionLost),
+            Error::Client(Hc::LineLost { machine: "b".into(), why: None }),
+            Error::Client(Hc::Closed),
+            Error::Client(Hc::HelloTimeout(std::time::Duration::from_secs(1))),
+            Error::DidNotHappen { machine: Machine::Local, silent: false },
+            Error::MayNotHaveBeenSaved { what: "x".into() },
+            Error::Busy,
+            Error::Halted,
+        ] {
+            assert!(!lasting(&e), "{e:?}");
+        }
     }
 }

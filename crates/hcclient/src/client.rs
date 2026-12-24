@@ -375,8 +375,21 @@ impl Client {
     /// Paste `text` and press Enter once the program is quiet
     /// (`terminal.send`); `force` types even into a blocked program.
     pub async fn send_text(&self, addr: &Addr, text: &str, force: bool) -> Result<(), Error> {
+        self.send_text_if(addr, text, force, None).await
+    }
+
+    /// [`Self::send_text`], typed only if the program's own status (OSC
+    /// 7501) is exactly `if_status` (`idle` or `working`) when hc types,
+    /// after its wait for quiet: a program that turned to something else
+    /// meanwhile (a dialog) gets nothing, and the call fails with hc's
+    /// `status_mismatch` ([`Error::is_status_mismatch`]).
+    pub async fn send_text_if(&self, addr: &Addr, text: &str, force: bool, if_status: Option<&str>) -> Result<(), Error> {
         self.check(&addr.machine)?;
-        self.terminal_call("terminal.send", addr, json!({"text": text, "force": force})).await.map(drop)
+        let mut p = json!({"text": text, "force": force});
+        if let Some(s) = if_status {
+            p["if"] = s.into();
+        }
+        self.terminal_call("terminal.send", addr, p).await.map(drop)
     }
 
     /// Attach at `cols`x`rows`: the stream starts with hc's first paint (the

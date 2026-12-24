@@ -20,6 +20,32 @@ use crate::labels::{self, Decl, Declaration, Hook, Restore};
 use crate::ops::{self, CardChange, Created, RegionChange};
 use crate::{Error, resume};
 
+/// A listing that took this long waited for a machine (hc answers at once
+/// when every machine did, and waits ~3 s for one that doesn't).
+const UNLISTED_AFTER: Duration = Duration::from_millis(2500);
+
+/// A machine whose forwarded call takes this long made a slow listing so.
+const SLOW_PROBE: Duration = Duration::from_secs(2);
+
+/// Every future in `fs`, polled together; their outputs in order.
+async fn join_all<F: std::future::Future + Unpin>(mut fs: Vec<F>) -> Vec<F::Output> {
+    let mut out: Vec<Option<F::Output>> = fs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, o) in fs.iter_mut().zip(out.iter_mut()) {
+            if o.is_none() {
+                match std::pin::Pin::new(f).poll(cx) {
+                    std::task::Poll::Ready(v) => *o = Some(v),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
 /// Timings. Defaults: a 10 s call timeout, a 5 s conflict budget, 30 s
 /// before a write whose outcome stays unknown is given up (`bgr`: 10 s),
 /// 60 s of `grace`.
@@ -211,6 +237,13 @@ pub struct Sent {
     pub to: Addr,
     /// The message's number in that mailbox.
     pub result: Result<u64, Error>,
+    /// The whole message was typed in (`Delivery::Inject`, taken by hc):
+    /// it is marked read. Otherwise it waits in the inbox for `bgr mail
+    /// read` or the recipient's next hook (not typed into a blocked or
+    /// never-quiet program, nor into a plain one).
+    pub typed: bool,
+    /// A nudge saying to read it was typed (`Delivery::Auto`).
+    pub nudged: bool,
 }
 
 /// One message.
@@ -287,20 +320,58 @@ impl Drop for Alive {
     }
 }
 
-/// Untrusted text (names, labels, messages) without control characters,
-/// for printing to a terminal (`bgr`).
+/// Untrusted text (names, labels, messages) without control characters
+/// and invisible format characters ([`invisible`]), for printing to a
+/// terminal (`bgr`).
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars().filter(|&c| !c.is_control() && !invisible(c)).collect()
+}
+
+/// Characters that change how text around them shows without showing
+/// themselves: bidirectional overrides and isolates (U+202A-202E,
+/// U+2066-2069, U+061C), zero-width ones and marks (U+200B-200F, U+FEFF),
+/// and the line and paragraph separators (U+2028, U+2029). Untrusted text
+/// can use them to look like something else ("evil" shown as "live").
+pub fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
 }
 
 /// A mail body as typed into a program: without control characters but
 /// newline and tab (escape sequences, `^C`, carriage returns, a paste's
-/// start or end), so it can only arrive as text.
+/// start or end), so it can only arrive as text; nor [`invisible`] ones.
 pub(crate) fn typed(s: &str) -> String {
-    s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+    s.chars().filter(|&c| (!c.is_control() || c == '\n' || c == '\t') && !invisible(c)).collect()
 }
 
 /// A terminal's name for labels and mail: `bg.name`, else its program.
+/// The program's own status (OSC 7501) when hc is to be asked to still
+/// see it when it types (`terminal.send`'s `if`): `idle` only. hc itself
+/// refuses a status that says blocked, and types into a `working`
+/// program once it is quiet or hc's wait for that ends (Claude queues it),
+/// as a Claude without our hooks needs: with `if: working`, a turn that
+/// ends in that wait would get nothing, for good. One whose hooks run
+/// isn't typed into while it works ([`attention::hook_live`]).
+pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
+    (t.status.as_ref()?.state == "idle").then_some("idle")
+}
+
+/// Test hook (`BGR_TEST_HOLD=FILE`, for `crates/cli/tests/cli.rs`):
+/// before `send_mail` reads a recipient again to type into it, say so
+/// (`FILE.at`) and wait while FILE exists (at most 60 s), so a test can
+/// change the recipient in between. Only in debug builds: a release build
+/// ignores the variable.
+async fn test_hold() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(f) = std::env::var_os("BGR_TEST_HOLD").map(PathBuf::from) else { return };
+        let _ = std::fs::write(f.with_extension("at"), "");
+        let end = Instant::now() + Duration::from_secs(60);
+        while f.exists() && Instant::now() < end {
+            async_io::Timer::after(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 pub(crate) fn name_of(t: &TerminalInfo) -> String {
     if let Some(n) = t.labels.get(labels::NAME).filter(|n| !n.is_empty()) {
         return clean(n);
@@ -352,20 +423,82 @@ impl State {
         Ok(state)
     }
 
-    /// Read the terminals and machines again (`once`).
+    /// Like [`State::once`], but reads no terminals at start: for a call
+    /// about one terminal (a hook, `bgr status`), which must not wait on
+    /// other machines (hc's listing waits ~3 s for one that doesn't answer).
+    /// Calls that need the terminals read them themselves (`send_mail`,
+    /// `mark_seen`, `wait`), or call [`State::refresh`] first
+    /// ([`State::terminals`], [`State::attention`] and the canvas show only
+    /// what was read).
+    pub async fn bare(client: Arc<Client>, o: Options) -> Result<State, Error> {
+        let (state, _) = Self::start(client, o, false).await?;
+        Ok(state)
+    }
+
+    /// Read the terminals and machines again (`once`). A connected machine
+    /// a slow listing shows without terminals, and that is slow itself (a
+    /// forwarded call takes 2 s or more), is [`State::unlisted`].
     pub async fn refresh(&self) -> Result<(), Error> {
+        let started = Instant::now();
         let l = self.inner.client.list_all().await.map_err(Error::Client)?;
-        let mut st = self.inner.lock();
-        crate::watch::set_machines(&self.inner, &mut st, &l.machines);
-        // Kept: the records of a machine that isn't usable, and of one
-        // listed without any terminals (hc lists a machine that doesn't
-        // answer within ~3 s as connected, without its terminals).
-        let listed: BTreeSet<Machine> = l.terminals.iter().map(|t| t.addr.machine.clone()).collect();
-        let cores = st.cores.clone();
-        st.terminals.retain(|a, _| !a.machine.is_local() && (cores.reach(&a.machine) != keys::Reach::Usable || !listed.contains(&a.machine)));
-        for t in l.terminals {
-            st.terminals.insert(t.addr.clone(), t);
+        // hc answers at once when every machine did; it waits ~3 s for one
+        // that doesn't, then lists it as connected with no terminals.
+        let slow = started.elapsed() >= UNLISTED_AFTER;
+        let candidates: Vec<Machine> = {
+            let mut st = self.inner.lock();
+            crate::watch::set_machines(&self.inner, &mut st, &l.machines);
+            // Kept: the records of a machine that isn't usable, and of one
+            // listed without any terminals (hc lists a machine that doesn't
+            // answer within ~3 s as connected, without its terminals).
+            let listed: BTreeSet<Machine> = l.terminals.iter().map(|t| t.addr.machine.clone()).collect();
+            let cores = st.cores.clone();
+            st.terminals.retain(|a, _| !a.machine.is_local() && (cores.reach(&a.machine) != keys::Reach::Usable || !listed.contains(&a.machine)));
+            for t in l.terminals {
+                st.terminals.insert(t.addr.clone(), t);
+            }
+            if slow {
+                l.machines.iter().map(|m| Machine::Named(m.name.clone())).filter(|m| cores.reach(m) == keys::Reach::Usable && !listed.contains(m)).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        // Which of them made the listing slow: a forwarded `doc.get` (hc
+        // answers `terminal.list` from its own view) that takes 2 s or
+        // more. One that answers sooner has no terminals.
+        let probes = candidates.into_iter().map(|m| {
+            Box::pin(async move {
+                let Machine::Named(n) = &m else { return None };
+                let probe = self.inner.client.call_raw("doc.get", json!({"name": keys::INDEX, "on": n}), &m);
+                within(SLOW_PROBE, probe).await.is_none().then_some(m)
+            })
+        });
+        let slow_ones = join_all(probes.collect()).await;
+        self.inner.lock().unlisted = slow_ones.into_iter().flatten().collect();
+        Ok(())
+    }
+
+    /// The last [`State::refresh`] couldn't list `m`'s terminals: it was
+    /// slow, and `m` (connected) came back with none, as hc lists a machine
+    /// that answered after its ~3 s wait. `m` may also have none: either
+    /// way, its terminals by name, role or "all" can't be told, so nothing
+    /// acts on their absence ([`Error::Unlisted`]). By id they still work.
+    pub fn unlisted(&self, m: &Machine) -> bool {
+        self.inner.lock().unlisted.contains(m)
+    }
+
+    /// Every machine [`State::unlisted`] holds for.
+    pub fn unlisted_machines(&self) -> Vec<Machine> {
+        self.inner.lock().unlisted.iter().cloned().collect()
+    }
+
+    /// `t`'s record read now, when the listing left its machine out (a
+    /// `once` client): so attention and typing see it.
+    async fn read_unlisted(&self, t: &Addr) -> Result<(), Error> {
+        if self.inner.watch || !self.unlisted(&t.machine) || self.inner.lock().terminals.contains_key(t) {
+            return Ok(());
         }
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
+        self.inner.lock().terminals.insert(t.clone(), info);
         Ok(())
     }
 
@@ -697,6 +830,13 @@ impl State {
         if !self.inner.watch {
             self.refresh().await?;
         }
+        if let Address::Terminal(id) = to {
+            // Not there: as on a listed machine. Other errors: the mail is
+            // still sent (by id it needs no listing).
+            if let Err(Error::Client(hc::Error::NotFound { .. })) = self.read_unlisted(&Addr::on(on.clone(), id.clone())).await {
+                return Err(Error::NotFound { what: format!("anyone at {to} on {on}") });
+            }
+        }
         let terms: Vec<TerminalInfo> = self.inner.lock().terminals.values().filter(|t| &t.addr.machine == on && t.is_live()).cloned().collect();
         let ours = |t: &TerminalInfo| t.labels.get(labels::BG).is_some_and(|v| v == "1");
         let label = |t: &TerminalInfo, k: &str| t.labels.get(k).cloned().unwrap_or_default();
@@ -712,6 +852,9 @@ impl State {
             })
             .collect();
         if recipients.is_empty() {
+            if self.unlisted(on) {
+                return Err(Error::Unlisted { machine: on.clone() });
+            }
             return Err(Error::NotFound { what: format!("anyone at {to} on {on}") });
         }
         let from_name = match from.and_then(|f| self.inner.lock().terminals.get(f).cloned()) {
@@ -738,34 +881,57 @@ impl State {
             let name = keys::mailbox_doc(&r.addr.id);
             let rid = r.addr.id.clone();
             let result = self.inner.update(on, &name, |c| ops::mail_add(c, &msg, &rid)).await;
-            sent.push(Sent { to: r.addr.clone(), result });
+            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false });
         }
         // Delivery: only inside the sender's send.
-        for s in &sent {
+        for s in &mut sent {
             let Ok(n) = s.result else { continue };
             let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
             let policy = harness::for_argv(&t.argv).mail();
             let att = self.attention(&t.addr, now_ms());
-            let hooked_and_busy = policy.hooks && att.state == Shown::Working && att.source == Some(harness::Source::Hook);
+            // Working, with hooks that run (whichever of the hook and the
+            // program's own status is newer): its next hook (PostToolUse,
+            // Stop) hands the mail over, sooner than typing, and never into
+            // a dialog it opens while hc waits for quiet (hc sees no hook's
+            // status, and the program's own may still say working).
+            let hooked_and_busy = policy.hooks && att.state == Shown::Working && attention::hook_live(t);
             let h = harness::for_argv(&t.argv);
             let text = match d {
-                Delivery::Inject if policy.inject => Some(h.inject_text(&from_name, &typed(body))),
+                Delivery::Inject if policy.inject && !hooked_and_busy => Some(h.inject_text(&from_name, &typed(body))),
                 Delivery::Auto if policy.nudge && !hooked_and_busy => Some(h.nudge_text(&from_name)),
                 _ => None,
             };
             let Some(text) = text else { continue };
+            test_hold().await;
             // The record can be stale: read the recipient again, and type
             // only into the same live program, never into a bare shell.
             let Ok(now) = self.inner.term(&t.addr, self.inner.client.get(&t.addr)).await else { continue };
             if !now.is_live() || attention::is_bare_shell(&now) || harness::for_argv(&now.argv).name() != h.name() {
                 continue;
             }
-            if self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_ok()
-                && d == Delivery::Inject
-                && policy.inject
-            {
+            // Never into a blocked recipient, whichever signal says so (the
+            // record read before, or now): the Enter would answer its
+            // dialog. The mail waits in the inbox; its hooks hand it over.
+            if att.state == Shown::Blocked || self.typing_held(&now).is_some() {
+                continue;
+            }
+            // Read again: a turn may have begun since the listing (the hold
+            // above looked at the listing's record).
+            if policy.hooks && attention::hook_live(&now) && self.attention_of(&now, now_ms()).state == Shown::Working {
+                continue;
+            }
+            // hc types only once the program is quiet, and then re-checks
+            // only its own status: ask it to type only if that status is
+            // still the one just read. Refused (or any error): not typed.
+            if self.inner.term(&t.addr, self.inner.client.send_text_if(&t.addr, &text, false, typing_if(&now))).await.is_err() {
+                continue;
+            }
+            if d == Delivery::Inject && policy.inject {
+                s.typed = true;
                 let name = keys::mailbox_doc(&t.addr.id);
                 let _ = self.inner.update(on, &name, |c| Ok(ops::mail_mark_read(c, &[n]))).await;
+            } else {
+                s.nudged = true;
             }
         }
         Ok(sent)
@@ -797,6 +963,16 @@ impl State {
         Ok(MailRead { mail, marked })
     }
 
+    /// Mark exactly messages `ns` of `me`'s mailbox read (after they were
+    /// handed over: [`State::read_mail`] without marking, then this).
+    pub async fn mark_read(&self, me: &Addr, ns: &[u64]) -> Result<(), Error> {
+        if ns.is_empty() {
+            return Ok(());
+        }
+        let name = keys::mailbox_doc(&me.id);
+        self.inner.update(&me.machine, &name, |c| Ok(ops::mail_mark_read(c, ns))).await
+    }
+
     /// Unread messages (`watch`: kept current; `once`: as last read).
     pub fn unread(&self, t: &Addr) -> u32 {
         let st = self.inner.lock();
@@ -811,6 +987,23 @@ impl State {
     /// Attention, from the terminals read.
     pub fn attention(&self, t: &Addr, now_ms: u64) -> Attention {
         attention::attention(&self.inner.world(), t, now_ms)
+    }
+
+    /// Why nothing may be typed into `t` now (`t` as just read): any signal
+    /// says it is blocked ([`attention::blocked_signal`]), or its attention
+    /// does (a `need-user`, from the terminals read). The typed text, or
+    /// its Enter, would answer the dialog. `None`: typing is allowed.
+    pub fn typing_held(&self, t: &TerminalInfo) -> Option<String> {
+        if let Some(why) = attention::blocked_signal(t) {
+            return Some(why.to_string());
+        }
+        // The record just read is the newest (and a `bare` state may have
+        // none yet).
+        let a = self.attention_of(t, now_ms());
+        (a.state == Shown::Blocked).then(|| match a.kind.as_deref() {
+            Some(k) if !k.is_empty() => format!("it shows blocked ({})", clean(k)),
+            _ => "it shows blocked".to_string(),
+        })
     }
 
     /// Record a hook's report on `t` (`None` clears it). Writes nothing
@@ -880,6 +1073,7 @@ impl State {
     pub async fn mark_seen(&self, t: &Addr) -> Result<(), Error> {
         if !self.inner.watch {
             self.refresh().await?;
+            self.read_unlisted(t).await?;
         }
         let a = self.attention(t, now_ms());
         if a.state != Shown::Done || !a.needs_user {
@@ -915,6 +1109,10 @@ impl State {
         let info = self.inner.term(t, self.inner.client.get(t)).await?;
         let claims = doc::claims(&self.inner.read(&t.machine, keys::RESTORE).await?.value);
         let r = resume::offered(&info, claims.get(&t.id)).ok_or_else(|| Error::NotFound { what: format!("a resume for {t}") })?;
+        // Refused before the claim, so the button stays offered.
+        if go && let Some(why) = self.typing_held(&info) {
+            return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
+        }
         let pid = info.pid.unwrap_or(0);
         // Fresh per call: the version-checked claim picks exactly one call
         // (a double click, a click while "resume all" runs), and the same
@@ -937,14 +1135,22 @@ impl State {
         if again.pid != Some(pid) || !attention::is_bare_shell(&again) {
             return Err(Error::NotFound { what: format!("the same bare shell in {t}") });
         }
+        if let Some(why) = self.typing_held(&again) {
+            return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
+        }
         let line = resume::line(&again, r).ok_or_else(|| Error::Invalid("the command can't be typed into this shell".into()))?;
-        self.inner.term(t, self.inner.client.send_text(t, &line, true)).await
+        // Not `force`: hc's own check stays on for a dialog program started
+        // while it waits for quiet (a blocked shell is refused above).
+        self.inner.term(t, self.inner.client.send_text(t, &line, false)).await
     }
 
     /// "Resume all" on one machine.
     pub async fn resume_all(&self, on: &Machine) -> Result<Vec<(Addr, Result<(), Error>)>, Error> {
         if !self.inner.watch {
             self.refresh().await?;
+            if self.unlisted(on) {
+                return Err(Error::Unlisted { machine: on.clone() });
+            }
         }
         let claims = doc::claims(&self.inner.read(on, keys::RESTORE).await?.value);
         let offered: Vec<Addr> = self
@@ -964,16 +1170,19 @@ impl State {
     }
 
     /// Until `t`'s attention is one of `until` (`bgr wait`; `waiting` isn't
-    /// done), or `timeout`: the attention then.
+    /// done), or `timeout`: the attention then. While any machine is
+    /// [`State::unlisted`], `done` and `idle` don't count (`t`'s children
+    /// there can't be seen; [`State::settled`]).
     pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error> {
         let end = Instant::now() + timeout;
         let sub = self.inner.client.subscribe(hc::Filter::all()).await.map_err(Error::Client)?;
         loop {
             if !self.inner.watch {
                 self.refresh().await?;
+                self.read_unlisted(t).await?;
             }
             let a = self.attention(t, now_ms());
-            if until.contains(&a.state) || Instant::now() >= end {
+            if (until.contains(&a.state) && self.settled(t, &a)) || Instant::now() >= end {
                 return Ok(a);
             }
             let left = end.saturating_duration_since(Instant::now());
@@ -981,6 +1190,23 @@ impl State {
             let _ = within(tick, sub.recv()).await;
             while sub.try_recv().is_some() {}
         }
+    }
+
+    /// Whether `t`'s attention `a` can be trusted for a `wait`: not a
+    /// `done` or `idle` while any machine is [`State::unlisted`] (a child
+    /// of `t` there that holds it wouldn't be seen; hc keeps a parent on
+    /// another machine, so a child can be on any of them).
+    pub fn settled(&self, _t: &Addr, a: &Attention) -> bool {
+        !(matches!(a.state, Shown::Done | Shown::Idle) && !self.inner.lock().unlisted.is_empty())
+    }
+
+    /// Attention for `t` as just read (`once`: the record is taken in
+    /// first, so a terminal the listing left out has one).
+    pub fn attention_of(&self, t: &TerminalInfo, now_ms: u64) -> Attention {
+        if !self.inner.watch {
+            self.inner.lock().terminals.insert(t.addr.clone(), t.clone());
+        }
+        self.attention(&t.addr, now_ms)
     }
 
     // ----- import -----
@@ -1055,14 +1281,13 @@ impl State {
         // that isn't ours in the way) is a problem, and the rest go on. One
         // that may yet work (unreachable, unknown outcome, busy) fails the
         // import, so nothing is recorded and the next start tries again.
-        let lasting = |e: &Error| !matches!(e, Error::DidNotHappen { .. } | Error::MayNotHaveBeenSaved { .. } | Error::Busy | Error::Halted);
         for (i, w) in cj.workspaces.iter().enumerate() {
             let id = import::region_id(i, w);
             let body = import::region_body(w, now);
             let op = format!("import-{id}");
             let made = match self.inner.update(&here, &keys::region_doc(&id), |c| Ok(ops::region_create(c, &body, &op))).await {
                 Ok(m) => m,
-                Err(e) if lasting(&e) => {
+                Err(e) if import::lasting(&e) => {
                     report.problems.push(format!("workspace {i} ({}): {e}", clean(&body["name"].as_str().unwrap_or_default().chars().take(40).collect::<String>())));
                     continue;
                 }

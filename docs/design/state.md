@@ -528,8 +528,9 @@ levels deep. The first match wins:
 7. T's report is `idle`, or there is none: `idle` / `unknown`. But an
    `idle` T with a child that ended at `e > since` goes on like a `done` to
    rules 9 and 10 (not 8): rule 8 sent that child's `done` to T, and a
-   program that reports `idle` by OSC 7501 (a future Codex or pi harness)
-   would otherwise leave it with nobody, for as long as T stays idle.
+   program that reports `idle` by OSC 7501 (Claude Code's 7501 can: hc
+   mentions `done` followed by `idle`) would otherwise leave it with
+   nobody, for as long as T stays idle.
 8. (`done`, or `blocked` kind `error`.) T's parent is a live agent: `done` /
    `error`, **reports to** the parent, shown `done · t3 has it`.
 9. `done` (or rule 7's `idle`) with `bg.seen ≥ d`: `idle`. `d` is the later
@@ -557,7 +558,7 @@ As a label, seeing on one laptop clears ⌘J on the other.
 | Waiting on a script | `bgr waiting "CI run 123" --for 20m`: until its next turn or 20 min |
 | Needs the user while workers run | `bgr need-user "pick a schema"`: counted at once |
 | A declared wait never ends | after `until_ms`, counted, with the wait's message |
-| Parent's program reports `idle` (OSC 7501), a worker finished after that | the worker's `done` is the parent's; the parent is `done` after `grace`, counted until seen (Claude's hooks never report `idle`) |
+| Parent's program reports `idle` (OSC 7501), a worker finished after that | the worker's `done` is the parent's; the parent is `done` after `grace`, counted until seen (a program that reports `idle` by OSC 7501; Claude Code's 7501 can: hc mentions `done` followed by `idle`) |
 
 Rule 5's `e > T.since` compares two hosts' clocks when parent and child are
 on different machines: skew can hide or show a `done` by up to the skew.
@@ -566,13 +567,16 @@ end.
 
 ## Resume fallback
 
-For when OSC 7577 can't be sent (harness.md OQ2: no `/dev/tty`, `encode`
-fails, or no `OSC7577_TOKEN`).
+For when OSC 7577 can't be sent (harness.md OQ2: no terminal device of the
+herdr terminal's own to write to, as under tmux or screen; `encode` fails;
+or no `OSC7577_TOKEN`).
 
-- **The hook** gets `Resume::Set { argv, cwd }`. If `osc7577::send`
-  succeeds, it removes `bg.restore`; if not, it sends a 7577 `Clear` (so an
+- **The hook** gets `Resume::Set { argv, cwd }`. If `osc7577::send_in`
+  (into the terminal of hc's root process only) succeeds, it removes `bg.restore`; if not, it tries a 7577 `Clear` (so an
   older registration doesn't recover the terminal too) and writes
-  `bg.restore` with `pid = Terminal.pid`. `Resume::Clear` removes it.
+  `bg.restore` with `pid = Terminal.pid`. Under tmux or screen that `Clear`
+  fails the same check, so nothing reaches hc: an older registration can't
+  be cleared from inside a nested terminal. `Resume::Clear` removes it.
 - **Offered** when a live terminal's `bg.restore.pid` isn't its current
   `pid`, no claim names that pid, and its foreground is a **bare shell**:
   `foreground.pid == pid`; `foreground.argv` equals the terminal's own
@@ -596,9 +600,12 @@ fails, or no `OSC7577_TOKEN`).
   type once.
 - **The winner** waits for output to settle (`terminal.wait`, 5 s), reads the
   terminal again, and only if it is still the same bare shell types `cd
-  <cwd> && <argv, shell-quoted>` with `terminal.send` and `force`, then emits
-  `Change::Restored`. If it dies, loses the line, or the check fails: a shell
-  in the last folder. An unknown claim types nothing.
+  <cwd> && <argv, shell-quoted>` with `terminal.send`, without `force` (hc's
+  own check stays on, for a dialog program started while it waits for
+  quiet), then emits `Change::Restored`. If it dies, loses the line, or the
+  check fails: a shell in the last folder. An unknown claim types nothing.
+  A click on a terminal any signal calls blocked (`State::typing_held`) is
+  refused **before** the claim, so the resume stays offered.
 
 ## Node references
 
@@ -702,7 +709,43 @@ pub enum Error {
 `send_mail` writes the mailboxes, then does the delivery `harness::MailPolicy`
 and `attention().source` ask for (a nudge or an injection). Before typing it
 reads the recipient again and types only into the same live program, never
-into a bare shell. A body typed in whole loses its control characters but
+into a bare shell, and **never into a terminal that any signal calls
+blocked**: its attention, hc's OSC 7501 status (`blocked`, `error`), or its
+hook's report for the program running now (`State::typing_held`,
+`attention::blocked_signal`), any one of them, even when a newer signal
+says otherwise. The typed Enter would answer
+the dialog (on ExitPlanMode it approves the plan), and a hook-only block
+(AskUserQuestion, elicitation) isn't in hc's status. The mail waits in the
+inbox. That hold covers every signal **at the check**; hc types later, once
+the program is quiet (up to ~60 s for a person's draft), and then re-checks
+only its own 7501 status. So two more rules cover a dialog that opens in that
+wait: a `working` Claude whose hooks run (its hook's report is for the
+program running now, in any state: `attention::hook_live`), at the listing
+or on the record read again just before typing, gets neither a
+nudge nor an injection, whichever of its hook and its 7501 status is newer
+(the two come within ~0.1 s of each other at a turn's start, and a hook-only
+dialog leaves 7501 at `working`); its next PostToolUse or Stop hook hands
+the mail over, sooner than typing would. And where the recipient's 7501
+status is `idle`, that goes to hc as `terminal.send`'s `if`
+(`send_text_if`, `state::typing_if`): hc types only if it still says `idle`
+when it types, else nothing (`status_mismatch`, so `typed: false`). `if` is
+passed for `idle` only: hc refuses a 7501 block itself, and a `working`
+Claude without our hooks (started by hand) is typed into once it is quiet
+(its turn ended) or hc's wait for that ends (Claude queues it), where `if:
+working` had a turn that ends in that wait get nothing, and no hook would
+ever hand it the mail. Its hook-only dialogs (AskUserQuestion, ExitPlanMode)
+show in no signal, so if hc's wait ends in one, the text answers it; nothing
+can tell. `spawn
+--type` does the same, and refuses (the id printed) a `working` program
+whose hooks run. Each `Sent` says what happened:
+`typed` (the whole message, taken by hc, then marked read) or not (it waits in
+the inbox: a plain program, a blocked one, or one hc found never quiet), and
+`nudged`; `bgr mail send` prints `"delivery": "typed" | "inbox"`. Nothing
+types a waiting message later, so nothing arrives twice; a Claude's next
+PostToolUse, UserPromptSubmit or Stop hook hands it over. The blocked rule
+holds for every path that types: `resume` (the click), `bgr spawn --type`
+(refused, with the id printed), and `bgr type`, which types anyway because
+the caller asked, but says the terminal is blocked. A body typed in whole loses its control characters but
 newline and tab (escape sequences, `^C`, carriage returns, a paste's start or
 end), so it arrives as text even in a program that doesn't honour bracketed
 paste; the sender's name is cleaned the same way. Reading never types. `bgr region move` is `place(…, None)`; `need-user` and `waiting` are
@@ -786,8 +829,10 @@ hc has no per-client permissions (Decisions, 2026-12-22). So:
   terminal's own label into it, only on the user's click and while a bare
   shell is its root and foreground; anything able to write the label could
   already `terminal.send`. So a hostile mailbox can't become injection.
-- **Strings are untrusted** (names, `label`, messages, declarations): `bgr`
-  strips control characters; the app draws them as text only. **What a host
+- **Strings are untrusted** (names, `label`, messages, declarations, and
+  terminal ids from another machine's core): `bgr` strips control characters
+  and invisible format characters (`invisible`: bidi overrides and isolates,
+  zero-width ones, U+2028/2029); the app draws them as text only. **What a host
   learns** from a region document on its core is each member's `label`
   (name or program basename and machine; no arguments, URLs or card text).
 
@@ -873,7 +918,36 @@ as a dev server; `--no-parent` is passed through. `bgr list` shows
 `waiting` as not done; `bgr region` lists foreign members by key and label
 and moves or removes their entries; the agent instructions say when to
 declare (a wait as the last action of a turn) and tell workers to `hc send`
-their parent when done. hcclient now types `parent`, `die_with_parent`,
+their parent when done (`bgr mail send` when hc refuses because the parent is
+blocked). A hook, and a command about one terminal by
+address (`status`, `need-user`, `waiting`, `on-restart`, `mail read`,
+`type`, `read`, `kill`), starts with `State::bare`: no listing of every
+machine, which hc holds ~3 s for one that doesn't answer (a hook took 3.07 s
+with another machine frozen, 0.07 s now). `bgr --host NAME` first checks NAME (added,
+new enough, its line up, one forwarded `doc.get` answered within 5 s), so
+a silent or unreachable machine is one line in seconds (with `hc machine
+update NAME` when hc isn't installed there), never an empty listing. A
+machine that answers, but after hc's ~3 s wait, passes that check and is
+still listed as connected with no terminals (`terminal.list` takes no `on`,
+and says nothing of who answered). So `State::refresh` times the listing:
+when it took 2.5 s or more, each connected machine it shows without
+terminals is given a forwarded `doc.get`, all at once, and each that takes
+2 s or more is `unlisted` (`State::unlisted`; it may also just have none,
+which can't be told apart then; one that answers sooner has none).
+Nothing acts on an unlisted machine's absent terminals: `--host NAME list`, a name, a role or `all` there is
+`Error::Unlisted` (exit 1, one line: address its terminals by id); by id,
+`send_mail`, `mark_seen` and `wait` read the record itself (mail to an id
+that isn't there is `NotFound`, as on a listed machine); `wait` doesn't
+take a `done` or `idle` of any terminal while any machine is unlisted (a
+child it didn't see may hold it, and hc keeps a parent on another machine,
+so a child can be on any), and at its timeout says why ("b answered too
+slowly to be listed, so a child of t3 there can't be seen; t3 itself is
+done"); `resume_all` there refuses; and `list` or a printed
+terminal says on stderr that a parent or child on an unlisted machine isn't
+counted. Region members aren't affected: a node of a usable machine is
+drawn as its terminal whether listed or not. The real fix is hc's (a
+`terminal.list` with `on`, or a per-machine "answered" flag). A
+write whose line goes while it is out exits 75, a read exits 1. hcclient now types `parent`, `die_with_parent`,
 `turn`, `reported`, and `Spec::parent` (`Parent::Caller`/`Of`) with
 `outlive_parent` (T4).
 

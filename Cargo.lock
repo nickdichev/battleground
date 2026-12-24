@@ -594,9 +594,15 @@ name = "battleground-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-io",
  "battleground-config",
- "battleground-proto",
+ "battleground-harness",
+ "battleground-hcclient",
+ "battleground-state",
+ "battleground-transport",
  "clap",
+ "futures-lite",
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -629,6 +635,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "libc",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

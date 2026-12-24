@@ -32,7 +32,10 @@
 //!   tells [`Change`]s on [`Events`]; it alone cleans up what is gone,
 //!   repairs interrupted moves, writes debounced layout, and places a new
 //!   child in its parent's region. [`State::once`] (`bgr`) reads what each
-//!   call needs and writes only what it is asked to.
+//!   call needs and writes only what it is asked to; [`State::bare`] is
+//!   `once` without the first listing of every machine's terminals, for a
+//!   hook or a command about one terminal (hc's listing waits ~3 s for a
+//!   machine that doesn't answer).
 //! - **No runtime.** Every call is `async` and only awaits hcclient's
 //!   channels and `async-io` timers: run it on gpui's executor, or under
 //!   `futures_lite::future::block_on`.
@@ -62,7 +65,9 @@
 //! - **Mail:** [`State::send_mail`] (one mailbox per recipient, then the
 //!   nudge or injection its harness and attention ask for; reading never
 //!   types), [`State::read_mail`] (returns the messages also when marking
-//!   them read fails: [`MailRead::marked`]), [`State::unread`].
+//!   them read fails: [`MailRead::marked`]), [`State::mark_read`] (a hook:
+//!   read without marking, hand over, then mark exactly those),
+//!   [`State::unread`].
 //! - **Status:** [`State::attention`] (a pure function, [`attention`]),
 //!   [`State::report_hook`], [`State::declare`] ([`Declaration`]),
 //!   [`State::mark_seen`], [`State::wait`]. Count only
@@ -129,4 +134,4 @@ pub use error::Error;
 pub use keys::{CardRef, NodeRef, RegionKey};
 pub use labels::Declaration;
 pub use ops::{CardChange, RegionChange};
-pub use state::{Address, Change, clean, Delivery, Events, ImportReport, ImportSources, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State};
+pub use state::{Address, Change, clean, invisible, Delivery, Events, ImportReport, ImportSources, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State, typing_if};

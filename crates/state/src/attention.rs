@@ -101,6 +101,36 @@ pub fn is_bare_shell(t: &TerminalInfo) -> bool {
     t.pid == Some(fg.pid) && fg.argv == t.argv && SHELLS.contains(&name)
 }
 
+/// Which signal on `t`'s own record says it is blocked, if any: hc's OSC
+/// 7501 status (`blocked` or `error`), or its hook's report for the
+/// program running now. Any one is enough, whichever is newer: nothing is
+/// typed into a terminal a signal calls blocked, because the typed Enter
+/// would answer its dialog. [`crate::State::typing_held`] adds the
+/// attention (a `need-user`).
+pub fn blocked_signal(t: &TerminalInfo) -> Option<&'static str> {
+    if t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error")) {
+        return Some("its program says it is blocked");
+    }
+    if live_hook(t).is_some_and(|h| h.status.state == HState::Blocked) {
+        return Some("its hook says it is blocked");
+    }
+    None
+}
+
+/// `t`'s hook report, while its pid is the terminal's (any state).
+fn live_hook(t: &TerminalInfo) -> Option<Hook> {
+    let hook = t.labels.get(labels::HOOK).filter(|v| !v.is_empty()).and_then(|s| Hook::parse(s))?;
+    (hook.pid.is_some() && hook.pid == t.pid).then_some(hook)
+}
+
+/// The program running in `t` has hooks that run: its hook's report is
+/// for this pid, in any state, whichever of it and the program's own
+/// status (OSC 7501) is newer. Its next hook can hand it its mail, and a
+/// dialog it opens may show only in a hook, never in that status.
+pub fn hook_live(t: &TerminalInfo) -> bool {
+    live_hook(t).is_some()
+}
+
 impl Facts {
     pub fn of(t: &TerminalInfo) -> Facts {
         let label = |k: &str| t.labels.get(k).filter(|v| !v.is_empty());
@@ -682,5 +712,52 @@ mod tests {
         t.foreground.as_mut().unwrap().pid = 5;
         t.foreground.as_mut().unwrap().name = "claude".into();
         assert!(!is_bare_shell(&t));
+    }
+
+    #[test]
+    fn any_signal_that_says_blocked_holds_typing() {
+        let mut t = TerminalInfo {
+            addr: a("t1"),
+            name: None,
+            labels: Default::default(),
+            argv: vec!["claude".into()],
+            cwd: "/".into(),
+            state: "live".into(),
+            cols: 80,
+            rows: 24,
+            pid: Some(5),
+            title: String::new(),
+            status: None,
+            status_ms: None,
+            foreground: None,
+            exit_code: None,
+            signal: None,
+            reason: None,
+            keep: true,
+            created_ms: 0,
+            finished_ms: None,
+            parent: None,
+            die_with_parent: false,
+            turn: 0,
+            reported: false,
+            raw: serde_json::Value::Null,
+        };
+        assert_eq!(blocked_signal(&t), None);
+        let hook = |state, pid| Hook { status: HStatus { state, kind: Some("question".into()), message: None }, ms: 1, pid }.to_label();
+        // The hook says blocked, although the program's newer status says working.
+        t.labels.insert(labels::HOOK.into(), hook(HState::Blocked, Some(5)));
+        t.status = Some(battleground_hcclient::Status { state: "working".into(), ..Default::default() });
+        t.status_ms = Some(99);
+        assert!(blocked_signal(&t).is_some_and(|w| w.contains("hook")));
+        // A report of an earlier program (another pid) says nothing.
+        t.labels.insert(labels::HOOK.into(), hook(HState::Blocked, Some(4)));
+        assert_eq!(blocked_signal(&t), None);
+        t.labels.insert(labels::HOOK.into(), hook(HState::Working, Some(5)));
+        assert_eq!(blocked_signal(&t), None);
+        // The program's own status: blocked, or an error.
+        for word in ["blocked", "error"] {
+            t.status = Some(battleground_hcclient::Status { state: word.into(), ..Default::default() });
+            assert!(blocked_signal(&t).is_some_and(|w| w.contains("program")), "{word}");
+        }
     }
 }

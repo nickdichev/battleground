@@ -403,6 +403,36 @@ fn labels_status_and_attention() {
     assert_eq!(got.state, Shown::Idle);
 }
 
+/// B1: a resume click types nothing into a terminal that a signal calls
+/// blocked (here its hook's report for the shell's own pid).
+#[test]
+fn a_resume_click_types_nothing_into_a_blocked_terminal() {
+    let hc = need_hc!();
+    let root = Root::new("resblk");
+    let a = Core::new(&root, &hc, "a");
+    let s = within(T, State::once(a.client(), Options::default())).unwrap();
+    let mut spec = battleground_hcclient::Spec { argv: vec!["/bin/sh".into()], size: Some((100, 30)), ..Default::default() };
+    spec.labels.insert("bg".into(), "1".into());
+    let info = within(T, s.client().create(&spec)).unwrap();
+    let t = info.addr.clone();
+    until(T, "a bare shell", || within(T, s.client().get(&t)).unwrap().foreground.is_some_and(|f| Some(f.pid) == info.pid));
+    let hook = json!({"v": 1, "state": "blocked", "kind": "question", "ms": 1, "pid": info.pid}).to_string();
+    let restore = json!({"v": 1, "argv": ["sh", "-c", "echo resumed-$((40+2))"], "pid": 1}).to_string();
+    within(T, s.client().label(&t, &std::collections::BTreeMap::from([("bg.hook".to_string(), hook), ("bg.restore".to_string(), restore)]))).unwrap();
+    within(T, s.refresh()).unwrap();
+    assert!(s.resume_offered(&t));
+    let r = within(T, s.resume(&t, true));
+    assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("blocked")), "{r:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!within(T, s.client().read(&t, 0)).unwrap().text.contains("resumed-42"), "typed into a blocked terminal");
+    // Refused before the claim: still offered, and typed once unblocked.
+    assert!(s.resume_offered(&t), "a refused click spent the resume");
+    within(T, s.client().label(&t, &std::collections::BTreeMap::from([("bg.hook".to_string(), String::new())]))).unwrap();
+    within(T, s.refresh()).unwrap();
+    within(T, s.resume(&t, true)).unwrap();
+    until(T, "typed", || within(T, s.client().read(&t, 0)).unwrap().text.contains("resumed-42"));
+}
+
 #[test]
 fn the_resume_fallback_types_only_on_a_click() {
     let hc = need_hc!();

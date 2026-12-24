@@ -74,8 +74,12 @@ async fn run(inner: Arc<Inner>, sub: Subscription) {
         }
         let due = inner.lock().look_due.is_some_and(|d| Instant::now() >= d);
         if due {
-            inner.lock().look_due = None;
-            look(&inner, false).await;
+            let gone_too = {
+                let mut st = inner.lock();
+                st.look_due = None;
+                std::mem::take(&mut st.look_gone)
+            };
+            look(&inner, gone_too).await;
         }
     }
 }
@@ -228,6 +232,8 @@ async fn handle(inner: &Inner, e: Event) {
                     }
                 }
                 load_machine(inner, &m, false).await;
+                // A terminal removed while it was silent is asked about now.
+                inner.lock().look_gone = true;
                 look_soon(inner);
             }
         }
@@ -286,12 +292,29 @@ async fn on_terminal(inner: &Inner, addr: &Addr, change: &hc::Change) {
             }
         }
         hc::Change::Removed => {
-            inner.lock().terminals.remove(addr);
             // hc also says `removed` for every terminal of a machine taken
             // off with `hc machine rm`: clean up only when the machine is
-            // still here and says it has no such terminal.
-            if gone(inner, addr).await == Some(true) {
-                cleanup_terminal(inner, addr).await;
+            // still here and says it has no such terminal. Until then the
+            // record is kept, and the next look asks again (the machine may
+            // be silent now; it says so when it answers again).
+            match gone(inner, addr).await {
+                Some(true) => {
+                    inner.lock().terminals.remove(addr);
+                    cleanup_terminal(inner, addr).await;
+                }
+                Some(false) => {}
+                None => {
+                    let mut st = inner.lock();
+                    let known = addr.machine.is_local() || st.cores.info(addr.machine.on().unwrap_or_default()).is_some();
+                    if known {
+                        st.look_gone = true;
+                        drop(st);
+                        look_soon(inner);
+                    } else {
+                        // A machine removed: nothing to ask.
+                        st.terminals.remove(addr);
+                    }
+                }
             }
         }
         hc::Change::Labels(l) => {
