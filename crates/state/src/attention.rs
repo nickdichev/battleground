@@ -167,6 +167,11 @@ impl Facts {
     }
 }
 
+/// When `f` ended (`done`, error, or finished), if it did: its time.
+pub fn ended_at(f: &Facts) -> Option<u64> {
+    World::ended(f)
+}
+
 /// The terminals one client can see, for [`attention`].
 #[derive(Clone, Debug, Default)]
 pub struct World {
