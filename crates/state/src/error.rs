@@ -78,7 +78,7 @@ impl fmt::Display for Error {
             Error::Busy => f.write_str("too many writers at once; try again"),
             Error::Invalid(m) => f.write_str(m),
             Error::Client(e) => write!(f, "{e}"),
-            Error::Unlisted { machine } => write!(f, "{machine} answered too slowly to be listed (hc waits about 3 s for each machine); nothing was sent"),
+            Error::Unlisted { machine } => write!(f, "{machine} answered too slowly to be listed (hc waits about 3 s for each machine); nothing was done"),
             Error::Halted => f.write_str("halted (test)"),
         }
     }
