@@ -945,15 +945,16 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
         assert_eq!(e.trim().lines().count(), 1, "{e}");
     }
     // By id: works, and a wait says why it can't tell.
-    let id = t.rsplit('/').next().unwrap();
-    let out = a.run(&["--host", "b", "mail", "send", id, "by id", "--via", "inbox"]);
+    let out = a.run(&["--host", "b", "mail", "send", &t, "by id", "--via", "inbox"]);
     assert!(out.status.success(), "{}", err(&out));
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["delivery"], "inbox");
     let out = a.run(&["--host", "b", "wait", &t, "--until", "idle", "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
     assert!(err(&out).contains("b answered too slowly to be listed"), "{}", err(&out));
     std::fs::write(&delay, "0").unwrap();
-    assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(1));
+    // `b/t1` names b without --host too (N-g).
+    a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"]);
+    assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(2));
 }
 
 /// B4: a hook in a local terminal needs only that terminal, so it doesn't

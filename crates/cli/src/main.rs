@@ -351,7 +351,7 @@ enum CardCmd {
 
 #[derive(Subcommand)]
 enum MailCmd {
-    /// Send a message. TO: an id (t7), a name, role:ROLE, tag:TAG, or all.
+    /// Send a message. TO: an id (t7, or box/t7 on machine box), a name, role:ROLE, tag:TAG, or all.
     /// Prints who got it as JSON.
     Send {
         to: String,
@@ -549,6 +549,17 @@ fn address_of(s: &str) -> Result<Address> {
     s.parse::<Address>().map_err(|e| anyhow!(e))
 }
 
+/// Where a mail goes: `machine/tN` names its machine (as `read` takes
+/// it), anything else is on the `--host` machine.
+fn mail_target(s: &str, host: &Machine) -> Result<(Machine, Address)> {
+    if s.contains('/')
+        && let Some(a) = Addr::parse(s).filter(|a| ctx::is_terminal_id(&a.id))
+    {
+        return Ok((a.machine, Address::Terminal(a.id)));
+    }
+    Ok((host.clone(), address_of(s)?))
+}
+
 fn read_body(body: String) -> Result<String> {
     if body == "-" {
         let mut s = String::new();
@@ -712,10 +723,10 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Region(cmd) => region_cmd(&c, cmd),
         Cmd::Card(cmd) => card_cmd(&c, cmd),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
-            let to = address_of(&to)?;
+            let (on, to) = mail_target(&to, &c.machine)?;
             let body = read_body(body)?;
             let me = ctx::me();
-            let sent = block(c.state.send_mail(&c.machine, me.as_ref(), &to, &body, delivery_of(&via)?))?;
+            let sent = block(c.state.send_mail(&on, me.as_ref(), &to, &body, delivery_of(&via)?))?;
             let from_name = me.as_ref().and_then(|m| c.get(m).ok()).map(|t| {
                 let n = out::name_of(&t);
                 if n.is_empty() { t.addr.id.clone() } else { n }
@@ -1187,6 +1198,10 @@ mod tests {
         assert_eq!(address_of("t7").unwrap(), Address::Terminal("t7".into()));
         assert_eq!(address_of("role:worker").unwrap(), Address::Role("worker".into()));
         assert_eq!(address_of("w1").unwrap(), Address::Name("w1".into()));
+        // `machine/tN` is that machine's terminal, whatever --host says.
+        assert_eq!(mail_target("b/t1", &Machine::Local).unwrap(), (Machine::named("b"), Address::Terminal("t1".into())));
+        assert_eq!(mail_target("t1", &Machine::named("c")).unwrap(), (Machine::named("c"), Address::Terminal("t1".into())));
+        assert_eq!(mail_target("role:worker", &Machine::Local).unwrap(), (Machine::Local, Address::Role("worker".into())));
         assert_eq!(color_of("todo").unwrap(), "blue");
         assert!(color_of("pink").is_err());
         assert_eq!(shown_of("waiting").unwrap(), Shown::Waiting);
