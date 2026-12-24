@@ -243,9 +243,16 @@ impl std::error::Error for CallError {}
 
 /// Test hook (`BGR_TEST_HOLD=FILE`, for `tests/cli.rs`): before a write
 /// call, say so (`FILE.at`) and wait while FILE exists (at most 60 s), so
-/// a test can freeze or cut a machine's line while the call is out.
+/// a test can freeze or cut a machine's line while the call is out. Only
+/// in debug builds (the tests'): a release `bgr` ignores the variable.
 #[doc(hidden)]
 pub fn test_hold() {
+    #[cfg(debug_assertions)]
+    test_hold_debug();
+}
+
+#[cfg(debug_assertions)]
+fn test_hold_debug() {
     let Some(f) = std::env::var_os("BGR_TEST_HOLD").map(std::path::PathBuf::from) else { return };
     let _ = std::fs::write(f.with_extension("at"), "");
     let end = std::time::Instant::now() + Duration::from_secs(60);
