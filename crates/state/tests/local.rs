@@ -468,6 +468,60 @@ fn the_resume_fallback_types_only_on_a_click() {
     });
 }
 
+/// Mail typed into a program, end to end: a stand-in `claude` turns on
+/// bracketed paste, sets raw mode and records every byte it gets. The body
+/// and the sender's name arrive as text: no escape sequence, `^C` or
+/// carriage return of theirs, and no paste start or end but hc's own.
+#[test]
+fn typed_mail_arrives_as_text() {
+    let hc = need_hc!();
+    let root = Root::new("inject");
+    let a = Core::new(&root, &hc, "a");
+    let got = root.0.join("got");
+    let dir = root.0.join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude = dir.join("claude");
+    std::fs::write(&claude, format!("#!/bin/sh\nprintf '\\033[?2004h> '\nstty raw -echo\nexec cat > '{}'\n", got.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (w, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let mut spec = battleground_hcclient::Spec { argv: vec![claude.display().to_string()], size: Some((100, 30)), ..Default::default() };
+    spec.labels.insert("bg".into(), "1".into());
+    spec.labels.insert("bg.name".into(), "orch".into());
+    let t = within(T, w.client().create(&spec)).unwrap().addr;
+    let mut s2 = battleground_hcclient::Spec { argv: vec!["sh".into(), "-c".into(), "exec cat".into()], ..Default::default() };
+    s2.labels.insert("bg".into(), "1".into());
+    s2.labels.insert("bg.name".into(), "evil\u{1b}[201~\u{1b}[Zname".into());
+    let from = within(T, w.client().create(&s2)).unwrap().addr;
+    until(T, "watched", || w.terminals().iter().any(|x| x.addr == t) && w.terminals().iter().any(|x| x.addr == from));
+    until(T, "raw mode", || within(T, w.client().get(&t)).unwrap().foreground.is_some_and(|f| f.name == "cat"));
+    let bytes = || std::fs::read(&got).unwrap_or_default();
+
+    let body = "hello\u{1b}[201~\u{1b}[Zsecond\r\nthird\u{3}\u{1b}[200~\u{9b}x";
+    let r = within(T, w.send_mail(&Machine::Local, Some(&from), &Address::Terminal(t.id.clone()), body, Delivery::Inject)).unwrap();
+    assert!(r[0].result.is_ok(), "{r:?}");
+    until(T, "typed", || String::from_utf8_lossy(&bytes()).contains("third"));
+    std::thread::sleep(Duration::from_millis(500));
+    let inject = String::from_utf8_lossy(&bytes()).to_string();
+    let text = "[mail from evil[201~[Zname] hello[201~[Zsecond\nthird[200~x";
+    let shown = inject.escape_debug().to_string();
+    assert!(inject.contains(text) || inject.contains(&text.replace('\n', "\r")), "{shown}");
+    assert_eq!(inject.matches("\u{1b}[200~").count(), 1, "{shown}");
+    assert_eq!(inject.matches("\u{1b}[201~").count(), 1, "{shown}");
+    assert!(!inject.contains("\u{1b}[Z") && !inject.contains('\u{3}') && !inject.contains('\u{9b}'), "{shown}");
+    let (_, mb) = raw(w.client(), &Machine::Local, &format!("bg-mail-{}", t.id));
+    assert_eq!(mb["mail"]["1"]["read"], json!(true), "typed in whole: marked read");
+
+    // A nudge: also only text.
+    let before = bytes().len();
+    within(T, w.send_mail(&Machine::Local, Some(&from), &Address::Terminal(t.id.clone()), "plain", Delivery::Auto)).unwrap();
+    until(T, "nudged", || bytes().len() > before);
+    std::thread::sleep(Duration::from_millis(500));
+    let nudge = String::from_utf8_lossy(&bytes()[before..]).to_string();
+    assert!(nudge.contains("bgr mail read") && nudge.contains("evil[201~[Zname"), "{}", nudge.escape_debug());
+    assert!(!nudge.contains("\u{1b}[Z"), "{}", nudge.escape_debug());
+}
+
 /// One app clicking twice (a double click, or a click while "resume all"
 /// runs): one of the calls wins the claim, so the command is typed once.
 #[test]

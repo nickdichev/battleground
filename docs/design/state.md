@@ -692,8 +692,12 @@ pub enum Error {
 ```
 
 `send_mail` writes the mailboxes, then does the delivery `harness::MailPolicy`
-and `attention().source` ask for (a nudge or an injection). Reading never
-types. `bgr region move` is `place(…, None)`; `need-user` and `waiting` are
+and `attention().source` ask for (a nudge or an injection). Before typing it
+reads the recipient again and types only into the same live program, never
+into a bare shell. A body typed in whole loses its control characters but
+newline and tab (escape sequences, `^C`, carriage returns, a paste's start or
+end), so it arrives as text even in a program that doesn't honour bracketed
+paste; the sender's name is cleaned the same way. Reading never types. `bgr region move` is `place(…, None)`; `need-user` and `waiting` are
 `declare`; every other command maps as before.
 
 ## Import

@@ -290,6 +290,13 @@ pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// A mail body as typed into a program: without control characters but
+/// newline and tab (escape sequences, `^C`, carriage returns, a paste's
+/// start or end), so it can only arrive as text.
+pub(crate) fn typed(s: &str) -> String {
+    s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+}
+
 /// A terminal's name for labels and mail: `bg.name`, else its program.
 pub(crate) fn name_of(t: &TerminalInfo) -> String {
     if let Some(n) = t.labels.get(labels::NAME).filter(|n| !n.is_empty()) {
@@ -738,12 +745,18 @@ impl State {
             let hooked_and_busy = policy.hooks && att.state == Shown::Working && att.source == Some(harness::Source::Hook);
             let h = harness::for_argv(&t.argv);
             let text = match d {
-                Delivery::Inject if policy.inject => Some(h.inject_text(&from_name, body)),
+                Delivery::Inject if policy.inject => Some(h.inject_text(&from_name, &typed(body))),
                 Delivery::Auto if policy.nudge && !hooked_and_busy => Some(h.nudge_text(&from_name)),
                 _ => None,
             };
-            if let Some(text) = text
-                && self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_ok()
+            let Some(text) = text else { continue };
+            // The record can be stale: read the recipient again, and type
+            // only into the same live program, never into a bare shell.
+            let Ok(now) = self.inner.term(&t.addr, self.inner.client.get(&t.addr)).await else { continue };
+            if !now.is_live() || attention::is_bare_shell(&now) || harness::for_argv(&now.argv).name() != h.name() {
+                continue;
+            }
+            if self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_ok()
                 && d == Delivery::Inject
                 && policy.inject
             {
