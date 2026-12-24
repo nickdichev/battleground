@@ -232,7 +232,14 @@ async fn on_terminal(inner: &Inner, addr: &Addr, change: &hc::Change) {
         }
         hc::Change::Removed => {
             inner.lock().terminals.remove(addr);
-            cleanup_terminal(inner, addr).await;
+            // hc also says `removed` for every terminal of a machine taken
+            // off with `hc machine rm`: clean up only when the machine is
+            // still here and says it has no such terminal.
+            inner.refresh_machine(&addr.machine);
+            let usable = inner.lock().cores.reach(&addr.machine) == Reach::Usable;
+            if usable && matches!(inner.client.get(addr).await, Err(hc::Error::NotFound { .. })) {
+                cleanup_terminal(inner, addr).await;
+            }
         }
         hc::Change::Labels(l) => {
             if let Some(t) = inner.lock().terminals.get_mut(addr) {
