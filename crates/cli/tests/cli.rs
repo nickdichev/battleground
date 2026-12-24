@@ -594,6 +594,28 @@ fn hooks_report_status_turns_mail_and_resume() {
     assert!(!c.run(&["hook", "codex"]).status.success(), "an unknown harness is a usage error");
 }
 
+/// N1: `spawn --type` waits until the program has drawn and gone quiet: a
+/// program that sleeps, then goes raw (flushing what was typed before) and
+/// reads, gets the prompt.
+#[test]
+fn spawn_type_waits_until_the_program_is_ready() {
+    let hc = need_hc!();
+    let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    };
+    let c = Core::new("typed", hc);
+    let got = c.dir.join("got");
+    let prog = format!(
+        "import os, sys, time, tty\ntime.sleep(3)\ntty.setraw(0)\nos.write(1, b'ready> ')\nb = b''\nwhile len(b) < 11:\n    b += os.read(0, 11 - len(b))\nopen({:?}, 'wb').write(b)\nos.write(1, b'GOT')\ntime.sleep(60)\n",
+        got.to_str().unwrap()
+    );
+    std::fs::write(c.dir.join("prog.py"), prog).unwrap();
+    let t = c.spawn(&["--type", "-p", "hello world", "--", python.to_str().unwrap(), "-I", c.dir.join("prog.py").to_str().unwrap()]);
+    wait_for("the prompt read", || c.bgr(&["read", &t]).contains("GOT"));
+    assert_eq!(std::fs::read_to_string(&got).unwrap(), "hello world");
+}
+
 /// A terminal nested in the herdr one, like tmux: runs its argv in a pty
 /// of its own, passes the output through, and drops OSC 7577 frames.
 const NESTED: &str = r#"

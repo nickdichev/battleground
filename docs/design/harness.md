@@ -196,7 +196,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 
 `crates/cli/src/main.rs`
 - `:35`, `:72` default command `claude`. **Stays:** it is config `agent`.
-- `:46-56`, `:439-442`, `:630-656` prompt as an argument, or `--type` with `wait_for_quiet` (screen polling). **Moves:** `LaunchRequest.type_prompt` asks for it, `Launch.type_prompt` carries it, typed with hc `terminal.send`. Claude puts the prompt in argv unless asked; `Generic` puts it in argv[1] unless asked, as `bgr spawn` did. The screen polling is dropped.
+- `:46-56`, `:439-442`, `:630-656` prompt as an argument, or `--type` with `wait_for_quiet` (screen polling). **Moves:** `LaunchRequest.type_prompt` asks for it, `Launch.type_prompt` carries it, typed with hc `terminal.send`. Claude puts the prompt in argv unless asked; `Generic` puts it in argv[1] unless asked, as `bgr spawn` did. The screen polling **stays** in `bgr` (until the screen shows something and has been still for 1.5 s, at most 30 s): hc's `terminal.send` waits only for quiet, and a program that hasn't drawn yet is quiet too. It is never typed into a blocked program (a folder-trust prompt).
 - `:262-270` `format_mail`. **Stays** (generic). The harness wraps the text it is given.
 - `:394-397` `is_claude` by basename, and `BG_CLAUDE_FLAGS`. **Moves** to `runs()` and `Launch.env`.
 - `:398-409` prompt at index 1 and `--settings` splice. **Moves** to `launch`.

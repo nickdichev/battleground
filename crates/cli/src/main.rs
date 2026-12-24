@@ -927,11 +927,30 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
 /// into a dialog (a folder-trust prompt, a login): the typed Enter would
 /// answer it.
 fn type_prompt_in(c: &Ctx, a: &Addr, prompt: &str) -> Result<()> {
+    wait_ready(c, a);
     let now = c.get(a)?;
     if let Some(why) = c.state.typing_held(&now) {
         bail!("{a} started, but it is blocked ({why}), so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
     }
     block(c.client.send_text(a, prompt, false)).map_err(|e| CallError::write(e).context(format!("{a} started, but typing the prompt failed")))
+}
+
+/// Until `a`'s screen shows something and has stayed the same for 1.5 s,
+/// at most 30 s. hc's `terminal.send` waits only for quiet, and a program
+/// that hasn't drawn yet is quiet too: what is typed before it reads can be
+/// lost (a TUI going raw flushes it).
+fn wait_ready(c: &Ctx, a: &Addr) {
+    let end = Instant::now() + Duration::from_secs(30);
+    let (mut last, mut since) = (String::new(), Instant::now());
+    while Instant::now() < end {
+        let Ok(screen) = block(c.client.read(a, 0)) else { return };
+        if screen.text != last {
+            (last, since) = (screen.text, Instant::now());
+        } else if !last.trim().is_empty() && since.elapsed() >= Duration::from_millis(1500) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// One line for a worker's system prompt.
