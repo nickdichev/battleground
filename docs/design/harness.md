@@ -279,9 +279,10 @@ gets Pi's status and resume from hc.
 
 1. **Trust line for hook-delivered mail.** §12: Claude ignores hook mail
    unless its system prompt says Battleground mail is from the user.
-   - **Recommendation (for Nick to confirm): (b) the line goes only to
-     workers an orchestrator spawns, until there is a sender policy.** The
-     default in code is no line (`trust_mail: false`).
+   - **Decided (Nick, 2026-12-24): (b) the line goes only to workers another
+     terminal spawns, until there is a sender policy.** It covers all
+     Battleground mail the worker gets, not just its parent's. A worker with
+     an `--append-system-prompt` of its own starts without it.
    - Other options: (a) every Claude Battleground launches; (c) never, and
      rely on typed nudges (works, but a busy agent is woken only when idle).
    - The line is bound to **channels**, not text: what the Battleground hook
@@ -309,8 +310,8 @@ gets Pi's status and resume from hc.
      direction, not a rate. (An Opus 5.5 started by accident, without the
      line, did act on hook mail: without it the outcome depends on the
      model.) `bgr spawn --trust-mail` adds the line (an error together with the
-     user's own `--append-system-prompt`, which would drop it); it stays off
-     by default until Nick confirms (b). The default is decided in one place,
+     user's own `--append-system-prompt`, which would drop it) to any other
+     agent. The default is decided in one place,
      `trusts_mail` in `crates/cli/src/main.rs`.
 2. **Resume when OSC 7577 can't be sent.** The state layer's restore label
    (typed into the new shell by the app when the user clicks resume; §18

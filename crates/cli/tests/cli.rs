@@ -1164,6 +1164,36 @@ fn trust_mail_with_an_own_system_prompt_is_refused() {
     assert!(c.json(&["list", "--all"]).as_array().unwrap().is_empty(), "nothing started");
 }
 
+/// A worker (spawned from another terminal) is told to act on Battleground
+/// mail; an agent the user starts isn't, and a worker with a system prompt
+/// of its own still starts, without the line.
+#[test]
+fn a_worker_trusts_mail_by_default() {
+    let hc = need_hc!();
+    let c = Core::new("trustdef", hc);
+    // A stand-in, by absolute path: never the real Claude Code.
+    let args = c.dir.join("args");
+    let stand_in = c.script("claude", &format!("printf '%s\\n' \"$@\" > '{0}.new' && mv '{0}.new' '{0}'; exec cat", args.display()));
+    let stand_in = stand_in.to_str().unwrap();
+    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let started_with = |out: Output, a: &[&str]| {
+        ok(out, a);
+        wait_for("the stand-in's arguments", || args.exists());
+        let got = std::fs::read_to_string(&args).unwrap();
+        std::fs::remove_file(&args).unwrap();
+        got
+    };
+    let line = battleground_harness::TRUST_LINE;
+    let plain = ["spawn", "--", stand_in];
+    let worker = started_with(c.run_as(&orch, &plain), &plain);
+    assert!(worker.contains(line), "{worker}");
+    let users = started_with(c.run(&plain), &plain);
+    assert!(!users.contains(line), "{users}");
+    let own = ["spawn", "--", stand_in, "--append-system-prompt", "mine"];
+    let own = started_with(c.run_as(&orch, &own), &own);
+    assert!(own.contains("mine") && !own.contains(line), "{own}");
+}
+
 /// Strings from labels and documents are printed without control
 /// characters; a missing hc or machine is one clear line, fast.
 #[test]

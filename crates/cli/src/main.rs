@@ -98,7 +98,8 @@ enum Cmd {
         #[arg(long)]
         outlive_parent: bool,
         /// Tell the agent to act on Battleground mail its hooks hand over
-        /// (Claude: a line in its system prompt). Off by default.
+        /// (Claude: a line in its system prompt). On by default for an agent
+        /// that another terminal spawns, off otherwise.
         #[arg(long)]
         trust_mail: bool,
         /// Command to run (default: the config's `agent`).
@@ -901,8 +902,8 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         bail!("no command to run (the config's `agent` is empty)");
     }
     let mut argv = s.argv.clone();
-    let mut trust = trusts_mail(s.trust_mail, s.parent.as_ref());
     let own_prompt = argv.iter().any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="));
+    let mut trust = trusts_mail(s.trust_mail, s.parent.as_ref(), own_prompt);
     if trust && h.name() == "claude" && own_prompt {
         bail!("--trust-mail can't be combined with your own --append-system-prompt; add this line to yours instead: {}", battleground_harness::TRUST_LINE);
     }
@@ -1003,11 +1004,12 @@ fn wait_ready(c: &Ctx, a: &Addr) {
 
 /// Whether a spawned agent is told to act on the mail its hooks hand over
 /// (the trust line; `--trust-mail`). **The one place its default is
-/// decided**: off, until Nick decides (harness.md, "Open questions" 1).
-/// Turning it on for workers is `TRUST_MAIL_FOR_WORKERS = true`.
-fn trusts_mail(asked: bool, parent: Option<&Addr>) -> bool {
-    const TRUST_MAIL_FOR_WORKERS: bool = false;
-    asked || (TRUST_MAIL_FOR_WORKERS && parent.is_some())
+/// decided**: on for workers (spawned by another terminal), off otherwise
+/// (Nick, 2026-12-24; harness.md, "Open questions" 1). A worker given a
+/// system prompt of its own doesn't get the line: only an explicit
+/// `--trust-mail` may fail over that.
+fn trusts_mail(asked: bool, parent: Option<&Addr>, own_prompt: bool) -> bool {
+    asked || (parent.is_some() && !own_prompt)
 }
 
 /// One line for a worker's system prompt.
@@ -1237,10 +1239,12 @@ mod tests {
     }
 
     #[test]
-    fn mail_trust_stays_off_unless_asked() {
-        assert!(!trusts_mail(false, None));
-        assert!(!trusts_mail(false, Some(&Addr::local("t3"))), "off by default, also for workers");
-        assert!(trusts_mail(true, None));
+    fn mail_trust_is_on_for_workers_only_unless_asked() {
+        let parent = Addr::local("t3");
+        assert!(!trusts_mail(false, None, false), "off for an agent the user starts");
+        assert!(trusts_mail(false, Some(&parent), false), "on for a worker");
+        assert!(!trusts_mail(false, Some(&parent), true), "a worker's own system prompt still starts");
+        assert!(trusts_mail(true, None, false));
     }
 
     #[test]
