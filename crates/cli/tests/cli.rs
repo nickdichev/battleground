@@ -832,6 +832,20 @@ fn a_hook_does_not_start_a_stopped_core() {
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
+/// N6: `--trust-mail` with the user's own `--append-system-prompt` would
+/// be dropped without a word: it is an error, and nothing is started.
+#[test]
+fn trust_mail_with_an_own_system_prompt_is_refused() {
+    let hc = need_hc!();
+    let c = Core::new("trust", hc);
+    // A stand-in, by absolute path: never the real Claude Code.
+    let stand_in = c.script("claude", "exec cat");
+    let out = c.run(&["spawn", "--trust-mail", "--", stand_in.to_str().unwrap(), "--append-system-prompt", "mine"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains("--trust-mail can't be combined") && err(&out).trim().lines().count() == 1, "{}", err(&out));
+    assert!(c.json(&["list", "--all"]).as_array().unwrap().is_empty(), "nothing started");
+}
+
 /// Strings from labels and documents are printed without control
 /// characters; a missing hc or machine is one clear line, fast.
 #[test]

@@ -874,12 +874,16 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         bail!("no command to run (the config's `agent` is empty)");
     }
     let mut argv = s.argv.clone();
-    let mut trust = s.trust_mail;
+    let mut trust = trusts_mail(s.trust_mail, s.parent.as_ref());
+    let own_prompt = argv.iter().any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="));
+    if trust && h.name() == "claude" && own_prompt {
+        bail!("--trust-mail can't be combined with your own --append-system-prompt; add this line to yours instead: {}", battleground_harness::TRUST_LINE);
+    }
     // A worker's note (Claude): who its parent is and how to tell it it's
     // done, on one line (a multi-line system prompt can't be resumed by OSC
     // 7577). Not when the user gave a system prompt of their own.
     if let Some(p) = s.parent.as_ref().filter(|_| c.machine.is_local() && h.name() == "claude")
-        && !argv.iter().any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="))
+        && !own_prompt
     {
         let mut note = worker_note(p);
         if trust {
@@ -956,6 +960,15 @@ fn wait_ready(c: &Ctx, a: &Addr) {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Whether a spawned agent is told to act on the mail its hooks hand over
+/// (the trust line; `--trust-mail`). **The one place its default is
+/// decided**: off, until Nick decides (harness.md, "Open questions" 1).
+/// Turning it on for workers is `TRUST_MAIL_FOR_WORKERS = true`.
+fn trusts_mail(asked: bool, parent: Option<&Addr>) -> bool {
+    const TRUST_MAIL_FOR_WORKERS: bool = false;
+    asked || (TRUST_MAIL_FOR_WORKERS && parent.is_some())
 }
 
 /// One line for a worker's system prompt.
@@ -1167,6 +1180,13 @@ mod tests {
         assert_eq!(rect_of("1, 2,3,4").unwrap(), (1.0, 2.0, 3.0, 4.0));
         assert!(rect_of("1,2,3").is_err());
         assert!(point_of("1,nan").is_err());
+    }
+
+    #[test]
+    fn mail_trust_stays_off_unless_asked() {
+        assert!(!trusts_mail(false, None));
+        assert!(!trusts_mail(false, Some(&Addr::local("t3"))), "off by default, also for workers");
+        assert!(trusts_mail(true, None));
     }
 
     #[test]
