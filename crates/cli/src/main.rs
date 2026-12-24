@@ -723,7 +723,12 @@ fn run(cli: Cli) -> Result<()> {
             let mut failed = None;
             for s in &sent {
                 match &s.result {
-                    Ok(n) => v.push(json!({"id": n, "to": s.to.to_string(), "from": me.as_ref().map(|m| m.to_string()), "from_name": from_name.clone().unwrap_or_else(|| "user".into()), "address": clean(&to.to_string())})),
+                    Ok(n) => v.push(json!({
+                        "id": n, "to": s.to.to_string(), "from": me.as_ref().map(|m| m.to_string()),
+                        "from_name": from_name.clone().unwrap_or_else(|| "user".into()), "address": clean(&to.to_string()),
+                        // typed: in whole, and marked read; inbox: for `bgr mail read` or its next hook.
+                        "delivery": if s.typed { "typed" } else { "inbox" }, "nudged": s.nudged,
+                    })),
                     Err(e) => {
                         v.push(json!({"to": s.to.to_string(), "error": ctx::one_line(&e.to_string())}));
                         failed.get_or_insert_with(|| (s.to.clone(), e.clone()));

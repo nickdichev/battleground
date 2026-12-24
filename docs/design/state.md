@@ -707,10 +707,16 @@ reads the recipient again and types only into the same live program, never
 into a bare shell, and **never into a terminal that any signal calls
 blocked**: its attention, hc's OSC 7501 status (`blocked`, `error`), or its
 hook's report for the program running now (`State::typing_held`,
-`attention::blocked_signal`), whichever is newer. The typed Enter would answer
+`attention::blocked_signal`), any one of them, even when a newer signal
+says otherwise. The typed Enter would answer
 the dialog (on ExitPlanMode it approves the plan), and a hook-only block
 (AskUserQuestion, elicitation) isn't in hc's status. The mail waits in the
-inbox; the agent's next hook (PostToolUse, Stop) hands it over. The same rule
+inbox. Each `Sent` says what happened:
+`typed` (the whole message, taken by hc, then marked read) or not (it waits in
+the inbox: a plain program, a blocked one, or one hc found never quiet), and
+`nudged`; `bgr mail send` prints `"delivery": "typed" | "inbox"`. Nothing
+types a waiting message later, so nothing arrives twice; a Claude's next
+PostToolUse, UserPromptSubmit or Stop hook hands it over. The blocked rule
 holds for every path that types: `resume` (the click), `bgr spawn --type`
 (refused, with the id printed), and `bgr type`, which types anyway because
 the caller asked, but says the terminal is blocked. A body typed in whole loses its control characters but

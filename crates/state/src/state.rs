@@ -211,6 +211,13 @@ pub struct Sent {
     pub to: Addr,
     /// The message's number in that mailbox.
     pub result: Result<u64, Error>,
+    /// The whole message was typed in (`Delivery::Inject`, taken by hc):
+    /// it is marked read. Otherwise it waits in the inbox for `bgr mail
+    /// read` or the recipient's next hook (not typed into a blocked or
+    /// never-quiet program, nor into a plain one).
+    pub typed: bool,
+    /// A nudge saying to read it was typed (`Delivery::Auto`).
+    pub nudged: bool,
 }
 
 /// One message.
@@ -750,10 +757,10 @@ impl State {
             let name = keys::mailbox_doc(&r.addr.id);
             let rid = r.addr.id.clone();
             let result = self.inner.update(on, &name, |c| ops::mail_add(c, &msg, &rid)).await;
-            sent.push(Sent { to: r.addr.clone(), result });
+            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false });
         }
         // Delivery: only inside the sender's send.
-        for s in &sent {
+        for s in &mut sent {
             let Ok(n) = s.result else { continue };
             let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
             let policy = harness::for_argv(&t.argv).mail();
@@ -778,12 +785,15 @@ impl State {
             if att.state == Shown::Blocked || self.typing_held(&now).is_some() {
                 continue;
             }
-            if self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_ok()
-                && d == Delivery::Inject
-                && policy.inject
-            {
+            if self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_err() {
+                continue;
+            }
+            if d == Delivery::Inject && policy.inject {
+                s.typed = true;
                 let name = keys::mailbox_doc(&t.addr.id);
                 let _ = self.inner.update(on, &name, |c| Ok(ops::mail_mark_read(c, &[n]))).await;
+            } else {
+                s.nudged = true;
             }
         }
         Ok(sent)

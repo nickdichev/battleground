@@ -431,7 +431,8 @@ fn mail_addressing_inbox_and_injection() {
 
     // A plain program never gets mail typed in (it would run as a command):
     // it waits in the inbox.
-    c.bgr(&["mail", "send", "w1", "rebase on main", "--via", "inject"]);
+    let sent = c.json(&["mail", "send", "w1", "rebase on main", "--via", "inject"]);
+    assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool()), (Some("inbox"), Some(false)), "{sent:#}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!c.bgr(&["read", "w1"]).contains("rebase on main"));
     assert_eq!(c.info("w1")["unread"], 3);
@@ -442,11 +443,13 @@ fn mail_addressing_inbox_and_injection() {
     // Claude Code may be.
     let stand_in = c.script("claude", "exec cat");
     let ag = c.spawn(&["--name", "ag", "--", stand_in.to_str().unwrap()]);
-    c.bgr(&["mail", "send", "ag", "rebase\u{1b}[2J on main", "--via", "inject"]);
+    let sent = c.json(&["mail", "send", "ag", "rebase\u{1b}[2J on main", "--via", "inject"]);
+    assert_eq!(sent[0]["delivery"], "typed", "{sent:#}");
     wait_for("injected", || c.bgr(&["read", "ag"]).contains("[mail from user] rebase[2J on main"));
     assert_eq!(c.info(&ag)["unread"], 0);
     // auto: a nudge says to read it.
-    c.bgr(&["mail", "send", "ag", "look at t3"]);
+    let sent = c.json(&["mail", "send", "ag", "look at t3"]);
+    assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool()), (Some("inbox"), Some(true)), "{sent:#}");
     wait_for("nudged", || c.bgr(&["read", "ag"]).contains("[Battleground] New mail from user"));
     assert_eq!(c.info(&ag)["unread"], 1);
 
@@ -471,8 +474,11 @@ fn nothing_is_typed_into_a_blocked_agent() {
     c.bgr(&["status", "blocked", "--kind", "question", "-m", "Which schema?", "--on", "ag"]);
     let before = c.bgr(&["read", "ag"]);
 
-    c.bgr(&["mail", "send", "ag", "auto one"]);
-    c.bgr(&["mail", "send", "ag", "approve-me-text", "--via", "inject"]);
+    let auto = c.json(&["mail", "send", "ag", "auto one"]);
+    let inject = c.json(&["mail", "send", "ag", "approve-me-text", "--via", "inject"]);
+    // The sender is told it waits in the inbox.
+    assert_eq!((auto[0]["delivery"].as_str(), auto[0]["nudged"].as_bool()), (Some("inbox"), Some(false)), "{auto:#}");
+    assert_eq!(inject[0]["delivery"], "inbox", "{inject:#}");
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(c.bgr(&["read", "ag"]), before, "typed into a blocked agent");
     assert_eq!(c.info(&ag)["unread"], 2);
