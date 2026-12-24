@@ -40,6 +40,10 @@ pub struct Options {
     /// ([`Error::Halted`]), as if the process had died there.
     #[doc(hidden)]
     pub halt_after_writes: Option<usize>,
+    /// Test hook: treat the replies to this many successful document
+    /// writes as lost (the write went in; the outcome looks unknown).
+    #[doc(hidden)]
+    pub lose_replies: usize,
 }
 
 impl Default for Options {
@@ -51,6 +55,7 @@ impl Default for Options {
             grace: Duration::from_secs(60),
             debounce: Duration::from_millis(300),
             halt_after_writes: None,
+            lose_replies: 0,
         }
     }
 }
@@ -279,7 +284,9 @@ impl Drop for Alive {
     }
 }
 
-pub(crate) fn clean(s: &str) -> String {
+/// Untrusted text (names, labels, messages) without control characters,
+/// for printing to a terminal (`bgr`).
+pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
@@ -305,12 +312,13 @@ impl State {
         };
         let inner = Arc::new(Inner {
             client,
-            o,
+            o: o.clone(),
             watch,
             token: keys::new_token(),
             st: Mutex::new(Shared { cores: Cores::new(core.id, machines), ..Shared::default() }),
             tx,
             writes: AtomicUsize::new(0),
+            lose: AtomicUsize::new(o.lose_replies),
             conflicts: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         });
@@ -828,7 +836,8 @@ impl State {
         Ok(())
     }
 
-    /// `bgr need-user`, `bgr waiting` (`None`: `--clear`), on `t`.
+    /// `bgr need-user`, `bgr waiting` (`None`: `--clear`, or the user
+    /// dismissing a `need-user` from the node), on `t`.
     pub async fn declare(&self, t: &Addr, d: Option<Declaration>) -> Result<(), Error> {
         let mut set = BTreeMap::new();
         match d {

@@ -106,6 +106,37 @@ fn a_version_conflict() {
     assert_eq!(within(T, s2.cards(&Machine::Local, false)).unwrap().len(), 33);
 }
 
+/// Writes whose replies are lost (they went in; the outcome looks
+/// unknown) are read again and applied again: nothing is made twice.
+#[test]
+fn writes_that_may_have_happened_are_applied_once() {
+    let hc = need_hc!();
+    let root = Root::new("unknown");
+    let a = Core::new(&root, &hc, "a");
+    let lossy = || within(T, State::once(a.client(), Options { lose_replies: 1, ..Options::default() })).unwrap();
+    let s = lossy();
+    let c = within(T, s.add_card(&Machine::Local, NewCard { text: "once".into(), ..NewCard::default() })).unwrap();
+    assert_eq!(within(T, s.cards(&Machine::Local, false)).unwrap().len(), 1);
+    assert_eq!(c.n, 1);
+    let s = lossy();
+    let r = within(T, s.create_region(&Machine::Local, new_region("once", 0.0))).unwrap();
+    let all = within(T, s.regions(&Machine::Local)).unwrap();
+    assert_eq!(all.iter().filter(|g| g.name == "once").count(), 1);
+    assert_eq!(all.iter().find(|g| g.name == "once").unwrap().key, r);
+    let t = cat(s.client(), Machine::Local, "m");
+    let s = lossy();
+    let sent = within(T, s.send_mail(&Machine::Local, None, &Address::Terminal(t.id.clone()), "only once", Delivery::Inbox)).unwrap();
+    assert_eq!(sent[0].result, Ok(1));
+    assert_eq!(within(T, s.read_mail(&t, true, false)).unwrap().mail.len(), 1);
+    let s = lossy();
+    let n = s.node_of(&t).unwrap();
+    within(T, s.place(&n, &r, Some((5.0, 5.0)))).unwrap();
+    assert_eq!(shown_in(&s, &n).as_deref(), Some(r.id.as_str()));
+    let s = lossy();
+    within(T, s.update_card(&c, CardChange::AddItem { text: "one".into(), token: "tok1".into() })).unwrap();
+    assert_eq!(within(T, s.cards(&Machine::Local, false)).unwrap()[0].data.text, "once\n[ ] one");
+}
+
 /// A move writes the target, then removes the source. Stopped between the
 /// two writes, a second client shows the node once (in the target) and its
 /// repair removes the source's entry.
@@ -285,6 +316,17 @@ fn mail_between_terminals() {
     assert_eq!(within(T, bgr.read_mail(&w1, true, false)).unwrap().mail.len(), 1);
     assert!(matches!(within(T, bgr.send_mail(&Machine::Local, None, &"nobody".parse().unwrap(), "x", Delivery::Inbox)), Err(Error::NotFound { .. })));
     assert!(matches!(within(T, bgr.send_mail(&Machine::Local, None, &Address::Terminal(w1.id.clone()), &"x".repeat(70_000), Delivery::Inbox)), Err(Error::Invalid(_))));
+
+    // The watching client's own send is told too.
+    within(T, w.send_mail(&Machine::Local, None, &Address::Terminal(w1.id.clone()), "from the app", Delivery::Inbox)).unwrap();
+    expect(&e, T, "own mail told", |c| matches!(c, Change::Mail { to, from: None, .. } if *to == w1));
+    until(T, "own send counted", || w.unread(&w1) == 1);
+    // A free card the watching client removes loses its entry.
+    let card = within(T, w.add_card(&Machine::Local, NewCard { text: "x".into(), region: Some((home(), Some((9.0, 9.0)))), ..NewCard::default() })).unwrap();
+    let cn = w.card_node(&card).unwrap();
+    assert!(raw(w.client(), &Machine::Local, "bg-r-home").1["nodes"].get(cn.key()).is_some());
+    within(T, w.remove_card(&card)).unwrap();
+    until(T, "card entry removed", || raw(w.client(), &Machine::Local, "bg-r-home").1["nodes"].get(cn.key()).is_none());
 
     // A removed terminal: its mailbox is null, its entries go (watch cleans up).
     let n = w.node_of(&w2).unwrap();

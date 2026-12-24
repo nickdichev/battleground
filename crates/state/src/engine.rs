@@ -45,6 +45,9 @@ pub(crate) struct Shared {
     /// Message keys seen per mailbox (watch), so only new ones are told.
     pub mail_seen: BTreeMap<Addr, BTreeSet<u64>>,
     pub layout: BTreeMap<NodeRef, Queued>,
+    /// Card numbers per machine as the watch loop last saw them, so a card
+    /// removed (by anyone, this client included) loses its entries.
+    pub cards_seen: BTreeMap<Machine, BTreeSet<u64>>,
     /// Repair and cleanup run once documents have been quiet this long.
     pub look_due: Option<Instant>,
 }
@@ -58,6 +61,8 @@ pub(crate) struct Inner {
     pub st: Mutex<Shared>,
     pub tx: Option<async_channel::Sender<Change>>,
     pub writes: AtomicUsize,
+    /// Test hook (`Options::lose_replies`).
+    pub lose: AtomicUsize,
     pub conflicts: AtomicU64,
     pub closed: AtomicBool,
 }
@@ -216,6 +221,10 @@ impl Inner {
         }
         let d = self.timeout_for(doc::size_of(v));
         match within(d, self.client.doc_set(m, name, v, version)).await {
+            Some(Ok(_)) if self.lose.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() => {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Outcome::Unknown
+            }
             Some(Ok(nv)) => {
                 self.writes.fetch_add(1, Ordering::SeqCst);
                 self.store(m, name, nv, v.clone());

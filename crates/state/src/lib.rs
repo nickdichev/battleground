@@ -73,7 +73,8 @@
 //!   ([`ImportSources::defaults`]). Its sources are never changed.
 //!
 //! Strings from documents and labels are untrusted: `bgr` strips control
-//! characters before printing them; the app draws them as text only.
+//! characters before printing them ([`clean`]); the app draws them as text
+//! only.
 
 pub mod attention;
 pub mod canvas;
@@ -95,4 +96,4 @@ pub use error::Error;
 pub use keys::{CardRef, NodeRef, RegionKey};
 pub use labels::Declaration;
 pub use ops::{CardChange, RegionChange};
-pub use state::{Address, Change, Delivery, Events, ImportReport, ImportSources, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State};
+pub use state::{Address, Change, clean, Delivery, Events, ImportReport, ImportSources, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State};

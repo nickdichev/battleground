@@ -114,7 +114,10 @@ async fn resync(inner: &Inner, tell: bool) {
 /// Read one machine's documents: regions, cards, claims, mailboxes.
 async fn load_machine(inner: &Inner, m: &Machine, tell: bool) {
     let _ = inner.load_regions(m).await;
-    let _ = inner.read(m, keys::CARDS).await;
+    if let Ok(c) = inner.read(m, keys::CARDS).await {
+        let ns = doc::cards(&c.value).iter().map(|c| c.n).collect();
+        inner.lock().cards_seen.insert(m.clone(), ns);
+    }
     let _ = inner.read(m, keys::RESTORE).await;
     if m.is_local() {
         let _ = inner.read(m, keys::VIEW).await;
@@ -156,14 +159,12 @@ async fn mailbox(inner: &Inner, m: &Machine, id: &str, tell: bool, read: bool) {
 async fn handle(inner: &Inner, e: Event) {
     match e {
         Event::Doc { machine, name, version } => {
-            if inner.cached(&machine, &name).is_some_and(|c| c.version >= version) {
-                return; // our own write, or already read
-            }
-            let before = inner.cached(&machine, &name);
-            if inner.read(&machine, &name).await.is_err() {
+            // Our own write (or one already read) is in the cache at that
+            // version: not read again, but still told.
+            if !inner.cached(&machine, &name).is_some_and(|c| c.version >= version) && inner.read(&machine, &name).await.is_err() {
                 return;
             }
-            on_doc(inner, &machine, &name, before.map(|b| b.value)).await;
+            on_doc(inner, &machine, &name).await;
         }
         Event::Terminal { addr, change } => {
             on_terminal(inner, &addr, &change).await;
@@ -184,7 +185,7 @@ async fn handle(inner: &Inner, e: Event) {
     }
 }
 
-async fn on_doc(inner: &Inner, m: &Machine, name: &str, before: Option<Value>) {
+async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
     match Kind::of_name(name) {
         Some(Kind::Regions) => {
             let ix = inner.cached(m, name).map(|c| doc::index_entries(&c.value)).unwrap_or_default();
@@ -204,7 +205,7 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str, before: Option<Value>) {
         }
         Some(Kind::Cards) => {
             let now: BTreeSet<u64> = inner.cached(m, name).map(|c| doc::cards(&c.value).iter().map(|c| c.n).collect()).unwrap_or_default();
-            let was: BTreeSet<u64> = before.map(|b| doc::cards(&b).iter().map(|c| c.n).collect()).unwrap_or_default();
+            let was = inner.lock().cards_seen.insert(m.clone(), now.clone()).unwrap_or_default();
             inner.emit(Change::Cards { machine: m.clone() });
             let core = inner.lock().cores.core_of(m).map(String::from);
             if let Some(core) = core {
