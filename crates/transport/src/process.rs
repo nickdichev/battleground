@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 #[cfg(test)]
 use std::path::Path;
-use std::io::{BufRead as _, Write as _};
+use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::pin::Pin;
@@ -33,6 +33,10 @@ use crate::{Error, Launch, Target, Transports};
 
 /// Lines of the command's stderr kept for [`Closed`].
 const STDERR_LINES: usize = 20;
+/// Bytes of one stderr line that are read; the rest of a longer line is
+/// skipped, so a command writing megabytes without a newline can't grow
+/// our buffer without bound.
+const STDERR_LINE_MAX: usize = 64 * 1024;
 /// stderr lines starting with this carry facts about the link
 /// (`bg-net: latency-ms=7 path=direct`).
 const FACT_PREFIX: &str = "bg-net:";
@@ -339,6 +343,33 @@ fn pid_line(n: i32, buf: &mut [u8; 16]) -> usize {
     i + 1
 }
 
+/// One line into `line`, newline included, keeping at most `max` bytes of
+/// it and skipping the rest. Returns how many bytes were consumed (0 at EOF).
+fn read_line_capped(r: &mut impl std::io::BufRead, line: &mut Vec<u8>, max: usize) -> std::io::Result<usize> {
+    let mut used = 0;
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(used);
+        }
+        let (n, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (buf.len(), false),
+        };
+        let room = max.saturating_sub(line.len());
+        line.extend_from_slice(&buf[..n.min(room)]);
+        r.consume(n);
+        used += n;
+        if done {
+            return Ok(used);
+        }
+    }
+}
+
 /// Block until `pid` has exited, without reaping it: while it's a zombie,
 /// its id (the group id) can't be reused.
 fn wait_exited(pid: i32) {
@@ -428,13 +459,24 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     let stdin = child.stdin.take().expect("piped");
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
-    let fail = |e| {
+    // Something failed after the spawn (out of fds or threads): kill the
+    // group, reap the command and retire the watchdog, so neither is left
+    // as a zombie.
+    let fail = |e, child: &mut std::process::Child, dog: &mut std::process::Child| {
         // Not reaped yet, so the group id is still ours.
         signal_group(pgid, libc::SIGKILL);
+        let _ = child.wait();
+        kill_dog(dog);
         Error::Spawn(e)
     };
-    let stdin = async_io::Async::new(stdin).map_err(fail)?;
-    let stdout = async_io::Async::new(stdout).map_err(fail)?;
+    let stdin = match async_io::Async::new(stdin) {
+        Ok(s) => s,
+        Err(e) => return Err(fail(e, &mut child, &mut dog)),
+    };
+    let stdout = match async_io::Async::new(stdout) {
+        Ok(s) => s,
+        Err(e) => return Err(fail(e, &mut child, &mut dog)),
+    };
 
     let started = Instant::now();
     let external = !["local", "ssh", "iroh", "command"].contains(&target.transport.as_str());
@@ -464,14 +506,14 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
         // Only an external transport's own lines are facts. ssh forwards the
         // remote's stderr, which mustn't get to set our latency.
         let facts_from = external.then_some(FACT_PREFIX);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("bg-transport-err-{}", target.host))
             .spawn(move || {
                 let mut r = std::io::BufReader::new(stderr);
                 let mut line = Vec::new();
                 loop {
                     line.clear();
-                    match r.read_until(b'\n', &mut line) {
+                    match read_line_capped(&mut r, &mut line, STDERR_LINE_MAX) {
                         Ok(0) => break,
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -508,16 +550,23 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
                     t.push_back(text.chars().take(500).collect());
                 }
                 drop(err_done_tx);
-            })
-            .map_err(fail)?;
+            });
+        if let Err(e) = spawned {
+            return Err(fail(e, &mut child, &mut dog));
+        }
     }
 
     // Wait for the exit, finish off the group, write the report.
     {
         let (shared, host, transport) = (shared.clone(), target.host.clone(), target.transport.clone());
-        std::thread::Builder::new()
+        // Handed to the thread through a slot, so a failed thread spawn
+        // gives them back to be reaped here.
+        let slot = Arc::new(Mutex::new(Some((child, dog))));
+        let theirs = slot.clone();
+        let spawned = std::thread::Builder::new()
             .name(format!("bg-transport-wait-{}", target.host))
             .spawn(move || {
+                let Some((mut child, mut dog)) = theirs.lock().unwrap().take() else { return };
                 wait_exited(pgid);
                 let status = {
                     let mut reaped = shared.reaped.lock().unwrap();
@@ -543,8 +592,12 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
                     external,
                 });
                 drop(done_tx);
-            })
-            .map_err(fail)?;
+            });
+        if let Err(e) = spawned
+            && let Some((mut child, mut dog)) = slot.lock().unwrap().take()
+        {
+            return Err(fail(e, &mut child, &mut dog));
+        }
     }
 
     let inner = Arc::new(Inner { shared, grace: env.grace });
@@ -603,6 +656,21 @@ mod tests {
             let len = pid_line(n, &mut b);
             assert_eq!(&b[..len], format!("{n}\n").as_bytes());
         }
+    }
+
+    #[test]
+    fn long_stderr_lines_are_capped() {
+        let mut input = vec![b'x'; 200_000];
+        input.extend_from_slice(b"\nnext\n");
+        let mut r = std::io::BufReader::with_capacity(4096, &input[..]);
+        let mut line = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut line, 1000).unwrap(), 200_001);
+        assert_eq!(line.len(), 1000);
+        line.clear();
+        assert_eq!(read_line_capped(&mut r, &mut line, 1000).unwrap(), 5);
+        assert_eq!(line, b"next\n");
+        line.clear();
+        assert_eq!(read_line_capped(&mut r, &mut line, 1000).unwrap(), 0);
     }
 
     #[test]

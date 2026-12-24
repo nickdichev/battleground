@@ -641,6 +641,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-hcclient"
+version = "0.0.1"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "battleground-transport",
+ "event-listener",
+ "futures-lite",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "battleground-link"
 version = "0.0.1"
 dependencies = [

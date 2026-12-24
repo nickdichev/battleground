@@ -251,7 +251,8 @@ for the end should hold `handle.watch()`, which doesn't keep it alive; a
 2. `handle.closed().await`, or `try_closed()`, returns `Closed { code,
    signal, by_us, lasted, stderr }`, where `stderr` is the last 20 lines of
    the command's stderr. stderr is also copied to ours, as `Stdio::inherit`
-   did before. It displays as one line for the status bar:
+   did before. Only the first 64 KiB of a line are read; the rest of it is
+   skipped, so a command that never writes a newline can't grow the buffer. It displays as one line for the status bar:
    `box (ssh) lost after 12.3s: exit code 255: ssh: connect to host box port 22: Connection refused`.
 3. A dead network with no error:
    - while connecting, ssh's `ConnectTimeout=10` gives up on a host that
