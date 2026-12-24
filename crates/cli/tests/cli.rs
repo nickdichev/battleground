@@ -3,6 +3,11 @@
 //! core). `bgr` starts the core itself on first use (`hc connect` does), so
 //! the core and every terminal in it inherit the environment set here:
 //! `bgr` is on their PATH. Skipped when `hc` isn't on PATH.
+//!
+//! Never the user's Claude Code or an installed `bgr`: a terminal's PATH
+//! starts with the user's login PATH, so stand-ins run by absolute path,
+//! `bgr` inside a terminal is this build's (`CARGO_BIN_EXE_bgr`), and the
+//! isolated config's default agent is `bin/no-agent`, which only says so.
 
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -45,7 +50,12 @@ impl Core {
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        Core { dir, hc_dir }
+        // A spawn without a command runs the config's agent: never Claude.
+        std::fs::create_dir_all(dir.join("config/battleground")).unwrap();
+        std::fs::write(dir.join("config/battleground/config.kdl"), format!("agent {:?}\n", dir.join("bin/no-agent").to_str().unwrap())).unwrap();
+        let c = Core { dir, hc_dir };
+        c.script("no-agent", "echo 'no agent in tests'; exec cat");
+        c
     }
 
     fn bgr_dir() -> PathBuf {
@@ -66,6 +76,7 @@ impl Core {
             .env_remove("HC_TERMINAL_ID")
             .env_remove("BG_HOST")
             .env_remove("BG_HOSTS")
+            .env_remove("BG_CONFIG")
             .env_remove("OSC7577_TOKEN")
             .stdin(Stdio::null())
     }
@@ -283,6 +294,11 @@ fn spawn_list_read_type_set_card_kill() {
     c.bgr(&["card", "rm", &todo.to_string()]);
     assert_eq!(c.json(&["card", "list", "--all"]).as_array().unwrap().len(), 1);
 
+    // No command: the (isolated) config's agent.
+    let agent = c.spawn(&["--name", "default"]);
+    assert!(c.info(&agent)["command"].as_str().unwrap().ends_with("/bin/no-agent"), "{:#}", c.info(&agent));
+    c.bgr(&["kill", &agent]);
+
     // Kill ends it and forgets it.
     c.bgr(&["kill", "w1"]);
     assert!(c.json(&["list", "--all"]).as_array().unwrap().is_empty());
@@ -300,7 +316,9 @@ fn bgr_inside_a_terminal_knows_itself_and_its_workers() {
     let c = Core::new("inside", hc);
     // The terminal runs `bgr` itself: PATH and the core come from hc, and
     // HC_TERMINAL_ID says who "self" is.
-    let id = c.spawn(&["--name", "agent", "--", "/bin/sh", "-c", "bgr set --role orchestrator --tag self-set >/dev/null && bgr card add hi >/dev/null; exec cat"]);
+    let bgr = env!("CARGO_BIN_EXE_bgr");
+    let script = format!("'{bgr}' set --role orchestrator --tag self-set >/dev/null && '{bgr}' card add hi >/dev/null; exec cat");
+    let id = c.spawn(&["--name", "agent", "--", "/bin/sh", "-c", &script]);
     wait_for("self-set role", || c.info("agent")["role"] == "orchestrator");
     let cards = c.json(&["card", "list"]);
     assert_eq!(cards[0]["session"], id.as_str());
