@@ -525,12 +525,16 @@ levels deep. The first match wins:
 5. T's report isn't an error and children hold T: `waiting` on them; recheck
    at the earliest `+ grace`.
 6. A `wait` declaration counts: `waiting` on its message until `until_ms`.
-7. T's report is `idle`, or there is none: `idle` / `unknown`.
+7. T's report is `idle`, or there is none: `idle` / `unknown`. But an
+   `idle` T with a child that ended at `e > since` goes on like a `done` to
+   rules 9 and 10 (not 8): rule 8 sent that child's `done` to T, and a
+   program that reports `idle` by OSC 7501 (a future Codex or pi harness)
+   would otherwise leave it with nobody, for as long as T stays idle.
 8. (`done`, or `blocked` kind `error`.) T's parent is a live agent: `done` /
    `error`, **reports to** the parent, shown `done · t3 has it`.
-9. `done` with `bg.seen ≥ d`: `idle`. `d` is the later of `since` and the
-   last end `e` of a child of T after `since`, so a child that ends later
-   counts T again, and seeing it clears that.
+9. `done` (or rule 7's `idle`) with `bg.seen ≥ d`: `idle`. `d` is the later
+   of `since` and the last end `e` of a child of T after `since`, so a child
+   that ends later counts T again, and seeing it clears that.
 10. Otherwise `done` / `error`, with `since_ms = d`. **Counted.** A wait that
     ran out keeps its message ("waited 30 min on CI run 123").
 
@@ -553,6 +557,7 @@ As a label, seeing on one laptop clears ⌘J on the other.
 | Waiting on a script | `bgr waiting "CI run 123" --for 20m`: until its next turn or 20 min |
 | Needs the user while workers run | `bgr need-user "pick a schema"`: counted at once |
 | A declared wait never ends | after `until_ms`, counted, with the wait's message |
+| Parent's program reports `idle` (OSC 7501), a worker finished after that | the worker's `done` is the parent's; the parent is `done` after `grace`, counted until seen (Claude's hooks never report `idle`) |
 
 Rule 5's `e > T.since` compares two hosts' clocks when parent and child are
 on different machines: skew can hide or show a `done` by up to the skew.

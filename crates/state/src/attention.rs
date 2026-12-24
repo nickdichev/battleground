@@ -310,15 +310,17 @@ fn of(w: &World, t: &Facts, now: u64, depth: usize) -> Attention {
             ..base
         };
     }
-    // 7.
+    // 7. `idle`, unless a child ended after `since`: its `done` went to T
+    // (rule 8), so T goes on like a `done` to rules 9 and 10.
+    let idle_with_news = st.state == HState::Idle && !ended_children.is_empty();
     match st.state {
-        HState::Idle => return with_report(Shown::Idle, base),
+        HState::Idle if !idle_with_news => return with_report(Shown::Idle, base),
         HState::Unknown => return base,
         _ => {}
     }
     // 8. (done or error) A live parent agent has it.
     let shown = if error { Shown::Blocked } else { Shown::Done };
-    if let Some(p) = t.parent.as_ref().filter(|p| w.live_agent(p)) {
+    if let Some(p) = t.parent.as_ref().filter(|p| !idle_with_news && w.live_agent(p)) {
         return Attention { reports_to: Some(p.clone()), ..with_report(shown, base) };
     }
     // 9. Seen.
@@ -529,6 +531,34 @@ mod tests {
         assert_eq!((o.state, o.needs_user, o.since_ms), (Shown::Done, true, NOW - 500));
         let w = world([orch(NOW - 500), late()]);
         assert_eq!(attention(&w, &a("t1"), after).state, Shown::Idle);
+    }
+
+    /// A parent whose program reports `idle` (OSC 7501, a future harness),
+    /// and a child that finished after it: the child's `done` went to the
+    /// parent (rule 8), so the parent is counted like a `done` (rules 9 and
+    /// 10), after grace, until seen. An `idle` with no such child stays idle.
+    #[test]
+    fn an_idle_parent_with_a_finished_child_is_counted_until_seen() {
+        let idle = |seen: Option<u64>| Facts { program: Some((HStatus::new(HState::Idle), NOW - 1000)), seen, ..term("t1") };
+        let kid = || child(agent("t2", HState::Done, NOW - 500), "t1");
+        let after = NOW + GRACE;
+        let w = world([idle(None), kid()]);
+        let k = attention(&w, &a("t2"), after);
+        assert_eq!((k.needs_user, k.reports_to.clone()), (false, Some(a("t1"))), "the child's done is the parent's");
+        assert_eq!(attention(&w, &a("t1"), NOW).state, Shown::Waiting, "news on its way for grace");
+        let o = attention(&w, &a("t1"), after);
+        assert_eq!((o.state, o.needs_user, o.since_ms), (Shown::Done, true, NOW - 500));
+        // Seeing it clears it.
+        let w = world([idle(Some(NOW - 500)), kid()]);
+        let o = attention(&w, &a("t1"), after);
+        assert_eq!((o.state, o.needs_user), (Shown::Idle, false));
+        // A child that ended before the parent went idle: idle.
+        let w = world([idle(None), child(agent("t2", HState::Done, NOW - 2000), "t1")]);
+        assert_eq!(attention(&w, &a("t1"), after).state, Shown::Idle);
+        // Its own parent being a live agent doesn't take it: still counted.
+        let w = world([agent("t0", HState::Working, NOW), child(idle(None), "t0"), kid()]);
+        let o = attention(&w, &a("t1"), after);
+        assert_eq!((o.state, o.needs_user, o.reports_to), (Shown::Done, true, None));
     }
 
     /// The `bgr need-user` call itself may need an approval: approving it
