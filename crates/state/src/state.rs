@@ -24,6 +24,28 @@ use crate::{Error, resume};
 /// when every machine did, and waits ~3 s for one that doesn't).
 const UNLISTED_AFTER: Duration = Duration::from_millis(2500);
 
+/// A machine whose forwarded call takes this long made a slow listing so.
+const SLOW_PROBE: Duration = Duration::from_secs(2);
+
+/// Every future in `fs`, polled together; their outputs in order.
+async fn join_all<F: std::future::Future + Unpin>(mut fs: Vec<F>) -> Vec<F::Output> {
+    let mut out: Vec<Option<F::Output>> = fs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, o) in fs.iter_mut().zip(out.iter_mut()) {
+            if o.is_none() {
+                match std::pin::Pin::new(f).poll(cx) {
+                    std::task::Poll::Ready(v) => *o = Some(v),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
 /// Timings. Defaults: a 10 s call timeout, a 5 s conflict budget, 30 s
 /// before a write whose outcome stays unknown is given up (`bgr`: 10 s),
 /// 60 s of `grace`.
@@ -397,29 +419,44 @@ impl State {
     }
 
     /// Read the terminals and machines again (`once`). A connected machine
-    /// a slow listing shows without terminals is [`State::unlisted`].
+    /// a slow listing shows without terminals, and that is slow itself (a
+    /// forwarded call takes 2 s or more), is [`State::unlisted`].
     pub async fn refresh(&self) -> Result<(), Error> {
         let started = Instant::now();
         let l = self.inner.client.list_all().await.map_err(Error::Client)?;
         // hc answers at once when every machine did; it waits ~3 s for one
         // that doesn't, then lists it as connected with no terminals.
         let slow = started.elapsed() >= UNLISTED_AFTER;
-        let mut st = self.inner.lock();
-        crate::watch::set_machines(&self.inner, &mut st, &l.machines);
-        // Kept: the records of a machine that isn't usable, and of one
-        // listed without any terminals (hc lists a machine that doesn't
-        // answer within ~3 s as connected, without its terminals).
-        let listed: BTreeSet<Machine> = l.terminals.iter().map(|t| t.addr.machine.clone()).collect();
-        let cores = st.cores.clone();
-        st.terminals.retain(|a, _| !a.machine.is_local() && (cores.reach(&a.machine) != keys::Reach::Usable || !listed.contains(&a.machine)));
-        for t in l.terminals {
-            st.terminals.insert(t.addr.clone(), t);
-        }
-        st.unlisted = if slow {
-            l.machines.iter().map(|m| Machine::Named(m.name.clone())).filter(|m| cores.reach(m) == keys::Reach::Usable && !listed.contains(m)).collect()
-        } else {
-            BTreeSet::new()
+        let candidates: Vec<Machine> = {
+            let mut st = self.inner.lock();
+            crate::watch::set_machines(&self.inner, &mut st, &l.machines);
+            // Kept: the records of a machine that isn't usable, and of one
+            // listed without any terminals (hc lists a machine that doesn't
+            // answer within ~3 s as connected, without its terminals).
+            let listed: BTreeSet<Machine> = l.terminals.iter().map(|t| t.addr.machine.clone()).collect();
+            let cores = st.cores.clone();
+            st.terminals.retain(|a, _| !a.machine.is_local() && (cores.reach(&a.machine) != keys::Reach::Usable || !listed.contains(&a.machine)));
+            for t in l.terminals {
+                st.terminals.insert(t.addr.clone(), t);
+            }
+            if slow {
+                l.machines.iter().map(|m| Machine::Named(m.name.clone())).filter(|m| cores.reach(m) == keys::Reach::Usable && !listed.contains(m)).collect()
+            } else {
+                Vec::new()
+            }
         };
+        // Which of them made the listing slow: a forwarded `doc.get` (hc
+        // answers `terminal.list` from its own view) that takes 2 s or
+        // more. One that answers sooner has no terminals.
+        let probes = candidates.into_iter().map(|m| {
+            Box::pin(async move {
+                let Machine::Named(n) = &m else { return None };
+                let probe = self.inner.client.call_raw("doc.get", json!({"name": keys::INDEX, "on": n}), &m);
+                within(SLOW_PROBE, probe).await.is_none().then_some(m)
+            })
+        });
+        let slow_ones = join_all(probes.collect()).await;
+        self.inner.lock().unlisted = slow_ones.into_iter().flatten().collect();
         Ok(())
     }
 

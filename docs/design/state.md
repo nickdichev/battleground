@@ -928,9 +928,10 @@ machine that answers, but after hc's ~3 s wait, passes that check and is
 still listed as connected with no terminals (`terminal.list` takes no `on`,
 and says nothing of who answered). So `State::refresh` times the listing:
 when it took 2.5 s or more, each connected machine it shows without
-terminals is `unlisted` (`State::unlisted`; it may also just have none,
-which can't be told apart then). Nothing acts on an unlisted machine's
-absent terminals: `--host NAME list`, a name, a role or `all` there is
+terminals is given a forwarded `doc.get`, all at once, and each that takes
+2 s or more is `unlisted` (`State::unlisted`; it may also just have none,
+which can't be told apart then; one that answers sooner has none).
+Nothing acts on an unlisted machine's absent terminals: `--host NAME list`, a name, a role or `all` there is
 `Error::Unlisted` (exit 1, one line: address its terminals by id); by id,
 `send_mail`, `mark_seen` and `wait` read the record itself; `wait` doesn't
 take a `done` or `idle` of any terminal while any machine is unlisted (a
