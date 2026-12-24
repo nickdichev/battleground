@@ -736,6 +736,30 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
     assert_eq!(e.trim().lines().count(), 1, "{e}");
 }
 
+/// B4: a hook in a local terminal needs only that terminal, so it doesn't
+/// wait on another machine: with b's line frozen (hc lists it only after
+/// ~3 s), a PostToolUse that hands over mail, and `bgr status`, stay fast.
+#[test]
+fn a_hook_does_not_wait_for_a_silent_machine() {
+    let hc = need_hc!();
+    let (a, b) = joined("hookfast", hc);
+    let t = a.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    a.bgr(&["mail", "send", &t, "while b sleeps", "--via", "inbox"]);
+    let post = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"});
+    let (_, _, warm) = hook(&a, &t, &post);
+    a.bgr(&["mail", "send", &t, "while b sleeps", "--via", "inbox"]);
+    b.freeze();
+    let (stdout, stderr, took) = hook(&a, &t, &post);
+    eprintln!("PostToolUse: {warm:?} with b up, {took:?} with b frozen");
+    assert!(stdout.contains("while b sleeps"), "{stdout} {stderr}");
+    assert!(took < Duration::from_secs(1), "the hook took {took:?} with b frozen: {stderr}");
+    assert_eq!(a.json(&["mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(0));
+    let started = Instant::now();
+    a.bgr_as(&t, &["status", "done", "-m", "ok"]);
+    assert!(started.elapsed() < Duration::from_secs(1), "bgr status took {:?}", started.elapsed());
+    b.thaw();
+}
+
 /// Strings from labels and documents are printed without control
 /// characters; a missing hc or machine is one clear line, fast.
 #[test]

@@ -81,7 +81,8 @@ fn handle(h: &'static dyn harness::Harness, me: &Addr, payload: &Value) -> Resul
     if outcome.status.is_none() && outcome.resume.is_none() && outcome.mail.is_none() {
         return Ok(None);
     }
-    let c = Ctx::open(None, Duration::from_secs(3))?;
+    // Bare: only this terminal is needed, never a listing of every machine.
+    let c = Ctx::open(None, Duration::from_secs(3), ctx::Start::Bare)?;
     if let Some(r) = &outcome.resume {
         resume(&c, h, me, r);
     }

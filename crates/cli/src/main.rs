@@ -577,7 +577,14 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => {}
     }
-    let c = Ctx::open(cli.host.as_deref(), PENDING)?;
+    // Commands about one terminal (by address) don't list every machine.
+    let start = match &cli.cmd {
+        Cmd::Status { .. } | Cmd::NeedUser { .. } | Cmd::Waiting { .. } | Cmd::OnRestart { .. } | Cmd::Mail(MailCmd::Read { .. }) | Cmd::Type { .. } | Cmd::Read { .. } | Cmd::Kill { .. } => {
+            ctx::Start::Bare
+        }
+        _ => ctx::Start::Listed,
+    };
+    let c = Ctx::open(cli.host.as_deref(), PENDING, start)?;
     match cli.cmd {
         Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, outlive_parent: _, trust_mail, command } => {
             let prompt = match prompt_file.as_deref() {
@@ -637,7 +644,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::List { role, all, human } => {
             let now = now_ms();
-            let mut list: Vec<_> = c.state.terminals().into_iter().filter(|t| t.addr.machine == c.machine && (all || t.is_live())).collect();
+            let mut list: Vec<_> = c.terminals()?.into_iter().filter(|t| t.addr.machine == c.machine && (all || t.is_live())).collect();
             if let Some(r) = role {
                 list.retain(|t| t.labels.get("bg.role") == Some(&r));
             }

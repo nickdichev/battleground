@@ -34,6 +34,21 @@ pub struct Ctx {
     pub state: State,
     /// What `--host` names (default: this machine).
     pub machine: Machine,
+    /// The terminals have been read (a [`Start::Bare`] context reads them
+    /// only when a name must be resolved).
+    listed: std::cell::Cell<bool>,
+}
+
+/// What a command reads before it starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// Every machine's terminals (`State::once`): listings, names, the
+    /// canvas.
+    Listed,
+    /// Nothing (`State::bare`): a hook, or a command about one terminal by
+    /// address. hc's listing waits ~3 s for any added machine that doesn't
+    /// answer; this must not.
+    Bare,
 }
 
 /// This terminal (`$HC_TERMINAL_ID`, always on the local core), if `bgr`
@@ -56,11 +71,11 @@ pub fn machine_of(host: Option<&str>) -> Machine {
 }
 
 impl Ctx {
-    pub fn open(host: Option<&str>, pending: Duration) -> Result<Ctx> {
-        block(Self::open_async(host, pending))
+    pub fn open(host: Option<&str>, pending: Duration, start: Start) -> Result<Ctx> {
+        block(Self::open_async(host, pending, start))
     }
 
-    async fn open_async(host: Option<&str>, pending: Duration) -> Result<Ctx> {
+    async fn open_async(host: Option<&str>, pending: Duration, start: Start) -> Result<Ctx> {
         let mut o = hc::Options::local(Transports::new());
         o.hello_timeout = HELLO;
         // One-shot: no probes. A call to a silent machine is bounded by the
@@ -72,8 +87,20 @@ impl Ctx {
             check_machine(&client, n).await?;
         }
         let opts = state::Options { pending_expiry: pending, ..state::Options::default() };
-        let state = State::once(client.clone(), opts).await?;
-        Ok(Ctx { client, state, machine })
+        let state = match start {
+            Start::Listed => State::once(client.clone(), opts).await?,
+            Start::Bare => State::bare(client.clone(), opts).await?,
+        };
+        Ok(Ctx { client, state, machine, listed: std::cell::Cell::new(start == Start::Listed) })
+    }
+
+    /// The terminals, read now if they haven't been.
+    pub fn terminals(&self) -> Result<Vec<TerminalInfo>> {
+        if !self.listed.get() {
+            block(self.state.refresh())?;
+            self.listed.set(true);
+        }
+        Ok(self.state.terminals())
     }
 
     /// A terminal by "self", an address (`t7`, `box/t7`, `7`), or its name on
@@ -94,7 +121,7 @@ impl Ctx {
                 return Ok(Addr::on(self.machine.clone(), a.id));
             }
         }
-        let terms = self.state.terminals();
+        let terms = self.terminals()?;
         let named: Vec<&TerminalInfo> = terms.iter().filter(|t| t.addr.machine == self.machine && t.is_live() && name_matches(t, target)).collect();
         match named.as_slice() {
             [one] => Ok(one.addr.clone()),

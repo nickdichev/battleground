@@ -352,6 +352,18 @@ impl State {
         Ok(state)
     }
 
+    /// Like [`State::once`], but reads no terminals at start: for a call
+    /// about one terminal (a hook, `bgr status`), which must not wait on
+    /// other machines (hc's listing waits ~3 s for one that doesn't answer).
+    /// Calls that need the terminals read them themselves (`send_mail`,
+    /// `mark_seen`, `wait`), or call [`State::refresh`] first
+    /// ([`State::terminals`], [`State::attention`] and the canvas show only
+    /// what was read).
+    pub async fn bare(client: Arc<Client>, o: Options) -> Result<State, Error> {
+        let (state, _) = Self::start(client, o, false).await?;
+        Ok(state)
+    }
+
     /// Read the terminals and machines again (`once`).
     pub async fn refresh(&self) -> Result<(), Error> {
         let l = self.inner.client.list_all().await.map_err(Error::Client)?;
@@ -826,6 +838,11 @@ impl State {
     pub fn typing_held(&self, t: &TerminalInfo) -> Option<String> {
         if let Some(why) = attention::blocked_signal(t) {
             return Some(why.to_string());
+        }
+        if !self.inner.watch {
+            // The record just read is the newest (and a `bare` state may
+            // have none yet).
+            self.inner.lock().terminals.insert(t.addr.clone(), t.clone());
         }
         let a = self.attention(&t.addr, now_ms());
         (a.state == Shown::Blocked).then(|| match a.kind.as_deref() {
