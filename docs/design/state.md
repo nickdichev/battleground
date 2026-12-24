@@ -528,8 +528,9 @@ levels deep. The first match wins:
 7. T's report is `idle`, or there is none: `idle` / `unknown`. But an
    `idle` T with a child that ended at `e > since` goes on like a `done` to
    rules 9 and 10 (not 8): rule 8 sent that child's `done` to T, and a
-   program that reports `idle` by OSC 7501 (a future Codex or pi harness)
-   would otherwise leave it with nobody, for as long as T stays idle.
+   program that reports `idle` by OSC 7501 (Claude Code's 7501 can: hc
+   mentions `done` followed by `idle`) would otherwise leave it with
+   nobody, for as long as T stays idle.
 8. (`done`, or `blocked` kind `error`.) T's parent is a live agent: `done` /
    `error`, **reports to** the parent, shown `done · t3 has it`.
 9. `done` (or rule 7's `idle`) with `bg.seen ≥ d`: `idle`. `d` is the later
@@ -557,7 +558,7 @@ As a label, seeing on one laptop clears ⌘J on the other.
 | Waiting on a script | `bgr waiting "CI run 123" --for 20m`: until its next turn or 20 min |
 | Needs the user while workers run | `bgr need-user "pick a schema"`: counted at once |
 | A declared wait never ends | after `until_ms`, counted, with the wait's message |
-| Parent's program reports `idle` (OSC 7501), a worker finished after that | the worker's `done` is the parent's; the parent is `done` after `grace`, counted until seen (Claude's hooks never report `idle`) |
+| Parent's program reports `idle` (OSC 7501), a worker finished after that | the worker's `done` is the parent's; the parent is `done` after `grace`, counted until seen (a program that reports `idle` by OSC 7501; Claude Code's 7501 can: hc mentions `done` followed by `idle`) |
 
 Rule 5's `e > T.since` compares two hosts' clocks when parent and child are
 on different machines: skew can hide or show a `done` by up to the skew.
