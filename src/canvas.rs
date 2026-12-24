@@ -10,7 +10,12 @@ use gpui::{
     Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use battleground_proto::{CardId, SessionId, SessionInfo};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use battleground_hcclient::{Addr, Client, TerminalInfo};
+use battleground_state::{Access, Attention, CardRef, CardView, NodeRef, RegionKey, State};
 
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
@@ -21,6 +26,7 @@ mod attention;
 mod hosts;
 mod palette;
 mod panels;
+mod sync;
 mod windows;
 mod workspaces;
 
@@ -36,6 +42,35 @@ pub enum NodeKind {
     Card { body: String, todo: bool },
     /// Index into `CanvasView::terminals`.
     Terminal { session: usize },
+    /// Nothing to show here, only why: a member this computer can't reach,
+    /// a kind it doesn't know, or a terminal not attached (yet).
+    Placeholder { text: String },
+}
+
+/// Where a node lives in the state documents.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// An entry in a region document: a terminal, a free card, a kind this
+    /// app doesn't know.
+    Node(NodeRef),
+    /// A card pinned to a terminal (it follows the terminal; no entry).
+    Pinned(CardRef),
+}
+
+/// What the documents say about a node, to tell what the user changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    /// Absolute position; `None`: automatic.
+    pub pos: Option<Point<f32>>,
+    pub minimized: bool,
+    pub minimize_workers: bool,
+    pub lock_workers: bool,
+    /// A terminal's grid.
+    pub grid: Option<(u16, u16)>,
+    /// A card's size.
+    pub size: Option<Size<f32>>,
+    /// A pinned card's offset from its terminal.
+    pub pin_offset: Option<Point<f32>>,
 }
 
 pub struct Node {
@@ -45,14 +80,23 @@ pub struct Node {
     pub pos: Point<f32>,
     pub size: Size<f32>,
     pub accent: Hsla,
-    /// Small label on the right of the header (which host, connection state).
+    /// Small label on the right of the header (which machine).
     pub badge: Option<String>,
-    /// Daemon session behind this node: (host index, session id).
-    pub remote: Option<(usize, SessionId)>,
-    /// The daemon's view of that session (name, role, tags).
-    pub info: Option<SessionInfo>,
-    /// Daemon card behind this node: (host index, card id).
-    pub card: Option<(usize, CardId)>,
+    /// Its place in the state documents; `None` for the app's own local
+    /// shells (`BG_NO_DAEMON`, the stress test).
+    pub key: Option<Key>,
+    /// The terminal behind this node.
+    pub addr: Option<Addr>,
+    /// The card behind this node.
+    pub card: Option<CardRef>,
+    /// The region whose entry shows it (`None`: unplaced).
+    pub region: Option<RegionKey>,
+    /// Placed automatically (nothing saved yet), at `auto_at`.
+    pub auto: bool,
+    pub auto_at: Point<f32>,
+    /// A change of ours is on its way: the documents don't move it until then.
+    pub hold_until: Option<Instant>,
+    pub saved: Saved,
     /// Follows another node around (cards pinned to a terminal).
     pub pin: Option<Pin>,
     /// Collapsed to its header bar.
@@ -66,12 +110,36 @@ pub struct Node {
 
 impl Node {
     fn new(id: usize, title: String, kind: NodeKind, pos: Point<f32>, size: Size<f32>, accent: Hsla) -> Self {
-        Self { id, title, kind, pos, size, accent, badge: None, remote: None, info: None, card: None, pin: None, minimized: false, minimize_workers: false, lock_workers: false }
+        Self {
+            id,
+            title,
+            kind,
+            pos,
+            size,
+            accent,
+            badge: None,
+            key: None,
+            addr: None,
+            card: None,
+            region: None,
+            auto: false,
+            auto_at: pos,
+            hold_until: None,
+            saved: Saved::default(),
+            pin: None,
+            minimized: false,
+            minimize_workers: false,
+            lock_workers: false,
+        }
     }
 
     /// Size on the canvas: just the header when minimized.
     pub fn shown_size(&self) -> Size<f32> {
         if self.minimized { size(self.size.width, HEADER_H) } else { self.size }
+    }
+
+    fn held(&self, now: Instant) -> bool {
+        self.hold_until.is_some_and(|t| t > now)
     }
 }
 
@@ -93,14 +161,25 @@ pub struct Envelope {
 
 const ENVELOPE_FLIGHT: std::time::Duration = std::time::Duration::from_millis(900);
 
-/// A colored background area that groups nodes (Kinopio-style box).
+/// A region: a colored background area that groups nodes (Kinopio-style
+/// box), one document on the core it was made on.
 pub struct Region {
+    pub key: RegionKey,
+    /// Untrusted text (another machine may have written it), drawn as text.
     pub label: String,
     pub pos: Point<f32>,
     pub size: Size<f32>,
     pub color: Hsla,
-    /// A workspace the user made (saved, movable), with its color; None for a host's area.
-    pub user: Option<u32>,
+    pub access: Access,
+    /// A change of ours is on its way.
+    pub hold_until: Option<Instant>,
+}
+
+impl Region {
+    /// The user can move, resize or delete it.
+    pub fn editable(&self) -> bool {
+        self.access == Access::Write
+    }
 }
 
 enum Drag {
@@ -151,8 +230,48 @@ pub struct CanvasView {
     /// Uncommitted IME composition text.
     marked_text: Option<String>,
     next_id: usize,
-    /// Daemon connections (local first, then `BG_HOSTS`).
-    hosts: Vec<hosts::Host>,
+    /// The one connection, to this machine's herdr-core.
+    hc: Option<Arc<Client>>,
+    /// The state documents, once read (`State::watch` can take a while
+    /// when a machine is slow; local terminals work meanwhile).
+    state: Option<State>,
+    /// The terminals read, by address.
+    records: HashMap<Addr, TerminalInfo>,
+    /// The latest attention per terminal (from `Change::Attention`).
+    attn: HashMap<Addr, Attention>,
+    unread: HashMap<Addr, u32>,
+    /// Terminals offered a resume (a button each).
+    offered: BTreeSet<Addr>,
+    /// Attached terminals.
+    links: HashMap<Addr, hosts::TermLink>,
+    link_gen: u64,
+    attaching: HashSet<Addr>,
+    /// When an attach last failed, so it isn't retried in a loop.
+    attach_failed: HashMap<Addr, Instant>,
+    /// Terminals whose line is down right now (their stream said so).
+    down_terms: HashSet<Addr>,
+    /// Typed bytes that may not have arrived (`LinkLost { maybe_lost }`).
+    lost_keys: HashMap<Addr, usize>,
+    /// Terminals closed here: not shown again while cleanup runs.
+    killed: HashSet<Addr>,
+    /// Where new terminals made here go, until the documents say.
+    pending_pos: HashMap<Addr, Point<f32>>,
+    /// State key → node id.
+    node_keys: HashMap<Key, usize>,
+    /// Every machine hc has added, plus configured hosts it couldn't add.
+    machines: BTreeMap<String, hosts::MachineRow>,
+    /// Each machine's cards (archived ones too), as last read.
+    card_data: HashMap<battleground_hcclient::Machine, Vec<CardView>>,
+    /// The documents changed: rebuild the canvas from them before drawing.
+    canvas_dirty: bool,
+    /// A shell was started on the first run.
+    created_default: bool,
+    /// The camera as last written to `bg-view`, and when.
+    view_saved: (Camera, Instant),
+    /// A camera write is scheduled.
+    camera_pending: bool,
+    /// Writes made off the main thread report refusals here.
+    write_errors: async_channel::Sender<(Option<usize>, String)>,
     /// Window size at the last render, in pixels.
     last_viewport: (f32, f32),
     /// The node filling the window, and what to restore.
@@ -258,40 +377,26 @@ enum Zone {
 
 impl CanvasView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let nodes = vec![
-            Node::new(
-                0,
-                "Todo".into(),
-                NodeKind::Card { body: "☐ prove gpui canvas\n☐ embed libghostty\n☐ camera hotkeys".into(), todo: true },
-                point(80., 80.),
-                size(240., 140.),
-                rgb(0xf9e2af).into(),
-            ),
-            Node::new(
-                1,
-                "Sticky".into(),
-                NodeKind::Card { body: "drag me by the header".into(), todo: false },
-                point(380., 120.),
-                size(200., 120.),
-                rgb(0xf38ba8).into(),
-            ),
-        ];
-        let prefs = workspaces::load_prefs();
-        let mut regions = vec![Region {
-            label: "local".into(),
-            pos: point(40., 30.),
-            size: size(1100., 640.),
-            color: rgb(0x89b4fa).into(),
-            user: None,
-        }];
-        regions.extend(prefs.workspaces.iter().map(workspaces::region_from_saved));
-
+        let (write_errors, refused) = async_channel::unbounded::<(Option<usize>, String)>();
+        cx.spawn(async move |this, cx| {
+            while let Ok((node, line)) = refused.recv().await {
+                if this.update(cx, |v, cx| {
+                    v.on_write_error(node, line);
+                    cx.notify();
+                })
+                .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut view = Self {
             camera: Camera::default(),
             flight: None,
             slots: [None; SLOT_COUNT],
-            nodes,
-            regions,
+            nodes: Vec::new(),
+            regions: Vec::new(),
             drag: None,
             focus: cx.focus_handle(),
             status: "Click a terminal to type · scroll or drag to pan · pinch to zoom · ⌘/ for all keys".into(),
@@ -305,7 +410,28 @@ impl CanvasView {
             pending_keystroke: None,
             marked_text: None,
             next_id: 3,
-            hosts: Vec::new(),
+            hc: None,
+            state: None,
+            records: HashMap::new(),
+            attn: HashMap::new(),
+            unread: HashMap::new(),
+            offered: BTreeSet::new(),
+            links: HashMap::new(),
+            link_gen: 0,
+            attaching: HashSet::new(),
+            attach_failed: HashMap::new(),
+            down_terms: HashSet::new(),
+            lost_keys: HashMap::new(),
+            killed: HashSet::new(),
+            pending_pos: HashMap::new(),
+            node_keys: HashMap::new(),
+            machines: BTreeMap::new(),
+            card_data: HashMap::new(),
+            canvas_dirty: false,
+            created_default: false,
+            view_saved: (Camera::default(), Instant::now()),
+            camera_pending: false,
+            write_errors,
             last_viewport: (1200., 800.),
             maximized: None,
             show_help: false,
@@ -314,8 +440,8 @@ impl CanvasView {
             glides: Vec::new(),
             layout_keys: false,
             palette: None,
-            show_sidebar: prefs.sidebar,
-            show_minimap: prefs.minimap,
+            show_sidebar: true,
+            show_minimap: true,
             minimap_xf: None,
             frame_stats: FrameStats::default(),
         };
@@ -334,7 +460,7 @@ impl CanvasView {
             view.add_terminal(2, title, point(80., 260.), (90, 26), &shell, &["-l"], cx);
             view.set_focused_node(Some(2));
         } else {
-            // Shells live in battleground-daemon, locally and on BG_HOSTS.
+            // Terminals live in herdr-core, here and on the machines it reaches.
             view.init_hosts(cx);
         }
 
@@ -550,7 +676,7 @@ impl CanvasView {
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
         self.set_focused_node(Some(id));
         self.user_focused = true;
-        self.mark_seen(id);
+        self.mark_seen(id, cx);
 
         let maximized = self.maximized.is_some();
         match (self.zone(i, world), ev.button) {
@@ -705,26 +831,30 @@ impl CanvasView {
                 self.drag = None;
                 self.save_layout(index);
             }
-            Some(Drag::Region { ref nodes, .. }) => {
-                let moved: Vec<usize> = nodes.iter().filter_map(|&id| self.node_index(id)).collect();
+            Some(Drag::Region { index, ref nodes, .. }) => {
+                // Its members' positions are relative to it: one write moves them all.
+                let riders = nodes.clone();
                 self.drag = None;
-                for k in moved {
-                    self.save_layout(k);
-                }
-                self.save_prefs();
+                self.save_region(index);
+                self.hold_nodes(&riders);
             }
-            Some(Drag::RegionResize { .. }) => {
+            Some(Drag::RegionResize { index }) => {
                 self.drag = None;
-                self.save_prefs();
+                self.save_region(index);
             }
             Some(Drag::Group { ref nodes, .. }) => {
-                let moved: Vec<usize> = nodes.iter().filter_map(|&id| self.node_index(id)).collect();
+                let nodes = nodes.clone();
                 self.drag = None;
-                for i in moved {
-                    self.save_layout(i);
+                let regions = self.selected_regions.clone();
+                let carried: Vec<usize> = regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
+                for k in regions {
+                    self.save_region(k);
                 }
-                if !self.selected_regions.is_empty() {
-                    self.save_prefs();
+                self.hold_nodes(&carried);
+                for id in nodes.into_iter().filter(|id| !carried.contains(id)) {
+                    if let Some(i) = self.node_index(id) {
+                        self.save_layout(i);
+                    }
                 }
             }
             Some(_) => self.drag = None,
@@ -852,7 +982,7 @@ impl CanvasView {
         let ks = &ev.keystroke;
         let plain = !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
         if self.palette.is_some() {
-            self.handle_palette_key(ks);
+            self.handle_palette_key(ks, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -889,16 +1019,18 @@ impl CanvasView {
         }
         // Typing into a node means you've seen it.
         if let Some(id) = self.focused_node {
-            self.mark_seen(id);
+            self.mark_seen(id, cx);
         }
         let Some(s) = typing_target else { return };
         if self.handle_clipboard_key(&ev.keystroke, s, cx) {
+            self.after_input();
             cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.terminals[s].key_down(&ev.keystroke) {
             self.terminals[s].clear_selection();
+            self.after_input();
             cx.stop_propagation();
             cx.notify();
         } else {
@@ -915,6 +1047,7 @@ impl CanvasView {
         if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized()) {
             self.terminals[s].clear_selection();
             self.terminals[s].commit_text(text, ks.as_ref());
+            self.after_input();
         }
         cx.notify();
     }
@@ -930,7 +1063,12 @@ impl CanvasView {
         let selected = self.selected_regions.contains(&k);
         let z = self.camera.zoom;
         let p = self.camera.world_to_screen(r.pos);
-        let user = r.user.is_some();
+        let editable = r.editable();
+        // Another machine may have named it: drawn as text, nothing more.
+        let label = match &r.access {
+            Access::Write => r.label.clone(),
+            Access::Dimmed(why) | Access::ReadOnly(why) => format!("{} · {}", r.label, sync::why_words(why, &r.key.machine)),
+        };
         div()
             .absolute()
             .left(px(p.x))
@@ -938,11 +1076,11 @@ impl CanvasView {
             .w(px(r.size.width * z))
             .h(px(r.size.height * z))
             .rounded(px(12. * z))
-            .bg(r.color.opacity(0.08))
+            .bg(r.color.opacity(if editable { 0.08 } else { 0.04 }))
             .when(selected, |d| d.border_2().border_color(rgb(0xb4befe)))
-            .when(!selected, |d| d.border_1().border_color(r.color.opacity(0.35)))
+            .when(!selected, |d| d.border_1().border_color(r.color.opacity(if editable { 0.35 } else { 0.18 })))
             .text_size(px(16. * z))
-            .text_color(r.color)
+            .text_color(if editable { r.color } else { r.color.opacity(0.55) })
             .child(
                 // The label strip: drag it to move a workspace and what's in it.
                 div()
@@ -950,10 +1088,12 @@ impl CanvasView {
                     .px(px(12. * z))
                     .flex()
                     .items_center()
-                    .when(user, |d| d.bg(r.color.opacity(0.12)).cursor(CursorStyle::OpenHand))
-                    .child(r.label.clone()),
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(editable, |d| d.bg(r.color.opacity(0.12)).cursor(CursorStyle::OpenHand))
+                    .child(label),
             )
-            .when(user, |d| {
+            .when(editable, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -967,7 +1107,6 @@ impl CanvasView {
                 )
             })
     }
-
 
     fn render_node(&mut self, i: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let z = self.camera.zoom;
@@ -989,6 +1128,13 @@ impl CanvasView {
                     .child(grip(z))
                     .into_any_element()
             }
+            NodeKind::Placeholder { ref text } => div()
+                .flex_1()
+                .w_full()
+                .p(px(10. * z))
+                .text_color(rgb(0x7f849c))
+                .child(text.clone())
+                .into_any_element(),
             NodeKind::Terminal { session } => {
                 let t = &mut self.terminals[session];
                 if let Some(t) = t.title() {
@@ -1048,14 +1194,14 @@ impl CanvasView {
         };
         let controls = self.header_controls(i, cx);
         let n = &self.nodes[i];
-        if let Some(info) = &n.info
-            && !info.name.is_empty()
-        {
-            title = format!("{} · {title}", info.name);
+        let name = self.term_name(n);
+        if let Some(name) = &name {
+            title = format!("{name} · {title}");
         }
-        let role = n.info.as_ref().and_then(|s| s.role.clone());
-        let tags = n.info.as_ref().map(|s| s.tags.clone()).unwrap_or_default();
-        let unread = n.info.as_ref().map(|s| s.unread).unwrap_or(0);
+        title = crate::remote::clean(&title);
+        let role = self.role_of(n);
+        let tags = self.tags_of(n);
+        let unread = n.addr.as_ref().and_then(|a| self.unread.get(a)).copied().unwrap_or(0);
         let chip = move |text: String, color: Hsla, solid: bool| {
             div()
                 .flex_none()
@@ -1068,10 +1214,12 @@ impl CanvasView {
         };
         let minimized = n.minimized;
         let p = self.camera.world_to_screen(n.pos);
-        let attn = n.info.as_ref().map(|s| (s.attention.state, s.attention.kind.clone()));
-        let attn_color = attn.as_ref().and_then(|(s, _)| attention::state_color(*s));
-        let needs_user = attn.as_ref().is_some_and(|(s, _)| s.needs_user()) && !self.parked.contains(&n.id);
+        let attn = self.attention_of(n).filter(|_| !self.parked.contains(&n.id)).cloned();
+        let attn_color = attn.as_ref().and_then(attention::state_color);
+        let needs_user = attn.as_ref().is_some_and(|a| a.needs_user);
         let selected = self.selected.contains(&n.id);
+        // Its machine is down or not answering: dimmed, and it takes no input.
+        let down = n.addr.as_ref().and_then(|a| self.down_word(a));
         let border = match attn_color {
             _ if selected => rgb(0xb4befe).into(),
             Some(c) if needs_user => c,
@@ -1095,13 +1243,22 @@ impl CanvasView {
                 inset: false,
             }],
         };
-        let attn_chip = attn.and_then(|(s, k)| Some((attention::state_label(s, k.as_deref())?, attention::state_color(s)?, s.needs_user())));
+        let attn_chip = attn.as_ref().and_then(|a| Some((attention::state_label(a, |t| self.addr_name(t))?, attention::state_color(a)?, a.needs_user)));
+        // An agent's `bgr need-user`: the user can dismiss it.
+        let dismiss = attn.as_ref().is_some_and(|a| a.needs_user && a.kind.as_deref() == Some("user")).then(|| n.addr.clone()).flatten();
+        let resume = n.addr.clone().filter(|a| self.offered.contains(a));
+        let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).copied().filter(|&b| b > 0);
         let bg: Hsla = if n.card.is_some() {
-            // Daemon cards read as sticky notes: tinted by their color.
+            // Cards read as sticky notes: tinted by their color.
             Hsla::from(rgb(0x313244)).blend(n.accent.opacity(0.22))
         } else {
             rgb(0x313244).into()
         };
+        let badge = match (&n.badge, down) {
+            (Some(b), Some(w)) => Some(format!("{b} · {w}")),
+            (b, _) => b.clone(),
+        };
+        let node_addr = n.addr.clone();
         div()
             .absolute()
             .left(px(p.x))
@@ -1133,13 +1290,88 @@ impl CanvasView {
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(title))
                     .when(unread > 0, |d| d.child(chip(format!("✉ {unread}"), rgb(0xf9e2af).into(), true)))
                     .children(attn_chip.map(|(t, c, solid)| chip(t, c, solid)))
+                    .children(dismiss.map(|a| {
+                        chip("dismiss".into(), rgb(0xa6adc8).into(), false).cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.dismiss_need_user(&a, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .children(resume.map(|a| {
+                        let b = a.clone();
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(4. * z))
+                            .child(chip("⟲ resume".into(), rgb(0xa6e3a1).into(), true).cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.resume(&a, true, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(chip("×".into(), rgb(0xa6adc8).into(), false).cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.resume(&b, false, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                    }))
                     .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), true)))
                     .children(tags.into_iter().map(|t| chip(format!("#{t}"), rgb(0xa6adc8).into(), false)))
-                    .children(n.badge.clone().map(|b| chip(b, n.accent, false)))
+                    .children(badge.map(|b| chip(b, if down.is_some() { rgb(0xf38ba8).into() } else { n.accent }, false)))
                     .children(controls),
             )
-            .when(!minimized, |d| d.child(body))
+            .children(lost.filter(|_| !minimized).map(|bytes| {
+                div()
+                    .flex_none()
+                    .px(px(10. * z))
+                    .py(px(2. * z))
+                    .bg(Hsla::from(rgb(0xf9e2af)).opacity(0.85))
+                    .text_color(rgb(0x11111b))
+                    .text_size(px(11. * z))
+                    .cursor_pointer()
+                    .child(format!("⚠ the last {bytes} typed bytes may not have arrived · check before going on · click to dismiss"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            if let Some(a) = &node_addr {
+                                v.lost_keys.remove(a);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            }))
+            .children(down.filter(|_| !minimized).map(|w| {
+                div()
+                    .flex_none()
+                    .px(px(10. * z))
+                    .py(px(2. * z))
+                    .bg(Hsla::from(rgb(0x45475a)).opacity(0.9))
+                    .text_color(rgb(0xf38ba8))
+                    .text_size(px(11. * z))
+                    .child(match w {
+                        "not answering" => "Not answering: typing is off until it answers again".to_string(),
+                        w => format!("{}: typing is off", capitalized(w)),
+                    })
+            }))
+            .when(!minimized, |d| d.child(if down.is_some() { div().flex_1().w_full().flex().flex_col().opacity(0.4).child(body).into_any_element() } else { body }))
             .into_any_element()
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
     }
 }
 
@@ -1246,16 +1478,14 @@ impl CanvasView {
         }
     }
 
-    /// World-space lines from each spawning session to the sessions it spawned.
+    /// World-space lines from each spawning terminal to the terminals it spawned.
     fn parent_links(&self) -> Vec<(Point<f32>, Point<f32>, Hsla)> {
         let mut out = Vec::new();
         for n in &self.nodes {
-            let (Some((host, _)), Some(parent)) = (n.remote, n.info.as_ref().and_then(|s| s.parent)) else {
-                continue;
-            };
-            let Some(pi) = self.session_node(host, parent).and_then(|nid| self.node_index(nid)) else { continue };
+            let Some(parent) = self.parent_of(n) else { continue };
+            let Some(pi) = self.terminal_node(&parent).and_then(|nid| self.node_index(nid)) else { continue };
             let p = &self.nodes[pi];
-            let color = n.info.as_ref().and_then(|s| s.role.as_deref()).map(hosts::role_color).unwrap_or(n.accent);
+            let color = self.role_of(n).as_deref().map(hosts::role_color).unwrap_or(n.accent);
             out.push((
                 point(p.pos.x + p.size.width, p.pos.y + HEADER_H / 2.),
                 point(n.pos.x, n.pos.y + HEADER_H / 2.),
@@ -1320,6 +1550,9 @@ impl Render for CanvasView {
             self.frame_stats.paint_ms.push(painted);
         }
         self.frame_stats.last = Some(render_start);
+        if self.canvas_dirty {
+            self.sync_from_state(cx);
+        }
         if let Some(flight) = &self.flight {
             let (cam, done) = flight.sample();
             self.camera = cam;
@@ -1332,6 +1565,7 @@ impl Render for CanvasView {
         if self.step_glides() {
             window.request_animation_frame();
         }
+        self.save_camera_soon(cx);
         self.follow_pins();
         let vp = window.viewport_size();
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
@@ -1538,6 +1772,11 @@ impl CanvasView {
         self.status.clone()
     }
 
+    /// The node (index) of the terminal named `name`.
+    fn node_named(&self, name: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| self.term_name(n).as_deref() == Some(name))
+    }
+
     /// Steps for `BG_SHOT_SCENE`. Returns (shot name, ms to wait before the shot).
     pub fn scene_step(&mut self, scene: &str, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) -> Option<(&'static str, u64)> {
         cx.notify();
@@ -1548,7 +1787,7 @@ impl CanvasView {
             }
             ("agents", 1) => {
                 // Close-up on the orchestrator and its first worker.
-                let n = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
+                let n = &self.nodes[self.node_named("orch")?];
                 self.camera = Camera { pos: point(n.pos.x - 40., n.pos.y - 120.), zoom: 0.9 };
                 Some(("closeup", 300))
             }
@@ -1558,13 +1797,8 @@ impl CanvasView {
             }
             ("mail", 1) => {
                 // The orchestrator mails all workers, through the app's own connection.
-                let (host, orch) = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.remote?;
-                self.send(host, battleground_proto::ClientMsg::SendMail {
-                    from: Some(orch),
-                    to: battleground_proto::Address::Role("worker".into()),
-                    body: "stop pulling new cards".into(),
-                    delivery: battleground_proto::Delivery::Inbox,
-                });
+                let orch = self.nodes[self.node_named("orch")?].addr.clone()?;
+                self.send_mail(orch, battleground_state::Address::Role("worker".into()), "stop pulling new cards".into(), cx);
                 Some(("flight", 60))
             }
             ("mail", 2..=8) => Some(("flight", 60)),
@@ -1576,24 +1810,24 @@ impl CanvasView {
             ("windows", 1) => {
                 // The orchestrator minimizes its workers.
                 self.show_help = false;
-                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                let orch = self.nodes[self.node_named("orch")?].id;
                 self.toggle_minimize_workers(orch);
                 self.demo_fit_all(viewport);
                 Some(("workers-minimized", 300))
             }
             ("windows", 2) => {
                 // Close-up of the collapsed workers.
-                let n = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
+                let n = &self.nodes[self.node_named("orch")?];
                 self.camera = Camera { pos: point(n.pos.x + n.size.width - 200., n.pos.y - 60.), zoom: 1.0 };
                 Some(("workers-closeup", 300))
             }
             ("windows", 3) => {
-                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                let orch = self.nodes[self.node_named("orch")?].id;
                 self.toggle_maximize(orch);
                 Some(("maximized", 400))
             }
             ("windows", 4) => {
-                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                let orch = self.nodes[self.node_named("orch")?].id;
                 self.toggle_maximize(orch);
                 self.toggle_minimize(orch);
                 Some(("restored-orch-minimized", 400))
@@ -1610,23 +1844,23 @@ impl CanvasView {
                 // Type "ws" into the palette, then pick the first match.
                 for k in ["w", "s"] {
                     let ks = gpui::Keystroke { key: k.into(), key_char: Some(k.into()), modifiers: Default::default() };
-                    self.handle_palette_key(&ks);
+                    self.handle_palette_key(&ks, cx);
                 }
                 Some(("palette-filtered", 200))
             }
             ("tools", 3) => {
                 let enter = gpui::Keystroke { key: "enter".into(), key_char: None, modifiers: Default::default() };
-                self.handle_palette_key(&enter);
+                self.handle_palette_key(&enter, cx);
                 for c in "auth epic".chars() {
                     let s = c.to_string();
                     let ks = gpui::Keystroke { key: s.clone(), key_char: Some(s), modifiers: Default::default() };
-                    self.handle_palette_key(&ks);
+                    self.handle_palette_key(&ks, cx);
                 }
                 Some(("palette-asking", 200))
             }
             ("tools", 4) => {
                 let enter = gpui::Keystroke { key: "enter".into(), key_char: None, modifiers: Default::default() };
-                self.handle_palette_key(&enter);
+                self.handle_palette_key(&enter, cx);
                 self.fly_to_fit_all();
                 Some(("workspace", 700))
             }
@@ -1635,7 +1869,7 @@ impl CanvasView {
                 let ws: Vec<(Point<f32>, Size<f32>)> = self
                     .nodes
                     .iter()
-                    .filter(|n| n.info.as_ref().is_some_and(|s| s.role.as_deref() == Some("worker")))
+                    .filter(|n| self.role_of(n).as_deref() == Some("worker"))
                     .map(|n| (n.pos, n.shown_size()))
                     .collect();
                 let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
@@ -1659,7 +1893,7 @@ impl CanvasView {
                 // Drag the locked orchestrator down and left; its workers come along.
                 self.drag = None;
                 self.selected.clear();
-                let i = self.nodes.iter().position(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?;
+                let i = self.node_named("orch")?;
                 let mut moving: Vec<usize> = self.followers(i);
                 moving.push(self.nodes[i].id);
                 for n in self.nodes.iter_mut().filter(|n| moving.contains(&n.id)) {
@@ -1680,8 +1914,8 @@ impl CanvasView {
                 Some(("fit", 4000))
             }
             ("browser", 1) => {
-                let web = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.tags.iter().any(|t| t == "browser")))?.id;
-                self.fly_to_node(web);
+                let web = self.nodes.iter().find(|n| self.tags_of(n).iter().any(|t| t == "browser"))?.id;
+                self.fly_to_node(web, cx);
                 Some(("close", 2500))
             }
             ("browser", 2) => {
@@ -1692,12 +1926,13 @@ impl CanvasView {
             ("cards", 0) => {
                 // Two workspaces somewhere off to the right, one with the reviewer in it.
                 self.camera.pos = point(1600., 0.);
-                self.create_workspace("auth".into());
+                self.create_workspace("auth".into(), cx);
                 self.camera.pos = point(2900., 600.);
-                self.create_workspace("billing".into());
-                let rev = self.nodes.iter().position(|n| n.info.as_ref().is_some_and(|s| s.name == "rev"))?;
-                let r = &self.regions[self.regions.len() - 1];
-                self.nodes[rev].pos = point(r.pos.x + 60., r.pos.y + 80.);
+                self.create_workspace("billing".into(), cx);
+                let rev = self.node_named("rev")?;
+                if let Some(r) = self.regions.last() {
+                    self.nodes[rev].pos = point(r.pos.x + 60., r.pos.y + 80.);
+                }
                 self.fly_to_fit_all();
                 Some(("start", 700))
             }
@@ -1707,7 +1942,7 @@ impl CanvasView {
                 self.nodes[ci].size = size(380., 220.);
                 self.save_layout(ci);
                 self.selected = self.nodes.iter().filter(|n| n.card.is_some()).map(|n| n.id).collect();
-                self.selected_regions = self.regions.iter().enumerate().filter(|(_, r)| r.user.is_some()).map(|(k, _)| k).collect();
+                self.selected_regions = self.regions.iter().enumerate().filter(|(_, r)| r.editable()).map(|(k, _)| k).collect();
                 Some(("mixed-selection", 300))
             }
             ("cards", 2) => {
@@ -1721,7 +1956,7 @@ impl CanvasView {
             ("cards", 4) => {
                 self.clear_selection();
                 let card = self.nodes.iter().find(|n| n.card.is_some())?.id;
-                self.archive_cards(vec![card]);
+                self.archive_cards(vec![card], cx);
                 Some(("archived", 600))
             }
             ("arrange", 0) => {
@@ -1730,7 +1965,7 @@ impl CanvasView {
             }
             ("arrange", 1) => {
                 // Select the workers as if ⇧-clicked.
-                self.selected = self.nodes.iter().filter(|n| n.info.as_ref().is_some_and(|s| s.role.as_deref() == Some("worker"))).map(|n| n.id).collect();
+                self.selected = self.nodes.iter().filter(|n| self.role_of(n).as_deref() == Some("worker")).map(|n| n.id).collect();
                 Some(("selected", 300))
             }
             ("arrange", 2) => {
@@ -1744,7 +1979,7 @@ impl CanvasView {
             ("arrange", 4) => {
                 // Nothing selected, orchestrator focused: ⌘L 1 lines its workers up next to it.
                 self.selected.clear();
-                let orch = self.nodes.iter().find(|n| n.info.as_ref().is_some_and(|s| s.name == "orch"))?.id;
+                let orch = self.nodes[self.node_named("orch")?].id;
                 self.set_focused_node(Some(orch));
                 self.toggle_minimize_workers(orch);
                 self.apply_arrangement(arrange::Arrangement::Column);

@@ -2,7 +2,6 @@
 //! one of the numbered rows straight away. Commands that need text (a card's
 //! text, a workspace's name, an agent's first prompt) ask for it inline.
 
-use battleground_proto::CardColor;
 use gpui::{AnyElement, Context, Hsla, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
 use super::CanvasView;
@@ -96,7 +95,7 @@ impl CanvasView {
     }
 
     /// Keys while the palette is open. It takes them all.
-    pub(super) fn handle_palette_key(&mut self, ks: &Keystroke) {
+    pub(super) fn handle_palette_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
         let Some(p) = &mut self.palette else { return };
         let m = &ks.modifiers;
         if m.platform && ks.key == "k" {
@@ -122,9 +121,9 @@ impl CanvasView {
                 if let Some((cmd, _)) = p.asking {
                     let text = std::mem::take(&mut p.text);
                     self.palette = None;
-                    self.run_command(cmd, text);
+                    self.run_command(cmd, text, cx);
                 } else if let Some(entry) = p.matches().get(p.cursor).copied() {
-                    self.choose(entry);
+                    self.choose(entry, cx);
                 }
             }
             _ if m.platform || m.control => {}
@@ -135,7 +134,7 @@ impl CanvasView {
                 } else if let Some(d) = ch.parse::<usize>().ok().filter(|d| (1..=9).contains(d)) {
                     // Command names have no digits, so 1–9 always picks a row.
                     if let Some(entry) = p.matches().get(d - 1).copied() {
-                        self.choose(entry);
+                        self.choose(entry, cx);
                     }
                 } else {
                     p.query.push_str(ch);
@@ -145,7 +144,7 @@ impl CanvasView {
         }
     }
 
-    fn choose(&mut self, entry: &'static Entry) {
+    fn choose(&mut self, entry: &'static Entry, cx: &mut Context<Self>) {
         match (entry.ask, &mut self.palette) {
             (Some(prompt), Some(p)) => {
                 p.asking = Some((entry.cmd, prompt));
@@ -153,39 +152,39 @@ impl CanvasView {
             }
             _ => {
                 self.palette = None;
-                self.run_command(entry.cmd, String::new());
+                self.run_command(entry.cmd, String::new(), cx);
             }
         }
     }
 
-    pub(super) fn run_command(&mut self, cmd: Cmd, text: String) {
+    pub(super) fn run_command(&mut self, cmd: Cmd, text: String, cx: &mut Context<Self>) {
         let focused = self.focused_node;
         match cmd {
-            Cmd::StartAgent => self.start_agent(false, text),
-            Cmd::StartOrchestrator => self.start_agent(true, text),
-            Cmd::OpenBrowser => self.start_browser(text),
+            Cmd::StartAgent => self.start_agent(false, text, cx),
+            Cmd::StartOrchestrator => self.start_agent(true, text, cx),
+            Cmd::OpenBrowser => self.start_browser(text, cx),
             Cmd::NewTerminal => {
-                if !self.hosts.is_empty() {
+                if self.hc.is_some() {
                     let (w, h) = self.last_viewport;
                     let c = self.camera.screen_to_world(gpui::point(w / 2., h / 2.));
-                    let host = self.current_host();
-                    self.create_session(host, gpui::point(c.x - 300., c.y - 200.));
+                    let m = self.current_machine();
+                    self.create_session(m, Some(gpui::point(c.x - 300., c.y - 200.)), cx);
                 }
             }
-            Cmd::TodoCard => self.add_card(CardColor::Blue, battleground_proto::todo_from_input(&or(text, "first item")), false),
-            Cmd::NoteCard => self.add_card(CardColor::Yellow, or(text, "note"), false),
-            Cmd::BlockedCard => self.add_card(CardColor::Red, or(text, "Blocked: don't touch"), true),
-            Cmd::NewWorkspace => self.create_workspace(text),
-            Cmd::DeleteWorkspace => self.delete_workspace_at_center(),
+            Cmd::TodoCard => self.add_card("blue", super::cards::todo_from_input(&or(text, "first item")), false, cx),
+            Cmd::NoteCard => self.add_card("yellow", or(text, "note"), false, cx),
+            Cmd::BlockedCard => self.add_card("red", or(text, "Blocked: don't touch"), true, cx),
+            Cmd::NewWorkspace => self.create_workspace(text, cx),
+            Cmd::DeleteWorkspace => self.delete_workspace_at_center(cx),
             Cmd::ToggleSidebar => {
                 self.show_sidebar = !self.show_sidebar;
-                self.save_prefs();
+                self.save_prefs(cx);
             }
             Cmd::ToggleMinimap => {
                 self.show_minimap = !self.show_minimap;
-                self.save_prefs();
+                self.save_prefs(cx);
             }
-            Cmd::NextNeedsYou => self.jump_to_next_attention_now(),
+            Cmd::NextNeedsYou => self.jump_to_next_attention_now(cx),
             Cmd::FitAll => self.fly_to_fit_all(),
             Cmd::LockWorkers => match focused {
                 Some(id) => self.toggle_lock_workers(id),
@@ -196,9 +195,9 @@ impl CanvasView {
                 None => self.status = "Focus an orchestrator first".into(),
             },
             Cmd::ArrangeTidy => self.apply_arrangement(Arrangement::Tidy),
-            Cmd::AddTodoItem => self.add_todo_item(text),
-            Cmd::ArchiveCards => self.archive_cards(self.card_targets()),
-            Cmd::DeleteCards => self.delete_cards(self.card_targets()),
+            Cmd::AddTodoItem => self.add_todo_item(text, cx),
+            Cmd::ArchiveCards => self.archive_cards(self.card_targets(), cx),
+            Cmd::DeleteCards => self.delete_cards(self.card_targets(), cx),
             Cmd::ShowKeys => self.show_help = true,
         }
     }
@@ -239,7 +238,7 @@ impl CanvasView {
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(0x313244)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                v.choose(entry);
+                                v.choose(entry, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }))

@@ -80,6 +80,32 @@ pub struct Glide {
     start: Instant,
 }
 
+impl Glide {
+    /// The workspace it moves, by index.
+    pub fn region(&self) -> Option<usize> {
+        match self.item {
+            Item::Region(k) => Some(k),
+            Item::Node(_) => None,
+        }
+    }
+
+    /// The workspace's index after the list was rebuilt.
+    pub fn set_region(&mut self, k: usize) {
+        if let Item::Region(old) = &mut self.item {
+            *old = k;
+        }
+    }
+
+    /// Node ids it moves.
+    pub fn node_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        let own = match self.item {
+            Item::Node(id) => Some(id),
+            Item::Region(_) => None,
+        };
+        own.into_iter().chain(self.riders.iter().map(|r| r.0))
+    }
+}
+
 impl CanvasView {
     pub(super) fn is_selected(&self, node_id: usize) -> bool {
         self.selected.contains(&node_id)
@@ -135,7 +161,7 @@ impl CanvasView {
             .regions
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.user.is_some())
+            .filter(|(_, r)| r.editable())
             .filter(|(_, r)| inside(lasso, point(r.pos.x + r.size.width / 2., r.pos.y + super::workspaces::LABEL_H / 2.)))
             .map(|(k, _)| k)
             .collect();
@@ -171,9 +197,8 @@ impl CanvasView {
         let workers = self.workers_of(fi);
         // A worker: arrange it with its siblings, next to their parent.
         let (parent, workers) = if workers.is_empty() {
-            let (host, _) = self.nodes[fi].remote?;
-            let parent = self.nodes[fi].info.as_ref()?.parent?;
-            let pi = self.node_index(self.session_node(host, parent)?)?;
+            let parent = self.parent_of(&self.nodes[fi])?;
+            let pi = self.node_index(self.terminal_node(&parent)?)?;
             (pi, self.workers_of(pi))
         } else {
             (fi, workers)
@@ -259,7 +284,8 @@ impl CanvasView {
     pub(super) fn step_glides(&mut self) -> bool {
         let glides = std::mem::take(&mut self.glides);
         let mut landed: Vec<usize> = Vec::new();
-        let mut region_landed = false;
+        let mut riders: Vec<usize> = Vec::new();
+        let mut regions: Vec<usize> = Vec::new();
         for g in glides {
             let t = (g.start.elapsed().as_secs_f32() / GLIDE.as_secs_f32()).min(1.);
             let t = 1. - (1. - t) * (1. - t) * (1. - t);
@@ -274,18 +300,20 @@ impl CanvasView {
             }
             match g.item {
                 Item::Node(id) => landed.push(id),
-                Item::Region(_) => region_landed = true,
+                Item::Region(k) => regions.push(k),
             }
-            landed.extend(g.riders.iter().map(|r| r.0));
+            // Members move with their workspace: nothing of theirs to write.
+            riders.extend(g.riders.iter().map(|r| r.0));
         }
         for id in landed {
             if let Some(i) = self.node_index(id) {
                 self.save_layout(i);
             }
         }
-        if region_landed {
-            self.save_prefs();
+        for k in regions {
+            self.save_region(k);
         }
+        self.hold_nodes(&riders);
         !self.glides.is_empty()
     }
 
