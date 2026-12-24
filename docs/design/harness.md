@@ -283,7 +283,8 @@ gets Pi's status and resume from hc.
      or follows the planted text), the answer is (c): typed delivery only,
      and `trust_mail` stays off.
 2. **Resume when OSC 7577 can't be sent.** The state layer's restore label
-   (typed into the new shell by the app, as §18 does) is the alternative.
+   (typed into the new shell by the app when the user clicks resume; §18
+   typed it by itself) is the alternative.
    There are three triggers:
    - no `/dev/tty` for the hook (not verified with a real Claude);
    - `encode` fails: control characters in an argument, or a frame over 8 KiB.
