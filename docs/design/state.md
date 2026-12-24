@@ -713,14 +713,23 @@ any machine for its own core, **never** changes `canvas.json` or `daemon.db`.
   away from zero), `color` the `u32`. Its `created.op` is `import-<id>`. On a
   conflict at version 0, a live region with that `op` is ours: make sure it
   is in the index, then skip. `null` means the user deleted it:
-  skip. `minimap` and `sidebar` go into `bg-view` if absent (`view.init`).
+  skip. The name is cut to 256 characters and the rect clamped (a float
+  past `f32`, such as `1e39`, reads as infinite). A workspace that can't be
+  stored (its document refused, or something not ours holding its id) goes
+  into the report's problems and the rest go on; one that may yet work
+  (unreachable, unknown outcome, busy) fails the import, so nothing is
+  recorded and the next start tries again. `minimap` and `sidebar` go into
+  `bg-view` if absent (`view.init`).
 - **Daemon SQLite** (`daemon.db` beside the daemon's socket), copied with
-  its `-wal` into a fresh temporary folder and the copy read (a WAL
+  its `-wal` into a fresh temporary folder that only this user can enter
+  (mode 0700) and the copy read (a WAL
   database can't be opened read-only without writing its `-shm`): cards are copied into the local `bg-cards` with token
   `import-<daemon id>`, unplaced in the local `home`, archived ones still
   archived. Pins and positions are dropped (daemon sessions don't exist on
-  hc). Sessions and mail are not imported; the report counts the unread
-  messages left behind.
+  hc). Sessions and mail are not imported; the report counts the cards made
+  (not those already there) and the unread messages left behind. Copying a
+  live database and its `-wal` isn't atomic: the copy may miss the newest
+  frames (the sources stay untouched).
 - `bg-import` is written last; with the same `sha256` a later start does
   nothing, a changed one makes the app offer again. Every step skips what
   exists. A host's `daemon.db` is imported by `bgr state import` there;

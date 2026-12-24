@@ -1023,8 +1023,16 @@ impl State {
                     for c in &db.cards {
                         let f = import::card_fields(c);
                         let tok = import::card_token(c);
-                        self.inner.update(&here, keys::CARDS, |cur| Ok(ops::card_add(cur, &tok, &f, now))).await?;
-                        report.cards += 1;
+                        // Made here: it wasn't there when first looked at.
+                        let mut new: Option<bool> = None;
+                        self.inner
+                            .update(&here, keys::CARDS, |cur| {
+                                let e = ops::card_add(cur, &tok, &f, now);
+                                new.get_or_insert(matches!(e, ops::Edit::Write(..)));
+                                Ok(e)
+                            })
+                            .await?;
+                        report.cards += new.unwrap_or(false) as u64;
                     }
                     report.mail_left = db.unread_mail;
                     record.insert("daemon_db".into(), json!({"path": path.display().to_string(), "ms": now, "cards": report.cards, "mail_left": db.unread_mail}));
@@ -1040,11 +1048,24 @@ impl State {
 
     async fn import_canvas(&self, cj: &CanvasJson, now: u64, report: &mut ImportReport) -> Result<(), Error> {
         let here = Machine::Local;
+        // A workspace that can't be stored (its document refused, or one
+        // that isn't ours in the way) is a problem, and the rest go on. One
+        // that may yet work (unreachable, unknown outcome, busy) fails the
+        // import, so nothing is recorded and the next start tries again.
+        let lasting = |e: &Error| !matches!(e, Error::DidNotHappen { .. } | Error::MayNotHaveBeenSaved { .. } | Error::Busy | Error::Halted);
         for (i, w) in cj.workspaces.iter().enumerate() {
             let id = import::region_id(i, w);
             let body = import::region_body(w, now);
             let op = format!("import-{id}");
-            match self.inner.update(&here, &keys::region_doc(&id), |c| Ok(ops::region_create(c, &body, &op))).await? {
+            let made = match self.inner.update(&here, &keys::region_doc(&id), |c| Ok(ops::region_create(c, &body, &op))).await {
+                Ok(m) => m,
+                Err(e) if lasting(&e) => {
+                    report.problems.push(format!("workspace {i} ({}): {e}", clean(&body["name"].as_str().unwrap_or_default().chars().take(40).collect::<String>())));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match made {
                 Created::Ours => {
                     self.inner.update(&here, keys::INDEX, |c| Ok(ops::index_add(c, &id, now, &[]))).await?;
                     report.regions.push(id);

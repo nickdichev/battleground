@@ -624,8 +624,32 @@ fn the_importer() {
     within(T, s.delete_region(&notes)).unwrap();
     std::fs::write(&canvas, r#"{"workspaces":[{"label":"run 42","x":2600.4,"y":40,"w":1400,"h":900,"color":10937249},{"label":"notes","x":-10.5,"y":0,"w":500,"h":500,"color":255},{"label":"third","x":0,"y":0,"w":9,"h":9,"color":0}]}"#).unwrap();
     let rep = within(T, s.import(src)).unwrap();
-    assert_eq!((rep.regions.len(), rep.skipped.len(), rep.cards), (2, 1, 2), "{rep:?}");
+    assert_eq!((rep.regions.len(), rep.skipped.len(), rep.cards), (2, 1, 0), "only cards made are counted: {rep:?}");
     let names: Vec<String> = within(T, s.regions(&Machine::Local)).unwrap().into_iter().filter(|r| !r.home).map(|r| r.name).collect();
     assert_eq!(names.len(), 2, "{names:?}");
     assert_eq!(within(T, s.cards(&Machine::Local, true)).unwrap().len(), 2, "cards aren't copied twice");
+}
+
+/// A workspace whose document can't be written (something that isn't a
+/// region holds its id) is a problem; the workspaces after it are imported,
+/// and a float past f32 doesn't lose the rect.
+#[test]
+fn the_importer_goes_on_past_a_bad_workspace() {
+    let hc = need_hc!();
+    let root = Root::new("import2");
+    let a = Core::new(&root, &hc, "a");
+    let canvas = root.0.join("canvas.json");
+    let text = r#"{"workspaces":[{"label":"blocked","x":0,"y":0,"w":10,"h":10,"color":1},{"label":"huge","x":1e39,"y":5,"w":1e39,"h":100,"color":1},{"label":"fine","x":0,"y":0,"w":10,"h":10,"color":1}]}"#;
+    std::fs::write(&canvas, text).unwrap();
+    let cj = battleground_state::import::parse_canvas_json(text.as_bytes()).unwrap();
+    let blocked = battleground_state::import::region_id(0, &cj.workspaces[0]);
+    put_raw(&a.client(), &Machine::Local, &format!("bg-r-{blocked}"), json!({"bg": "something-else", "v": 1}));
+    let s = within(T, State::once(a.client(), Options::default())).unwrap();
+    let rep = within(T, s.import(ImportSources { canvas_json: Some(canvas), daemon_db: None })).unwrap();
+    assert_eq!((rep.regions.len(), rep.problems.len()), (2, 1), "{rep:?}");
+    assert!(rep.problems[0].contains("blocked"), "{rep:?}");
+    let regions = within(T, s.regions(&Machine::Local)).unwrap();
+    let huge = regions.iter().find(|r| r.name == "huge").unwrap();
+    assert_eq!((huge.rect.x, huge.rect.y, huge.rect.w, huge.rect.h), (battleground_state::doc::MAX_POS, 5.0, battleground_state::doc::MAX_SIZE, 100.0));
+    assert!(regions.iter().any(|r| r.name == "fine"));
 }

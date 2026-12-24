@@ -74,12 +74,28 @@ pub fn color_hex(c: u32) -> String {
     format!("#{:06x}", c & 0xff_ffff)
 }
 
+/// An imported region's name is cut to this many characters.
+pub const MAX_NAME: usize = 256;
+
+/// A coordinate from `canvas.json`, rounded, in `lo..=hi` (a float past f32,
+/// such as `1e39`, reads as infinite).
+fn coord(v: f32, lo: f64, hi: f64) -> f64 {
+    let v = v.round() as f64;
+    if v.is_nan() { 0f64.clamp(lo, hi) } else { v.clamp(lo, hi) }
+}
+
 /// The region document's own fields for a workspace (`region.create` adds
 /// `created.op`).
 pub fn region_body(w: &Workspace, now: u64) -> Map<String, Value> {
-    let rect = json!({"x": w.x.round() as f64, "y": w.y.round() as f64, "w": (w.w.round() as f64).max(1.0), "h": (w.h.round() as f64).max(1.0)});
+    use crate::doc::{MAX_POS, MAX_SIZE};
+    let rect = json!({
+        "x": coord(w.x, -MAX_POS, MAX_POS),
+        "y": coord(w.y, -MAX_POS, MAX_POS),
+        "w": coord(w.w, 1.0, MAX_SIZE),
+        "h": coord(w.h, 1.0, MAX_SIZE),
+    });
     let mut m = Map::new();
-    m.insert("name".into(), w.label.clone().into());
+    m.insert("name".into(), w.label.chars().take(MAX_NAME).collect::<String>().into());
     m.insert("color".into(), color_hex(w.color).into());
     m.insert("rect".into(), rect);
     m.insert("meta".into(), json!({}));
@@ -156,11 +172,14 @@ pub fn read_daemon_db(path: &Path) -> Result<DaemonDb, String> {
     result
 }
 
+/// A fresh folder only this user can enter (`/tmp` is shared on Linux, and
+/// the copy keeps daemon.db's own permission bits).
 fn temp_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
     let base = std::env::temp_dir();
     for _ in 0..16 {
         let p = base.join(format!("bg-import-{}-{}", std::process::id(), crate::keys::new_token()));
-        match std::fs::create_dir(&p) {
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("temp dir: {e}")),
@@ -188,6 +207,22 @@ mod tests {
         let body = region_body(&w, 5);
         assert_eq!(body["rect"], json!({"x": 11.0, "y": -11.0, "w": 1000.0, "h": 640.0}));
         assert_eq!(body["color"], "#a6e3a1");
+        // Past f32, negative, and a long name: clamped and cut.
+        let odd: Workspace = serde_json::from_str(&format!(r#"{{"label":"{}","x":1e39,"y":-1e39,"w":-5,"h":1e39,"color":4294967295}}"#, "x".repeat(5000))).unwrap();
+        let body = region_body(&odd, 5);
+        use crate::doc::{MAX_POS, MAX_SIZE};
+        assert_eq!(body["rect"], json!({"x": MAX_POS, "y": -MAX_POS, "w": 1.0, "h": MAX_SIZE}));
+        assert_eq!(body["name"].as_str().unwrap().chars().count(), MAX_NAME);
+        assert_eq!(body["color"], "#ffffff");
+    }
+
+    #[test]
+    fn the_temp_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp_dir().unwrap();
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
+        std::fs::remove_dir(&d).unwrap();
+        assert_eq!(mode, 0o700);
     }
 
     #[test]
