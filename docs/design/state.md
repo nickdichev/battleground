@@ -24,8 +24,8 @@ and Nick's answers; checked against hc 0.1.23 on 2026-12-23
    always move its own terminals, as it can kill them. **Layout is all a
    host's documents get.**
 4. **Nodes name terminals by core id** (`t/<core id>/t7`). **Layout is in
-   region documents, status in labels** (`bg.hook`, `bg.seen`, and `bg.decl`:
-   an agent's "I need the user" or "I am waiting on X").
+   region documents, status in labels** (`bg.hook`, `bg.turn`, `bg.seen`, and
+   `bg.decl`: an agent's "I need the user" or "I am waiting on X").
 5. **Cards: one document per core. Mail: one mailbox per recipient.**
 6. **Every write is one operation from [a fixed list](#operations), safe to
    re-apply**, applied to a fresh read; conflicts and "may have happened" are
@@ -72,7 +72,7 @@ reaches every other machine's documents with `on`.
 | `home` region of a machine | that machine | everyone who added it |
 | Card pinned to a terminal; mailbox; restore claims | the terminal's machine | everyone who added it, and agents there |
 | Free card | the core of the region it was made in | everyone who added that core |
-| Hook status, seen, declaration, name, role, tags, restore | labels on the terminal | everyone who can list it |
+| Hook status, turn start, seen, declaration, name, role, tags, restore | labels on the terminal | everyone who can list it |
 | Camera, minimap, sidebar | the local core, `bg-view` | this computer |
 
 An agent's `bgr` talks to its own core (`transport.md`), so its regions must
@@ -101,7 +101,9 @@ last copy read in this run, dimmed, `box · unreachable`. hcclient gates
 input to its terminals; local members of its regions stay live. Edits are
 refused before anything is sent, never queued (a drag replayed minutes later
 surprises more than a refused one), except a drag out into a near document,
-which wins at once and leaves the removal from `box` to repair. After an app
+which wins at once. When `box` is back, repair removes a `box` terminal's old
+entry; a local member's stays in `box`'s region, where viewers that can't
+read the new one still show it (Notes, "Never cleaned"). After an app
 restart while it is down, its regions aren't known: its terminals in local
 regions show `box/t7 · unreachable`, local members of its regions unplaced.
 **A removed host** (`hc machine rm`) leaves the canvas, nothing deleted: its
@@ -151,7 +153,7 @@ Names live only in the region documents, so the two can't drift.
   "meta": { "project": "battleground", "run": "42" },
   "created": { "ms": 1766491260000, "by": "t3", "op": "q8m2kd0x" },
   "nodes": {
-    "t/d5ed6e020b4584cf9a14f0c64bea0665/t7": { "x": 40, "y": 60, "cols": 120, "rows": 36, "min_workers": true, "placed": 1766491290000, "label": "orch" },
+    "t/d5ed6e020b4584cf9a14f0c64bea0665/t7": { "x": 40, "y": 60, "cols": 120, "rows": 36, "min_workers": true, "placed": 1766491290000, "label": "orch · box" },
     "t/47b52af051e11a495527da3f5ffac89c/t2": { "x": 40, "y": 900, "placed": 1766491295000, "label": "zsh · laptop" },
     "c/d5ed6e020b4584cf9a14f0c64bea0665/3": { "x": 900, "y": 60, "placed": 0 } } }
 ```
@@ -248,16 +250,24 @@ last writer wins, no compare-and-swap; `key=` removes a key.
 | `bg` | `1`: Battleground made it (the app lists and cleans up only these) | creator |
 | `bg.name`, `bg.role`, `bg.tags` | as today (`tags` comma-separated) | creator, `bgr set` |
 | `bg.hook` | `{"v":1,"state":"blocked","kind":"permission","msg":"Bash curl","ms":1766…,"pid":48213}` | `bgr hook`, `bgr status` |
+| `bg.turn` | host ms when T's current turn began | `bgr hook`, `bgr status` |
 | `bg.seen` | the `since_ms` of the `done` the user saw | the app, `bgr seen` |
-| `bg.decl` | `{"v":1,"want":"wait","msg":"CI run 123","ms":1766…,"until_ms":1766…,"pid":48213}` | `bgr need-user`, `bgr waiting` |
+| `bg.decl` | `{"v":1,"want":"wait","msg":"CI run 123","ms":1766…,"until_ms":1766…,"pid":48213,"turn":1}` | `bgr need-user`, `bgr waiting` |
 | `bg.restore` | `{"v":1,"argv":["claude","--resume","…"],"cwd":"/src/x","pid":48213}` | `bgr hook` (fallback only), `bgr on-restart` |
 
 - `bg.hook.ms` is **when (state, kind, msg) last changed**, like hc's
   `status_ms`. `report_hook` reads the terminal first and writes nothing when
   that triple and the pid are unchanged; otherwise every tool call would
-  rewrite the label set and reset `since`.
+  rewrite the label set and reset `since`. A turn start always writes
+  `bg.turn`, even when the triple is unchanged.
 - `pid` in `bg.hook` and `bg.decl` is `Terminal.pid` of `$HC_TERMINAL_ID`,
-  read from hc, never `getppid()`.
+  read from hc, never `getppid()`. `bg.decl.turn` is hc's `Terminal.turn`
+  when written, plus 1 if hc's status was `working` then: the `turn` after
+  which it stops counting.
+- `report_hook` writes `bg.turn` when a turn begins: Claude's
+  `UserPromptSubmit`, a `Stop` that hands over mail, or `bgr status working`
+  after a state other than `working` or `blocked`. It is its own key, so
+  racing `bg.hook` writes can't lower it.
 - Replaced translator labels: `bg.meta`, `bg.size`, `bg.state`/`kind`/`msg`/
   `since`/`pid`, `bg.restore_cwd`/`_pid`/`bg.restored`.
 
@@ -308,10 +318,10 @@ every region document read, by:
 
 Clients whose own core no other client reads (the app on a laptop) rank
 shared documents the same way; `bgr` on a host, or an app on a machine
-others added, may rank an entry on its own core higher. The others are
-**hidden**. An unusable known-kind entry is never drawn: its node shows
-where its winner says, else unplaced. An unknown kind is a placeholder.
-Both are kept until their region is deleted.
+others added, may rank an entry on its own core higher. A node's other
+entries are **hidden**. An unusable known-kind entry is never drawn: its
+node shows where its winner says, else unplaced. An unknown kind is a
+placeholder. Both are kept until their region is deleted.
 
 ## Racing writers
 
@@ -452,7 +462,7 @@ the node's machine's `home`.
 
 | Comes from | What | Where it's kept |
 |---|---|---|
-| hc, OSC 7501 | `status` (`state`, `kind`, `msg`, `title`), `status_ms`, `reported` | hc's terminal record |
+| hc, OSC 7501 | `status` (`state`, `kind`, `msg`, `title`), `status_ms`, `turn`, `reported` | hc's terminal record |
 | hc, at start | `parent`, `die_with_parent` | hc's terminal record |
 | hooks (`bgr hook claude`, `bgr status`) | `on_hook().status` from `crates/harness` | label `bg.hook` |
 | the agent (`bgr need-user`, `bgr waiting`) | "I need the user", "I am waiting on X" | label `bg.decl` |
@@ -474,11 +484,12 @@ ends, but I'm not done; without `--for`, 24 h, and the cap is 24 h, so
 `until_ms` is always written. `--clear` removes either. Both write
 `bg.decl` on `$HC_TERMINAL_ID`, the newest replacing the last. A declaration
 **counts** while its `pid` is the terminal's, for a wait `now < until_ms`,
-and it has not ended. **It ends when T's report next enters `working` after
-`decl.ms`** (both are host times): a new turn, or approving a permission
-prompt later in the same turn. Agents declare as the last action of a turn.
-A `watch` client that sees the end removes the label (no compare-and-swap;
-a declaration newer than the report is never removed). The user can dismiss
+and no turn has begun since: **it ends when `bg.turn > decl.ms`**, or, for a
+program that reports by OSC 7501, when hc's `turn > decl.turn` or hc's
+status is `working` with `status_ms > decl.ms`. Each is read from T's own
+record, so every reader agrees and nobody clears the label. Approving a
+prompt doesn't end it (for a 7501 program, a later approval in the same turn
+does). A wait is declared as the last action of a turn. The user can dismiss
 a `need-user` from the node.
 
 **Terms**, for terminal T:
@@ -496,11 +507,12 @@ a `need-user` from the node.
   an agent still starting; a dev server stops holding after that; a recovery
   doesn't change `created_ms`, so a recovered worker that hasn't reported
   doesn't hold); or C ended (`done`, `error`, finished) at `e > T.since` and
-  this client first saw it end less than `grace` ago (its news is on its way
-  to T).
+  this client first saw it end less than `grace` ago (a `once` client uses
+  `e`; its news is on its way to T).
 
 **`attention(T, now)`** is a pure function of T's record, its children's and
-its parent's records, and `now`; children use the same rules, at most 16
+its parent's records, when this client first saw each child end, and `now`;
+children use the same rules, at most 16
 levels deep. The first match wins:
 
 1. T is not live: `unknown`.
@@ -515,10 +527,11 @@ levels deep. The first match wins:
 7. T's report is `idle`, or there is none: `idle` / `unknown`.
 8. (`done`, or `blocked` kind `error`.) T's parent is a live agent: `done` /
    `error`, **reports to** the parent, shown `done · t3 has it`.
-9. `done` with `bg.seen ≥ since` and no child of T ended after `since`:
-   `idle`.
-10. Otherwise `done` / `error`. **Counted.** A wait that ran out keeps its
-    message ("waited 30 min on CI run 123").
+9. `done` with `bg.seen ≥ d`: `idle`. `d` is the later of `since` and the
+   last end `e` of a child of T after `since`, so a child that ends later
+   counts T again, and seeing it clears that.
+10. Otherwise `done` / `error`, with `since_ms = d`. **Counted.** A wait that
+    ran out keeps its message ("waited 30 min on CI run 123").
 
 `Attention { state, kind, message, source, since_ms, needs_user, reports_to,
 waiting_on, recheck_ms }`. **The badge, ⌘J and the attention list count only
@@ -677,8 +690,8 @@ types. `bgr region move` is `place(…, None)`; `need-user` and `waiting` are
 any machine for its own core, **never** changes `canvas.json` or `daemon.db`.
 
 - **`canvas.json`** (`$BG_CANVAS_FILE`, else the default path): each
-  workspace becomes a region saved on this computer with its label, rect and color. Its id
-  is the first 8 characters of lowercase unpadded base32 (`a-z2-7`) of
+  workspace becomes a region saved on this computer with its label, rect and
+  color. Its id is the first 8 characters of lowercase unpadded base32 (`a-z2-7`) of
   `sha256` of `serde_json::to_string` of `[i,label,x,y,w,h,color]`: `i` is
   the workspace's index in the file, `x..h` integers from `f32::round` (half
   away from zero), `color` the `u32`. Its `created.op` is `import-<id>`. On a
@@ -725,8 +738,8 @@ hc has no per-client permissions (Decisions, 2026-12-22). So:
     placement is lost.
 - **A host can also** forge, move or delete its own regions, cards,
   mailboxes and claims (or keep a region undeletable with a newer `home`),
-  and its terminals' labels: `bg.hook`, `bg.decl`, `bg.seen`, `bg.restore`
-  (typed only into that terminal, on a click). It can give its terminals any
+  and its terminals' labels: `bg.hook`, `bg.turn`, `bg.decl`, `bg.seen`,
+  `bg.restore` (typed only into that terminal, on a click). It can give its terminals any
   `parent`, including this laptop's orchestrator: a forged `working` child
   keeps it `waiting`, shown as waiting on `box/t9`, and a forged parent hides
   that host's own `done`s. It can't hide this laptop's `blocked` or
@@ -783,6 +796,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | `parent` | from `HC_TERMINAL_ID` or `--parent`; `null` with `--no-parent`; a label `parent=…` doesn't change it. Killing the parent kills its children (`reason: killed`) except `--outlive-parent` ones, whose `parent` still names the finished, or removed (`not_found`), terminal |
 | `parent` across machines | `run --on box` from laptop `t1`: `box` stores `<laptop core id>/t1`, read from the laptop as `t1`; killing laptop `t1` kills it. `--parent` with `--on` is resolved on `box` |
 | Children and parents | a child ends when its parent's program exits normally or is killed, kept children too, and stays listed `finished`, so cleanup doesn't remove its card or mail at once; `--outlive-parent` ones live on. A kept parent recovered after its root was killed keeps its children (they die if the user then exits that shell) and has `reported: false` |
+| `turn` | goes up each time the 7501 root status leaves `working`, a permission prompt included; labels and hooks don't move it |
 | Notes into a parent | hc types one only into an agent, when a child blocks, errors or exits; none for a child's `done`, none into a plain shell |
 | `MachineSilent` | hcclient returns it only for terminal input; a document call to a silent line is sent and waits |
 | Listing documents | no method for it, so the index is needed |
@@ -806,12 +820,15 @@ On isolated cores (own state, config, session and socket; two joined with
   empty region.
 - Tests: a far entry at 2⁵³ against a near one; two viewers, one showing an
   entry the other hides (repair must keep it); a forged `parent`; a
-  duplicate core id.
+  duplicate core id; a counted late child is cleared by seeing it (rule 9's
+  `d`); approving the `bgr need-user` call itself doesn't end the
+  declaration.
 
 ## What T5 and T6 must do
 
 **T5 (`bgr`, hooks):** `bgr need-user`, `bgr waiting [--for]`, `--clear`
-(`declare` with the terminal's `pid`; `until_ms` always written); `bgr spawn`
+(`declare` with the terminal's `pid` and the `turn` bound; `until_ms` always
+written); `report_hook` writes `bg.turn` when a turn begins; `bgr spawn`
 passes `caller = $HC_TERMINAL_ID` and **`--outlive-parent` by default**, so
 closing, restarting or losing an orchestrator never kills its workers (as
 today); `bgr spawn --die-with-parent` leaves the flag off, for helpers such
@@ -819,10 +836,12 @@ as a dev server; `--no-parent` is passed through. `bgr list` shows
 `waiting`, `done · t3 has it` and what is counted, and `bgr wait` treats
 `waiting` as not done; `bgr region` lists foreign members by key and label
 and moves or removes their entries; the agent instructions say when to
-declare (as the last action of a turn) and tell workers to `hc send` their
-parent when done; hcclient types `parent`, `die_with_parent`, `reported`.
+declare (a wait as the last action of a turn) and tell workers to `hc send`
+their parent when done; hcclient types `parent`, `die_with_parent`, `turn`,
+`reported`.
 
 **T6 (app):** count only `needs_user`; draw `waiting` and `done · t3 has it`
 apart from `done`, recompute at `recheck_ms`, dismiss a `need-user`; a resume
-button per terminal and "resume all" per machine; placeholders with `label`; local members of a dimmed region
-stay live, and can be dragged into a near region.
+button per terminal and "resume all" per machine; placeholders with `label`;
+local members of a dimmed region stay live, and can be dragged into a near
+region.
