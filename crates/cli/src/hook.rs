@@ -173,7 +173,9 @@ fn resume(c: &Ctx, h: &dyn harness::Harness, me: &Addr, r: &Resume) {
         (Resume::Set { .. }, Ok(())) | (Resume::Clear, _) => had_label.then_some(None),
         (Resume::Set { argv, cwd }, Err(e)) => {
             eprintln!("bgr hook: resume through OSC 7577 isn't possible here ({}); keeping it as a label", ctx::one_line(&format!("{e:#}")));
-            // So an older registration doesn't bring the terminal back too.
+            // So an older registration doesn't bring the terminal back too
+            // (where the device check passes; under tmux or screen this
+            // fails too, and an older registration can't be cleared).
             let _ = send(&Resume::Clear);
             Some(Some((argv.clone(), cwd.clone())))
         }

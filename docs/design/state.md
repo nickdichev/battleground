@@ -572,9 +572,11 @@ herdr terminal's own to write to, as under tmux or screen; `encode` fails;
 or no `OSC7577_TOKEN`).
 
 - **The hook** gets `Resume::Set { argv, cwd }`. If `osc7577::send_in`
-  (into the terminal of hc's root process only) succeeds, it removes `bg.restore`; if not, it sends a 7577 `Clear` (so an
+  (into the terminal of hc's root process only) succeeds, it removes `bg.restore`; if not, it tries a 7577 `Clear` (so an
   older registration doesn't recover the terminal too) and writes
-  `bg.restore` with `pid = Terminal.pid`. `Resume::Clear` removes it.
+  `bg.restore` with `pid = Terminal.pid`. Under tmux or screen that `Clear`
+  fails the same check, so nothing reaches hc: an older registration can't
+  be cleared from inside a nested terminal. `Resume::Clear` removes it.
 - **Offered** when a live terminal's `bg.restore.pid` isn't its current
   `pid`, no claim names that pid, and its foreground is a **bare shell**:
   `foreground.pid == pid`; `foreground.argv` equals the terminal's own
