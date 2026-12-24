@@ -224,7 +224,7 @@ impl CallError {
 
     fn line(&self) -> String {
         match &self.error {
-            hc::Error::LineLost { machine, .. } if !self.write => format!("{} didn't answer within 30 s (its line went quiet or dropped)", one_line(machine)),
+            hc::Error::LineLost { machine, .. } if !self.write => format!("{}'s line went quiet or dropped before it answered", one_line(machine)),
             e if self.write && e.may_have_happened() => {
                 format!("{}: check, then run it again", hc_error(e))
             }
@@ -352,7 +352,7 @@ mod tests {
         assert!(msg.contains("may or may not have happened") && msg.contains("run it again") && !msg.contains('\u{1b}'), "{msg}");
         let (code, msg) = failure(&CallError::read(lost()));
         assert_eq!(code, 1);
-        assert!(msg.contains("b didn't answer within 30 s"), "{msg}");
+        assert!(msg.contains("b's line went quiet or dropped before it answered"), "{msg}");
         // Context on top is kept.
         let (code, msg) = failure(&CallError::write(lost()).context("t3 started, but typing the prompt failed"));
         assert!(code == EXIT_UNKNOWN && msg.starts_with("t3 started") && msg.contains("may or may not"), "{msg}");
