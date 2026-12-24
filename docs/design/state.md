@@ -280,11 +280,12 @@ last writer wins, no compare-and-swap; `key=` removes a key.
   write**: `Connected`, not read-only, not unreadable (`DidNotHappen`,
   `ReadOnly`, `Unreadable`). The one exception is a drag out of an
   unreachable source into a near document.
-- **Unknown fields survive:** typed structs carry `#[serde(flatten)] extra`
-  at every level, and an operation changes only the fields it owns. A move
-  copies the entry whole and changes only `x`, `y`, `placed`, `label`. A
-  delete moves unknown kinds, whole, into the same core's `home`. Tests:
-  unknown fields through every operation.
+- **Unknown fields survive:** an operation edits the document's JSON in
+  place and changes only the fields it owns; typed views are for reading
+  only. A move copies the entry whole and changes only `x`, `y`, `placed`,
+  `label`. A delete moves unknown kinds, whole (a numeric `x`, `y` made
+  absolute), into the same core's `home`. Tests: unknown fields through
+  every operation.
 - **Entries are parsed one by one.** One that fails (a known field of the
   wrong type, a non-finite number) is kept verbatim and is not usable. Only
   a wrong `bg`, a non-number `v`, or a non-object makes a document
@@ -601,7 +602,8 @@ fails, or no `OSC7577_TOKEN`).
   a host could make its entries for this laptop's nodes near. (Unit test.)
 - **A kept terminal hc recreates** keeps its address and node (reattach on
   `Restarted`); **a finished one** stays, marked `exited`, while hc lists it.
-- **A terminal that is gone** (`Removed`, or missing from a full `list_all`
+- **A terminal that is gone** (`Removed` while its machine is still added
+  and `terminal.get` says `not_found`, or missing from a full `list_all`
   of its connected, compatible machine): a `watch` client removes its usable
   entries, clears its mailbox and claim, and removes the cards pinned to it;
   a gone free card loses its entries the same way. `once` clients never
@@ -629,6 +631,7 @@ impl State {
     pub async fn update_region(&self, r: &RegionKey, c: RegionChange) -> Result<(), Error>; // Name, Color, Rect, Meta(k, Option<v>)
     pub async fn delete_region(&self, r: &RegionKey) -> Result<(), Error>;
     pub async fn place(&self, n: &NodeRef, into: &RegionKey, at: Option<Point>) -> Result<(), Error>; // absolute; None: automatic
+    pub async fn remove_entry(&self, n: &NodeRef, from: &RegionKey) -> Result<(), Error>;        // `bgr region` on a member it can't reach
     pub fn set_layout(&self, n: &NodeRef, c: LayoutChange);  // queued, coalesced: Pos, Size, Min, MinWorkers, LockWorkers
     pub async fn flush(&self) -> Result<(), Error>;          // `bgr` before exit; the app on quit
 
@@ -638,11 +641,11 @@ impl State {
     pub async fn remove_card(&self, c: &CardRef) -> Result<(), Error>;
 
     pub async fn send_mail(&self, on: &Machine, from: Option<&Addr>, to: &Address, body: &str, d: Delivery) -> Result<Vec<Sent>, Error>;
-    pub async fn read_mail(&self, me: &Addr, all: bool, mark_read: bool) -> Result<Vec<Mail>, Error>;
+    pub async fn read_mail(&self, me: &Addr, all: bool, mark_read: bool) -> Result<MailRead, Error>; // { mail, marked: Result<(), Error> }
     pub fn unread(&self, t: &Addr) -> u32;
 
     pub fn attention(&self, t: &Addr, now_ms: u64) -> Attention;  // pure over the terminals read
-    pub async fn report_hook(&self, t: &Addr, s: Option<harness::Status>) -> Result<(), Error>;
+    pub async fn report_hook(&self, t: &Addr, s: Option<harness::Status>, new_turn: bool) -> Result<(), Error>; // new_turn: UserPromptSubmit, a Stop handing over mail
     pub async fn declare(&self, t: &Addr, d: Option<Declaration>) -> Result<(), Error>; // NeedUser{why}, Waiting{what, until_ms}
     pub async fn mark_seen(&self, t: &Addr) -> Result<(), Error>;
     pub async fn set_restore(&self, t: &Addr, r: Option<Restore>) -> Result<(), Error>;
@@ -655,27 +658,28 @@ impl State {
 pub struct Canvas { regions: Vec<RegionView> /* draw order */, unplaced: Vec<NodeView>, pinned: Vec<CardView> }
 pub struct RegionView { key, home: bool, name, color, rect, meta, access: Access, nodes: Vec<NodeView> }
 pub enum Access { Write, Dimmed(Why), ReadOnly(Why) }
-pub struct NodeView { r: NodeRef, rect /* absolute */, layout, label: Option<String>, what: NodeWhat } // Terminal | Card | Placeholder(Why)
-pub enum Why { Unreachable { silent: bool }, MachineNotAdded, Newer, Unreadable, UnknownKind, DuplicateCoreId }
-pub enum Shown { Unknown, Working, Waiting, Blocked, Done, Idle }
+pub struct NodeView { r: NodeRef, region, pos: Option<(f64, f64)> /* absolute; None: automatic */, layout, label: Option<String>, placed, what: NodeWhat } // Terminal | Card | Placeholder(Why)
+pub enum Why { Unreachable { silent: bool }, TooOld, MachineNotAdded, Newer, Unreadable, UnknownKind, DuplicateCoreId }
+pub enum Shown { Unknown, Working, Waiting, Blocked, Done, Idle } // an error is `Blocked` with kind `error`, as in harness
 pub struct Attention { state: Shown, kind, message, source, since_ms, needs_user: bool, reports_to: Option<Addr>,
                        waiting_on: Option<WaitingOn> /* Children(Vec<Addr>) | Declared{what, until_ms} */, recheck_ms: Option<u64> }
 
 pub enum Change {
     Regions { machine }, Region { key }, Cards { machine },
-    Mail { to, from, n },                 // a new message (the app's envelope); not on start or resync
+    Mail { to, from: Option<Addr>, n },   // a new message (the app's envelope); not on start or resync
     Mailbox { terminal, unread },
     Attention { terminal, attention },    // only when the computed value changes
     ResumeOffered { terminal }, Restored { terminal, result },
     Terminal { addr, change: hcclient::Change }, Machine { name, link: Option<Link> /* None: removed */ },
     WriteFailed { what, error },          // a queued write refused, out of budget, or expired
     Resynced,
+    Failed { why },                       // hcclient gave up; nothing follows
 }
 
 pub enum Error {
     DidNotHappen { machine, silent }, MayNotHaveBeenSaved { what } /* bgr: exit 75 */,
     RegionDeleted, ReadOnly { doc, v }, Unreadable { doc }, NotFound { what }, NameTaken, Ambiguous { ids },
-    ItemGone, MailboxFull { to }, Busy, Client(hcclient::Error),
+    ItemGone, MailboxFull { to }, Busy, Invalid(String) /* home's name, a 64 KiB body */, Client(hcclient::Error),
 }
 ```
 
@@ -698,8 +702,9 @@ any machine for its own core, **never** changes `canvas.json` or `daemon.db`.
   conflict at version 0, a live region with that `op` is ours: make sure it
   is in the index, then skip. `null` means the user deleted it:
   skip. `minimap` and `sidebar` go into `bg-view` if absent (`view.init`).
-- **Daemon SQLite** (`daemon.db` beside the daemon's socket), opened
-  `mode=ro`: cards are copied into the local `bg-cards` with token
+- **Daemon SQLite** (`daemon.db` beside the daemon's socket), copied with
+  its `-wal` into a fresh temporary folder and the copy read (a WAL
+  database can't be opened read-only without writing its `-shm`): cards are copied into the local `bg-cards` with token
   `import-<daemon id>`, unplaced in the local `home`, archived ones still
   archived. Pins and positions are dropped (daemon sessions don't exist on
   hc). Sessions and mail are not imported; the report counts the unread
@@ -800,6 +805,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | Notes into a parent | hc types one only into an agent, when a child blocks, errors or exits; none for a child's `done`, none into a plain shell |
 | `MachineSilent` | hcclient returns it only for terminal input; a document call to a silent line is sent and waits |
 | Listing documents | no method for it, so the index is needed |
+| `machine.rm` | the local core sends `removed` for each of that machine's terminals (hence the `terminal.get` check before cleaning up) |
 | OSC 7577 recovery | hc first runs its own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s, the foreground is `zsh` with `foreground.pid == pid`; the pid doesn't change across the `exec`. A recovered plain shell shows the terminal's own argv |
 
 ## Notes for the builder
@@ -837,8 +843,9 @@ as a dev server; `--no-parent` is passed through. `bgr list` shows
 `waiting` as not done; `bgr region` lists foreign members by key and label
 and moves or removes their entries; the agent instructions say when to
 declare (a wait as the last action of a turn) and tell workers to `hc send`
-their parent when done; hcclient types `parent`, `die_with_parent`, `turn`,
-`reported`.
+their parent when done. hcclient now types `parent`, `die_with_parent`,
+`turn`, `reported`, and `Spec::parent` (`Parent::Caller`/`Of`) with
+`outlive_parent` (T4).
 
 **T6 (app):** count only `needs_user`; draw `waiting` and `done · t3 has it`
 apart from `done`, recompute at `recheck_ms`, dismiss a `need-user`; a resume
