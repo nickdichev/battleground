@@ -194,7 +194,12 @@ fn a_terminal_removed_while_its_machine_is_silent_is_cleaned_when_it_answers() {
     until(T, "watched", || w.terminals().iter().any(|t| t.addr == tb2));
 
     p.b.freeze();
-    until(Duration::from_secs(20), "b silent", || ca.machine("b").is_some_and(|m| !m.usable()));
+    // The probe's verdict takes ~20 s; more under load.
+    let end = Instant::now() + Duration::from_secs(40);
+    while !ca.machine("b").is_some_and(|m| !m.usable()) {
+        assert!(Instant::now() < end, "timed out: b silent; links {:?} (frozen), b's line {:?}", p.b.links(), ca.machine("b").map(|m| m.link));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let on_b = Addr::local(tb2.id.clone());
     within(T, cb.kill(&on_b)).unwrap();
     within(T, cb.remove(&on_b)).unwrap();

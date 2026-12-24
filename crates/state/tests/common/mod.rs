@@ -171,7 +171,8 @@ impl Core {
         )
     }
 
-    fn links(&self) -> Vec<i32> {
+    /// The live link processes [`Self::via`] started.
+    pub fn links(&self) -> Vec<i32> {
         let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap_or_default();
         pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&pid| is_link(pid)).collect()
     }
