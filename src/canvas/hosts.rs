@@ -1194,7 +1194,7 @@ impl CanvasView {
     }
 
     /// End a terminal's program and remove it from hc.
-    fn close_terminal(&mut self, a: Addr, cx: &mut Context<Self>) {
+    pub(super) fn close_terminal(&mut self, a: Addr, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else { return };
         let a2 = a.clone();
         self.run(

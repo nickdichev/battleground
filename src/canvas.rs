@@ -2059,6 +2059,11 @@ impl CanvasView {
             ("restored", 1) => {
                 self.demo_fit_all(viewport);
                 eprintln!("scene: {}", self.scene_report());
+                let todo = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Card { todo: true, .. }));
+                if let Some(NodeKind::Card { body, .. }) = todo.map(|n| &n.kind) {
+                    eprintln!("todo: {body:?}");
+                }
+                eprintln!("archived: {:?} minimized: {:?}", self.archived_cards().iter().map(|c| c.data.text.clone()).collect::<Vec<_>>(), self.nodes.iter().filter(|n| n.minimized).map(|n| n.title.clone()).collect::<Vec<_>>());
                 Some(("restored-fit", 500))
             }
             // Attention, ⌘J and the resume button (labels set from outside).
@@ -2095,6 +2100,57 @@ impl CanvasView {
             ("attn", 3) => {
                 eprintln!("attn resume: {} offered={:?}", self.status, self.offered);
                 Some(("after-resume", 300))
+            }
+            // Region move, minimize, todo card, archive, close.
+            ("ops", 0) => {
+                self.add_card("blue", cards::todo_from_input("alpha; beta"), false, cx);
+                let k = self.regions.iter().position(|r| r.label == "made-here")?;
+                let members = self.nodes_in_region(k);
+                self.regions[k].pos.x += 100.;
+                self.regions[k].pos.y += 50.;
+                for id in &members {
+                    if let Some(i) = self.node_index(*id) {
+                        self.nodes[i].pos.x += 100.;
+                        self.nodes[i].pos.y += 50.;
+                    }
+                }
+                self.save_region(k);
+                self.hold_nodes(&members);
+                let t2 = self.nodes.iter().find(|n| n.addr.as_ref().is_some_and(|a| a.id == "t2"))?.id;
+                self.toggle_minimize(t2);
+                Some(("moved-region", 1500))
+            }
+            ("ops", 1) => {
+                let todo = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Card { todo: true, .. }))?.id;
+                self.set_todo_item(todo, 0, true, cx);
+                self.focused_node = Some(todo);
+                self.add_todo_item("gamma".into(), cx);
+                let note = self.nodes.iter().find(|n| n.title == "Note")?.id;
+                self.archive_cards(vec![note], cx);
+                let t3 = self.nodes.iter().find(|n| n.addr.as_ref().is_some_and(|a| a.id == "t3"))?.addr.clone()?;
+                self.close_terminal(t3, cx);
+                Some(("cards", 2000))
+            }
+            ("ops", 2) => {
+                eprintln!("scene: {}", self.scene_report());
+                let todo = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Card { todo: true, .. }));
+                if let Some(NodeKind::Card { body, .. }) = todo.map(|n| &n.kind) {
+                    eprintln!("todo: {body:?}");
+                }
+                eprintln!("archived: {:?}", self.archived_cards().iter().map(|c| c.data.text.clone()).collect::<Vec<_>>());
+                None
+            }
+            // Put the first remote terminal into the workspace "made-here".
+            ("placeb", 0) => {
+                let i = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| !a.machine.is_local()))?;
+                let r = self.regions.iter().find(|r| r.label == "made-here")?;
+                self.nodes[i].pos = point(r.pos.x + 400., r.pos.y + 300.);
+                self.save_layout(i);
+                Some(("placed", 2500))
+            }
+            ("placeb", 1) => {
+                eprintln!("scene: {}", self.scene_report());
+                None
             }
             // Start-up with a slow machine: what is usable, second by second.
             ("watch", k) if k < 20 => {
