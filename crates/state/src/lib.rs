@@ -17,6 +17,7 @@
 //!         Change::Resynced | Change::Region { .. } | Change::Regions { .. } => { let _ = state.canvas(); }
 //!         Change::Attention { terminal, attention } if attention.needs_user => { /* badge */ }
 //!         Change::ResumeOffered { terminal } => { /* a button on the node */ }
+//!         Change::ResumeWithdrawn { terminal } => { /* the button goes */ }
 //!         _ => {}
 //!     }
 //! }
@@ -94,7 +95,8 @@
 //! [`Change`]s; count only [`Attention::needs_user`]; draw `waiting`
 //! ([`Attention::waiting_on`]) and `done · t3 has it`
 //! ([`Attention::reports_to`]) apart from `done`; [`State::mark_seen`] on
-//! focus; a resume button on [`Change::ResumeOffered`] → [`State::resume`],
+//! focus; a resume button on [`Change::ResumeOffered`] (until
+//! [`Change::ResumeWithdrawn`]) → [`State::resume`],
 //! "resume all" → [`State::resume_all`]; drags → [`Canvas::drop_target`] then
 //! [`State::place`] (on [`Error::did_not_happen`], move it back); nudges and
 //! resizes → [`State::set_layout`], and [`State::flush`] on quit; camera and

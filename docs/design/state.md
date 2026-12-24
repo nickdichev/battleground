@@ -577,7 +577,9 @@ fails, or no `OSC7577_TOKEN`).
   `tcsh`, after a leading `-`. Anything else means the text would land in a
   program, so nothing is offered.
 - **Only on a click.** A `watch` client emits `Change::ResumeOffered`; the
-  app shows a button on the node and **"resume all"** per machine.
+  app shows a button on the node and **"resume all"** per machine, until
+  `Change::ResumeWithdrawn` (claimed here or by another client, no longer a
+  bare shell, or gone).
   `resume(t, go)` types, or dismisses (claims, types nothing);
   `resume_all(machine)` resumes each offered terminal there. Nothing types
   by itself, after a recovery or a reboot alike. `bgr` never claims.
@@ -677,7 +679,7 @@ pub enum Change {
     Mail { to, from: Option<Addr>, n },   // a new message (the app's envelope); not on start or resync
     Mailbox { terminal, unread },
     Attention { terminal, attention },    // only when the computed value changes
-    ResumeOffered { terminal }, Restored { terminal, result },
+    ResumeOffered { terminal }, ResumeWithdrawn { terminal }, Restored { terminal, result },
     Terminal { addr, change: hcclient::Change }, Machine { name, link: Option<Link> /* None: removed */ },
     WriteFailed { what, error },          // a queued write refused, out of budget, or expired
     Resynced,

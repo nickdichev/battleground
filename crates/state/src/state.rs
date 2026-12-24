@@ -73,6 +73,9 @@ pub enum Change {
     /// Only when the computed value changes.
     Attention { terminal: Addr, attention: Attention },
     ResumeOffered { terminal: Addr },
+    /// An offer went: claimed (here or by another client), or the terminal
+    /// isn't a bare shell any more, or is gone. The button goes.
+    ResumeWithdrawn { terminal: Addr },
     Restored { terminal: Addr, result: Result<(), Error> },
     Terminal { addr: Addr, change: hc::Change },
     /// `None`: removed.
@@ -918,7 +921,6 @@ impl State {
         let token = keys::new_token();
         let id = t.id.clone();
         let won = self.inner.update(&t.machine, keys::RESTORE, |c| Ok(ops::restore_claim(c, &id, pid, &token, now_ms()))).await?;
-        self.inner.lock().offered.remove(t);
         if !won || !go {
             return Ok(());
         }

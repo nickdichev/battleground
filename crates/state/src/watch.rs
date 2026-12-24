@@ -561,6 +561,9 @@ fn recompute(inner: &Inner, tell: bool) -> Option<u64> {
         for a in offered.difference(&st.offered) {
             changes.push(Change::ResumeOffered { terminal: a.clone() });
         }
+        for a in st.offered.difference(&offered) {
+            changes.push(Change::ResumeWithdrawn { terminal: a.clone() });
+        }
         st.offered = offered;
     }
     if tell {

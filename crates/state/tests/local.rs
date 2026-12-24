@@ -439,9 +439,11 @@ fn the_resume_fallback_types_only_on_a_click() {
     let restore = json!({"v": 1, "argv": ["printf", "<%s>\\n", "line one\nline 'two'\u{1}end"], "pid": 1}).to_string();
     within(T, w.client().label(&z, &std::collections::BTreeMap::from([("bg.restore".to_string(), restore)]))).unwrap();
     until(T, "offered", || w.resume_offered(&z));
-    // Dismissed: claimed, nothing typed.
+    // Dismissed by another client: claimed, nothing typed; this app's
+    // button goes.
     let before = within(T, w.client().read(&z, 0)).unwrap().text;
-    within(T, w.resume(&z, false)).unwrap();
+    within(T, other.resume(&z, false)).unwrap();
+    expect(&e, T, "withdrawn", |c| matches!(c, Change::ResumeWithdrawn { terminal } if *terminal == z));
     assert!(!w.resume_offered(&z));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(within(T, w.client().read(&z, 0)).unwrap().text, before);
