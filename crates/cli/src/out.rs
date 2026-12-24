@@ -149,12 +149,19 @@ pub fn mail_json(m: &Mail) -> Value {
     })
 }
 
-/// Mail as text an agent reads well.
+/// Mail as text an agent reads well. Every body line is indented by two
+/// spaces, so a body can't forge a header (`--- message 9 from o`): only
+/// headers start a line.
 pub fn format_mail(mail: &[Mail]) -> String {
     let mut out = String::new();
     for m in mail {
         let to = if crate::ctx::is_terminal_id(&m.address) { String::new() } else { format!(" (to {})", clean(&m.address)) };
-        out.push_str(&format!("--- message {} from {}{to}\n{}\n", m.n, clean(&m.from_name), clean_text(m.body.trim_end())));
+        out.push_str(&format!("--- message {} from {}{to}\n", m.n, clean(&m.from_name)));
+        for line in clean_text(m.body.trim_end()).lines() {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out
 }

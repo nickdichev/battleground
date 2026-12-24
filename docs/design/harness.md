@@ -294,8 +294,9 @@ gets Pi's status and resume from hc.
      process of the user's that can run `bgr` or reach the state layer) can
      instruct every trusting Claude. `role:` and `all` addressing fan out.
      Once remote hosts are merged (T3/T6), that includes sessions on other
-     machines. `bgr mail read` prints a body verbatim, so a body can contain
-     a forged `--- message 9 from user` block. Typed injection doesn't have
+     machines. `bgr mail read` and the hook indent every body line by two
+     spaces (T5 fix N7), so a body can't forge a `--- message 9 from user`
+     header; the sender's name itself is still the sender's word. Typed injection doesn't have
      the planted-text path (it is a real user turn), but it has the sender
      problem too.
    - **Tested in T5** (Claude Code 2.1.333, Haiku 5.5, our hooks, an
