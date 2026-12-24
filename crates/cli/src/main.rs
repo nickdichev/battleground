@@ -959,8 +959,13 @@ fn type_prompt_in(c: &Ctx, a: &Addr, prompt: &str) -> Result<()> {
     if let Some(why) = c.state.typing_held(&now) {
         bail!("{a} started, but it is blocked ({why}), so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
     }
-    // hc types after its wait for quiet; `if`: only if the program's own
-    // status is still the one just read then.
+    // Working, with hooks that run: a dialog it opens while hc waits for
+    // quiet may show only in its hook, so hc's check wouldn't see it.
+    if c.state.attention_of(&now, now_ms()).state == Shown::Working && state::attention::hook_live(&now) {
+        bail!("{a} started, but it is working, so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
+    }
+    // hc types after its wait for quiet; `if idle`: only if the program's
+    // own status still says idle then (hc refuses a blocked one itself).
     match block(c.client.send_text_if(a, prompt, false, state::typing_if(&now))) {
         Err(e) if e.is_status_mismatch() => {
             bail!("{a} started, but its status changed before the prompt could be typed, so it wasn't; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it")

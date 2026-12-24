@@ -719,13 +719,22 @@ the dialog (on ExitPlanMode it approves the plan), and a hook-only block
 inbox. That hold covers every signal **at the check**; hc types later, once
 the program is quiet (up to ~60 s for a person's draft), and then re-checks
 only its own 7501 status. So two more rules cover a dialog that opens in that
-wait: a Claude its hook calls `working` gets neither a nudge nor an
-injection (its next PostToolUse or Stop hook hands the mail over, sooner than
-typing would), and where the recipient reports a 7501 status of `idle` or
-`working`, it goes to hc as `terminal.send`'s `if` (`send_text_if`,
-`state::typing_if`): hc types only if that is still the status when it
-types, else nothing (`status_mismatch`, so `typed: false`). `spawn --type`
-does the same. Each `Sent` says what happened:
+wait: a `working` Claude whose hooks run (its hook's report is for the
+program running now, in any state: `attention::hook_live`) gets neither a
+nudge nor an injection, whichever of its hook and its 7501 status is newer
+(the two come within ~0.1 s of each other at a turn's start, and a hook-only
+dialog leaves 7501 at `working`); its next PostToolUse or Stop hook hands
+the mail over, sooner than typing would. And where the recipient's 7501
+status is `idle`, that goes to hc as `terminal.send`'s `if`
+(`send_text_if`, `state::typing_if`): hc types only if it still says `idle`
+when it types, else nothing (`status_mismatch`, so `typed: false`). `if` is
+passed for `idle` only: hc refuses a 7501 block itself, and a `working`
+Claude without our hooks (started by hand) is typed into once it is quiet
+(its turn ended) or hc's wait for that ends (Claude queues it), where `if:
+working` had a turn that ends in that wait get nothing, and no hook would
+ever hand it the mail. `spawn
+--type` does the same, and refuses (the id printed) a `working` program
+whose hooks run. Each `Sent` says what happened:
 `typed` (the whole message, taken by hc, then marked read) or not (it waits in
 the inbox: a plain program, a blocked one, or one hc found never quiet), and
 `nudged`; `bgr mail send` prints `"delivery": "typed" | "inbox"`. Nothing

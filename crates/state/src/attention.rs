@@ -111,11 +111,24 @@ pub fn blocked_signal(t: &TerminalInfo) -> Option<&'static str> {
     if t.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error")) {
         return Some("its program says it is blocked");
     }
-    let hook = t.labels.get(labels::HOOK).filter(|v| !v.is_empty()).and_then(|s| Hook::parse(s));
-    if hook.is_some_and(|h| h.pid.is_some() && h.pid == t.pid && h.status.state == HState::Blocked) {
+    if live_hook(t).is_some_and(|h| h.status.state == HState::Blocked) {
         return Some("its hook says it is blocked");
     }
     None
+}
+
+/// `t`'s hook report, while its pid is the terminal's (any state).
+fn live_hook(t: &TerminalInfo) -> Option<Hook> {
+    let hook = t.labels.get(labels::HOOK).filter(|v| !v.is_empty()).and_then(|s| Hook::parse(s))?;
+    (hook.pid.is_some() && hook.pid == t.pid).then_some(hook)
+}
+
+/// The program running in `t` has hooks that run: its hook's report is
+/// for this pid, in any state, whichever of it and the program's own
+/// status (OSC 7501) is newer. Its next hook can hand it its mail, and a
+/// dialog it opens may show only in a hook, never in that status.
+pub fn hook_live(t: &TerminalInfo) -> bool {
+    live_hook(t).is_some()
 }
 
 impl Facts {

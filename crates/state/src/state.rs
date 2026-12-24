@@ -322,14 +322,15 @@ pub(crate) fn typed(s: &str) -> String {
 }
 
 /// A terminal's name for labels and mail: `bg.name`, else its program.
-/// The program's own status (OSC 7501) when it is one hc can be asked to
-/// still see when it types (`terminal.send`'s `if`): `idle` or `working`.
+/// The program's own status (OSC 7501) when hc is to be asked to still
+/// see it when it types (`terminal.send`'s `if`): `idle` only. hc itself
+/// refuses a status that says blocked, and types into a `working`
+/// program once it is quiet or hc's wait for that ends (Claude queues it),
+/// as a Claude without our hooks needs: with `if: working`, a turn that
+/// ends in that wait would get nothing, for good. One whose hooks run
+/// isn't typed into while it works ([`attention::hook_live`]).
 pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
-    match t.status.as_ref()?.state.as_str() {
-        "idle" => Some("idle"),
-        "working" => Some("working"),
-        _ => None,
-    }
+    (t.status.as_ref()?.state == "idle").then_some("idle")
 }
 
 pub(crate) fn name_of(t: &TerminalInfo) -> String {
@@ -830,10 +831,12 @@ impl State {
             let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
             let policy = harness::for_argv(&t.argv).mail();
             let att = self.attention(&t.addr, now_ms());
-            // Working by its hook: its next hook (PostToolUse, Stop) hands
-            // the mail over, sooner than typing, and never into a dialog it
-            // opens while hc waits for quiet (hc sees no hook's status).
-            let hooked_and_busy = policy.hooks && att.state == Shown::Working && att.source == Some(harness::Source::Hook);
+            // Working, with hooks that run (whichever of the hook and the
+            // program's own status is newer): its next hook (PostToolUse,
+            // Stop) hands the mail over, sooner than typing, and never into
+            // a dialog it opens while hc waits for quiet (hc sees no hook's
+            // status, and the program's own may still say working).
+            let hooked_and_busy = policy.hooks && att.state == Shown::Working && attention::hook_live(t);
             let h = harness::for_argv(&t.argv);
             let text = match d {
                 Delivery::Inject if policy.inject && !hooked_and_busy => Some(h.inject_text(&from_name, &typed(body))),

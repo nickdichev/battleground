@@ -594,9 +594,11 @@ fn nothing_is_typed_into_a_blocked_agent() {
 
 /// R1: a dialog that opens while hc waits to type gets nothing. hc types
 /// only after the program goes quiet, so a block that starts in that wait
-/// is past `send_mail`'s check. An agent its hook calls working gets the
-/// message from its next hook instead; one whose own status (OSC 7501)
-/// says idle is typed into only if hc still sees idle when it types.
+/// is past `send_mail`'s check. An agent working with hooks that run gets
+/// the message from its next hook instead, whichever of its hook and its
+/// own status (OSC 7501) is newer; one whose own status says idle is typed
+/// into only if hc still sees idle when it types. One without our hooks
+/// that works is typed into once its turn ends.
 #[test]
 fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     let hc = need_hc!();
@@ -622,6 +624,54 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     let (stdout, _, _) = hook(&c, &ag, &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
     assert!(stdout.contains("approve-me"), "{stdout}");
     assert_eq!(c.info(&ag)["unread"], 0);
+
+    // The same, but its own status says working 0.3 s after its hook did,
+    // so that status is the newer: still held.
+    let newer = c.script(
+        "newer-agent",
+        &format!("'{bgr}' status working\nsleep 0.3\nprintf '\\033]7501;state=working:app=x\\007'\ni=0; while [ $i -lt 30 ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve it?'\necho; echo 'Approve it?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-newer'\nexec cat"),
+    );
+    let dir = c.dir.join("newer");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&newer, dir.join("claude")).unwrap();
+    let ag3 = c.spawn(&["--name", "ag3", "--", dir.join("claude").to_str().unwrap()]);
+    wait_for("the spinner, by its own status", || c.bgr(&["read", "ag3"]).contains("spin") && c.attention(&ag3)["signal"] == "program_status" && c.attention(&ag3)["state"] == "working");
+    let sent = c.json(&["mail", "send", "ag3", "approve-me-too", "--via", "inject"]);
+    assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
+    wait_for("the dialog", || c.bgr(&["read", "ag3"]).contains("Approve it?") && c.attention(&ag3)["state"] == "blocked");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!c.dir.join("dialog-newer").exists(), "typed into the dialog: {:?}", std::fs::read_to_string(c.dir.join("dialog-newer")));
+    assert_eq!(c.info(&ag3)["unread"], 1);
+    let (stdout, _, _) = hook(&c, &ag3, &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
+    assert!(stdout.contains("approve-me-too"), "{stdout}");
+    assert_eq!(c.info(&ag3)["unread"], 0);
+
+    // Without our hooks, working by its own status, and its turn ends
+    // while hc waits for quiet (here 1 s after the send): typed then, into
+    // its prompt (`if: working` would find it idle and type nothing, for
+    // good). What came before the prompt is drained, so the prompt reads
+    // only what came after. It starts idle, as Claude does, and works only
+    // past hc's startup age (~5 s: hc doesn't type into a younger program
+    // whose output hasn't settled).
+    let plain = c.script(
+        "plain-agent",
+        &format!("printf '\\033]7501;state=idle:app=x\\007'; echo started; sleep 6\nprintf '\\033]7501;state=working:app=x\\007'\ni=0; while [ ! -e '{d}/end-turn' ]; do printf 'work %s\\r' $i; sleep 0.1; i=$((i+1)); done\nstty -icanon min 0 time 1; cat > '{d}/drained-plain'; stty icanon\nprintf '\\033]7501;state=idle:app=x\\007'\necho; echo 'Your turn:'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/prompt-plain'\nexec cat"),
+    );
+    let dir = c.dir.join("plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&plain, dir.join("claude")).unwrap();
+    let ag4 = c.spawn(&["--name", "ag4", "--", dir.join("claude").to_str().unwrap()]);
+    wait_for("the work", || c.bgr(&["read", "ag4"]).contains("work") && c.attention(&ag4)["state"] == "working");
+    let send = c.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(["mail", "send", "ag4", "after-the-turn", "--via", "inject"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(c.dir.join("end-turn"), "").unwrap();
+    let out = send.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sent[0]["delivery"], "typed", "{sent:#}");
+    wait_for("the prompt read it", || std::fs::read_to_string(c.dir.join("prompt-plain")).is_ok_and(|l| l.contains("after-the-turn")));
+    assert_eq!(std::fs::read_to_string(c.dir.join("drained-plain")).unwrap(), "", "typed before its turn ended");
+    assert_eq!(c.info(&ag4)["unread"], 0);
 
     // Idle by its own status while it draws (so hc waits for quiet), then
     // working, with a dialog no status shows: hc refuses at type time.
