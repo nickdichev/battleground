@@ -1042,6 +1042,10 @@ impl State {
         let info = self.inner.term(t, self.inner.client.get(t)).await?;
         let claims = doc::claims(&self.inner.read(&t.machine, keys::RESTORE).await?.value);
         let r = resume::offered(&info, claims.get(&t.id)).ok_or_else(|| Error::NotFound { what: format!("a resume for {t}") })?;
+        // Refused before the claim, so the button stays offered.
+        if go && let Some(why) = self.typing_held(&info) {
+            return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
+        }
         let pid = info.pid.unwrap_or(0);
         // Fresh per call: the version-checked claim picks exactly one call
         // (a double click, a click while "resume all" runs), and the same
@@ -1068,7 +1072,9 @@ impl State {
             return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
         }
         let line = resume::line(&again, r).ok_or_else(|| Error::Invalid("the command can't be typed into this shell".into()))?;
-        self.inner.term(t, self.inner.client.send_text(t, &line, true)).await
+        // Not `force`: hc's own check stays on for a dialog program started
+        // while it waits for quiet (a blocked shell is refused above).
+        self.inner.term(t, self.inner.client.send_text(t, &line, false)).await
     }
 
     /// "Resume all" on one machine.

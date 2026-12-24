@@ -598,9 +598,12 @@ or no `OSC7577_TOKEN`).
   type once.
 - **The winner** waits for output to settle (`terminal.wait`, 5 s), reads the
   terminal again, and only if it is still the same bare shell types `cd
-  <cwd> && <argv, shell-quoted>` with `terminal.send` and `force`, then emits
-  `Change::Restored`. If it dies, loses the line, or the check fails: a shell
-  in the last folder. An unknown claim types nothing.
+  <cwd> && <argv, shell-quoted>` with `terminal.send`, without `force` (hc's
+  own check stays on, for a dialog program started while it waits for
+  quiet), then emits `Change::Restored`. If it dies, loses the line, or the
+  check fails: a shell in the last folder. An unknown claim types nothing.
+  A click on a terminal any signal calls blocked (`State::typing_held`) is
+  refused **before** the claim, so the resume stays offered.
 
 ## Node references
 

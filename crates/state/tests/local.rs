@@ -425,6 +425,12 @@ fn a_resume_click_types_nothing_into_a_blocked_terminal() {
     assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("blocked")), "{r:?}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!within(T, s.client().read(&t, 0)).unwrap().text.contains("resumed-42"), "typed into a blocked terminal");
+    // Refused before the claim: still offered, and typed once unblocked.
+    assert!(s.resume_offered(&t), "a refused click spent the resume");
+    within(T, s.client().label(&t, &std::collections::BTreeMap::from([("bg.hook".to_string(), String::new())]))).unwrap();
+    within(T, s.refresh()).unwrap();
+    within(T, s.resume(&t, true)).unwrap();
+    until(T, "typed", || within(T, s.client().read(&t, 0)).unwrap().text.contains("resumed-42"));
 }
 
 #[test]
