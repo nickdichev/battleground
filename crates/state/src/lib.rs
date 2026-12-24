@@ -101,7 +101,9 @@
 //! [`State::place`] (on [`Error::did_not_happen`], move it back); nudges and
 //! resizes → [`State::set_layout`], and [`State::flush`] on quit; camera and
 //! panels → [`State::set_view`] at most once a second; first start →
-//! [`State::import_needed`] / [`State::import`].
+//! [`State::import_needed`] / [`State::import`]. Draw attention from the
+//! latest [`Change::Attention`] per terminal, not by calling
+//! [`State::attention`] per node per frame (each call clones every record).
 //!
 //! Strings from documents and labels are untrusted: `bgr` strips control
 //! characters before printing them ([`clean`]); the app draws them as text

@@ -434,7 +434,9 @@ impl Client {
     /// `version + 1` with your value, it went in; still at `version`, it
     /// didn't (write again); anything else, someone else wrote it (merge as
     /// for a conflict). [`Error::MachineUnreachable`] means it was refused
-    /// before it went: it did not happen.
+    /// before it went: it did not happen. hc 0.1.23 never answers a value
+    /// nested about 200 deep (it drops the call; the connection stays up),
+    /// so put a timeout around this call, as `crates/state` does.
     pub async fn doc_set(&self, machine: &Machine, name: &str, value: &Value, version: u64) -> Result<u64, Error> {
         self.check(machine)?;
         let mut p = json!({"name": name, "value": value, "version": version});
