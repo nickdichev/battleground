@@ -294,17 +294,27 @@ impl Drop for Alive {
     }
 }
 
-/// Untrusted text (names, labels, messages) without control characters,
-/// for printing to a terminal (`bgr`).
+/// Untrusted text (names, labels, messages) without control characters
+/// and invisible format characters ([`invisible`]), for printing to a
+/// terminal (`bgr`).
 pub fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars().filter(|&c| !c.is_control() && !invisible(c)).collect()
+}
+
+/// Characters that change how text around them shows without showing
+/// themselves: bidirectional overrides and isolates (U+202A-202E,
+/// U+2066-2069, U+061C), zero-width ones and marks (U+200B-200F, U+FEFF),
+/// and the line and paragraph separators (U+2028, U+2029). Untrusted text
+/// can use them to look like something else ("evil" shown as "live").
+pub fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
 }
 
 /// A mail body as typed into a program: without control characters but
 /// newline and tab (escape sequences, `^C`, carriage returns, a paste's
-/// start or end), so it can only arrive as text.
+/// start or end), so it can only arrive as text; nor [`invisible`] ones.
 pub(crate) fn typed(s: &str) -> String {
-    s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+    s.chars().filter(|&c| (!c.is_control() || c == '\n' || c == '\t') && !invisible(c)).collect()
 }
 
 /// A terminal's name for labels and mail: `bg.name`, else its program.

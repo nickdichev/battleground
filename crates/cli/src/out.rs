@@ -4,13 +4,19 @@
 //! [`clean_text`] for multi-line text such as a mail body).
 
 use battleground_harness::Source;
-use battleground_hcclient::{Machine, TerminalInfo};
-use battleground_state::{Access, Attention, CardView, Mail, NodeView, NodeWhat, RegionView, WaitingOn, Why, clean};
+use battleground_hcclient::{Addr, Machine, TerminalInfo};
+use battleground_state::{Access, Attention, CardView, Mail, NodeView, NodeWhat, RegionView, WaitingOn, Why, clean, invisible};
 use serde_json::{Value, json};
 
 /// Multi-line untrusted text: control characters out, but newline and tab.
 pub fn clean_text(s: &str) -> String {
-    s.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t').collect()
+    s.chars().filter(|&c| (!c.is_control() || c == '\n' || c == '\t') && !invisible(c)).collect()
+}
+
+/// An address for printing: its id comes from a core, maybe another
+/// machine's (hcclient doesn't check ids).
+pub fn addr(a: &Addr) -> String {
+    clean(&a.to_string())
 }
 
 pub fn print_json(v: &Value) {
@@ -37,7 +43,7 @@ fn parent_of(t: &TerminalInfo) -> Option<String> {
 
 pub fn attention_json(a: &Attention) -> Value {
     let waiting = match &a.waiting_on {
-        Some(WaitingOn::Children(c)) => json!({"children": c.iter().map(|x| x.to_string()).collect::<Vec<_>>()}),
+        Some(WaitingOn::Children(c)) => json!({"children": c.iter().map(addr).collect::<Vec<_>>()}),
         Some(WaitingOn::Declared { what, until_ms }) => json!({"what": clean(what), "until_ms": until_ms}),
         None => Value::Null,
     };
@@ -49,7 +55,7 @@ pub fn attention_json(a: &Attention) -> Value {
         "signal": a.source.map(|s| match s { Source::Hook => "hook", Source::Program => "program_status" }),
         "since_ms": a.since_ms,
         "needs_user": a.needs_user,
-        "reports_to": a.reports_to.as_ref().map(|r| r.to_string()),
+        "reports_to": a.reports_to.as_ref().map(addr),
         "waiting_on": waiting,
     })
 }
@@ -61,10 +67,10 @@ pub fn attention_words(a: &Attention) -> String {
         s.push_str(&format!(" ({})", clean(k)));
     }
     if let Some(r) = &a.reports_to {
-        s.push_str(&format!(" · {r} has it"));
+        s.push_str(&format!(" · {} has it", addr(r)));
     }
     match &a.waiting_on {
-        Some(WaitingOn::Children(c)) => s.push_str(&format!(" on {}", c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))),
+        Some(WaitingOn::Children(c)) => s.push_str(&format!(" on {}", c.iter().map(addr).collect::<Vec<_>>().join(", "))),
         Some(WaitingOn::Declared { what, .. }) => s.push_str(&format!(" on {}", clean(what))),
         None => {}
     }
@@ -74,7 +80,7 @@ pub fn attention_words(a: &Attention) -> String {
 pub fn terminal_json(t: &TerminalInfo, a: &Attention, unread: u32) -> Value {
     let pwd = t.foreground.as_ref().map(|f| f.cwd.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| t.cwd.clone());
     json!({
-        "id": t.addr.to_string(),
+        "id": addr(&t.addr),
         "name": name_of(t),
         "role": label(t, "bg.role"),
         "tags": tags_of(t),
@@ -103,7 +109,7 @@ pub fn terminal_line(t: &TerminalInfo, a: &Attention) -> String {
     };
     format!(
         "{:>6} {} {:<12} {:<13} {:<24} {:<20} {}",
-        t.addr.to_string(),
+        addr(&t.addr),
         if a.needs_user { "!" } else { " " },
         if name.is_empty() { "-".into() } else { name },
         role,
@@ -120,7 +126,7 @@ pub fn card_json(c: &CardView) -> Value {
         "text": clean_text(&d.text),
         "color": clean(&d.color),
         // As before: the terminal it is pinned to.
-        "session": c.pinned_to.as_ref().map(|t| t.to_string()),
+        "session": c.pinned_to.as_ref().map(addr),
         "author": d.author.as_deref().map(clean),
         "archived": d.archived,
         "min": d.min,
@@ -138,8 +144,8 @@ pub fn machine_name(m: &Machine) -> Option<String> {
 pub fn mail_json(m: &Mail) -> Value {
     json!({
         "id": m.n,
-        "to": m.to.to_string(),
-        "from": m.from.as_ref().map(|f| f.to_string()),
+        "to": addr(&m.to),
+        "from": m.from.as_ref().map(addr),
         "from_name": clean(&m.from_name),
         "address": clean(&m.address),
         "body": clean_text(&m.body),
@@ -181,7 +187,7 @@ fn why(w: &Why) -> &'static str {
 
 pub fn node_json(n: &NodeView) -> Value {
     let (kind, what) = match &n.what {
-        NodeWhat::Terminal(a) => ("terminal", json!(a.to_string())),
+        NodeWhat::Terminal(a) => ("terminal", json!(addr(a))),
         NodeWhat::Card(c) => ("card", json!(c.n)),
         NodeWhat::Placeholder(w) => ("placeholder", json!(why(w))),
     };

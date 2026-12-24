@@ -612,7 +612,7 @@ fn run(cli: Cli) -> Result<()> {
             let (addr, typed) = spawn(&c, s)?;
             let placed = place_new(&c, &addr, region.as_deref(), at);
             let typed = typed.map_or(Ok(()), |p| type_prompt_in(&c, &addr, &p));
-            print_json(&json!({ "id": addr.to_string() }));
+            print_json(&json!({ "id": out::addr(&addr) }));
             placed.with_context(|| format!("{addr} started, but placing it failed"))?;
             typed
         }
@@ -639,7 +639,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(300));
             };
-            print_json(&json!({ "id": addr.to_string(), "browser": key }));
+            print_json(&json!({ "id": out::addr(&addr), "browser": key }));
             Ok(())
         }
         Cmd::List { role, all, human } => {
@@ -724,13 +724,13 @@ fn run(cli: Cli) -> Result<()> {
             for s in &sent {
                 match &s.result {
                     Ok(n) => v.push(json!({
-                        "id": n, "to": s.to.to_string(), "from": me.as_ref().map(|m| m.to_string()),
+                        "id": n, "to": out::addr(&s.to), "from": me.as_ref().map(out::addr),
                         "from_name": from_name.clone().unwrap_or_else(|| "user".into()), "address": clean(&to.to_string()),
                         // typed: in whole, and marked read; inbox: for `bgr mail read` or its next hook.
                         "delivery": if s.typed { "typed" } else { "inbox" }, "nudged": s.nudged,
                     })),
                     Err(e) => {
-                        v.push(json!({"to": s.to.to_string(), "error": ctx::one_line(&e.to_string())}));
+                        v.push(json!({"to": out::addr(&s.to), "error": ctx::one_line(&e.to_string())}));
                         failed.get_or_insert_with(|| (s.to.clone(), e.clone()));
                     }
                 }
@@ -1180,6 +1180,17 @@ mod tests {
         assert_eq!(rect_of("1, 2,3,4").unwrap(), (1.0, 2.0, 3.0, 4.0));
         assert!(rect_of("1,2,3").is_err());
         assert!(point_of("1,nan").is_err());
+    }
+
+    #[test]
+    fn addresses_and_invisible_characters_are_cleaned() {
+        let evil = Addr::local("t1\u{1b}]0;x\u{7}\u{202E}\u{2066}\u{200B}");
+        assert_eq!(out::addr(&evil), "t1]0;x");
+        let a = state::Attention { state: Shown::Done, reports_to: Some(evil.clone()), waiting_on: Some(state::WaitingOn::Children(vec![evil])), ..Default::default() };
+        let words = out::attention_words(&a);
+        assert!(!words.chars().any(|c| c.is_control() || state::invisible(c)), "{words:?}");
+        assert_eq!(clean("li\u{202E}ve\u{FEFF}"), "live");
+        assert_eq!(out::clean_text("a\u{2028}b\nc\u{202D}"), "ab\nc");
     }
 
     #[test]

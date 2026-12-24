@@ -852,11 +852,11 @@ fn trust_mail_with_an_own_system_prompt_is_refused() {
 fn untrusted_strings_and_a_missing_core() {
     let hc = need_hc!();
     let c = Core::new("clean", hc);
-    let t = c.spawn(&["--name", "evil\u{1b}]0;owned\u{7}", "--role", "r\u{1b}[31m", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "evil\u{1b}]0;owned\u{7}\u{202E}", "--role", "r\u{1b}[31m", "--", "/bin/cat"]);
     let list = c.bgr(&["list"]);
     let human = c.bgr(&["list", "-H"]);
     for s in [&list, &human] {
-        assert!(!s.contains('\u{1b}') && !s.contains('\u{7}'), "{s:?}");
+        assert!(!s.contains('\u{1b}') && !s.contains('\u{7}') && !s.contains('\u{202E}'), "{s:?}");
     }
     assert!(human.contains("evil]0;owned"), "{human}");
     c.bgr(&["mail", "send", &t, "hi\u{1b}[2J\nsecond line", "--via", "inbox"]);

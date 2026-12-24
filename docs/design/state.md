@@ -803,8 +803,10 @@ hc has no per-client permissions (Decisions, 2026-12-22). So:
   terminal's own label into it, only on the user's click and while a bare
   shell is its root and foreground; anything able to write the label could
   already `terminal.send`. So a hostile mailbox can't become injection.
-- **Strings are untrusted** (names, `label`, messages, declarations): `bgr`
-  strips control characters; the app draws them as text only. **What a host
+- **Strings are untrusted** (names, `label`, messages, declarations, and
+  terminal ids from another machine's core): `bgr` strips control characters
+  and invisible format characters (`invisible`: bidi overrides and isolates,
+  zero-width ones, U+2028/2029); the app draws them as text only. **What a host
   learns** from a region document on its core is each member's `label`
   (name or program basename and machine; no arguments, URLs or card text).
 
