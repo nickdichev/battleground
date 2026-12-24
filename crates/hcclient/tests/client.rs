@@ -1139,3 +1139,48 @@ fn options_raw_calls_and_concurrency() {
         assert_eq!((d.name, d.version, d.value), (format!("bg-c{i}"), 10, json!(9)));
     }
 }
+
+/// What T4 reads to compute attention: `parent` set once at start (here and
+/// across machines), `outlive_parent`, `turn` and `reported`.
+#[test]
+fn parents_turns_and_reports() {
+    let hc = need_hc!();
+    let p = pair("parent", &hc, None, |_| {});
+    let client = &p.client;
+    let bm = Machine::named("b");
+    let sh = |line: &str| vec!["sh".to_string(), "-c".to_string(), line.to_string()];
+
+    // A program that reports by OSC 7501: working, then done (turn 1).
+    let parent = within(T, client.create(&Spec { argv: sh("printf '\\033]7501;state=working:app=x\\007'; read go; printf '\\033]7501;state=done:app=x\\007'; exec cat"), size: Some((80, 24)), ..Spec::default() })).unwrap();
+    assert_eq!(parent.parent, None);
+    until(T, "reported", || within(T, client.get(&parent.addr)).unwrap().reported);
+    assert_eq!(within(T, client.get(&parent.addr)).unwrap().turn, 0);
+    within(T, client.send_text(&parent.addr, "go", true)).unwrap();
+    until(T, "turn 1", || within(T, client.get(&parent.addr)).unwrap().turn == 1);
+
+    let kid = |parent: Parent, outlive: bool, m: Machine| Spec { machine: m, argv: sh("exec cat"), size: Some((80, 24)), parent, outlive_parent: outlive, ..Spec::default() };
+    let a1 = within(T, client.create(&kid(Parent::Caller(parent.addr.clone()), false, Machine::Local))).unwrap();
+    let a2 = within(T, client.create(&kid(Parent::Of(parent.addr.clone()), true, Machine::Local))).unwrap();
+    assert_eq!(a1.parent.as_deref(), Some(parent.addr.id.as_str()));
+    assert_eq!(a2.parent.as_deref(), Some(parent.addr.id.as_str()));
+    assert!(!a1.reported);
+
+    // On b, a parent on b: read from here as `b/tN`.
+    let bp = within(T, client.create(&kid(Parent::None, false, bm.clone()))).unwrap();
+    let bk = within(T, client.create(&kid(Parent::Of(bp.addr.clone()), false, bm.clone()))).unwrap();
+    let got = within(T, client.get(&bk.addr)).unwrap();
+    eprintln!("b child's parent as read here: {:?}", got.parent);
+    assert_eq!(got.parent.as_deref().and_then(Addr::parse), Some(bp.addr.clone()));
+    // On b, a parent here: b stores this core's id, read here as `tN`.
+    let cross = within(T, client.create(&kid(Parent::Caller(parent.addr.clone()), true, bm.clone()))).unwrap();
+    let got = within(T, client.get(&cross.addr)).unwrap();
+    eprintln!("b child of a local parent, as read here: {:?}", got.parent);
+    assert_eq!(got.parent.as_deref(), Some(parent.addr.id.as_str()));
+
+    // The parent ends: a1 ends with it, a2 (outlive) doesn't.
+    within(T, client.kill(&parent.addr)).unwrap();
+    until(T, "a1 ended", || !within(T, client.get(&a1.addr)).unwrap().is_live());
+    assert!(within(T, client.get(&a2.addr)).unwrap().is_live());
+    assert_eq!(within(T, client.get(&a2.addr)).unwrap().parent.as_deref(), Some(parent.addr.id.as_str()));
+    drop(p);
+}

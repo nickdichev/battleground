@@ -1,0 +1,373 @@
+//! How one operation reaches a document: gate, read, apply, write at the
+//! version read, and retry. See `docs/design/state.md`, "Racing writers".
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use battleground_hcclient::{self as hc, Addr, Client, Machine, TerminalInfo};
+use serde_json::Value;
+
+use crate::attention::Attention;
+use crate::doc::{self, Envelope, Kind};
+use crate::keys::{Cores, NodeRef, Reach};
+use crate::ops::{Cur, Edit};
+use crate::{Change, Error, LayoutChange, Options};
+
+/// A document as last read or written.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Cached {
+    pub version: u64,
+    pub value: Value,
+}
+
+/// Layout changes waiting to be written (debounced).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Queued {
+    pub changes: Vec<LayoutChange>,
+    pub since: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    pub cores: Cores,
+    /// Every document read, by (machine, name).
+    pub docs: BTreeMap<(Machine, String), Cached>,
+    pub terminals: BTreeMap<Addr, TerminalInfo>,
+    /// When this client first saw each terminal end, by the end's time.
+    pub saw_end: BTreeMap<Addr, (u64, u64)>,
+    /// The attention last told (watch).
+    pub told: BTreeMap<Addr, Attention>,
+    pub offered: BTreeSet<Addr>,
+    pub unread: BTreeMap<Addr, u32>,
+    /// Message keys seen per mailbox (watch), so only new ones are told.
+    pub mail_seen: BTreeMap<Addr, BTreeSet<u64>>,
+    pub layout: BTreeMap<NodeRef, Queued>,
+    /// Card numbers per machine as the watch loop last saw them, so a card
+    /// removed (by anyone, this client included) loses its entries.
+    pub cards_seen: BTreeMap<Machine, BTreeSet<u64>>,
+    /// Repair and cleanup run once documents have been quiet this long.
+    pub look_due: Option<Instant>,
+    /// Documents whose change was heard but whose read failed (watch): read
+    /// again from this time, once their machine is usable.
+    pub dirty: BTreeMap<(Machine, String), Instant>,
+}
+
+pub(crate) struct Inner {
+    pub client: Client,
+    pub o: Options,
+    pub watch: bool,
+    pub st: Mutex<Shared>,
+    pub tx: Option<async_channel::Sender<Change>>,
+    pub writes: AtomicUsize,
+    /// Test hook (`Options::lose_replies`).
+    pub lose: AtomicUsize,
+    pub conflicts: AtomicU64,
+    pub closed: AtomicBool,
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+pub(crate) async fn sleep(d: Duration) {
+    async_io::Timer::after(d).await;
+}
+
+/// `f`, or `None` after `d`.
+pub(crate) async fn within<T>(d: Duration, f: impl Future<Output = T>) -> Option<T> {
+    futures_lite::future::or(async { Some(f.await) }, async {
+        sleep(d).await;
+        None
+    })
+    .await
+}
+
+/// Why a write's outcome is unknown.
+enum Outcome {
+    Done,
+    Conflict,
+    Unknown,
+    Refused(Error),
+}
+
+impl Inner {
+    pub fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn emit(&self, c: Change) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(c);
+        }
+    }
+
+    pub fn local_core(&self) -> String {
+        self.lock().cores.local.clone()
+    }
+
+    /// Refresh what this client knows of a machine from hcclient (polled
+    /// every 500 ms there).
+    pub fn refresh_machine(&self, m: &Machine) {
+        if let Machine::Named(n) = m {
+            let info = self.client.machine(n);
+            self.lock().cores.set_machine(n, info);
+        }
+    }
+
+    /// 1. Gate: refuse at once unless the machine is connected.
+    pub fn gate(&self, m: &Machine, doc: &str) -> Result<(), Error> {
+        self.refresh_machine(m);
+        if !self.client.is_connected() {
+            return Err(Error::DidNotHappen { machine: m.clone(), silent: false });
+        }
+        match self.lock().cores.reach(m) {
+            Reach::Usable => Ok(()),
+            Reach::Unreachable { silent } => Err(Error::DidNotHappen { machine: m.clone(), silent }),
+            Reach::TooOld => {
+                let info = m.on().and_then(|n| self.client.machine(n));
+                Err(Error::Client(hc::Error::MachineTooOld {
+                    machine: m.to_string(),
+                    version: info.map(|i| i.version).unwrap_or_default(),
+                    minimum: hc::MIN_VERSION,
+                }))
+            }
+            Reach::NotAdded => Err(Error::Client(hc::Error::MachineUnknown { machine: m.to_string(), hint: None })),
+            Reach::DuplicateCoreId => Err(Error::Unreadable { doc: format!("{doc} on {m} (its core id isn't unique here)") }),
+        }
+    }
+
+    /// The timeout for a call carrying `bytes`: the setting, plus a second
+    /// per 64 KiB (a 768 KiB document on a slow line).
+    fn timeout_for(&self, bytes: usize) -> Duration {
+        self.o.call_timeout + Duration::from_secs((bytes / 65_536) as u64)
+    }
+
+    pub fn cached(&self, m: &Machine, name: &str) -> Option<Cached> {
+        self.lock().docs.get(&(m.clone(), name.to_string())).cloned()
+    }
+
+    /// Keep a copy, unless one at least as new is there.
+    pub fn store(&self, m: &Machine, name: &str, version: u64, value: Value) -> bool {
+        let mut st = self.lock();
+        let k = (m.clone(), name.to_string());
+        if st.docs.get(&k).is_some_and(|c| c.version >= version) {
+            return false;
+        }
+        st.docs.insert(k, Cached { version, value });
+        true
+    }
+
+    /// Read a document now (and keep it).
+    pub async fn read(&self, m: &Machine, name: &str) -> Result<Cached, Error> {
+        self.gate(m, name)?;
+        let r = within(self.timeout_for(0), self.client.doc_get(m, name)).await;
+        match r {
+            Some(Ok(d)) => {
+                self.store(m, name, d.version, d.value.clone());
+                Ok(self.cached(m, name).filter(|c| c.version >= d.version).unwrap_or(Cached { version: d.version, value: d.value }))
+            }
+            Some(Err(e)) => Err(self.client_error(m, e)),
+            // A read that times out changed nothing: the machine isn't answering.
+            None => Err(Error::DidNotHappen { machine: m.clone(), silent: true }),
+        }
+    }
+
+    /// The cached copy, else a read.
+    pub async fn get(&self, m: &Machine, name: &str) -> Result<Cached, Error> {
+        match self.cached(m, name) {
+            Some(c) => Ok(c),
+            None => self.read(m, name).await,
+        }
+    }
+
+    /// An hcclient error as a state error: refused before sending is
+    /// "did not happen".
+    pub fn client_error(&self, m: &Machine, e: hc::Error) -> Error {
+        match e {
+            hc::Error::MachineUnreachable { .. } | hc::Error::NotConnected => Error::DidNotHappen { machine: m.clone(), silent: false },
+            hc::Error::MachineSilent { .. } => Error::DidNotHappen { machine: m.clone(), silent: true },
+            e => Error::Client(e),
+        }
+    }
+
+    pub fn check_envelope(kind: Kind, name: &str, v: &Value) -> Result<(), Error> {
+        match doc::envelope(kind, v) {
+            Envelope::Newer(v) => Err(Error::ReadOnly { doc: name.into(), v }),
+            Envelope::Unreadable => Err(Error::Unreadable { doc: name.into() }),
+            Envelope::Ok | Envelope::Absent => Ok(()),
+        }
+    }
+
+    /// Check a document an operation will write, before its first write:
+    /// connected, not read-only, not unreadable.
+    pub async fn precheck(&self, m: &Machine, name: &str) -> Result<(), Error> {
+        let c = self.get(m, name).await?;
+        Self::check_envelope(Kind::of_name(name).unwrap_or(Kind::Region), name, &c.value)
+    }
+
+    /// The test hook: stop as if the process died here.
+    fn halt(&self) -> Result<(), Error> {
+        match self.o.halt_after_writes {
+            Some(n) if self.writes.load(Ordering::SeqCst) >= n => Err(Error::Halted),
+            _ => Ok(()),
+        }
+    }
+
+    async fn set(&self, m: &Machine, name: &str, v: &Value, version: u64) -> Outcome {
+        if let Err(e) = self.halt() {
+            return Outcome::Refused(e);
+        }
+        let d = self.timeout_for(doc::size_of(v));
+        match within(d, self.client.doc_set(m, name, v, version)).await {
+            Some(Ok(_)) if self.lose.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() => {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Outcome::Unknown
+            }
+            Some(Ok(nv)) => {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                self.store(m, name, nv, v.clone());
+                Outcome::Done
+            }
+            Some(Err(hc::Error::Conflict { .. })) => Outcome::Conflict,
+            Some(Err(e)) if e.may_have_happened() => Outcome::Unknown,
+            Some(Err(e)) => Outcome::Refused(self.client_error(m, e)),
+            None => Outcome::Unknown,
+        }
+    }
+
+    /// Wait for the machine's line (and the local connection) until
+    /// `until`; true when it is back.
+    async fn wait_line(&self, m: &Machine, until: Instant) -> bool {
+        loop {
+            if self.gate(m, "").is_ok() {
+                return true;
+            }
+            if Instant::now() >= until || self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Apply one operation to one document: read (the cache, if there is
+    /// one), apply, write at the version read. A conflict reads again and
+    /// applies again, backing off (5 ms doubling to 200 ms, with jitter)
+    /// within `conflict_budget`; an unknown outcome waits for the line
+    /// (or not at all, after a timeout with the line still up), reads and
+    /// applies again, until `pending_expiry`.
+    pub async fn update<R>(&self, m: &Machine, name: &str, mut f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
+        let kind = Kind::of_name(name).unwrap_or(Kind::Region);
+        self.gate(m, name)?;
+        let started = Instant::now();
+        let mut backoff = Duration::from_millis(5);
+        let mut unknown_since: Option<Instant> = None;
+        let mut fresh = false;
+        loop {
+            let read = if fresh { self.read(m, name).await } else { self.get(m, name).await };
+            let cur = match read {
+                Ok(c) => c,
+                // While the outcome is unknown, a refused read is the line
+                // still down: keep waiting.
+                Err(e) if unknown_since.is_some() && (e.did_not_happen() || matches!(e, Error::MayNotHaveBeenSaved { .. })) => {
+                    // A read that times out leaves the line "up" (hcclient
+                    // holds `Silent` off while a call is out), so the wait
+                    // returns at once: the expiry is checked here too.
+                    let since = unknown_since.expect("checked");
+                    if since.elapsed() >= self.o.pending_expiry || !self.wait_line(m, since + self.o.pending_expiry).await {
+                        return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            Self::check_envelope(kind, name, &cur.value)?;
+            let (new, r) = match f(Cur::new(cur.version, &cur.value))? {
+                Edit::Keep(r) => return Ok(r),
+                Edit::Write(v, r) => (v, r),
+            };
+            if new == cur.value {
+                return Ok(r);
+            }
+            match self.set(m, name, &new, cur.version).await {
+                Outcome::Done => return Ok(r),
+                Outcome::Conflict => {
+                    self.conflicts.fetch_add(1, Ordering::SeqCst);
+                    if started.elapsed() >= self.o.conflict_budget {
+                        return Err(Error::Busy);
+                    }
+                    let jitter = fastrand::u64(0..=backoff.as_millis() as u64);
+                    sleep(Duration::from_millis(jitter)).await;
+                    backoff = (backoff * 2).min(Duration::from_millis(200));
+                    fresh = true;
+                }
+                Outcome::Unknown => {
+                    let since = *unknown_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= self.o.pending_expiry {
+                        return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
+                    }
+                    // Reads again at once if the line is still up (a
+                    // timeout); else when it is back.
+                    if !self.wait_line(m, since + self.o.pending_expiry).await {
+                        return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
+                    }
+                    fresh = true;
+                }
+                Outcome::Refused(e) if unknown_since.is_some() && e.did_not_happen() => {
+                    fresh = true;
+                    let since = unknown_since.expect("checked");
+                    if since.elapsed() >= self.o.pending_expiry || !self.wait_line(m, since + self.o.pending_expiry).await {
+                        return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
+                    }
+                }
+                Outcome::Refused(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Write `value` at exactly `version` (a delete's `null`), with the same
+    /// handling of unknown outcomes as [`Self::update`]. `Ok(false)`: a
+    /// conflict.
+    pub async fn set_at(&self, m: &Machine, name: &str, value: &Value, version: u64) -> Result<bool, Error> {
+        self.gate(m, name)?;
+        let since = Instant::now();
+        loop {
+            match self.set(m, name, value, version).await {
+                Outcome::Done => return Ok(true),
+                Outcome::Conflict => {
+                    self.conflicts.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                Outcome::Refused(e) => return Err(e),
+                Outcome::Unknown => {
+                    // It went in if the document is now at version + 1 with
+                    // our value; at `version` it didn't (write again). A
+                    // read that fails leaves it unknown: read again once
+                    // the line is back, until the expiry.
+                    let c = loop {
+                        if since.elapsed() >= self.o.pending_expiry || !self.wait_line(m, since + self.o.pending_expiry).await {
+                            return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
+                        }
+                        match self.read(m, name).await {
+                            Ok(c) => break c,
+                            Err(e) if e.did_not_happen() => {}
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    if c.version == version + 1 && &c.value == value {
+                        return Ok(true);
+                    }
+                    if c.version != version {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn host_name(&self, m: &Machine) -> String {
+        self.client.host_name(m).filter(|h| !h.is_empty()).unwrap_or_else(|| m.to_string())
+    }
+}

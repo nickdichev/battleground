@@ -1,0 +1,486 @@
+//! The common shape of every document, and typed views of their contents.
+//!
+//! Views are for reading only. Writes edit the JSON in place (see
+//! `ops.rs`), touching only the fields an operation owns, so fields and
+//! entries this client doesn't know survive every write. Entries are parsed
+//! one by one: one that doesn't parse is kept verbatim and isn't used.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value};
+
+/// The schema version this client writes.
+pub const V: u64 = 1;
+
+/// Numbers are clamped when used.
+pub const MAX_POS: f64 = 1e7;
+pub const MAX_SIZE: f64 = 1e6;
+/// What is used of a document; the rest is ignored, kept, and logged.
+pub const MAX_REGIONS: usize = 1_000;
+pub const MAX_NODES: usize = 5_000;
+pub const MAX_CARDS: usize = 10_000;
+pub const MAX_MAIL: usize = 1_000;
+/// `placed` saturates here: the largest integer a double holds exactly.
+pub const MAX_STAMP: u64 = 1 << 53;
+/// A node entry's `label`, in characters.
+pub const MAX_LABEL: usize = 64;
+
+/// What a document says it is (`"bg"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Regions,
+    Region,
+    Cards,
+    Mail,
+    Restore,
+    View,
+    Import,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Regions => "regions",
+            Kind::Region => "region",
+            Kind::Cards => "cards",
+            Kind::Mail => "mail",
+            Kind::Restore => "restore",
+            Kind::View => "view",
+            Kind::Import => "import",
+        }
+    }
+
+    /// The kind a document of this name must be, if it is one of ours.
+    pub fn of_name(name: &str) -> Option<Kind> {
+        Some(match name {
+            "bg-regions" => Kind::Regions,
+            "bg-cards" => Kind::Cards,
+            "bg-restore" => Kind::Restore,
+            "bg-view" => Kind::View,
+            "bg-import" => Kind::Import,
+            n if n.starts_with("bg-r-") => Kind::Region,
+            n if n.starts_with("bg-mail-") => Kind::Mail,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether a document can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Envelope {
+    /// `null`: never written, or deleted.
+    Absent,
+    /// This version or an older one (upgraded when written).
+    Ok,
+    /// A newer schema: read what can be read, write nothing.
+    Newer(u64),
+    /// Not an object, another `bg`, or a `v` that isn't a number: shown,
+    /// never written.
+    Unreadable,
+}
+
+pub fn envelope(kind: Kind, v: &Value) -> Envelope {
+    let Some(o) = v.as_object() else {
+        return if v.is_null() { Envelope::Absent } else { Envelope::Unreadable };
+    };
+    if o.get("bg").and_then(Value::as_str) != Some(kind.as_str()) {
+        return Envelope::Unreadable;
+    }
+    match o.get("v").and_then(Value::as_f64) {
+        Some(n) if n.is_finite() && n > V as f64 => Envelope::Newer(n.min(u64::MAX as f64) as u64),
+        Some(n) if n.is_finite() => Envelope::Ok,
+        _ => Envelope::Unreadable,
+    }
+}
+
+/// The document to write: what was read (upgraded to this version), or a
+/// fresh one when there was none.
+pub fn begin(kind: Kind, cur: &Value) -> Map<String, Value> {
+    let mut m = cur.as_object().cloned().unwrap_or_default();
+    m.insert("bg".into(), kind.as_str().into());
+    m.insert("v".into(), V.into());
+    m
+}
+
+/// A sub-object, made if absent or not an object.
+pub fn obj<'a>(m: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+    if !m.get(key).is_some_and(Value::is_object) {
+        m.insert(key.into(), Value::Object(Map::new()));
+    }
+    m.get_mut(key).and_then(Value::as_object_mut).expect("just made")
+}
+
+pub fn clamp_pos(v: f64) -> f64 {
+    v.clamp(-MAX_POS, MAX_POS)
+}
+
+/// A finite number, else `None`.
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| n.is_finite())
+}
+
+/// `Some(None)` when absent, `Some(Some(x))` when a value of the right
+/// type, `None` when present with the wrong type.
+fn field<T>(o: &Map<String, Value>, k: &str, f: impl Fn(&Value) -> Option<T>) -> Option<Option<T>> {
+    match o.get(k) {
+        None | Some(Value::Null) => Some(None),
+        Some(v) => f(v).map(Some),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    /// `home`'s fixed rect: its entries' positions are absolute.
+    pub const HOME: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+
+    pub fn parse(v: &Value) -> Option<Rect> {
+        let o = v.as_object()?;
+        let g = |k: &str| o.get(k).and_then(num);
+        Some(Rect {
+            x: clamp_pos(g("x")?),
+            y: clamp_pos(g("y")?),
+            w: g("w")?.clamp(1.0, MAX_SIZE),
+            h: g("h")?.clamp(1.0, MAX_SIZE),
+        })
+    }
+
+    pub fn to_value(self) -> Value {
+        serde_json::json!({"x": self.x, "y": self.y, "w": self.w, "h": self.h})
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+}
+
+/// One node's entry in a region document, parsed.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Entry {
+    /// Relative to the region's corner; `None`: automatic placement.
+    pub pos: Option<(f64, f64)>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub min: Option<bool>,
+    pub min_workers: Option<bool>,
+    pub lock_workers: Option<bool>,
+    /// When the move that put it here was made; `0`: an automatic entry.
+    pub placed: u64,
+    pub label: Option<String>,
+}
+
+impl Entry {
+    /// `None` when unusable: a known field of the wrong type, a
+    /// non-finite number, only one of `x`/`y`, or a `placed` that isn't an
+    /// integer in [0, 2^53].
+    pub fn parse(v: &Value) -> Option<Entry> {
+        let o = v.as_object()?;
+        let x = field(o, "x", num)?;
+        let y = field(o, "y", num)?;
+        let pos = match (x, y) {
+            (Some(x), Some(y)) => Some((clamp_pos(x), clamp_pos(y))),
+            (None, None) => None,
+            _ => return None,
+        };
+        let placed = o.get("placed")?.as_u64().filter(|&p| p <= MAX_STAMP)?;
+        let dim = |lo: u64, hi: u64| move |v: &Value| v.as_u64().map(|n| n.clamp(lo, hi) as u16);
+        Some(Entry {
+            pos,
+            cols: field(o, "cols", dim(2, 1000))?,
+            rows: field(o, "rows", dim(2, 500))?,
+            min: field(o, "min", Value::as_bool)?,
+            min_workers: field(o, "min_workers", Value::as_bool)?,
+            lock_workers: field(o, "lock_workers", Value::as_bool)?,
+            placed,
+            label: field(o, "label", |v| v.as_str().map(|s| s.chars().take(MAX_LABEL).collect()))?,
+        })
+    }
+}
+
+/// Who made a region.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Created {
+    pub ms: u64,
+    /// The creating terminal; absent for the user.
+    pub by: Option<String>,
+    /// The creating operation's token.
+    pub op: Option<String>,
+}
+
+/// A region document, parsed.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RegionData {
+    pub name: String,
+    pub color: Option<String>,
+    /// `None` when absent or unusable (a home region uses [`Rect::HOME`]).
+    pub rect: Option<Rect>,
+    pub meta: BTreeMap<String, String>,
+    pub created: Created,
+    /// Every node key, with its entry if usable (unknown kinds included).
+    /// At most [`MAX_NODES`], in key order.
+    pub nodes: Vec<(String, Option<Entry>)>,
+    /// Entries past the limit, ignored.
+    pub ignored: usize,
+}
+
+impl RegionData {
+    pub fn parse(v: &Value) -> RegionData {
+        let Some(o) = v.as_object() else { return RegionData::default() };
+        let s = |k: &str| o.get(k).and_then(Value::as_str).map(String::from);
+        let meta = o
+            .get("meta")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        let created = o
+            .get("created")
+            .and_then(Value::as_object)
+            .map(|c| Created {
+                ms: c.get("ms").and_then(Value::as_u64).unwrap_or(0),
+                by: c.get("by").and_then(Value::as_str).map(String::from),
+                op: c.get("op").and_then(Value::as_str).map(String::from),
+            })
+            .unwrap_or_default();
+        let all = o.get("nodes").and_then(Value::as_object);
+        let nodes: Vec<_> = all.into_iter().flatten().take(MAX_NODES).map(|(k, v)| (k.clone(), Entry::parse(v))).collect();
+        let ignored = all.map_or(0, |a| a.len().saturating_sub(MAX_NODES));
+        RegionData {
+            name: s("name").unwrap_or_default(),
+            color: s("color").filter(|c| valid_color(c)),
+            rect: o.get("rect").and_then(Rect::parse),
+            meta,
+            created,
+            nodes,
+            ignored,
+        }
+    }
+}
+
+/// `#rrggbb`.
+pub fn valid_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `bg-regions`, parsed: ids and when each was made, oldest first (the
+/// drawing order). Only valid ids; at most [`MAX_REGIONS`].
+pub fn index_entries(v: &Value) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = v
+        .get("regions")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| crate::keys::valid_region_id(id))
+        .map(|(id, e)| (id.clone(), e.get("ms").and_then(Value::as_u64).unwrap_or(0)))
+        .collect();
+    out.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+    out.truncate(MAX_REGIONS);
+    out
+}
+
+/// Where a pinned card sits: on a terminal of the same core.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    pub t: String,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+/// A card, parsed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardData {
+    pub n: u64,
+    pub text: String,
+    pub color: String,
+    pub author: Option<String>,
+    pub w: Option<f64>,
+    pub h: Option<f64>,
+    pub min: bool,
+    pub archived: bool,
+    pub pin: Option<Pin>,
+    pub op: Option<String>,
+    pub ms: u64,
+}
+
+impl CardData {
+    pub fn parse(n: u64, v: &Value) -> Option<CardData> {
+        let o = v.as_object()?;
+        let size = |v: &Value| num(v).map(|n| n.clamp(40.0, 4000.0));
+        let pin = match o.get("pin") {
+            None | Some(Value::Null) => None,
+            Some(p) => {
+                let p = p.as_object()?;
+                Some(Pin {
+                    t: p.get("t")?.as_str()?.into(),
+                    dx: clamp_pos(field(p, "dx", num)?.unwrap_or(0.0)),
+                    dy: clamp_pos(field(p, "dy", num)?.unwrap_or(0.0)),
+                })
+            }
+        };
+        Some(CardData {
+            n,
+            text: field(o, "text", |v| v.as_str().map(String::from))?.unwrap_or_default(),
+            color: field(o, "color", |v| v.as_str().map(String::from))?.unwrap_or_else(|| "yellow".into()),
+            author: field(o, "author", |v| v.as_str().map(String::from))?,
+            w: field(o, "w", size)?,
+            h: field(o, "h", size)?,
+            min: field(o, "min", Value::as_bool)?.unwrap_or(false),
+            archived: field(o, "archived", Value::as_bool)?.unwrap_or(false),
+            pin,
+            op: field(o, "op", |v| v.as_str().map(String::from))?,
+            ms: field(o, "ms", Value::as_u64)?.unwrap_or(0),
+        })
+    }
+}
+
+/// Every usable card, by number. At most [`MAX_CARDS`].
+pub fn cards(v: &Value) -> Vec<CardData> {
+    v.get("cards")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| CardData::parse(crate::keys::canonical_number(k)?, v))
+        .take(MAX_CARDS)
+        .collect()
+}
+
+/// One message, parsed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailData {
+    /// The key: the number `bgr mail read` shows.
+    pub n: u64,
+    /// The send's token.
+    pub id: String,
+    pub from: Option<String>,
+    pub from_name: String,
+    pub address: String,
+    pub body: String,
+    pub sent_ms: u64,
+    pub delivery: String,
+    pub read: bool,
+}
+
+impl MailData {
+    pub fn parse(n: u64, v: &Value) -> Option<MailData> {
+        let o = v.as_object()?;
+        let s = |k: &str| field(o, k, |v| v.as_str().map(String::from));
+        Some(MailData {
+            n,
+            id: s("id")?.unwrap_or_default(),
+            from: s("from")?,
+            from_name: s("from_name")?.unwrap_or_default(),
+            address: s("address")?.unwrap_or_default(),
+            body: s("body")?.unwrap_or_default(),
+            sent_ms: field(o, "sent_ms", Value::as_u64)?.unwrap_or(0),
+            delivery: s("delivery")?.unwrap_or_else(|| "auto".into()),
+            read: field(o, "read", Value::as_bool)?.unwrap_or(false),
+        })
+    }
+}
+
+/// Every usable message, oldest first. At most the newest [`MAX_MAIL`].
+pub fn mail(v: &Value) -> Vec<MailData> {
+    let mut all: Vec<MailData> = v
+        .get("mail")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| MailData::parse(crate::keys::canonical_number(k)?, v))
+        .collect();
+    all.sort_by_key(|m| m.n);
+    let skip = all.len().saturating_sub(MAX_MAIL);
+    all.drain(..skip);
+    all
+}
+
+/// A resume-fallback claim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Claim {
+    pub pid: u64,
+    pub by: String,
+    pub ms: u64,
+}
+
+pub fn claims(v: &Value) -> BTreeMap<String, Claim> {
+    v.get("claims")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, c)| {
+            Some((k.clone(), Claim { pid: c.get("pid")?.as_u64()?, by: c.get("by")?.as_str()?.into(), ms: c.get("ms").and_then(Value::as_u64).unwrap_or(0) }))
+        })
+        .collect()
+}
+
+/// Serialized size, as hc counts it.
+pub fn size_of(v: &Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn envelopes() {
+        assert_eq!(envelope(Kind::Region, &Value::Null), Envelope::Absent);
+        assert_eq!(envelope(Kind::Region, &json!({"bg": "region", "v": 1})), Envelope::Ok);
+        assert_eq!(envelope(Kind::Region, &json!({"bg": "region", "v": 0})), Envelope::Ok);
+        assert_eq!(envelope(Kind::Region, &json!({"bg": "region", "v": 2})), Envelope::Newer(2));
+        assert_eq!(envelope(Kind::Region, &json!({"bg": "region", "v": 1.5})), Envelope::Newer(1));
+        for bad in [json!([1]), json!("x"), json!({"bg": "cards", "v": 1}), json!({"bg": "region"}), json!({"bg": "region", "v": "1"}), json!({"v": 1})] {
+            assert_eq!(envelope(Kind::Region, &bad), Envelope::Unreadable, "{bad}");
+        }
+        let m = begin(Kind::Cards, &json!({"bg": "cards", "v": 0, "x": 1}));
+        assert_eq!(Value::Object(m), json!({"bg": "cards", "v": 1, "x": 1}));
+        assert_eq!(Kind::of_name("bg-r-home"), Some(Kind::Region));
+        assert_eq!(Kind::of_name("bg-mail-t7"), Some(Kind::Mail));
+        assert_eq!(Kind::of_name("other"), None);
+    }
+
+    #[test]
+    fn entries_parse_one_by_one() {
+        let ok = Entry::parse(&json!({"x": 1, "y": 2.5, "cols": 5000, "rows": 1, "placed": 7, "label": "x".repeat(100), "new": [1]})).unwrap();
+        assert_eq!((ok.pos, ok.cols, ok.rows, ok.placed, ok.label.unwrap().len()), (Some((1.0, 2.5)), Some(1000), Some(2), 7, MAX_LABEL));
+        assert_eq!(Entry::parse(&json!({"placed": 0})).unwrap().pos, None);
+        assert_eq!(Entry::parse(&json!({"x": 1e300, "y": -1e300, "placed": 0})).unwrap().pos, Some((MAX_POS, -MAX_POS)));
+        assert_eq!(Entry::parse(&json!({"placed": MAX_STAMP})).unwrap().placed, MAX_STAMP);
+        for bad in [
+            json!({"x": 1, "placed": 1}),
+            json!({"x": "1", "y": 1, "placed": 1}),
+            json!({"placed": -1}),
+            json!({"placed": 1.5}),
+            json!({"placed": MAX_STAMP + 1}),
+            json!({}),
+            json!({"placed": 1, "min": "yes"}),
+            json!({"placed": 1, "label": 3}),
+            json!({"placed": 1, "cols": -3}),
+            json!(7),
+        ] {
+            assert_eq!(Entry::parse(&bad), None, "{bad}");
+        }
+        let r = RegionData::parse(&json!({"name": "n", "color": "red", "rect": {"x": 0, "y": 0, "w": 0, "h": 1e9},
+            "nodes": {"t/a/t1": {"placed": 1}, "t/a/t2": {"placed": "x"}}}));
+        assert_eq!(r.color, None);
+        assert_eq!(r.rect, Some(Rect { x: 0.0, y: 0.0, w: 1.0, h: MAX_SIZE }));
+        assert_eq!(r.nodes.len(), 2);
+        assert!(r.nodes[0].1.is_some() && r.nodes[1].1.is_none());
+    }
+
+    #[test]
+    fn index_cards_and_mail() {
+        let ix = index_entries(&json!({"regions": {"bbbbbbbb": {"ms": 2}, "home": {"ms": 1}, "BAD": {"ms": 0}, "aaaaaaaa": {"ms": 2}}}));
+        assert_eq!(ix, vec![("home".into(), 1), ("aaaaaaaa".into(), 2), ("bbbbbbbb".into(), 2)]);
+        let c = cards(&json!({"cards": {"3": {"text": "a", "pin": {"t": "t7", "dx": 1}}, "4": {"text": 1}, "05": {}, "x": {}}}));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].pin, Some(Pin { t: "t7".into(), dx: 1.0, dy: 0.0 }));
+        let m = mail(&json!({"mail": {"10": {"body": "b"}, "9": {"body": "a", "read": true}, "11": {"read": "no"}}}));
+        assert_eq!(m.iter().map(|m| m.n).collect::<Vec<_>>(), vec![9, 10]);
+    }
+}

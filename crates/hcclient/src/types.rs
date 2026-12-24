@@ -93,6 +93,19 @@ pub struct TerminalInfo {
     pub keep: bool,
     pub created_ms: u64,
     pub finished_ms: Option<u64>,
+    /// The terminal that started it, set once at start and never changed
+    /// (labels can't): as hc writes it relative to this reader, `t3`,
+    /// `box/t3`, or `<core id>/t3` for a core this one hasn't added.
+    /// Parse it with [`Addr::parse`]; a 32-hex machine part is a core id.
+    pub parent: Option<String>,
+    /// Started with `--die-with-parent`.
+    pub die_with_parent: bool,
+    /// Goes up each time the program's OSC 7501 root status leaves
+    /// `working` (a permission prompt included). Labels and hooks don't
+    /// move it.
+    pub turn: u64,
+    /// The program has sent an OSC 7501 report at some point.
+    pub reported: bool,
     /// The whole record, for fields not typed here.
     pub raw: Value,
 }
@@ -132,6 +145,10 @@ impl TerminalInfo {
             keep: v.get("keep").and_then(Value::as_bool).unwrap_or(false),
             created_ms: u("created_ms").unwrap_or(0),
             finished_ms: u("finished_ms"),
+            parent: v.get("parent").and_then(Value::as_str).filter(|p| !p.is_empty()).map(String::from),
+            die_with_parent: v.get("die_with_parent").and_then(Value::as_bool).unwrap_or(false),
+            turn: u("turn").unwrap_or(0),
+            reported: v.get("reported").and_then(Value::as_bool).unwrap_or(false),
             raw: v.clone(),
         })
     }
@@ -308,6 +325,27 @@ pub struct Spec {
     pub size: Option<(u16, u16)>,
     /// Come back as a shell (or its OSC 7577 resume command) after loss.
     pub keep: bool,
+    /// Its hc parent (default: none, hc's `no_parent`).
+    pub parent: Parent,
+    /// Keep running when the parent's program ends (hc's `outlive_parent`;
+    /// by default a child ends with its parent).
+    pub outlive_parent: bool,
+    /// Don't type notes about it into its parent (hc's `no_notify`).
+    pub no_notify: bool,
+}
+
+/// Who a new terminal's parent is. hc sets it once, at start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Parent {
+    /// No parent (`no_parent`): the app's own terminals.
+    #[default]
+    None,
+    /// The terminal that is calling (`caller`: `$HC_TERMINAL_ID` inside a
+    /// terminal), as `hc run` from that terminal would.
+    Caller(Addr),
+    /// This terminal (`parent`). hc resolves it on the machine the new
+    /// terminal runs on, so one on that same machine is sent as its bare id.
+    Of(Addr),
 }
 
 /// A terminal listing (`terminal.list`).
@@ -361,5 +399,14 @@ mod tests {
         assert_eq!(m.link, Link::Unreachable { since_ms: Some(5), why: Some("gone".into()) });
         assert_eq!(m.host, "rohan");
         assert!(!m.usable());
+    }
+
+    #[test]
+    fn terminals_carry_parent_turn_and_reported() {
+        let v = serde_json::json!({"address": "box/t2", "state": "live", "parent": "box/t1", "die_with_parent": true, "turn": 3, "reported": true});
+        let t = TerminalInfo::from_value(&v).unwrap();
+        assert_eq!((t.parent.as_deref(), t.die_with_parent, t.turn, t.reported), (Some("box/t1"), true, 3, true));
+        let t = TerminalInfo::from_value(&serde_json::json!({"address": "t2", "parent": null})).unwrap();
+        assert_eq!((t.parent, t.die_with_parent, t.turn, t.reported), (None, false, 0, false));
     }
 }

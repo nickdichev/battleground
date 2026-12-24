@@ -11,7 +11,7 @@ use crate::conn::{self, Core, Hook};
 use crate::sub::SubShared;
 use crate::terminal::TermShared;
 use crate::{
-    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, Filter, Listing, Machine, MachineInfo, Reach, Resync, RpcError, Screen, Spec, Subscription, Terminal,
+    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, Filter, Listing, Machine, MachineInfo, Parent, Reach, Resync, RpcError, Screen, Spec, Subscription, Terminal,
     TerminalInfo, Version,
 };
 
@@ -308,10 +308,24 @@ impl Client {
         })
     }
 
-    /// Start a terminal (`terminal.run`), here or on `spec.machine`.
+    /// Start a terminal (`terminal.run`), here or on `spec.machine`, with
+    /// the parent [`Spec::parent`] names (none by default).
     pub async fn create(&self, spec: &Spec) -> Result<TerminalInfo, Error> {
         self.check(&spec.machine)?;
-        let mut p = json!({"argv": spec.argv, "env": spec.env, "labels": spec.labels, "keep": spec.keep, "no_parent": true});
+        let mut p = json!({"argv": spec.argv, "env": spec.env, "labels": spec.labels, "keep": spec.keep});
+        match &spec.parent {
+            Parent::None => p["no_parent"] = true.into(),
+            Parent::Caller(a) => p["caller"] = a.to_string().into(),
+            // hc resolves `parent` on the machine the terminal runs on.
+            Parent::Of(a) if a.machine == spec.machine => p["parent"] = a.id.clone().into(),
+            Parent::Of(a) => p["parent"] = a.to_string().into(),
+        }
+        if spec.outlive_parent {
+            p["outlive_parent"] = true.into();
+        }
+        if spec.no_notify {
+            p["no_notify"] = true.into();
+        }
         if let Some(l) = &spec.line {
             p["line"] = l.clone().into();
         }
@@ -420,7 +434,9 @@ impl Client {
     /// `version + 1` with your value, it went in; still at `version`, it
     /// didn't (write again); anything else, someone else wrote it (merge as
     /// for a conflict). [`Error::MachineUnreachable`] means it was refused
-    /// before it went: it did not happen.
+    /// before it went: it did not happen. hc 0.1.23 never answers a value
+    /// nested about 200 deep (it drops the call; the connection stays up),
+    /// so put a timeout around this call, as `crates/state` does.
     pub async fn doc_set(&self, machine: &Machine, name: &str, value: &Value, version: u64) -> Result<u64, Error> {
         self.check(machine)?;
         let mut p = json!({"name": name, "value": value, "version": version});
