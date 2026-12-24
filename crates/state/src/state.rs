@@ -1055,14 +1055,13 @@ impl State {
         // that isn't ours in the way) is a problem, and the rest go on. One
         // that may yet work (unreachable, unknown outcome, busy) fails the
         // import, so nothing is recorded and the next start tries again.
-        let lasting = |e: &Error| !matches!(e, Error::DidNotHappen { .. } | Error::MayNotHaveBeenSaved { .. } | Error::Busy | Error::Halted);
         for (i, w) in cj.workspaces.iter().enumerate() {
             let id = import::region_id(i, w);
             let body = import::region_body(w, now);
             let op = format!("import-{id}");
             let made = match self.inner.update(&here, &keys::region_doc(&id), |c| Ok(ops::region_create(c, &body, &op))).await {
                 Ok(m) => m,
-                Err(e) if lasting(&e) => {
+                Err(e) if import::lasting(&e) => {
                     report.problems.push(format!("workspace {i} ({}): {e}", clean(&body["name"].as_str().unwrap_or_default().chars().take(40).collect::<String>())));
                     continue;
                 }
