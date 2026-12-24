@@ -455,7 +455,7 @@ impl CanvasView {
                         Err(e) => format!("Resume in {terminal}: {}; it is a shell in the last folder", remote::clean(&e.to_string())),
                     }
                 }
-                Change::Terminal { addr, change } => self.on_terminal(addr, change, cx),
+                Change::Terminal { addr, change } => self.on_terminal(addr, change),
                 Change::Machine { name, link } => {
                     let info = self.hc.as_ref().and_then(|c| c.machine(&name));
                     let usable = info.as_ref().is_some_and(|m| m.usable());
@@ -505,7 +505,7 @@ impl CanvasView {
         }
     }
 
-    fn on_terminal(&mut self, addr: Addr, change: hc::Change, cx: &mut Context<Self>) {
+    fn on_terminal(&mut self, addr: Addr, change: hc::Change) {
         match change {
             hc::Change::Created(t) => {
                 self.records.insert(addr, *t);
@@ -557,7 +557,6 @@ impl CanvasView {
             }
             hc::Change::Lost(_) | hc::Change::Other { .. } => {}
         }
-        let _ = cx;
     }
 
     /// Read a machine's cards (archived ones too) for drawing.
