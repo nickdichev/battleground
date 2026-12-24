@@ -733,7 +733,9 @@ passed for `idle` only: hc refuses a 7501 block itself, and a `working`
 Claude without our hooks (started by hand) is typed into once it is quiet
 (its turn ended) or hc's wait for that ends (Claude queues it), where `if:
 working` had a turn that ends in that wait get nothing, and no hook would
-ever hand it the mail. `spawn
+ever hand it the mail. Its hook-only dialogs (AskUserQuestion, ExitPlanMode)
+show in no signal, so if hc's wait ends in one, the text answers it; nothing
+can tell. `spawn
 --type` does the same, and refuses (the id printed) a `working` program
 whose hooks run. Each `Sent` says what happened:
 `typed` (the whole message, taken by hc, then marked read) or not (it waits in
