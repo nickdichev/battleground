@@ -673,6 +673,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-state"
+version = "0.0.1"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "battleground-harness",
+ "battleground-hcclient",
+ "battleground-transport",
+ "fastrand",
+ "futures-lite",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "battleground-transport"
 version = "0.0.1"
 dependencies = [

@@ -1,0 +1,84 @@
+//! What a state call can fail with.
+
+use std::fmt;
+
+use battleground_hcclient::Machine;
+
+/// Strings in errors can come from other machines: strip control
+/// characters before printing them to a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    /// Refused before anything was sent: the machine isn't connected
+    /// (`silent`: hc calls it connected but it doesn't answer; word it "not
+    /// answering"), or hc refused the call before it went. The app undoes the
+    /// change on screen.
+    DidNotHappen { machine: Machine, silent: bool },
+    /// The write's outcome stayed unknown after retries (the line went
+    /// while it was out and didn't come back in time). `bgr` exits 75.
+    MayNotHaveBeenSaved { what: String },
+    /// The region was deleted (its document is `null`).
+    RegionDeleted,
+    /// A newer schema (`v`): read what can be read, write nothing.
+    ReadOnly { doc: String, v: u64 },
+    /// Not a document of ours (another `bg`, not an object, no `v`), or on
+    /// a machine whose core id isn't unique. Shown, never written.
+    Unreadable { doc: String },
+    NotFound { what: String },
+    /// `create_region`/`update_region`: another region on that core has
+    /// that name.
+    NameTaken,
+    /// More than one region on that core has that name (two racing
+    /// creates can both win).
+    Ambiguous { ids: Vec<String> },
+    /// `card.tick`: no such line any more (edited or removed).
+    ItemGone,
+    /// A send would take the mailbox past 768 KiB.
+    MailboxFull { to: String },
+    /// Version conflicts for longer than the conflict budget.
+    Busy,
+    /// A request this client refuses: `home`'s name or rect, a body past
+    /// 64 KiB, an id that isn't one.
+    Invalid(String),
+    Client(battleground_hcclient::Error),
+    /// Test hook: an operation stopped where `Options::halt_after_writes`
+    /// said, as if the process had died there.
+    #[doc(hidden)]
+    Halted,
+}
+
+impl Error {
+    /// The change didn't happen: the caller can undo it on screen.
+    pub fn did_not_happen(&self) -> bool {
+        matches!(self, Error::DidNotHappen { .. } | Error::ReadOnly { .. } | Error::Unreadable { .. })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::DidNotHappen { machine, silent: true } => write!(f, "{machine} is not answering; nothing was changed"),
+            Error::DidNotHappen { machine, silent: false } => write!(f, "{machine} is unreachable; nothing was changed"),
+            Error::MayNotHaveBeenSaved { what } => write!(f, "{what} may not have been saved (the line went while it was out)"),
+            Error::RegionDeleted => f.write_str("the region was deleted"),
+            Error::ReadOnly { doc, v } => write!(f, "{doc} is version {v}, newer than this client; it is read-only here"),
+            Error::Unreadable { doc } => write!(f, "{doc} can't be read; it is left as it is"),
+            Error::NotFound { what } => write!(f, "{what} not found"),
+            Error::NameTaken => f.write_str("a region by that name is already there"),
+            Error::Ambiguous { ids } => write!(f, "more than one region has that name: {}", ids.join(", ")),
+            Error::ItemGone => f.write_str("that item isn't on the card any more"),
+            Error::MailboxFull { to } => write!(f, "mailbox full: {to}"),
+            Error::Busy => f.write_str("too many writers at once; try again"),
+            Error::Invalid(m) => f.write_str(m),
+            Error::Client(e) => write!(f, "{e}"),
+            Error::Halted => f.write_str("halted (test)"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<battleground_hcclient::Error> for Error {
+    fn from(e: battleground_hcclient::Error) -> Self {
+        Error::Client(e)
+    }
+}

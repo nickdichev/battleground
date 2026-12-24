@@ -1,0 +1,24 @@
+[package]
+name = "battleground-state"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "Regions, layout, cards, mail and attention as herdr-core documents and labels"
+
+[dependencies]
+battleground-hcclient = { path = "../hcclient" }
+battleground-harness = { path = "../harness" }
+# Runtime-neutral like hcclient: gpui's executor in the app, block_on in `bgr`.
+async-channel = "2"
+async-io = "2"
+futures-lite = "2"
+fastrand = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# The importer reads a copy of the old daemon's database.
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+battleground-transport = { path = "../transport" }
+libc = "0.2"
