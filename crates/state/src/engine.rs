@@ -269,8 +269,11 @@ impl Inner {
                 // While the outcome is unknown, a refused read is the line
                 // still down: keep waiting.
                 Err(e) if unknown_since.is_some() && (e.did_not_happen() || matches!(e, Error::MayNotHaveBeenSaved { .. })) => {
+                    // A read that times out leaves the line "up" (hcclient
+                    // holds `Silent` off while a call is out), so the wait
+                    // returns at once: the expiry is checked here too.
                     let since = unknown_since.expect("checked");
-                    if !self.wait_line(m, since + self.o.pending_expiry).await {
+                    if since.elapsed() >= self.o.pending_expiry || !self.wait_line(m, since + self.o.pending_expiry).await {
                         return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
                     }
                     continue;
@@ -312,7 +315,7 @@ impl Inner {
                 Outcome::Refused(e) if unknown_since.is_some() && e.did_not_happen() => {
                     fresh = true;
                     let since = unknown_since.expect("checked");
-                    if !self.wait_line(m, since + self.o.pending_expiry).await {
+                    if since.elapsed() >= self.o.pending_expiry || !self.wait_line(m, since + self.o.pending_expiry).await {
                         return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
                     }
                 }
@@ -336,12 +339,20 @@ impl Inner {
                 }
                 Outcome::Refused(e) => return Err(e),
                 Outcome::Unknown => {
-                    if !self.wait_line(m, since + self.o.pending_expiry).await {
-                        return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
-                    }
                     // It went in if the document is now at version + 1 with
-                    // our value; at `version` it didn't (write again).
-                    let c = self.read(m, name).await?;
+                    // our value; at `version` it didn't (write again). A
+                    // read that fails leaves it unknown: read again once
+                    // the line is back, until the expiry.
+                    let c = loop {
+                        if since.elapsed() >= self.o.pending_expiry || !self.wait_line(m, since + self.o.pending_expiry).await {
+                            return Err(Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") });
+                        }
+                        match self.read(m, name).await {
+                            Ok(c) => break c,
+                            Err(e) if e.did_not_happen() => {}
+                            Err(e) => return Err(e),
+                        }
+                    };
                     if c.version == version + 1 && &c.value == value {
                         return Ok(true);
                     }

@@ -141,3 +141,34 @@ fn machines_frozen_at_watch_start_keep_their_entries() {
     intact(&ca, &ra, &tb, &nb, &card_b);
     intact(&ca, &ra, &tc, &nc, &card_c);
 }
+
+/// A write to a frozen line gives up once `pending_expiry` has passed, not
+/// when hcclient finally calls the line silent (reads that time out leave
+/// it "up"). When the line is back the card is there at most once, and a
+/// retry with the same token makes it exactly once.
+#[test]
+fn a_pending_write_to_a_frozen_line_expires_on_time() {
+    let hc = need_hc!();
+    let p = pair("frzexp", &hc);
+    let ca = p.a.client();
+    p.add_b(&ca);
+    let o = Options { call_timeout: Duration::from_secs(1), pending_expiry: Duration::from_secs(3), ..Options::default() };
+    let s = within(T, State::once(ca.clone(), o)).unwrap();
+    within(T, s.add_card(&b(), NewCard { text: "warm".into(), ..NewCard::default() })).unwrap();
+    p.b.freeze();
+    let t0 = Instant::now();
+    let card = || NewCard { text: "pending".into(), token: Some("tok-frozen".into()), ..NewCard::default() };
+    let r = within(Duration::from_secs(60), s.add_card(&b(), card()));
+    let took = t0.elapsed();
+    assert!(matches!(r, Err(Error::MayNotHaveBeenSaved { .. })), "{r:?}");
+    // 3 s, and a call timeout or two; hcclient's verdict comes ~20 s in.
+    assert!(took < Duration::from_secs(12), "took {took:?}");
+
+    p.b.thaw();
+    until(Duration::from_secs(40), "b answers", || ca.machine("b").is_some_and(|m| m.usable()) && within(Duration::from_secs(40), ca.doc_get(&b(), "bg-cards")).is_ok());
+    let count = || raw(&ca, &b(), "bg-cards").1["cards"].as_object().map_or(0, |c| c.values().filter(|c| c["op"] == "tok-frozen").count());
+    assert!(count() <= 1);
+    let s = within(T, State::once(ca.clone(), Options::default())).unwrap();
+    within(T, s.add_card(&b(), card())).unwrap();
+    assert_eq!(count(), 1);
+}
