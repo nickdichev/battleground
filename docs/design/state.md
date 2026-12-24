@@ -89,6 +89,14 @@ checked against hc 0.1.23 on 2026-12-23 ([Facts](#facts-checked-against-hc-0123)
    Claude says `done` itself. A harness that reports only `idle` can map it
    without changing this layer.
 
+7. **Should the resume fallback ever type by itself?** It covers only agents
+   whose resume command hc can't hold (long multi-line prompts). As written,
+   it types by itself within 60 s of a recovery the app saw. After a host
+   reboot the app sees no such event, so those need a click anyway.
+   *Recommendation:* no, always a button, plus one "resume all" per machine.
+   Typing into a terminal unasked is the riskiest thing in this design, and
+   the automatic case is rare.
+
 ## Which core holds what
 
 Under option B (`transport.md`) the app talks only to the local core and
@@ -580,12 +588,18 @@ fails, or no `OSC7577_TOKEN`).
   `bg.restore` with `pid = Terminal.pid`. `Resume::Clear` (a deliberate quit)
   removes it. `bgr on-restart` writes it directly.
 - **Offered** when a live terminal's `bg.restore.pid` differs from its
-  current `pid`, no claim in `bg-restore` names that pid, and its
-  `foreground` is its root process (`foreground.pid == pid`) and a shell
-  (`sh`, `bash`, `zsh`, `fish`, `dash`, `ksh`, `csh`, `tcsh`, after a
-  leading `-`). Anything else in the foreground (a program someone started
-  since, or the old command hc ran from an earlier OSC 7577) means nothing is
-  offered: the text would land in that program.
+  current `pid`, no claim in `bg-restore` names that pid, and its foreground
+  is a **bare shell**, which means all three of:
+  - `foreground.pid == pid` (it is the root process);
+  - `foreground.argv` equals the terminal's own `argv`. hc's OSC 7577
+    launcher is also a zsh at the root with the same pid, until it `exec`s
+    the resumed program; only its arguments (`-lic … __resume …`) differ;
+  - `foreground.name` is a shell (`sh`, `bash`, `zsh`, `fish`, `dash`, `ksh`,
+    `csh`, `tcsh`, after a leading `-`).
+
+  Anything else in the foreground (a program someone started since, or the
+  old command hc ran from an earlier OSC 7577) means nothing is offered: the
+  text would land in that program.
 - **When it types.** A `watch` client that receives `Restarted` for the
   terminal types by itself if it becomes offered within 60 s (a setting) of
   that event. Found on start, on `Resync`, or later, it is only offered:
@@ -600,7 +614,8 @@ fails, or no `OSC7577_TOKEN`).
   wins, and re-applying with our own token tells us we won. The token is
   fresh for each app run.
 - **The winner** waits for output to settle (`terminal.wait`, 5 s), reads the
-  terminal again, and only if pid and foreground are unchanged types `cd
+  terminal again, and only if it is still the same bare shell (same pid, and
+  all three tests above) types `cd
   <cwd> && <argv, shell-quoted>` with `terminal.send` and `force`, as the
   translator does. Then it emits `Change::Restored { terminal, result }`.
 - **Lost** when the winner dies or loses the line after the claim, or the
@@ -837,6 +852,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | Labels | any key; a 1 MiB value and 300 labels in one call accepted; merged per key, `key=` removes one; same-key races: last writer wins; a `labels` event carries the whole set |
 | `MachineSilent` | hcclient returns it only for terminal input; a document call to a silent line is sent and waits ("calls have no timeout of their own") |
 | Listing documents | no method for it, so the index is needed |
+| OSC 7577 recovery | hc first runs its own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s, the foreground is `zsh` with `foreground.pid == pid`; the pid doesn't change across the `exec`. A recovered plain shell shows the terminal's own argv |
 
 ## Notes for the builder
 
@@ -855,3 +871,33 @@ On isolated cores (own state, config, session and socket; two joined with
   their region; log their count.
 - **An interrupted delete** leaves an empty, listed region until deleted
   again. Recording it in R first (like `moving`) would let the app finish it.
+
+### From the last design review
+
+Line numbers refer to this document at 8f9dcef.
+
+- **b1. Share to a host where the name is taken.**
+  - If `region.create` on M applies "a create with a taken name is refused" (511-513), step 3 fails for ever. The finisher retries on every start, and R stays frozen: `region.set` is refused while `moving`, so the user can't even rename it to fix the clash.
+  - Check the name on M in step 1, and if step 3 is refused with `NameTaken`, `end_move` and tell the user.
+- **b2. A share whose host is removed** (`hc machine rm`) leaves R with `moving` for ever: frozen, not renamable, closed to new nodes. Deleting it still works.
+  - Run `end_move` when M is removed (or "not added", 134-138), or offer "cancel share".
+- **b3. Which stamp delete and share use for `node.put`.** Delete step 1 and share step 4 say "a fresh stamp" or nothing.
+  - Use the move rule, `max(now_ms, s + 1)` per node (445-447), fixed for that run.
+  - "A crash after step 1 leaves R … empty (`home`'s entries are newer)" depends on it. With a copied `s`, the tie order gives the node to R, not to `home`, and the delete is still finished by running it again.
+- **b4. Layout edits during a share are lost.** `node.layout` on R isn't refused while `moving`, but step 4 has already copied the entry.
+  - Refuse `node.layout` on R with `moving` too, like `put` and `region.set`, or re-read R after step 4 and copy over the changes.
+- **b5. A local `bg-r-home` that is `null`.** A stray `hc doc set bg-r-home null` (or an old tool) makes "the first writer creates it at version 0" conflict for ever. Delete, share and nudging unplaced nodes then stop working on that core.
+  - For `home` only, a `null` is written over at its version: there is no stale-revival problem, because stale writers conflict anyway.
+- **b6. Core ids must be unique.** Rule 3 ("the node is C's own") and node references assume no added machine reports the local core's id or another machine's id.
+  - Nothing in hc or `transport.md` was found to guarantee that.
+  - Treat a machine whose `machine.list` id equals the local `core.id` or a second machine's id as unusable: everything on it is `Unreadable`, and a placeholder says why. Otherwise a hostile host could make its entries for this laptop's nodes usable, which is item 3 again.
+  - Add a unit test.
+- **b7. Host reboots never type by themselves.**
+  - A reboot or `hc server restart` drops the line, so `Restarted` isn't heard; it comes back as `Resync`. So the "within 60 s of `Restarted`" auto-type fires only when a terminal is lost while its core stays up (signal, holder gone).
+  - Every reboot needs a click per terminal. `created_ms` isn't changed by a restart, so it can't stand in for the restart time.
+  - That is safe, but it is a parity change from the translator. Say it in decision 10, so Nick sees it, or decide that a `Resync` within 60 s of the line coming back may type too, behind blocking item 1's guard.
+- **b8. `x`/`y` both or neither.** Say that an entry with only one of them is unusable (or automatic), so two builders don't diverge.
+  - Also say what `home`'s `rect` `w`/`h` are (the clamp is 1–10⁶, so for example `1`), and that `placed` is required: absent means not an integer, so unusable. Every v1 writer writes it.
+- **b9. `move_region` arguments.** Say that `to` = local, or an R that isn't on the local core, is refused (`NotOnThisMachine`, or a new `Error::NotPrivate`).
+- **b10. Decision 1 wording.** "`home` region that shows its nodes in no other region": a local `home` now also holds other machines' nodes (from a delete or a share). The text says so at 494-498; decision 1 could add "the local `home` also holds anything a deleted private region held".
+- **b11. Repair during share step 4** drops R's hidden entries while the share is still running. That is fine, as walked above. Keep it in the test list: crash after step 4, then the target is nulled by the host, and the nodes are in the host's `home`, not lost.
