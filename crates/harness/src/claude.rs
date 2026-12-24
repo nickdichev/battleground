@@ -202,8 +202,14 @@ fn write_settings(path: &Path, v: &Value) -> Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        // 0600 from the start: settings can hold secrets in `env`.
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        // 0600 from the start: settings can hold secrets in `env`. A file
+        // left over from a crash (or a symlink planted there) is removed
+        // first, so the new one is ours, made with that mode.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("remove {}", tmp.display())),
+            _ => {}
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         f.write_all((serde_json::to_string_pretty(v)? + "\n").as_bytes())?;
     }
     // Then the original's mode, if there was one.
@@ -520,6 +526,24 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(Claude.uninstall_hooks(&path).unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // A temp file left over from a crash, world-readable, with no
+        // settings file yet: the new file is still 0600.
+        let fresh = dir.path().join("fresh.json");
+        let tmp = fresh.with_extension("json.bg-tmp");
+        std::fs::write(&tmp, "stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Claude.install_hooks(&fresh, "/bin/bgr hook claude").unwrap());
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!tmp.exists());
+        // A symlink planted at the temp path isn't followed.
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let fresh2 = dir.path().join("fresh2.json");
+        symlink(&victim, fresh2.with_extension("json.bg-tmp")).unwrap();
+        assert!(Claude.install_hooks(&fresh2, "/bin/bgr hook claude").unwrap());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(&fresh2).unwrap().file_type().is_symlink());
 
         let target = dir.path().join("store.json");
         std::fs::write(&target, "{}").unwrap();
