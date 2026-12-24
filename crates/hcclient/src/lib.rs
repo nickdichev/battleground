@@ -115,10 +115,12 @@
 //!
 //! When the link command exits, hc notices at once. When the network just
 //! goes quiet (a laptop asleep, wifi changing, a frozen `--via` command),
-//! hc notices only when the link does: ssh's keepalive if one is set (often
-//! 45 s), and **never** for a `--via` command without one. So the client
-//! probes: every `poll_interval`, one `doc.get` of `hcclient-probe` (`on`
-//! that machine) per machine hc calls connected. A machine whose probe is
+//! hc notices when the link does (ssh's keepalive, if one is set), or by
+//! itself: measured with hc 0.1.23, a frozen `--via` link without keepalive
+//! (its process stopped), idle or typed into, was dropped by hc and dialled
+//! again about 45 s after it froze. So the client probes: every
+//! `poll_interval`, one `doc.get` of `hcclient-probe` (`on` that machine)
+//! per machine hc calls connected. A machine whose probe is
 //! unanswered for [`Options::probe_timeout`] (5 s), with nothing else heard
 //! from it either, is shown [`Link::Silent`] and gated like a dropped line
 //! (input fails with [`Error::MachineSilent`]), until a probe answers. That
@@ -142,7 +144,7 @@
 //! worst latency spikes of a busy wifi or a bufferbloated uplink are a
 //! couple of seconds; 5 s is several times that. A silent line is caught
 //! in about `probe_timeout + poll_interval` (5.5 s) when only keystrokes are
-//! out, against 45 s or never. A machine is shown silent only after a whole
+//! out, against hc's own ~45 s (measured on a `--via` line). A machine is shown silent only after a whole
 //! `probe_timeout` with nothing from it, and back on its first answer. Only
 //! one probe per machine is ever in flight, and a new one goes only after
 //! the last one answered, so probes never pile up behind a stuck one.
@@ -155,10 +157,17 @@
 //!   ~256 KiB in flight) can hold the probe's answer for over 5 s while
 //!   this client hears nothing. The machine is then shown silent, and may
 //!   flap, though it is alive. Seen at 16 KB/s, not at 48 KB/s.
-//! - **A big transfer on a line that then dies** (a `doc_get` of a large
-//!   document, a `file.read`) delays noticing it by up to 30 s after the
-//!   call went, and a transfer taking longer than 30 s with nothing else
-//!   heard is shown silent.
+//! - **Any call out holds the verdict off,** not only a big one: even a
+//!   small `doc_get` sent after the line froze delays noticing it to 20 s
+//!   after the machine was last heard (the cap counts from then, not from
+//!   when the call went). And a reply that takes over 20 s to arrive with
+//!   nothing else heard meanwhile (a large document or `file.read` on a
+//!   slow line: 1 MiB at under ~50 KB/s) gets a live machine shown silent
+//!   until it lands.
+//! - **`machine.exec` holds nothing off** (it waits for its program, so it
+//!   is with the calls that wait on purpose), though its reply carries all
+//!   of the program's output: a large output on a slow line can get a live
+//!   machine shown silent, as a big `doc_get` would without the hold-off.
 //!
 //! ## What can still be lost
 //!
