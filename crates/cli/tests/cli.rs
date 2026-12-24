@@ -142,6 +142,22 @@ fn err(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
 }
 
+/// `bgr hook claude` with `payload`, as terminal `t`: (stdout, stderr,
+/// how long it took). A hook never fails.
+pub fn hook(c: &Core, t: &str, payload: &Value) -> (String, String, Duration) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    c.isolate(&mut cmd).env("HC_TERMINAL_ID", t).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let took = started.elapsed();
+    assert!(out.status.success(), "a hook never fails: {}", err(&out));
+    let e = err(&out);
+    (String::from_utf8(out.stdout).unwrap(), e, took)
+}
+
 pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !f() {
@@ -366,6 +382,42 @@ fn mail_addressing_inbox_and_injection() {
     assert!(err(&out).contains("role:nobody"), "{}", err(&out));
 }
 
+/// B1: nothing is typed into an agent that any signal calls blocked (here
+/// its hook: a question, which hc's own status doesn't show), neither a
+/// nudge nor an injected message: the Enter would answer the dialog. The
+/// mail waits, and the agent's next hook hands it over. `bgr type` still
+/// types (the caller asked), but says so.
+#[test]
+fn nothing_is_typed_into_a_blocked_agent() {
+    let hc = need_hc!();
+    let c = Core::new("blocked", hc);
+    let stand_in = c.script("claude", "echo ready; exec cat");
+    let ag = c.spawn(&["--name", "ag", "--", stand_in.to_str().unwrap()]);
+    wait_for("ready", || c.bgr(&["read", "ag"]).contains("ready"));
+    c.bgr(&["status", "blocked", "--kind", "question", "-m", "Which schema?", "--on", "ag"]);
+    let before = c.bgr(&["read", "ag"]);
+
+    c.bgr(&["mail", "send", "ag", "auto one"]);
+    c.bgr(&["mail", "send", "ag", "approve-me-text", "--via", "inject"]);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(c.bgr(&["read", "ag"]), before, "typed into a blocked agent");
+    assert_eq!(c.info(&ag)["unread"], 2);
+
+    // Its next hook (the dialog answered, the tool ran) hands both over.
+    let (stdout, _, _) = hook(&c, &ag, &json!({"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion"}));
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default();
+    assert!(ctx.contains("auto one") && ctx.contains("approve-me-text"), "{v:#}");
+    assert_eq!(c.info(&ag)["unread"], 0);
+
+    // `bgr type` types, and says the terminal was blocked.
+    c.bgr(&["status", "blocked", "--kind", "permission", "--on", "ag"]);
+    let out = c.run(&["type", "ag", "typed-anyway"]);
+    assert!(out.status.success(), "{}", err(&out));
+    assert!(err(&out).contains("is blocked") && err(&out).contains("anyway"), "{}", err(&out));
+    wait_for("typed", || c.bgr(&["read", "ag"]).contains("typed-anyway"));
+}
+
 #[test]
 fn regions_create_list_set_move() {
     let hc = need_hc!();
@@ -416,15 +468,8 @@ fn hooks_report_status_turns_mail_and_resume() {
     let c = Core::new("hook", hc);
     let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
     let hook = |payload: Value| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
-        c.isolate(&mut cmd).env("HC_TERMINAL_ID", &t).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "a hook never fails: {}", err(&out));
-        let e = err(&out);
-        (String::from_utf8(out.stdout).unwrap(), e)
+        let (stdout, stderr, _) = hook(&c, &t, &payload);
+        (stdout, stderr)
     };
     let labels = |c: &Core| -> Value {
         let out = c.hc(&["get", &t, "--json"]);

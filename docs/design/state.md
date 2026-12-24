@@ -703,7 +703,16 @@ pub enum Error {
 `send_mail` writes the mailboxes, then does the delivery `harness::MailPolicy`
 and `attention().source` ask for (a nudge or an injection). Before typing it
 reads the recipient again and types only into the same live program, never
-into a bare shell. A body typed in whole loses its control characters but
+into a bare shell, and **never into a terminal that any signal calls
+blocked**: its attention, hc's OSC 7501 status (`blocked`, `error`), or its
+hook's report for the program running now (`State::typing_held`,
+`attention::blocked_signal`), whichever is newer. The typed Enter would answer
+the dialog (on ExitPlanMode it approves the plan), and a hook-only block
+(AskUserQuestion, elicitation) isn't in hc's status. The mail waits in the
+inbox; the agent's next hook (PostToolUse, Stop) hands it over. The same rule
+holds for every path that types: `resume` (the click), `bgr spawn --type`
+(refused, with the id printed), and `bgr type`, which types anyway because
+the caller asked, but says the terminal is blocked. A body typed in whole loses its control characters but
 newline and tab (escape sequences, `^C`, carriage returns, a paste's start or
 end), so it arrives as text even in a program that doesn't honour bracketed
 paste; the sender's name is cleaned the same way. Reading never types. `bgr region move` is `place(…, None)`; `need-user` and `waiting` are

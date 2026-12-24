@@ -760,6 +760,12 @@ impl State {
             if !now.is_live() || attention::is_bare_shell(&now) || harness::for_argv(&now.argv).name() != h.name() {
                 continue;
             }
+            // Never into a blocked recipient, whichever signal says so (the
+            // record read before, or now): the Enter would answer its
+            // dialog. The mail waits in the inbox; its hooks hand it over.
+            if att.state == Shown::Blocked || self.typing_held(&now).is_some() {
+                continue;
+            }
             if self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_ok()
                 && d == Delivery::Inject
                 && policy.inject
@@ -811,6 +817,21 @@ impl State {
     /// Attention, from the terminals read.
     pub fn attention(&self, t: &Addr, now_ms: u64) -> Attention {
         attention::attention(&self.inner.world(), t, now_ms)
+    }
+
+    /// Why nothing may be typed into `t` now (`t` as just read): any signal
+    /// says it is blocked ([`attention::blocked_signal`]), or its attention
+    /// does (a `need-user`, from the terminals read). The typed text, or
+    /// its Enter, would answer the dialog. `None`: typing is allowed.
+    pub fn typing_held(&self, t: &TerminalInfo) -> Option<String> {
+        if let Some(why) = attention::blocked_signal(t) {
+            return Some(why.to_string());
+        }
+        let a = self.attention(&t.addr, now_ms());
+        (a.state == Shown::Blocked).then(|| match a.kind.as_deref() {
+            Some(k) if !k.is_empty() => format!("it shows blocked ({})", clean(k)),
+            _ => "it shows blocked".to_string(),
+        })
     }
 
     /// Record a hook's report on `t` (`None` clears it). Writes nothing
@@ -936,6 +957,9 @@ impl State {
         let again = self.inner.term(t, self.inner.client.get(t)).await?;
         if again.pid != Some(pid) || !attention::is_bare_shell(&again) {
             return Err(Error::NotFound { what: format!("the same bare shell in {t}") });
+        }
+        if let Some(why) = self.typing_held(&again) {
+            return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
         }
         let line = resume::line(&again, r).ok_or_else(|| Error::Invalid("the command can't be typed into this shell".into()))?;
         self.inner.term(t, self.inner.client.send_text(t, &line, true)).await

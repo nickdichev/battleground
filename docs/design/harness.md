@@ -156,7 +156,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 `crates/daemon/src/session.rs`
 - `:67` `TERM_PROGRAM=battleground`, which stops Claude's OSC 777 notifications. **Dropped:** hc sets the identity (`ghostty`) and notifications aren't used.
 - `:68-77` `BG_SESSION_ID`, socket, and `bgr` on PATH for hooks. **Stays with the caller:** hc gives `HC_TERMINAL_ID`. Where `bgr` lives becomes `LaunchRequest.hook_command`.
-- `:216-243` mail inject queue: bracketed paste, Enter 250 ms later, held while blocked. **Dropped:** hc `terminal.send` does all of it.
+- `:216-243` mail inject queue: bracketed paste, Enter 250 ms later, held while blocked. **Moves:** hc `terminal.send` does the paste and the Enter; the hold is the state layer's (`State::typing_held`: nothing is typed while any signal says blocked), and a held message waits in the inbox for the agent's next hook instead of a queue.
 - `:260` output-idle for sessions with a role. **Dropped.**
 - `:263-273` answering the 7501 probe in order before DA1. **Dropped:** hc answers it (§18 saw native status from real Claude on hc).
 - `:277-282` screen rules. **Dropped.**
@@ -204,7 +204,7 @@ T5/T6 switch the callers over. "Dropped" means it is not carried over.
 - `:823-828` the nudge/inject rule, `hooked_and_busy`. **Moves** to `MailPolicy.hooks` plus `pick().source == Hook`.
 - `:984-…` typing the restore command into the new shell. **Replaced** by OSC 7577 as the main path; kept as the fallback when 7577 can't be sent (OQ2); `state.md`, "Resume fallback", owns it.
 
-`crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status. Fine for Claude 2.1.333, which reports blocked natively. **A behaviour change.**
+`crates/daemon/src/session.rs:225`: inject is held while the *combined* state (hooks included) is blocked. hc's `terminal.send` refuses only on its own 7501 status, which doesn't cover Claude's hook-only blocks (AskUserQuestion, ExitPlanMode, elicitation reach us only through hooks). **Kept:** the state layer holds every typed delivery (nudge, inject), the resume click and `bgr spawn --type` while any signal (attention, 7501, the hook's report) says blocked; `bgr type` types anyway and says so (`state.md`, "Mail").
 
 `crates/daemon/src/attention.rs:142-164`: base64 decode of the 7501 `msg`/`title`. **Dropped:** hc decodes them.
 

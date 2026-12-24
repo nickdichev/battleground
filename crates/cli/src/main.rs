@@ -139,7 +139,8 @@ enum Cmd {
         #[arg(long, short = 'n')]
         lines: Option<usize>,
     },
-    /// Type text into a terminal (raw terminal input).
+    /// Type text into a terminal (raw terminal input). Types also into a
+    /// blocked terminal (answering its dialog), and says so.
     Type {
         target: String,
         text: String,
@@ -358,7 +359,8 @@ enum MailCmd {
         body: String,
         /// auto (inbox + a typed nudge when the recipient won't see it otherwise),
         /// inbox (wait for `bgr mail read` or a hook), or inject (type the whole
-        /// message into the terminal). Typing waits while the recipient is blocked.
+        /// message into the terminal). Never typed into a blocked recipient: it
+        /// waits in the inbox, and the agent's hooks hand it over when it goes on.
         #[arg(long, default_value = "auto")]
         via: String,
     },
@@ -600,10 +602,12 @@ fn run(cli: Cli) -> Result<()> {
                 die_with_parent,
                 trust_mail,
             };
-            let addr = spawn(&c, s)?;
+            let (addr, typed) = spawn(&c, s)?;
             let placed = place_new(&c, &addr, region.as_deref(), at);
+            let typed = typed.map_or(Ok(()), |p| type_prompt_in(&c, &addr, &p));
             print_json(&json!({ "id": addr.to_string() }));
-            placed.with_context(|| format!("{addr} started, but placing it failed"))
+            placed.with_context(|| format!("{addr} started, but placing it failed"))?;
+            typed
         }
         Cmd::Browse { url, name, size } => {
             let url = if url.chars().all(|c| c.is_ascii_digit()) { format!("localhost:{url}") } else { url };
@@ -616,7 +620,7 @@ fn run(cli: Cli) -> Result<()> {
                 parent: ctx::me(),
                 ..SpawnSpec::default()
             };
-            let addr = spawn(&c, s)?;
+            let (addr, _) = spawn(&c, s)?;
             // The new browser's key, for `terminal-browser action --browser KEY -- ...`.
             let deadline = Instant::now() + Duration::from_secs(45);
             let key = loop {
@@ -849,8 +853,9 @@ struct SpawnSpec {
 
 /// Start a terminal through its harness: hooks and the prompt where the
 /// harness wants them, labels for Battleground, `parent` = the caller, and
-/// `--outlive-parent` unless asked not to.
-fn spawn(c: &Ctx, s: SpawnSpec) -> Result<Addr> {
+/// `--outlive-parent` unless asked not to. Returns the prompt to type, for
+/// `--type` ([`type_prompt_in`]).
+fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
     let h = harness::for_argv(&s.argv);
     if s.argv.is_empty() {
         bail!("no command to run (the config's `agent` is empty)");
@@ -907,10 +912,18 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<Addr> {
         ..Spec::default()
     };
     let info = block(c.client.create(&spec)).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
-    if let Some(p) = launch.type_prompt {
-        block(c.client.send_text(&info.addr, &p, false)).map_err(|e| anyhow!("{} started, but typing the prompt failed: {}", info.addr, ctx::hc_error(&e)))?;
+    Ok((info.addr, launch.type_prompt))
+}
+
+/// `spawn --type`: the prompt, typed once the program is ready, and never
+/// into a dialog (a folder-trust prompt, a login): the typed Enter would
+/// answer it.
+fn type_prompt_in(c: &Ctx, a: &Addr, prompt: &str) -> Result<()> {
+    let now = c.get(a)?;
+    if let Some(why) = c.state.typing_held(&now) {
+        bail!("{a} started, but it is blocked ({why}), so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
     }
-    Ok(info.addr)
+    block(c.client.send_text(a, prompt, false)).map_err(|e| anyhow!("{a} started, but typing the prompt failed: {}", ctx::hc_error(&e)))
 }
 
 /// One line for a worker's system prompt.
@@ -940,6 +953,10 @@ fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) ->
 /// at the terminal's own size, so typing doesn't resize it.
 fn type_text(c: &Ctx, a: &Addr, text: &str, enter: bool) -> Result<()> {
     let info = c.get(a)?;
+    // An explicit act of the caller: typed anyway, but never silently.
+    if let Some(why) = c.state.typing_held(&info) {
+        eprintln!("bgr: {a} is blocked ({why}); typed into it anyway, which may answer its dialog");
+    }
     let opts = AttachOptions::default();
     let t = block(c.client.attach_with(a, info.cols.max(2), info.rows.max(2), opts)).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
     t.input(text.as_bytes()).map_err(|e| anyhow!(ctx::hc_error(&e)))?;
