@@ -570,7 +570,8 @@ impl State {
         if let Some((sr, ..)) = source.as_ref().filter(|(sr, ..)| sr != into) {
             match self.inner.precheck(&sr.machine, &sr.doc()).await {
                 Ok(()) => {}
-                Err(Error::DidNotHappen { .. }) if t_near => {}
+                // A too-old machine is unreachable too, for a drag out.
+                Err(Error::DidNotHappen { .. } | Error::Client(hc::Error::MachineTooOld { .. })) if t_near => {}
                 Err(e) => return Err(e),
             }
         }
