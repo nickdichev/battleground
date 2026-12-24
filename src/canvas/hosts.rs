@@ -241,9 +241,18 @@ impl CanvasView {
         .detach();
         self.refresh_machines(cx);
         let s = state.clone();
-        self.run(cx, async move { s.view().await }, |v, r, _| {
+        self.run(cx, async move { s.view().await }, |v, r, cx| {
             if let Ok(view) = r {
                 v.apply_view(&view);
+                // Left by a quit that outran its writes (any app on this
+                // core: only a starting app reads or clears it, so a
+                // running one never shows or loses another's).
+                if let Some(line) = unsaved_note(&view) {
+                    v.add_note(line);
+                    if let Some(s) = v.state.clone() {
+                        v.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view(UNSAVED_KEY, Value::Null).await }, |_, _, _| {});
+                    }
+                }
             }
         });
         self.refresh_cards(Machine::Local, cx);
@@ -263,7 +272,7 @@ impl CanvasView {
                 }
             },
             |v, r, _| match r {
-                Ok(Some((rep, old))) if !rep.already => v.import_note = Some(import_summary(&rep, old)),
+                Ok(Some((rep, old))) if !rep.already => v.add_note(import_summary(&rep, old)),
                 Ok(_) => {}
                 Err(e) => v.status = format!("import: {}", remote::clean(&e.to_string())),
             },
@@ -306,7 +315,12 @@ impl CanvasView {
             }
             v.view_saved = (v.camera, Instant::now());
             let cam = v.camera;
-            v.run_write(cx, &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |_, _, _| {});
+            v.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
+            });
         });
     }
 
@@ -319,21 +333,47 @@ impl CanvasView {
         let (m, b) = (self.show_minimap, self.show_sidebar);
         self.run_write(
             cx,
+            "the view",
             &[writes::VIEW_LANE.to_string()],
             async move {
                 s.set_view("minimap", m.into()).await?;
                 s.set_view("sidebar", b.into()).await
             },
-            |_, _, _| {},
+            |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
+            },
         );
     }
 
-    /// On quit: queued layout and the camera, within gpui's quit timeout.
+    /// A line for the dismissable box (under any already there).
+    fn add_note(&mut self, line: String) {
+        self.note = Some(match self.note.take() {
+            Some(n) => format!("{n}\n{line}"),
+            None => line,
+        });
+    }
+
+    /// On quit: what is still being written is noted first (the app may
+    /// be cut off), then the queued layout and the camera, within gpui's
+    /// quit timeout. The Dock's Quit and a logout come only here.
     fn on_quit(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let s = self.state.clone();
+        let what = self.writes.describe();
         let cam = (self.camera != self.view_saved.0 && self.maximized.is_none()).then_some(self.camera);
         cx.background_executor().spawn(async move {
             if let Some(s) = s {
+                if !what.is_empty() {
+                    // Joined with another app's note, if it left one unread.
+                    let mut all = s.view().await.ok().map(|v| unsaved_list(&v)).unwrap_or_default();
+                    all.extend(what);
+                    all.dedup();
+                    #[cfg(feature = "screenshot")]
+                    eprintln!("quit: unsaved noted: {all:?}");
+                    let _ = s.set_view(UNSAVED_KEY, json!({"ms": st_now(), "what": all})).await;
+                }
                 let _ = s.flush().await;
                 if let Some(cam) = cam {
                     let _ = s.set_view("camera", camera_json(cam)).await;
@@ -432,6 +472,10 @@ impl CanvasView {
         row.info = info;
         if !row.configured && row.info.is_none() {
             self.machines.remove(name);
+            // A pick of a machine that is gone goes with it.
+            if self.target_machine.as_ref().and_then(|m| m.on()) == Some(name) {
+                self.target_machine = None;
+            }
         }
         self.canvas_dirty = true;
     }
@@ -544,7 +588,7 @@ impl CanvasView {
         self.attn.insert(a.clone(), att);
         if seen && let Some(s) = self.state.clone() {
             let lanes = [writes::terminal_lane(&a)];
-            self.run_write(cx, &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
+            self.run_write(cx, "what you have seen", &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
         }
     }
 
@@ -646,6 +690,10 @@ impl CanvasView {
                 return;
             }
         };
+        // It is attached: an earlier failure's line is stale.
+        if self.status.starts_with(&format!("attach {addr}:")) {
+            self.status.clear();
+        }
         let Some(ni) = self.terminal_node(&addr).and_then(|id| self.node_index(id)) else { return };
         if self.killed.contains(&addr) {
             return;
@@ -924,6 +972,7 @@ impl CanvasView {
         let lanes = [writes::node_lane(&r), writes::FLUSH_LANE.to_string()];
         self.run_write(
             cx,
+            format!("the place of {a}"),
             &lanes,
             async move {
                 let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
@@ -1076,7 +1125,7 @@ impl CanvasView {
                 m
             }
         };
-        self.run_write(cx, &[], async move { s.add_card(&on, new).await }, |v, r, _| {
+        self.run_write(cx, "a card", &[], async move { s.add_card(&on, new).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("card: {}", remote::clean(&e.to_string()));
                 v.stop_quitting();
@@ -1089,7 +1138,7 @@ impl CanvasView {
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(super) fn send_mail(&mut self, from: Addr, to: Address, body: String, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
-        self.run_write(cx, &[], async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
+        self.run_write(cx, "a message", &[], async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("mail: {}", remote::clean(&e.to_string()));
             }
@@ -1152,7 +1201,7 @@ impl CanvasView {
         let counted = self.attn.get(&a).is_some_and(|x| x.needs_user && x.state == Shown::Done);
         let Some(s) = self.state.clone().filter(|_| counted) else { return };
         let lanes = [writes::terminal_lane(&a)];
-        self.run_write(cx, &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
+        self.run_write(cx, "what you have seen", &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
     }
 
     /// Dismiss an agent's `bgr need-user`.
@@ -1160,7 +1209,7 @@ impl CanvasView {
         let Some(s) = self.state.clone() else { return };
         let a = a.clone();
         let lanes = [writes::terminal_lane(&a)];
-        self.run_write(cx, &lanes, async move { s.declare(&a, None).await }, |v, r, _| {
+        self.run_write(cx, "a dismissed request", &lanes, async move { s.declare(&a, None).await }, |v, r, _| {
             v.status = match r {
                 Ok(()) => "Dismissed".into(),
                 Err(e) => format!("dismiss: {}", remote::clean(&e.to_string())),
@@ -1174,7 +1223,7 @@ impl CanvasView {
         let a = a.clone();
         self.status = if go { format!("Resuming in {a}…") } else { "Resume dismissed".into() };
         let lanes = [writes::terminal_lane(&a)];
-        self.run_write(cx, &lanes, async move { s.resume(&a, go).await }, |v, r, _| {
+        self.run_write(cx, "a resume", &lanes, async move { s.resume(&a, go).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("resume: {}", remote::clean(&e.to_string()));
             }
@@ -1185,7 +1234,7 @@ impl CanvasView {
     pub(super) fn resume_all(&mut self, m: Machine, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
         self.status = format!("Resuming every offered terminal on {}…", self.machine_label(&m));
-        self.run_write(cx, &[], async move { s.resume_all(&m).await }, |v, r, _| {
+        self.run_write(cx, "a resume", &[], async move { s.resume_all(&m).await }, |v, r, _| {
             v.status = match r {
                 Ok(done) => {
                     let failed = done.iter().filter(|(_, r)| r.is_err()).count();
@@ -1289,6 +1338,7 @@ impl CanvasView {
         let lanes = [writes::terminal_lane(&a)];
         self.run_write(
             cx,
+            format!("closing {a}"),
             &lanes,
             async move {
                 match c.kill(&a2).await {
@@ -1364,9 +1414,9 @@ fn import_summary(rep: &st::ImportReport, old_sessions: Option<u64>) -> String {
     match old_sessions {
         Some(0) | None => {}
         Some(n) => line.push_str(&format!(
-            ". {n} old session{} still {} in battleground-daemon and {} shown here: finish or stop {} there",
+            ". {n} old session{} {} running in battleground-daemon when it last saved, and {} shown here: finish or stop {} there",
             if n == 1 { "" } else { "s" },
-            if n == 1 { "runs" } else { "run" },
+            if n == 1 { "was" } else { "were" },
             if n == 1 { "isn't" } else { "aren't" },
             if n == 1 { "it" } else { "them" }
         )),
@@ -1381,6 +1431,38 @@ pub(super) fn camera_json(c: crate::camera::Camera) -> Value {
     json!({"x": c.pos.x as f64, "y": c.pos.y as f64, "zoom": c.zoom as f64})
 }
 
+/// `bg-view` field: what was still being saved when the app was closed.
+const UNSAVED_KEY: &str = "unsaved_at_quit";
+
+fn unsaved_list(view: &Value) -> Vec<String> {
+    view[UNSAVED_KEY]["what"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// The note for the next start, if the last quit left one.
+fn unsaved_note(view: &Value) -> Option<String> {
+    let what = unsaved_list(view);
+    if what.is_empty() {
+        return view.get(UNSAVED_KEY).filter(|v| !v.is_null()).map(|_| "Battleground was closed while it was still saving. Check your last changes; they may not have been saved.".into());
+    }
+    Some(format!("Battleground was closed while it was still saving: {}. Check them; they may not have been saved.", what.join(", ")))
+}
+
 fn st_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The note for the next start: what was open, or nothing once cleared.
+    #[test]
+    fn unsaved_note_reads_back() {
+        assert_eq!(unsaved_note(&json!({"camera": {}})), None);
+        assert_eq!(unsaved_note(&json!({"unsaved_at_quit": null})), None);
+        let v = json!({"unsaved_at_quit": {"ms": 1, "what": ["the move of b/t1", "a card"]}});
+        let n = unsaved_note(&v).unwrap();
+        assert!(n.contains("the move of b/t1, a card") && n.contains("may not have been saved"), "{n}");
+        assert_eq!(unsaved_list(&v).len(), 2);
+    }
 }

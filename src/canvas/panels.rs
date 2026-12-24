@@ -443,8 +443,8 @@ impl CanvasView {
 
 impl CanvasView {
     /// What the first-run import did, above the status bar until dismissed.
-    pub(super) fn render_import_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let note = self.import_note.as_ref()?;
+    pub(super) fn render_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let note = self.note.as_ref()?;
         // Wrapped, between the sidebar and the minimap.
         let left = self.sidebar_width() + MINIMAP_MARGIN;
         let right = if self.minimap_xf.is_some() { MINIMAP.0 + 2. * MINIMAP_MARGIN } else { MINIMAP_MARGIN };
@@ -479,7 +479,7 @@ impl CanvasView {
                         .hover(|d| d.bg(rgb(0x45475a)))
                         .child("OK")
                         .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                            v.import_note = None;
+                            v.note = None;
                             cx.stop_propagation();
                             cx.notify();
                         })),

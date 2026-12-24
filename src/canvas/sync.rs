@@ -70,6 +70,11 @@ impl CanvasView {
         self.canvas_dirty = false;
         let mut canvas = match self.state.clone() {
             Some(s) => {
+                // A record the state no longer has is gone, whether or not
+                // a `Removed` was heard (a silent machine's terminal can be
+                // dropped later without one).
+                let known: HashSet<Addr> = s.terminals().into_iter().map(|t| t.addr).collect();
+                self.records.retain(|a, _| known.contains(a));
                 let c = s.canvas();
                 self.last_canvas = Some(c.clone());
                 c
@@ -228,6 +233,7 @@ impl CanvasView {
 
     /// One node from its entry. Returns its index when it is new.
     fn sync_node(&mut self, key: Key, nv: &NodeView, now: Instant) -> Option<usize> {
+        let key_for_lane = key.clone();
         let moving = self.moving();
         let existing = self.node_by_key(&key).and_then(|id| self.node_index(id));
         let is_new = existing.is_none();
@@ -243,7 +249,9 @@ impl CanvasView {
                 self.nodes.len() - 1
             }
         };
-        let held = !is_new && (self.nodes[ni].held(now) || moving.contains(&self.nodes[ni].id));
+        // Held while its write is out (the lane may be queued behind a slow machine).
+        let writing = matches!(&key_for_lane, Key::Node(r) if self.writes.busy(&writes::node_lane(r)));
+        let held = !is_new && (self.nodes[ni].held(now) || moving.contains(&self.nodes[ni].id) || writing);
         let grid = nv.layout.cols.zip(nv.layout.rows);
         match &nv.what {
             NodeWhat::Terminal(a) => {
@@ -671,7 +679,12 @@ impl CanvasView {
             Key::Pinned(_) => None,
         };
         let queues = node.as_ref().filter(|_| mv.is_some() || !layout.is_empty()).map(writes::node_lane);
-        self.write_thread("bg-layout", &lanes, async move {
+        let (what, flush_what) = match (&self.nodes[ni].addr, &self.nodes[ni].card) {
+            (Some(a), _) => (format!("the {} of {a}", if mv.is_some() { "move" } else { "layout" }), format!("the layout of {a}")),
+            (None, Some(_)) => ("a card's place".to_string(), "a card's place".to_string()),
+            _ => ("a node's place".to_string(), "a node's place".to_string()),
+        };
+        self.write_thread("bg-layout", what, &lanes, async move {
             if let (Some(r), Some((target, at))) = (&node, mv)
                 && let Err(e) = move_to(&s, r, &target, at).await
             {
@@ -693,7 +706,7 @@ impl CanvasView {
             }
         });
         if let Some(lane) = queues {
-            self.flush_layout_soon(vec![lane]);
+            self.flush_layout_soon(flush_what, vec![lane]);
         }
     }
 
@@ -723,7 +736,7 @@ impl CanvasView {
         let key = r.key.clone();
         let ch = RegionChange::Rect { x: r.pos.x as f64, y: r.pos.y as f64, w: r.size.width as f64, h: r.size.height as f64 };
         let tx = self.write_errors.clone();
-        self.write_thread("bg-region-write", &[writes::region_lane(&key)], async move {
+        self.write_thread("bg-region-write", "a workspace's place".into(), &[writes::region_lane(&key)], async move {
             if let Err(e) = s.update_region(&key, ch).await {
                 let _ = tx.send((None, format!("Workspace not saved: {}", remote::clean(&e.to_string())))).await;
             }

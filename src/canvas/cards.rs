@@ -40,6 +40,7 @@ impl CanvasView {
         let machines: Vec<battleground_hcclient::Machine> = cards.iter().map(|(c, _)| c.machine.clone()).collect();
         self.run_write(
             cx,
+            "a card",
             &lanes,
             async move {
                 for (c, ch) in cards {

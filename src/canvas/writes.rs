@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,10 @@ use super::CanvasView;
 #[derive(Default)]
 pub struct Writes {
     busy: Arc<AtomicUsize>,
+    /// What each write in flight is, in words (for the note at the next
+    /// start, if the app is closed before they land).
+    live: Arc<Mutex<HashMap<u64, String>>>,
+    next: u64,
     /// Each lane's last write: closed when it is done.
     tails: HashMap<String, async_channel::Receiver<()>>,
 }
@@ -31,13 +35,26 @@ impl Writes {
         self.busy.load(Ordering::SeqCst)
     }
 
+    /// What the writes in flight are, each once.
+    pub fn describe(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.live.lock().map(|m| m.values().cloned().collect()).unwrap_or_default();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Whether a write on `lane` is in flight.
+    pub fn busy(&self, lane: &str) -> bool {
+        self.tails.get(lane).is_some_and(|r| !r.is_closed())
+    }
+
     /// The lanes with a write in flight.
     pub fn lanes(&self) -> Vec<String> {
         self.tails.iter().filter(|(_, r)| !r.is_closed()).map(|(l, _)| l.clone()).collect()
     }
 
     /// `fut`, once the earlier writes on `lanes` are done; counted until it is.
-    pub fn ordered<F>(&mut self, lanes: &[String], fut: F) -> impl Future<Output = F::Output> + Send + 'static
+    pub fn ordered<F>(&mut self, what: String, lanes: &[String], fut: F) -> impl Future<Output = F::Output> + Send + 'static
     where
         F: Future + Send + 'static,
         F::Output: Send,
@@ -48,7 +65,8 @@ impl Writes {
         for l in lanes {
             self.tails.insert(l.clone(), rx.clone());
         }
-        let busy = Busy::new(self.busy.clone());
+        self.next += 1;
+        let busy = Busy::new(self.busy.clone(), self.live.clone(), self.next, what);
         async move {
             for p in prior {
                 // Closed when that write is done (or dropped).
@@ -62,17 +80,23 @@ impl Writes {
     }
 }
 
-struct Busy(Arc<AtomicUsize>);
+struct Busy(Arc<AtomicUsize>, Arc<Mutex<HashMap<u64, String>>>, u64);
 
 impl Busy {
-    fn new(n: Arc<AtomicUsize>) -> Self {
+    fn new(n: Arc<AtomicUsize>, live: Arc<Mutex<HashMap<u64, String>>>, id: u64, what: String) -> Self {
         n.fetch_add(1, Ordering::SeqCst);
-        Busy(n)
+        if let Ok(mut m) = live.lock() {
+            m.insert(id, what);
+        }
+        Busy(n, live, id)
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
+        if let Ok(mut m) = self.1.lock() {
+            m.remove(&self.2);
+        }
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -108,8 +132,8 @@ pub const NEVER: Duration = Duration::from_secs(365 * 24 * 3600);
 impl CanvasView {
     /// A write on its own thread (no context needed), in order on `lanes`.
     /// It reports refusals itself, on `write_errors`.
-    pub(super) fn write_thread(&mut self, name: &str, lanes: &[String], fut: impl Future<Output = ()> + Send + 'static) {
-        let fut = self.writes.ordered(lanes, fut);
+    pub(super) fn write_thread(&mut self, name: &str, what: String, lanes: &[String], fut: impl Future<Output = ()> + Send + 'static) {
+        let fut = self.writes.ordered(what, lanes, fut);
         let spawned = std::thread::Builder::new().name(name.into()).spawn(move || futures_lite::future::block_on(fut));
         if let Err(e) = spawned {
             self.status = format!("Not saved: {e}");
@@ -118,11 +142,11 @@ impl CanvasView {
 
     /// Write the queued layout once quiet, after the writes on `lanes`
     /// (the ones that queued it). Counted from now, so quitting waits.
-    pub(super) fn flush_layout_soon(&mut self, mut lanes: Vec<String>) {
+    pub(super) fn flush_layout_soon(&mut self, what: String, mut lanes: Vec<String>) {
         let Some(s) = self.state.clone() else { return };
         lanes.push(FLUSH_LANE.to_string());
         // Errors come as `Change::WriteFailed`.
-        let fut = self.writes.ordered(&lanes, async move {
+        let fut = self.writes.ordered(what, &lanes, async move {
             let _ = s.flush().await;
         });
         let spawned = std::thread::Builder::new().name("bg-layout-flush".into()).spawn(move || {
@@ -138,11 +162,12 @@ impl CanvasView {
     pub(super) fn run_write<R: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
+        what: impl Into<String>,
         lanes: &[String],
         fut: impl Future<Output = R> + Send + 'static,
         done: impl FnOnce(&mut Self, R, &mut Context<Self>) + 'static,
     ) {
-        let fut = self.writes.ordered(lanes, fut);
+        let fut = self.writes.ordered(what.into(), lanes, fut);
         self.run(cx, fut, done);
     }
 
@@ -164,7 +189,7 @@ impl CanvasView {
         // (`Change::WriteFailed`), which stops the quit.
         let mut lanes = self.writes.lanes();
         lanes.extend([VIEW_LANE.to_string(), FLUSH_LANE.to_string()]);
-        self.write_thread("bg-quit-flush", &lanes, async move {
+        self.write_thread("bg-quit-flush", "the layout".into(), &lanes, async move {
             let _ = s.flush().await;
             if let Some(cam) = cam {
                 let _ = s.set_view("camera", super::hosts::camera_json(cam)).await;
@@ -231,14 +256,14 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let (gate_tx, gate_rx) = async_channel::bounded::<()>(1);
         let l1 = log.clone();
-        let first = w.ordered(&["n:a".into()], async move {
+        let first = w.ordered("x".into(), &["n:a".into()], async move {
             let _ = gate_rx.recv().await;
             l1.lock().unwrap().push("move");
         });
         let l2 = log.clone();
-        let second = w.ordered(&["n:a".into(), "r:x".into()], async move { l2.lock().unwrap().push("resize") });
+        let second = w.ordered("x".into(), &["n:a".into(), "r:x".into()], async move { l2.lock().unwrap().push("resize") });
         let l3 = log.clone();
-        let other = w.ordered(&["n:b".into()], async move { l3.lock().unwrap().push("other") });
+        let other = w.ordered("x".into(), &["n:b".into()], async move { l3.lock().unwrap().push("other") });
         assert_eq!(w.in_flight(), 3);
         let t2 = std::thread::spawn(move || futures_lite::future::block_on(second));
         let t3 = std::thread::spawn(move || futures_lite::future::block_on(other));
@@ -251,10 +276,20 @@ mod tests {
         t2.join().unwrap();
         assert_eq!(*log.lock().unwrap(), vec!["other", "move", "resize"]);
         assert_eq!(w.in_flight(), 0);
+        // What is in flight reads back, once each, until it is done.
+        let a = w.ordered("the move of t1".into(), &["n:z".into()], async {});
+        let b = w.ordered("the move of t1".into(), &["n:y".into()], async {});
+        let c = w.ordered("a card".into(), &["c:x".into()], async {});
+        assert_eq!(w.describe(), vec!["a card".to_string(), "the move of t1".to_string()]);
+        assert!(w.busy("n:z") && !w.busy("n:q"));
+        drop((a, b));
+        assert_eq!(w.describe(), vec!["a card".to_string()]);
+        drop(c);
+        assert!(w.describe().is_empty());
         // A dropped write frees its lane too.
-        let dropped = w.ordered(&["n:a".into()], async {});
+        let dropped = w.ordered("x".into(), &["n:a".into()], async {});
         drop(dropped);
-        let after = w.ordered(&["n:a".into()], async { 7 });
+        let after = w.ordered("x".into(), &["n:a".into()], async { 7 });
         assert_eq!(futures_lite::future::block_on(after), 7);
         assert_eq!(w.in_flight(), 0);
     }

@@ -291,7 +291,7 @@ pub struct CanvasView {
     /// being made.
     last_canvas: Option<battleground_state::Canvas>,
     /// What the first-run import did, until dismissed.
-    import_note: Option<String>,
+    note: Option<String>,
     /// Terminals made before the documents were read, to place once they are.
     place_later: HashMap<Addr, Point<f32>>,
     /// Configured hosts being added (one attempt or retry at a time each).
@@ -320,6 +320,8 @@ pub struct CanvasView {
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
+    #[cfg(feature = "screenshot")]
+    nudged: Option<f32>,
 }
 
 /// Rough frame timing: intervals between renders, and time spent building the element tree.
@@ -467,7 +469,7 @@ impl CanvasView {
             config_note: None,
             target_machine: None,
             last_canvas: None,
-            import_note: None,
+            note: None,
             place_later: HashMap::new(),
             adding: HashSet::new(),
             last_viewport: (1200., 800.),
@@ -484,6 +486,8 @@ impl CanvasView {
             frame_stats: FrameStats::default(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
+            #[cfg(feature = "screenshot")]
+            nudged: None,
         };
 
         let config = crate::settings::loaded();
@@ -1684,9 +1688,10 @@ impl Render for CanvasView {
                     .text_xs()
                     .text_color(rgb(0xa6adc8))
                     .child(format!(
-                        "{}{}    [cam ({:.0}, {:.0}) zoom {:.2}]",
+                        "{}{}    [cam ({:.0}, {:.0}) zoom {:.2}]{}",
                         match waiting { 0 => String::new(), n => format!("● {n} need{} you (⌘J)    ", if n == 1 { "s" } else { "" }) },
-                        self.status, cam.pos.x, cam.pos.y, cam.zoom
+                        self.status, cam.pos.x, cam.pos.y, cam.zoom,
+                        match &self.target_machine { Some(m) => format!(" · new terminals → {}", self.machine_label(m)), None => String::new() }
                     )),
             )
             .children(match &self.drag {
@@ -1696,7 +1701,7 @@ impl Render for CanvasView {
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
             .children(self.render_sidebar(cx))
             .children(minimap)
-            .children(self.render_import_note(cx))
+            .children(self.render_note(cx))
             .when(self.show_help, |d| d.child(self.render_help()))
             .children(self.render_palette(cx))
     }
@@ -2206,6 +2211,86 @@ impl CanvasView {
                 self.show_minimap = false;
                 self.save_prefs(cx);
                 eprintln!("quitmove: moved, resized to 70x18, minimized, archived the note, minimap off; quitting now ({} writes in flight)", self.writes.in_flight());
+                None
+            }
+            // X1: a move to a machine whose link is slow, then a quit the way
+            // the Dock does it (gpui's own, not `request_quit`). Waits for
+            // the file named in BG_SCENE_GO (the script freezes the link first).
+            ("dockquit", k) if self.fix_step < 2 => {
+                let on_b = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }) && n.addr.as_ref().is_some_and(|a| !a.machine.is_local()));
+                let go = std::env::var_os("BG_SCENE_GO").is_some_and(|p| std::path::Path::new(&p).exists());
+                let Some(i) = on_b.filter(|_| self.state.is_some()) else { return (k < 60).then_some(("wait", 500)) };
+                if !go {
+                    if self.fix_step == 0 {
+                        self.fix_step = 1;
+                        eprintln!("dockquit ready: {}", self.scene_report());
+                    }
+                    return (k < 120).then_some(("wait", 500));
+                }
+                self.nodes[i].pos = point(self.nodes[i].pos.x + 40., self.nodes[i].pos.y + 40.);
+                self.save_layout(i);
+                eprintln!("dockquit: moved {:?}; writes in flight: {:?}", self.nodes[i].addr, self.writes.describe());
+                self.fix_step = 2;
+                Some(("moved", 600))
+            }
+            ("dockquit", _) => {
+                eprintln!("dockquit: after 600 ms, writes in flight: {:?} | {}", self.writes.describe(), self.status);
+                // Not request_quit: this is what the Dock's Quit and a logout reach.
+                cx.quit();
+                None
+            }
+            // N-a: a picked machine goes when the machine does (the script runs `hc machine rm b`).
+            ("pickgone", k) if self.fix_step == 0 => {
+                if self.state.is_none() || !self.machines.get("b").and_then(|r| r.info.as_ref()).is_some_and(|m| m.usable()) {
+                    return (k < 60).then_some(("wait", 500));
+                }
+                self.pick_machine(battleground_hcclient::Machine::Named("b".into()));
+                self.fix_step = 1;
+                eprintln!("pickgone picked: {:?} (status bar adds \" · new terminals → b\")", self.target_machine);
+                Some(("picked", 500))
+            }
+            ("pickgone", k) => {
+                if self.machines.contains_key("b") {
+                    return (k < 120).then_some(("wait", 500));
+                }
+                eprintln!("pickgone N-a {}: after the machine went, pick = {:?}, current = {:?}", if self.target_machine.is_none() { "PASS" } else { "FAIL" }, self.target_machine, self.current_machine());
+                None
+            }
+            // N-b: a local nudge made while a slow machine's write is out stays where it was put.
+            ("nudge", k) if self.fix_step < 2 => {
+                let b = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }) && n.addr.as_ref().is_some_and(|a| !a.machine.is_local()));
+                let go = std::env::var_os("BG_SCENE_GO").is_some_and(|p| std::path::Path::new(&p).exists());
+                let Some(b) = b.filter(|_| self.state.is_some()) else { return (k < 60).then_some(("wait", 500)) };
+                if !go {
+                    if self.fix_step == 0 {
+                        self.fix_step = 1;
+                        eprintln!("nudge ready: {}", self.scene_report());
+                    }
+                    return (k < 120).then_some(("wait", 500));
+                }
+                self.nodes[b].pos.x += 40.;
+                self.save_layout(b);
+                self.fix_step = 2;
+                Some(("remote nudged", 700))
+            }
+            ("nudge", 0..=100) if self.fix_step == 2 => {
+                let l = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }) && n.addr.as_ref().is_some_and(|a| a.machine.is_local()))?;
+                self.nodes[l].pos.x += 60.;
+                self.nudged = Some(self.nodes[l].pos.x);
+                self.save_layout(l);
+                self.fix_step = 3;
+                Some(("local nudged", 4500))
+            }
+            ("nudge", _) => {
+                let l = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }) && n.addr.as_ref().is_some_and(|a| a.machine.is_local()))?;
+                eprintln!("nudge N-b {}: local node x {} (nudged to {:?}), writes in flight {:?}", if Some(self.nodes[l].pos.x) == self.nudged { "PASS" } else { "FAIL" }, self.nodes[l].pos.x, self.nudged, self.writes.describe());
+                None
+            }
+            // The next start: what the note says (once).
+            ("dockcheck", k) if self.state.is_none() => (k < 40).then_some(("wait", 500)),
+            ("dockcheck", 0..=3) => Some(("settle", 500)),
+            ("dockcheck", _) => {
+                eprintln!("dockcheck: note = {:?}", self.note);
                 None
             }
             // The next start: did all three come back?

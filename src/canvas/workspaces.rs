@@ -67,6 +67,7 @@ impl CanvasView {
         }
         self.run_write(
             cx,
+            "a new workspace",
             &lanes,
             async move {
                 let key = s.create_region(&Machine::Local, new).await?;
@@ -80,7 +81,10 @@ impl CanvasView {
             },
             |v, r, _| match r {
                 Ok(0) => {}
-                Ok(n) => v.status = format!("Workspace made; {n} node(s) inside it couldn't be put in it (drag them in)"),
+                Ok(n) => {
+                    v.status = format!("Workspace made; {n} node(s) inside it couldn't be put in it (drag them in)");
+                    v.stop_quitting();
+                }
                 Err(e) => {
                     v.status = format!("workspace: {}", remote::clean(&e.to_string()));
                     v.stop_quitting();
@@ -102,9 +106,10 @@ impl CanvasView {
                 self.status = format!("Deleted workspace {label:?}");
                 // Its members move to home: not while a layout flush is out.
                 let lanes = [super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
-                self.run_write(cx, &lanes, async move { s.delete_region(&key).await }, |v, r, _| {
+                self.run_write(cx, format!("deleting workspace {label}"), &lanes, async move { s.delete_region(&key).await }, |v, r, _| {
                     if let Err(e) = r {
                         v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));
+                        v.stop_quitting();
                     }
                 });
             }

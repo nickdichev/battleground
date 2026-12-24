@@ -49,7 +49,9 @@ impl HostPlan {
             Some(t) => match t.name.as_str() {
                 "ssh" => {
                     let dest = t.get("target").unwrap_or(&h.name).to_string();
-                    ssh = Some((dest.clone(), t.get("port").map(String::from)));
+                    if !dest.starts_with('-') {
+                        ssh = Some((dest.clone(), t.get("port").map(String::from)));
+                    }
                     if t.get("service").is_some() {
                         note = Some(SERVICE_NOTE.to_string());
                     }
