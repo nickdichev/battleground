@@ -868,6 +868,101 @@ fn a_silent_line_is_noticed() {
     drop(p.a);
 }
 
+/// Typing into `term` every 100 ms until `deadline`, while `calls` keeps
+/// calls about b coming and going, from `froze`. Returns when b was shown
+/// silent (`None`: never), and panics on a `LinkBack` or b shown usable.
+fn frozen_with_calls(p: &Pair, term: &Terminal, froze: Instant, deadline: Duration, watch: Duration, calls: impl FnOnce(Client, Arc<AtomicBool>) + Send + 'static) -> Option<Duration> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let caller = {
+        let (client, stop) = (p.client.clone(), stop.clone());
+        std::thread::spawn(move || calls(client, stop))
+    };
+    let mut silent_at = None;
+    while froze.elapsed() < watch && (silent_at.is_some() || froze.elapsed() < deadline) {
+        let _ = term.input(b"k");
+        let link = p.client.machine("b").unwrap().link;
+        if silent_at.is_none() && matches!(link, Link::Silent { .. }) {
+            silent_at = Some(froze.elapsed());
+        }
+        if silent_at.is_some() {
+            assert!(!link.is_connected(), "b shown {link:?} at {:?} while frozen", froze.elapsed());
+        }
+        while let Some(o) = term.try_recv() {
+            assert!(!matches!(o, Output::LinkBack), "LinkBack at {:?} while frozen", froze.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    stop.store(true, Ordering::SeqCst);
+    caller.join().unwrap();
+    silent_at
+}
+
+/// R1-a: a retry loop about a frozen machine, whose attempts give up after
+/// 1 s and go again, doesn't hold the verdict off for ever: the cap counts
+/// from the last thing heard. With a 3 s cap (hidden option);
+/// `the_cap_lands_before_hcs_own_timeout` runs the defaults.
+#[test]
+fn calls_that_come_and_go_dont_hide_a_frozen_line() {
+    let hc = need_hc!();
+    let (probe, cap) = (Duration::from_millis(1500), Duration::from_secs(3));
+    let p = pair("churn", &hc, None, |o| {
+        o.probe_timeout = Some(probe);
+        o.busy_cap = cap;
+    });
+    let bm = Machine::named("b");
+    let info = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
+    output_until(&term, "ready-mark", T);
+
+    let frozen = p.b.freeze();
+    let froze = Instant::now();
+    // Each attempt gives up after 1 s, well inside the cap, and goes again.
+    let silent_at = frozen_with_calls(&p, &term, froze, cap + probe + Duration::from_secs(8), Duration::from_secs(15), move |client, stop| {
+        let b = Machine::named("b");
+        while !stop.load(Ordering::SeqCst) {
+            let get = client.doc_get(&b, "bg-x");
+            let _ = block_on(futures_lite::future::or(async { Some(get.await) }, async {
+                async_io::Timer::after(Duration::from_secs(1)).await;
+                None
+            }));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    eprintln!("silent after {silent_at:?}");
+    assert!(silent_at.is_some(), "b never shown silent");
+    drop(frozen);
+    drop(p.a);
+}
+
+/// R1-a with the defaults (probe 5 s, cap 20 s) and a plain retry loop: b
+/// is shown silent before hc's own 30 s call timeout, and stays down
+/// through it (no LinkBack blip when hc answers the calls `unavailable`).
+/// About 40 s, so run on its own: `--ignored`.
+#[test]
+#[ignore = "about 40 s; run with --ignored"]
+fn the_cap_lands_before_hcs_own_timeout() {
+    let hc = need_hc!();
+    let p = pair("cap", &hc, None, |_| {});
+    let bm = Machine::named("b");
+    let info = within(T, p.client.create(&cat_on(bm.clone(), (80, 24)))).unwrap();
+    let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
+    output_until(&term, "ready-mark", T);
+
+    let frozen = p.b.freeze();
+    let froze = Instant::now();
+    // Watched to 36 s: past hc's 30 s timeout, before its own drop (~45 s).
+    let silent_at = frozen_with_calls(&p, &term, froze, Duration::from_secs(28), Duration::from_secs(36), move |client, stop| {
+        let b = Machine::named("b");
+        while !stop.load(Ordering::SeqCst) {
+            let _ = block_on(client.doc_get(&b, "bg-x"));
+        }
+    });
+    eprintln!("silent after {silent_at:?}");
+    assert!(silent_at.is_some(), "b never shown silent");
+    drop(frozen);
+    drop(p.a);
+}
+
 /// R1: a slow but live line with a big reply on it, which holds the probe's
 /// answer for several probe timeouts, is neither shown silent nor refuses
 /// input.

@@ -132,8 +132,10 @@
 //! documents. And while a call of this client's to the machine is out
 //! (other than calls that wait on purpose: `terminal.wait`, `.send`,
 //! `.keys`, `.interrupt`, `.run`, `machine.exec`), a late probe is put down
-//! to the reply ahead of it (a big `doc_get` on a slow line), for up to
-//! 30 s without hearing anything, so a hung core is still caught.
+//! to the reply ahead of it (a big `doc_get` on a slow line), until 20 s
+//! after the machine was last heard, however calls come and go, so a hung
+//! core is still caught. 20 s is below hc's own 30 s call timeout, so the
+//! verdict comes before hc answers the calls out `unavailable`.
 //!
 //! How the numbers were chosen: a healthy line answers a `doc.get` in one
 //! round trip, well under a second even on a bad mobile link, and the
@@ -162,10 +164,10 @@
 //!
 //! Keys sent after the line died and before the client knows. That window
 //! is hc's own detection (at once when the link command exits) or the
-//! probe's (about 5.5 s for a silent line, up to 30 s while a call is out),
-//! plus the client's (the poll is
-//! at most `poll_interval` after the banner, and no sooner than 100 ms after
-//! the last poll). [`Output::LinkLost::maybe_lost`] counts the bytes the
+//! probe's (about 5.5 s for a silent line; while a call is out, up to
+//! about 20.5 s after the machine was last heard), plus the client's (the
+//! poll is at most `poll_interval` after the banner, and no sooner than
+//! 100 ms after the last poll). [`Output::LinkLost::maybe_lost`] counts the bytes the
 //! machine wasn't seen to take (sent after its last answered probe), so the
 //! UI can say "the last keys may not have arrived".
 //!
