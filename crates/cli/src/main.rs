@@ -649,6 +649,7 @@ fn run(cli: Cli) -> Result<()> {
                 list.retain(|t| t.labels.get("bg.role") == Some(&r));
             }
             list.sort_by_key(|t| (t.addr.id.trim_start_matches('t').parse::<u64>().unwrap_or(u64::MAX), t.addr.id.clone()));
+            c.warn_unlisted();
             if human {
                 for t in &list {
                     println!("{}", out::terminal_line(t, &c.state.attention(&t.addr, now)));
@@ -798,12 +799,16 @@ fn run(cli: Cli) -> Result<()> {
             loop {
                 let left = end.saturating_duration_since(Instant::now());
                 let att = block(c.state.wait(&a, &until, left.min(Duration::from_secs(2))))?;
-                if until.contains(&att.state) {
+                if until.contains(&att.state) && c.state.settled(&a, &att) {
                     return print_terminal(&c, &a);
                 }
                 let info = c.get(&a)?;
                 if !info.is_live() {
                     bail!("{a} has ended");
+                }
+                if Instant::now() >= end && c.state.unlisted(&a.machine) {
+                    // Whether it is done can't be told: its children there weren't listed.
+                    return Err(state::Error::Unlisted { machine: a.machine.clone() }.into());
                 }
                 if Instant::now() >= end {
                     bail!("timed out; {a} is {}", out::attention_words(&att));
@@ -844,7 +849,9 @@ fn print_terminal(c: &Ctx, a: &Addr) -> Result<()> {
     block(c.state.refresh())?;
     let t = c.get(a)?;
     let unread = block(c.state.read_mail(a, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0);
-    print_json(&out::terminal_json(&t, &c.state.attention(a, now_ms()), unread));
+    c.warn_unlisted();
+    // The record just read: also when the listing left its machine out.
+    print_json(&out::terminal_json(&t, &c.state.attention_of(&t, now_ms()), unread));
     Ok(())
 }
 

@@ -56,6 +56,10 @@ pub(crate) struct Shared {
     /// Documents whose change was heard but whose read failed (watch): read
     /// again from this time, once their machine is usable.
     pub dirty: BTreeMap<(Machine, String), Instant>,
+    /// Connected machines the last `refresh` listed without terminals
+    /// although the listing was slow: hc waits ~3 s for each machine, then
+    /// lists a slower one as connected with none ([`crate::State::unlisted`]).
+    pub unlisted: BTreeSet<Machine>,
 }
 
 pub(crate) struct Inner {

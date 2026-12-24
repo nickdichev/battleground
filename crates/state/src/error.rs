@@ -40,6 +40,10 @@ pub enum Error {
     /// 64 KiB, an id that isn't one.
     Invalid(String),
     Client(battleground_hcclient::Error),
+    /// hc's listing left this connected machine's terminals out (it
+    /// answered after hc's ~3 s wait): nothing can be said about who is
+    /// there, so nothing was done. Its terminals by id still work.
+    Unlisted { machine: Machine },
     /// Test hook: an operation stopped where `Options::halt_after_writes`
     /// said, as if the process had died there.
     #[doc(hidden)]
@@ -74,6 +78,7 @@ impl fmt::Display for Error {
             Error::Busy => f.write_str("too many writers at once; try again"),
             Error::Invalid(m) => f.write_str(m),
             Error::Client(e) => write!(f, "{e}"),
+            Error::Unlisted { machine } => write!(f, "{machine} answered too slowly to be listed (hc waits about 3 s for each machine); nothing was sent"),
             Error::Halted => f.write_str("halted (test)"),
         }
     }

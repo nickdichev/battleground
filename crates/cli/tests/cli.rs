@@ -189,6 +189,68 @@ impl Core {
     }
 }
 
+/// Relays stdin to `argv[2:]` and its stdout back, holding each chunk for
+/// the seconds in file `argv[1]` (read per chunk; none: 0).
+const DELAY_RELAY: &str = r#"
+import os, queue, subprocess, sys, threading, time
+def delay():
+    try:
+        return float(open(sys.argv[1]).read().strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
+p = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+def relay(src, dst):
+    q = queue.Queue()
+    def write():
+        while True:
+            due, d = q.get()
+            time.sleep(max(0.0, due - time.monotonic()))
+            if d is None:
+                break
+            m = memoryview(d)
+            try:
+                while m:
+                    m = m[os.write(dst, m):]
+            except OSError:
+                break
+        os.close(dst)
+    w = threading.Thread(target=write)
+    w.start()
+    while True:
+        try:
+            d = os.read(src, 65536)
+        except OSError:
+            d = b""
+        q.put((time.monotonic() + delay(), d or None))
+        if not d:
+            break
+    w.join()
+threading.Thread(target=relay, args=(0, p.stdin.fileno()), daemon=True).start()
+relay(p.stdout.fileno(), 1)
+p.kill()
+p.wait()
+"#;
+
+impl Core {
+    /// Like [`Self::via`], but every chunk each way is held for the
+    /// seconds in file `delay`: a slow machine.
+    pub fn slow_via(&self, python: &std::path::Path, delay: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let d = self.dir.display();
+        std::fs::write(self.dir.join("relay.py"), DELAY_RELAY).unwrap();
+        let p = self.dir.join("slow-via");
+        let body = format!(
+            "#!/bin/sh\nfor last; do :; done\nexport XDG_STATE_HOME='{d}/state' XDG_CONFIG_HOME='{d}/config' HC_SESSION=bgcli HC_SOCKET='{d}/hc.sock'\nunset XDG_RUNTIME_DIR HC_TERMINAL_SOCKET HC_TERMINAL_ID OSC7577_TOKEN\nPATH='{}':/bin:/usr/bin; export PATH\nexec '{}' -I '{d}/relay.py' '{}' sh -c \"$last\"\n",
+            self.hc_dir.display(),
+            python.display(),
+            delay.display()
+        );
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+}
+
 fn is_link(pid: i32) -> bool {
     let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
     let cmd = String::from_utf8_lossy(&out.stdout);
@@ -847,6 +909,51 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
     let e = err(&out);
     assert!(e.contains("b is unreachable") && e.contains("not installed") && e.contains("hc machine update b"), "{e}");
     assert_eq!(e.trim().lines().count(), 1, "{e}");
+}
+
+/// R2: a machine that always answers, but after hc's ~3 s wait, is listed
+/// by hc as connected with no terminals. `--host b list` and everything
+/// that looks a terminal up by name says so (exit 1), never `[]`; by id it
+/// still works. Answering within the wait, it lists.
+#[test]
+fn a_machine_too_slow_to_be_listed_is_said_so() {
+    let hc = need_hc!();
+    let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    };
+    let b = Core::new("slowb", hc.clone());
+    let a = Core::new("slow", hc);
+    let delay = a.dir.join("delay");
+    let out = a.hc(&["machine", "add", "--via", b.slow_via(&python, &delay).to_str().unwrap(), "--name", "b"]);
+    assert!(out.status.success(), "machine add: {}", err(&out));
+    wait_for("b connected", || a.machine_state("b") == "connected");
+    let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+
+    // 1 s a round trip: within hc's wait.
+    std::fs::write(&delay, "0.5").unwrap();
+    assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
+
+    // 3.5 s a round trip: past it (and within bgr's 5 s probe).
+    std::fs::write(&delay, "1.75").unwrap();
+    for args in [&["--host", "b", "list"][..], &["--host", "b", "read", "rb"], &["--host", "b", "mail", "send", "rb", "hi", "--via", "inbox"]] {
+        let out = a.run(args);
+        let e = err(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {e} {}", String::from_utf8_lossy(&out.stdout));
+        assert!(out.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+        assert!(e.contains("b answered too slowly to be listed") && e.contains("--host b read t1"), "{args:?}: {e}");
+        assert_eq!(e.trim().lines().count(), 1, "{e}");
+    }
+    // By id: works, and a wait says why it can't tell.
+    let id = t.rsplit('/').next().unwrap();
+    let out = a.run(&["--host", "b", "mail", "send", id, "by id", "--via", "inbox"]);
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["delivery"], "inbox");
+    let out = a.run(&["--host", "b", "wait", &t, "--until", "idle", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains("b answered too slowly to be listed"), "{}", err(&out));
+    std::fs::write(&delay, "0").unwrap();
+    assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(1));
 }
 
 /// B4: a hook in a local terminal needs only that terminal, so it doesn't

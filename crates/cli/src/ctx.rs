@@ -94,13 +94,26 @@ impl Ctx {
         Ok(Ctx { client, state, machine, listed: std::cell::Cell::new(start == Start::Listed) })
     }
 
-    /// The terminals, read now if they haven't been.
+    /// The terminals, read now if they haven't been. An error when the
+    /// listing left the `--host` machine out ([`State::unlisted`]): never
+    /// an empty list that looks like "nothing there".
     pub fn terminals(&self) -> Result<Vec<TerminalInfo>> {
         if !self.listed.get() {
             block(self.state.refresh())?;
             self.listed.set(true);
         }
+        if self.state.unlisted(&self.machine) {
+            return Err(state::Error::Unlisted { machine: self.machine.clone() }.into());
+        }
         Ok(self.state.terminals())
+    }
+
+    /// One stderr line per machine the listing left out: attention that
+    /// counts a parent or child there may be off.
+    pub fn warn_unlisted(&self) {
+        for m in self.state.unlisted_machines() {
+            eprintln!("bgr: {} answered too slowly to be listed (hc waits about 3 s); a parent or child there isn't counted", one_line(&m.to_string()));
+        }
     }
 
     /// A terminal by "self", an address (`t7`, `box/t7`, `7`), or its name on
@@ -299,6 +312,10 @@ pub fn failure(e: &anyhow::Error) -> (i32, String) {
             let code = if matches!(se, state::Error::MayNotHaveBeenSaved { .. }) { EXIT_UNKNOWN } else { 1 };
             let msg = match se {
                 state::Error::Client(h) => hc_error(h),
+                state::Error::Unlisted { machine } => {
+                    let m = one_line(&machine.to_string());
+                    format!("{}. Address its terminals by id (`--host {m} read t1`)", one_line(&se.to_string()))
+                }
                 se => one_line(&se.to_string()),
             };
             // Keep context added on top ("card 3: ...").

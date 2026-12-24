@@ -909,7 +909,22 @@ machine, which hc holds ~3 s for one that doesn't answer (a hook took 3.07 s
 with another machine frozen, 0.07 s now). `bgr --host NAME` first checks NAME (added,
 new enough, its line up, one forwarded `doc.get` answered within 5 s), so
 a silent or unreachable machine is one line in seconds (with `hc machine
-update NAME` when hc isn't installed there), never an empty listing; a
+update NAME` when hc isn't installed there), never an empty listing. A
+machine that answers, but after hc's ~3 s wait, passes that check and is
+still listed as connected with no terminals (`terminal.list` takes no `on`,
+and says nothing of who answered). So `State::refresh` times the listing:
+when it took 2.5 s or more, each connected machine it shows without
+terminals is `unlisted` (`State::unlisted`; it may also just have none,
+which can't be told apart then). Nothing acts on an unlisted machine's
+absent terminals: `--host NAME list`, a name, a role or `all` there is
+`Error::Unlisted` (exit 1, one line: address its terminals by id); by id,
+`send_mail`, `mark_seen` and `wait` read the record itself; `wait` doesn't
+take a `done` or `idle` there (a child it didn't see may hold it), and at
+its timeout says why; `resume_all` there refuses; and `list` or a printed
+terminal says on stderr that a parent or child on an unlisted machine isn't
+counted. Region members aren't affected: a node of a usable machine is
+drawn as its terminal whether listed or not. The real fix is hc's (a
+`terminal.list` with `on`, or a per-machine "answered" flag). A
 write whose line goes while it is out exits 75, a read exits 1. hcclient now types `parent`, `die_with_parent`,
 `turn`, `reported`, and `Spec::parent` (`Parent::Caller`/`Of`) with
 `outlive_parent` (T4).

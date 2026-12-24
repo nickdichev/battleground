@@ -20,6 +20,10 @@ use crate::labels::{self, Decl, Declaration, Hook, Restore};
 use crate::ops::{self, CardChange, Created, RegionChange};
 use crate::{Error, resume};
 
+/// A listing that took this long waited for a machine (hc answers at once
+/// when every machine did, and waits ~3 s for one that doesn't).
+const UNLISTED_AFTER: Duration = Duration::from_millis(2500);
+
 /// Timings. Defaults: a 10 s call timeout, a 5 s conflict budget, 30 s
 /// before a write whose outcome stays unknown is given up (`bgr`: 10 s),
 /// 60 s of `grace`.
@@ -391,9 +395,14 @@ impl State {
         Ok(state)
     }
 
-    /// Read the terminals and machines again (`once`).
+    /// Read the terminals and machines again (`once`). A connected machine
+    /// a slow listing shows without terminals is [`State::unlisted`].
     pub async fn refresh(&self) -> Result<(), Error> {
+        let started = Instant::now();
         let l = self.inner.client.list_all().await.map_err(Error::Client)?;
+        // hc answers at once when every machine did; it waits ~3 s for one
+        // that doesn't, then lists it as connected with no terminals.
+        let slow = started.elapsed() >= UNLISTED_AFTER;
         let mut st = self.inner.lock();
         crate::watch::set_machines(&self.inner, &mut st, &l.machines);
         // Kept: the records of a machine that isn't usable, and of one
@@ -405,6 +414,36 @@ impl State {
         for t in l.terminals {
             st.terminals.insert(t.addr.clone(), t);
         }
+        st.unlisted = if slow {
+            l.machines.iter().map(|m| Machine::Named(m.name.clone())).filter(|m| cores.reach(m) == keys::Reach::Usable && !listed.contains(m)).collect()
+        } else {
+            BTreeSet::new()
+        };
+        Ok(())
+    }
+
+    /// The last [`State::refresh`] couldn't list `m`'s terminals: it was
+    /// slow, and `m` (connected) came back with none, as hc lists a machine
+    /// that answered after its ~3 s wait. `m` may also have none: either
+    /// way, its terminals by name, role or "all" can't be told, so nothing
+    /// acts on their absence ([`Error::Unlisted`]). By id they still work.
+    pub fn unlisted(&self, m: &Machine) -> bool {
+        self.inner.lock().unlisted.contains(m)
+    }
+
+    /// Every machine [`State::unlisted`] holds for.
+    pub fn unlisted_machines(&self) -> Vec<Machine> {
+        self.inner.lock().unlisted.iter().cloned().collect()
+    }
+
+    /// `t`'s record read now, when the listing left its machine out (a
+    /// `once` client): so attention and typing see it.
+    async fn read_unlisted(&self, t: &Addr) -> Result<(), Error> {
+        if self.inner.watch || !self.unlisted(&t.machine) || self.inner.lock().terminals.contains_key(t) {
+            return Ok(());
+        }
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
+        self.inner.lock().terminals.insert(t.clone(), info);
         Ok(())
     }
 
@@ -736,6 +775,9 @@ impl State {
         if !self.inner.watch {
             self.refresh().await?;
         }
+        if let Address::Terminal(id) = to {
+            let _ = self.read_unlisted(&Addr::on(on.clone(), id.clone())).await;
+        }
         let terms: Vec<TerminalInfo> = self.inner.lock().terminals.values().filter(|t| &t.addr.machine == on && t.is_live()).cloned().collect();
         let ours = |t: &TerminalInfo| t.labels.get(labels::BG).is_some_and(|v| v == "1");
         let label = |t: &TerminalInfo, k: &str| t.labels.get(k).cloned().unwrap_or_default();
@@ -751,6 +793,9 @@ impl State {
             })
             .collect();
         if recipients.is_empty() {
+            if self.unlisted(on) {
+                return Err(Error::Unlisted { machine: on.clone() });
+            }
             return Err(Error::NotFound { what: format!("anyone at {to} on {on}") });
         }
         let from_name = match from.and_then(|f| self.inner.lock().terminals.get(f).cloned()) {
@@ -885,12 +930,9 @@ impl State {
         if let Some(why) = attention::blocked_signal(t) {
             return Some(why.to_string());
         }
-        if !self.inner.watch {
-            // The record just read is the newest (and a `bare` state may
-            // have none yet).
-            self.inner.lock().terminals.insert(t.addr.clone(), t.clone());
-        }
-        let a = self.attention(&t.addr, now_ms());
+        // The record just read is the newest (and a `bare` state may have
+        // none yet).
+        let a = self.attention_of(t, now_ms());
         (a.state == Shown::Blocked).then(|| match a.kind.as_deref() {
             Some(k) if !k.is_empty() => format!("it shows blocked ({})", clean(k)),
             _ => "it shows blocked".to_string(),
@@ -964,6 +1006,7 @@ impl State {
     pub async fn mark_seen(&self, t: &Addr) -> Result<(), Error> {
         if !self.inner.watch {
             self.refresh().await?;
+            self.read_unlisted(t).await?;
         }
         let a = self.attention(t, now_ms());
         if a.state != Shown::Done || !a.needs_user {
@@ -1032,6 +1075,9 @@ impl State {
     pub async fn resume_all(&self, on: &Machine) -> Result<Vec<(Addr, Result<(), Error>)>, Error> {
         if !self.inner.watch {
             self.refresh().await?;
+            if self.unlisted(on) {
+                return Err(Error::Unlisted { machine: on.clone() });
+            }
         }
         let claims = doc::claims(&self.inner.read(on, keys::RESTORE).await?.value);
         let offered: Vec<Addr> = self
@@ -1051,16 +1097,19 @@ impl State {
     }
 
     /// Until `t`'s attention is one of `until` (`bgr wait`; `waiting` isn't
-    /// done), or `timeout`: the attention then.
+    /// done), or `timeout`: the attention then. While `t`'s machine is
+    /// [`State::unlisted`], `done` and `idle` don't count (its children
+    /// there can't be seen; [`State::settled`]).
     pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error> {
         let end = Instant::now() + timeout;
         let sub = self.inner.client.subscribe(hc::Filter::all()).await.map_err(Error::Client)?;
         loop {
             if !self.inner.watch {
                 self.refresh().await?;
+                self.read_unlisted(t).await?;
             }
             let a = self.attention(t, now_ms());
-            if until.contains(&a.state) || Instant::now() >= end {
+            if (until.contains(&a.state) && self.settled(t, &a)) || Instant::now() >= end {
                 return Ok(a);
             }
             let left = end.saturating_duration_since(Instant::now());
@@ -1068,6 +1117,22 @@ impl State {
             let _ = within(tick, sub.recv()).await;
             while sub.try_recv().is_some() {}
         }
+    }
+
+    /// Whether `t`'s attention `a` can be trusted for a `wait`: not a
+    /// `done` or `idle` while `t`'s machine is [`State::unlisted`] (a
+    /// child there that holds it wouldn't be seen).
+    pub fn settled(&self, t: &Addr, a: &Attention) -> bool {
+        !(self.unlisted(&t.machine) && matches!(a.state, Shown::Done | Shown::Idle))
+    }
+
+    /// Attention for `t` as just read (`once`: the record is taken in
+    /// first, so a terminal the listing left out has one).
+    pub fn attention_of(&self, t: &TerminalInfo, now_ms: u64) -> Attention {
+        if !self.inner.watch {
+            self.inner.lock().terminals.insert(t.addr.clone(), t.clone());
+        }
+        self.attention(&t.addr, now_ms)
     }
 
     // ----- import -----
