@@ -788,6 +788,34 @@ fn a_hook_does_not_wait_for_a_silent_machine() {
     b.thaw();
 }
 
+/// N3: a hook that runs out of time after handing mail over has still
+/// printed it, and hasn't marked it read: the next hook hands it over again,
+/// rather than never.
+#[test]
+fn a_hook_out_of_time_still_prints_the_mail_and_keeps_it_unread() {
+    let hc = need_hc!();
+    let c = Core::new("hookslow", hc);
+    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    c.bgr(&["mail", "send", &t, "do not lose me", "--via", "inbox"]);
+    let hold = c.dir.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    c.isolate(&mut cmd).env("HC_TERMINAL_ID", &t).env("BGR_TEST_HOLD", &hold).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"}).to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("do not lose me"), "printed before the budget ran out: {stdout:?} {}", err(&out));
+    assert!(err(&out).contains("didn't answer within"), "{}", err(&out));
+    assert_eq!(c.info(&t)["unread"], 1, "not marked read, so the next hook has it");
+    std::fs::remove_file(&hold).unwrap();
+    let (stdout, _, _) = hook(&c, &t, &json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"}));
+    assert!(stdout.contains("do not lose me"), "{stdout}");
+    assert_eq!(c.info(&t)["unread"], 0);
+}
+
 /// Strings from labels and documents are printed without control
 /// characters; a missing hc or machine is one clear line, fast.
 #[test]

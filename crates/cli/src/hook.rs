@@ -60,26 +60,50 @@ pub fn run(name: &str, print_settings: bool) -> Result<()> {
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
     let (Some(me), Ok(payload)) = (ctx::me(), serde_json::from_str::<Value>(&input)) else { return Ok(()) };
     let (tx, rx) = std::sync::mpsc::channel();
+    let out = tx.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(handle(h, &me, &payload));
+        let _ = tx.send(Said::Done(handle(h, &me, &payload, &out)));
     });
-    let out = rx.recv_timeout(BUDGET);
-    match out {
-        Ok(Ok(Some(stdout))) => println!("{stdout}"),
-        Ok(Ok(None)) => {}
-        Ok(Err(e)) => eprintln!("bgr hook: {}", ctx::failure(&e).1),
-        Err(_) => eprintln!("bgr hook: herdr-core didn't answer within {BUDGET:?}"),
+    // What to print goes out as soon as it is known, before the calls that
+    // follow it (marking the mail read, the status) could hang past the
+    // budget; then the rest gets what is left of the budget.
+    let end = std::time::Instant::now() + BUDGET;
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) {
+            Ok(Said::Stdout(s)) => {
+                println!("{s}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            }
+            Ok(Said::Done(Ok(()))) => break,
+            Ok(Said::Done(Err(e))) => {
+                eprintln!("bgr hook: {}", ctx::failure(&e).1);
+                break;
+            }
+            Err(_) => {
+                eprintln!("bgr hook: herdr-core didn't answer within {BUDGET:?}");
+                break;
+            }
+        }
     }
     // Exit at once: a call still out (past the budget) is left behind.
     std::process::exit(0);
 }
 
-/// One hook call. Returns what to print on stdout.
-fn handle(h: &'static dyn harness::Harness, me: &Addr, payload: &Value) -> Result<Option<String>> {
+/// From the hook's work to its main thread.
+enum Said {
+    /// Print this for the agent (once).
+    Stdout(String),
+    Done(Result<()>),
+}
+
+/// One hook call. What to print on stdout goes to `out` as soon as it is
+/// known; mail is marked read only after that, so a hook that runs out of
+/// time hands it over again next time rather than never.
+fn handle(h: &'static dyn harness::Harness, me: &Addr, payload: &Value, out: &std::sync::mpsc::Sender<Said>) -> Result<()> {
     let hctx = HookContext::from_env(hook_command(h.name()));
     let outcome = h.on_hook(payload, &hctx);
     if outcome.status.is_none() && outcome.resume.is_none() && outcome.mail.is_none() {
-        return Ok(None);
+        return Ok(());
     }
     // Bare: only this terminal is needed, never a listing of every machine.
     let c = Ctx::open(None, Duration::from_secs(3), ctx::Start::Bare)?;
@@ -87,17 +111,21 @@ fn handle(h: &'static dyn harness::Harness, me: &Addr, payload: &Value) -> Resul
         resume(&c, h, me, r);
     }
     let mut status = outcome.status.clone();
-    let mut stdout = None;
     let mut new_turn = payload["hook_event_name"] == "UserPromptSubmit";
     if let Some(point) = &outcome.mail {
-        match ctx::block(c.state.read_mail(me, false, true)) {
+        match ctx::block(c.state.read_mail(me, false, false)) {
             Ok(read) if !read.mail.is_empty() => {
                 if let Some(reply) = h.mail_in_hook(point, &format_mail(&read.mail)) {
                     if reply.status.is_some() {
                         status = reply.status;
                     }
                     new_turn |= matches!(point, MailPoint::Stop);
-                    stdout = Some(reply.stdout);
+                    let _ = out.send(Said::Stdout(reply.stdout));
+                    ctx::test_hold();
+                    let ns: Vec<u64> = read.mail.iter().map(|m| m.n).collect();
+                    if let Err(e) = ctx::block(c.state.mark_read(me, &ns)) {
+                        eprintln!("bgr hook: handed over, but not marked read: {}", ctx::failure(&e.into()).1);
+                    }
                 }
             }
             Ok(_) => {}
@@ -107,7 +135,7 @@ fn handle(h: &'static dyn harness::Harness, me: &Addr, payload: &Value) -> Resul
     if let Some(s) = status {
         ctx::block(c.state.report_hook(me, Some(s), new_turn))?;
     }
-    Ok(stdout)
+    Ok(())
 }
 
 /// The resume command goes to hc as OSC 7577, for the agent's own process;

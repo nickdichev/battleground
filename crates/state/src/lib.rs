@@ -65,7 +65,9 @@
 //! - **Mail:** [`State::send_mail`] (one mailbox per recipient, then the
 //!   nudge or injection its harness and attention ask for; reading never
 //!   types), [`State::read_mail`] (returns the messages also when marking
-//!   them read fails: [`MailRead::marked`]), [`State::unread`].
+//!   them read fails: [`MailRead::marked`]), [`State::mark_read`] (a hook:
+//!   read without marking, hand over, then mark exactly those),
+//!   [`State::unread`].
 //! - **Status:** [`State::attention`] (a pure function, [`attention`]),
 //!   [`State::report_hook`], [`State::declare`] ([`Declaration`]),
 //!   [`State::mark_seen`], [`State::wait`]. Count only

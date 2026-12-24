@@ -825,6 +825,16 @@ impl State {
         Ok(MailRead { mail, marked })
     }
 
+    /// Mark exactly messages `ns` of `me`'s mailbox read (after they were
+    /// handed over: [`State::read_mail`] without marking, then this).
+    pub async fn mark_read(&self, me: &Addr, ns: &[u64]) -> Result<(), Error> {
+        if ns.is_empty() {
+            return Ok(());
+        }
+        let name = keys::mailbox_doc(&me.id);
+        self.inner.update(&me.machine, &name, |c| Ok(ops::mail_mark_read(c, ns))).await
+    }
+
     /// Unread messages (`watch`: kept current; `once`: as last read).
     pub fn unread(&self, t: &Addr) -> u32 {
         let st = self.inner.lock();
