@@ -591,8 +591,13 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "battleground-config",
- "battleground-proto",
+ "battleground-harness",
+ "battleground-hcclient",
+ "battleground-state",
+ "battleground-transport",
  "clap",
+ "futures-lite",
+ "libc",
  "serde",
  "serde_json",
 ]

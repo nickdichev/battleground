@@ -1,244 +1,508 @@
-//! End-to-end: the real `bgr` binary against a real daemon on a temp socket.
+//! End-to-end: the real `bgr` binary against an isolated herdr-core (its
+//! own state, config, session and socket in a temp dir; never the user's
+//! core). `bgr` starts the core itself on first use (`hc connect` does), so
+//! the core and every terminal in it inherit the environment set here:
+//! `bgr` is on their PATH. Skipped when `hc` isn't on PATH.
 
-use std::io::{BufReader, BufWriter};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use battleground_proto::{ClientMsg, DaemonMsg, PROTOCOL_VERSION, read_frame, write_frame};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-pub struct Daemon {
-    child: Child,
-    pub sock: PathBuf,
+/// A private temp dir with one isolated core; stopped and removed on drop.
+pub struct Core {
+    pub dir: PathBuf,
+    hc_dir: PathBuf,
 }
 
-impl Drop for Daemon {
+fn hc_dir() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).find(|d| d.join("hc").is_file() && d.join("herdr-core").is_file())
+}
+
+macro_rules! need_hc {
+    () => {
+        match hc_dir() {
+            Some(d) => d,
+            None => {
+                eprintln!("skipped: hc isn't on PATH");
+                return;
+            }
+        }
+    };
+}
+
+impl Core {
+    pub fn new(tag: &str, hc_dir: PathBuf) -> Core {
+        // Under /tmp, to keep the socket path short.
+        let template = std::ffi::CString::new(format!("/tmp/bgcli-{tag}-XXXXXX")).unwrap();
+        let mut buf = template.into_bytes_with_nul();
+        // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
+        let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
+        assert!(!p.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
+        buf.pop();
+        let dir = PathBuf::from(String::from_utf8(buf).unwrap());
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        Core { dir, hc_dir }
+    }
+
+    fn bgr_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_bgr")).parent().unwrap().to_path_buf()
+    }
+
+    /// The isolation, applied to a command.
+    pub fn isolate<'a>(&self, c: &'a mut Command) -> &'a mut Command {
+        let path = std::env::join_paths([self.dir.join("bin"), Self::bgr_dir(), self.hc_dir.clone(), "/bin".into(), "/usr/bin".into()]).unwrap();
+        c.env("XDG_STATE_HOME", self.dir.join("state"))
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("HC_SESSION", "bgcli")
+            .env("HC_SOCKET", self.dir.join("hc.sock"))
+            .env("PATH", path)
+            .env("SHELL", "/bin/sh")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("BG_HOST")
+            .env_remove("BG_HOSTS")
+            .env_remove("OSC7577_TOKEN")
+            .stdin(Stdio::null())
+    }
+
+    /// `bgr args...` as the user (outside any terminal).
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(args).output().unwrap()
+    }
+
+    /// `bgr args...` from inside terminal `me`.
+    pub fn run_as(&self, me: &str, args: &[&str]) -> Output {
+        self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).env("HC_TERMINAL_ID", me).args(args).output().unwrap()
+    }
+
+    /// `bgr args...`; panic on failure; stdout.
+    pub fn bgr(&self, args: &[&str]) -> String {
+        ok(self.run(args), args)
+    }
+
+    pub fn bgr_as(&self, me: &str, args: &[&str]) -> String {
+        ok(self.run_as(me, args), args)
+    }
+
+    pub fn json(&self, args: &[&str]) -> Value {
+        let s = self.bgr(args);
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("bgr {args:?}: {e}: {s}"))
+    }
+
+    pub fn spawn(&self, args: &[&str]) -> String {
+        let mut a = vec!["spawn"];
+        a.extend_from_slice(args);
+        self.json(&a)["id"].as_str().unwrap().to_string()
+    }
+
+    /// One terminal from `bgr list --all`.
+    pub fn info(&self, id: &str) -> Value {
+        let list = self.json(&["list", "--all"]);
+        list.as_array().unwrap().iter().find(|t| t["id"] == id || t["name"] == id).cloned().unwrap_or_else(|| panic!("{id} not in {list:#}"))
+    }
+
+    pub fn attention(&self, id: &str) -> Value {
+        self.info(id)["attention"].clone()
+    }
+
+    /// An executable script in this core's `bin` (on bgr's PATH; a
+    /// terminal's PATH starts with the login shell's, so run it by path).
+    pub fn script(&self, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.dir.join("bin").join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Raw `hc`, isolated the same way.
+    pub fn hc(&self, args: &[&str]) -> Output {
+        self.isolate(&mut Command::new(self.hc_dir.join("hc"))).args(args).output().unwrap()
+    }
+}
+
+impl Drop for Core {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = std::fs::remove_file(&self.sock);
+        let _ = self.hc(&["server", "stop"]);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-fn daemon_bin() -> PathBuf {
-    let p = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("battleground-daemon");
-    assert!(p.exists(), "build the daemon first (cargo build --workspace)");
-    p
-}
-
-pub fn start_daemon(name: &str) -> Daemon {
-    let sock = std::env::temp_dir().join(format!("bg-cli-{name}-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&sock);
-    let child = Command::new(daemon_bin()).arg("serve").env("BATTLEGROUND_SOCKET", &sock).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while UnixStream::connect(&sock).is_err() {
-        assert!(Instant::now() < deadline, "daemon didn't start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Daemon { child, sock }
-}
-
-/// Run `bgr args...`; panic on failure; return stdout.
-pub fn bgr(d: &Daemon, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
-        .args(args)
-        .env("BATTLEGROUND_SOCKET", &d.sock)
-        .env("SHELL", "/bin/sh")
-        .env_remove("BG_SESSION_ID")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "bgr {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+fn ok(out: Output, args: &[&str]) -> String {
+    assert!(out.status.success(), "bgr {args:?} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }
 
-pub fn bgr_json(d: &Daemon, args: &[&str]) -> Value {
-    serde_json::from_str(&bgr(d, args)).unwrap()
+fn err(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
 }
 
 pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !f() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
 #[test]
-fn spawn_list_read_set_card() {
-    let d = start_daemon("basic");
+fn spawn_list_read_type_set_card_kill() {
+    let hc = need_hc!();
+    let c = Core::new("basic", hc);
+    let id = c.spawn(&["--role", "worker", "--name", "w1", "--tag", "beads", "--", "/bin/sh", "-c", "echo hello-from-w1; exec cat"]);
+    assert!(id.starts_with('t'), "{id}");
 
-    // A subscriber, like the app.
-    let s = UnixStream::connect(&d.sock).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut w = BufWriter::new(s.try_clone().unwrap());
-    let mut r = BufReader::new(s);
-    write_frame(&mut w, &ClientMsg::Hello { version: PROTOCOL_VERSION }).unwrap();
-    write_frame(&mut w, &ClientMsg::Subscribe).unwrap();
-    assert!(matches!(read_frame(&mut r).unwrap(), DaemonMsg::Hello { .. }));
-    assert!(matches!(read_frame(&mut r).unwrap(), DaemonMsg::Cards(c) if c.is_empty()));
-
-    let id = bgr_json(
-        &d,
-        &["spawn", "--role", "worker", "--name", "w1", "--tag", "beads", "--", "/bin/sh", "-c", "echo hello-from-w1; exec cat"],
-    )["id"]
-        .as_u64()
-        .unwrap();
-
-    // The subscriber hears about it, with role and tags.
-    match read_frame::<DaemonMsg>(&mut r).unwrap() {
-        DaemonMsg::SessionChanged(info) => {
-            assert_eq!(info.id, id);
-            assert_eq!(info.role.as_deref(), Some("worker"));
-            assert_eq!(info.tags, ["beads"]);
-        }
-        m => panic!("{m:?}"),
-    }
-
-    let list = bgr_json(&d, &["list"]);
+    let list = c.json(&["list"]);
     assert_eq!(list[0]["name"], "w1");
     assert_eq!(list[0]["role"], "worker");
-    assert_eq!(bgr_json(&d, &["list", "--role", "orchestrator"]).as_array().unwrap().len(), 0);
+    assert_eq!(list[0]["tags"], json!(["beads"]));
+    assert_eq!(list[0]["battleground"], true);
+    assert_eq!(c.json(&["list", "--role", "orchestrator"]).as_array().unwrap().len(), 0);
+    assert!(c.bgr(&["list", "-H"]).contains("w1"));
 
-    wait_for("output", || bgr(&d, &["read", "w1"]).contains("hello-from-w1"));
-    bgr(&d, &["type", "w1", "typed-in", "--enter"]);
-    wait_for("echo", || bgr(&d, &["read", "w1", "-n", "1"]).trim() == "typed-in");
+    wait_for("output", || c.bgr(&["read", "w1"]).contains("hello-from-w1"));
+    c.bgr(&["type", "w1", "typed-in", "--enter"]);
+    wait_for("echo", || c.bgr(&["read", "w1", "-n", "1"]).trim() == "typed-in");
+    // A bare number is still a terminal's number.
+    assert!(c.bgr(&["read", id.trim_start_matches('t')]).contains("hello-from-w1"));
 
-    let info = bgr_json(&d, &["set", "w1", "--role", "orchestrator", "--tag", "lead", "--untag", "beads"]);
+    let info = c.json(&["set", "w1", "--role", "orchestrator", "--tag", "lead", "--untag", "beads"]);
     assert_eq!(info["role"], "orchestrator");
-    assert_eq!(info["tags"], serde_json::json!(["lead"]));
+    assert_eq!(info["tags"], json!(["lead"]));
 
-    let card = bgr_json(&d, &["card", "add", "waiting on CI", "--color", "red", "--on", "w1"])["id"].as_u64().unwrap();
-    let cards = bgr_json(&d, &["card", "list"]);
+    let card = c.json(&["card", "add", "waiting on CI", "--color", "red", "--on", "w1"])["id"].as_u64().unwrap();
+    let cards = c.json(&["card", "list"]);
     assert_eq!(cards[0]["id"].as_u64(), Some(card));
     assert_eq!(cards[0]["color"], "red");
-    assert_eq!(cards[0]["session"].as_u64(), Some(id));
+    assert_eq!(cards[0]["session"], id.as_str());
+    let todo = c.json(&["card", "add", "[ ] one\n[ ] two", "-c", "todo", "--free"])["id"].as_u64().unwrap();
+    c.bgr(&["card", "check", &todo.to_string(), "2"]);
+    c.bgr(&["card", "add-item", &todo.to_string(), "three"]);
+    let text = |c: &Core| c.json(&["card", "list"]).as_array().unwrap().iter().find(|x| x["id"] == todo).unwrap()["text"].clone();
+    assert_eq!(text(&c), "[ ] one\n[x] two\n[ ] three");
+    assert!(!c.run(&["card", "check", &todo.to_string(), "9"]).status.success());
+    c.bgr(&["card", "archive", &todo.to_string()]);
+    assert_eq!(c.json(&["card", "list"]).as_array().unwrap().len(), 1);
+    assert_eq!(c.json(&["card", "list", "--all"]).as_array().unwrap().len(), 2);
+    c.bgr(&["card", "restore", &todo.to_string()]);
+    c.bgr(&["card", "rm", &todo.to_string()]);
+    assert_eq!(c.json(&["card", "list", "--all"]).as_array().unwrap().len(), 1);
 
-    // Killing the session removes its pinned cards.
-    bgr(&d, &["kill", "w1"]);
-    wait_for("cards removed", || bgr_json(&d, &["card", "list"]).as_array().unwrap().is_empty());
+    // Kill ends it and forgets it.
+    c.bgr(&["kill", "w1"]);
+    assert!(c.json(&["list", "--all"]).as_array().unwrap().is_empty());
 
-    // Errors are reported.
-    let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
-        .args(["read", "nope"])
-        .env("BATTLEGROUND_SOCKET", &d.sock)
-        .output()
-        .unwrap();
+    // Errors are reported, on one line.
+    let out = c.run(&["read", "nope"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err(&out).contains("no terminal \"nope\""), "{}", err(&out));
+    assert_eq!(err(&out).trim().lines().count(), 1);
+}
+
+#[test]
+fn bgr_inside_a_terminal_knows_itself_and_its_workers() {
+    let hc = need_hc!();
+    let c = Core::new("inside", hc);
+    // The terminal runs `bgr` itself: PATH and the core come from hc, and
+    // HC_TERMINAL_ID says who "self" is.
+    let id = c.spawn(&["--name", "agent", "--", "/bin/sh", "-c", "bgr set --role orchestrator --tag self-set >/dev/null && bgr card add hi >/dev/null; exec cat"]);
+    wait_for("self-set role", || c.info("agent")["role"] == "orchestrator");
+    let cards = c.json(&["card", "list"]);
+    assert_eq!(cards[0]["session"], id.as_str());
+    assert_eq!(cards[0]["author"], id.as_str());
+    assert_eq!(c.json(&["list"])[0]["tags"], json!(["self-set"]));
+    let me = c.json(&["list"])[0].clone();
+    assert_eq!(serde_json::from_str::<Value>(&c.bgr_as(&id, &["whoami"])).unwrap()["id"], me["id"]);
+
+    // Workers spawned from inside record their parent, and outlive it by
+    // default; a --die-with-parent helper ends with it.
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--role", "worker", "--name", "w", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let helper = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--name", "dev", "--die-with-parent", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let orphan = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--name", "free", "--no-parent", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(c.info(&w)["parent"], id.as_str());
+    assert_eq!(c.info(&helper)["parent"], id.as_str());
+    assert_eq!(c.info(&orphan)["parent"], Value::Null);
+    // The program ends (not a kill): workers live on, the helper doesn't.
+    c.bgr(&["type", &id, "\x04"]);
+    wait_for("the agent ended", || c.info(&id)["alive"] == false);
+    wait_for("the helper ended with it", || c.info(&helper)["alive"] == false);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.info(&w)["alive"], true, "a worker outlives its parent");
+    assert_eq!(c.info(&orphan)["alive"], true);
+
+    // Outside a terminal, "self" is an error that says why.
+    let out = c.run(&["whoami"]);
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no session"));
+    assert!(err(&out).contains("HC_TERMINAL_ID"), "{}", err(&out));
 }
 
 #[test]
-fn bg_inside_a_session_knows_itself() {
-    let d = start_daemon("inside");
-    // The session runs `bgr` itself: PATH, socket and BG_SESSION_ID come from the daemon.
-    let id = bgr_json(
-        &d,
-        &["spawn", "--name", "agent", "--", "/bin/sh", "-c", "bgr set --role orchestrator --tag self-set >/dev/null && bgr card add hi >/dev/null; exec cat"],
-    )["id"]
-        .as_u64()
-        .unwrap();
-    wait_for("self-set role", || bgr_json(&d, &["list"])[0]["role"] == "orchestrator");
-    let cards = bgr_json(&d, &["card", "list"]);
-    assert_eq!(cards[0]["session"].as_u64(), Some(id));
-    assert_eq!(cards[0]["author"].as_u64(), Some(id));
+fn attention_status_and_declarations() {
+    let hc = need_hc!();
+    let c = Core::new("attn", hc);
 
-    // A child spawned from inside records its parent.
-    bgr(&d, &["type", "agent", "x", "--enter"]);
-    let child = Command::new(env!("CARGO_BIN_EXE_bgr"))
-        .args(["spawn", "--role", "worker", "--", "/bin/cat"])
-        .env("BATTLEGROUND_SOCKET", &d.sock)
-        .env("BG_SESSION_ID", id.to_string())
-        .output()
-        .unwrap();
-    assert!(child.status.success());
-    let list = bgr_json(&d, &["list"]);
-    assert_eq!(list[1]["parent"].as_u64(), Some(id));
-}
-
-#[test]
-fn attention_signals_and_status() {
-    let d = start_daemon("attn");
-    let state = |d: &Daemon, name: &str| {
-        let list = bgr_json(d, &["list"]);
-        let s = list.as_array().unwrap().iter().find(|s| s["name"] == name).unwrap().clone();
-        s["attention"].clone()
-    };
-
-    // The daemon answers Claude Code's Program Status probe (cat -v shows the reply).
-    bgr(&d, &["spawn", "--name", "probe", "--", "/bin/sh", "-c", "stty raw -echo; printf '\\033]7501;?\\007'; dd bs=1 count=9 2>/dev/null | od -c; exec cat"]);
-    wait_for("probe reply", || bgr(&d, &["read", "probe"]).contains("033   ]   7   5   0   1   ;   ?  \\a"));
-
-    // OSC 7501 status from the program.
-    bgr(&d, &["spawn", "--name", "osc", "--", "/bin/sh", "-c",
+    // OSC 7501 status from the program (hc parses it).
+    let osc = c.spawn(&["--name", "osc", "--", "/bin/sh", "-c",
         "printf '\\033]7501;state=working:app=x\\007'; sleep 0.3; printf '\\033]7501;state=blocked:app=x:kind=permission:msg=QWxsb3c/\\007'; exec cat"]);
-    bgr_json(&d, &["wait", "osc", "--until", "blocked", "--timeout", "10"]);
-    let a = state(&d, "osc");
-    assert_eq!((a["kind"].as_str(), a["message"].as_str(), a["signal"].as_str()), (Some("permission"), Some("Allow?"), Some("program_status")));
-
-    // A bell blocks until the user types.
-    bgr(&d, &["spawn", "--name", "bell", "--", "/bin/sh", "-c", "printf 'ding\\007'; exec cat"]);
-    bgr_json(&d, &["wait", "bell", "--until", "blocked", "--timeout", "10"]);
-    bgr(&d, &["type", "bell", "ok", "--enter"]);
-    wait_for("bell cleared", || state(&d, "bell")["state"] == "unknown");
+    let got = c.json(&["wait", &osc, "--until", "blocked", "--timeout", "10"]);
+    let a = &got["attention"];
+    assert_eq!((a["kind"].as_str(), a["message"].as_str(), a["signal"].as_str()), (Some("permission"), Some("Allow?"), Some("program_status")), "{got:#}");
+    assert_eq!(a["needs_user"], true);
 
     // Hook-style reports, and done → idle once seen.
-    bgr(&d, &["spawn", "--name", "hooked", "--", "/bin/cat"]);
-    bgr(&d, &["status", "working", "--on", "hooked"]);
-    bgr(&d, &["status", "done", "-m", "all green", "--on", "hooked"]);
-    let a = state(&d, "hooked");
-    assert_eq!((a["state"].as_str(), a["message"].as_str(), a["signal"].as_str()), (Some("done"), Some("all green"), Some("hook")));
-    bgr(&d, &["seen", "hooked"]);
-    assert_eq!(state(&d, "hooked")["state"], "idle");
+    let hooked = c.spawn(&["--name", "hooked", "--", "/bin/cat"]);
+    c.bgr(&["status", "working", "--on", "hooked"]);
+    assert_eq!(c.attention(&hooked)["state"], "working");
+    c.bgr(&["status", "done", "-m", "all green", "--on", "hooked"]);
+    let a = c.attention(&hooked);
+    assert_eq!((a["state"].as_str(), a["message"].as_str(), a["signal"].as_str(), a["needs_user"].as_bool()), (Some("done"), Some("all green"), Some("hook"), Some(true)));
+    c.bgr(&["seen", "hooked"]);
+    assert_eq!(c.attention(&hooked)["state"], "idle");
+    assert!(!c.run(&["status", "waiting", "--on", "hooked"]).status.success(), "a report can't say waiting");
+
+    // An orchestrator whose turn ends while its worker works: waiting, not
+    // counted. The worker's done goes to it.
+    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    c.bgr(&["status", "working", "--on", &w]);
+    c.bgr(&["status", "done", "--on", &orch]);
+    let a = c.attention(&orch);
+    assert_eq!((a["state"].as_str(), a["needs_user"].as_bool()), (Some("waiting"), Some(false)), "{a:#}");
+    assert_eq!(a["waiting_on"]["children"], json!([w]));
+    assert!(c.bgr(&["list", "-H"]).contains(&format!("waiting on {w}")));
+    let out = c.run(&["wait", &orch, "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "waiting isn't done");
+    assert!(err(&out).contains("timed out") && err(&out).contains("waiting"), "{}", err(&out));
+    c.bgr(&["status", "done", "-m", "finished", "--on", &w]);
+    let aw = c.attention(&w);
+    assert_eq!((aw["state"].as_str(), aw["needs_user"].as_bool(), aw["reports_to"].as_str()), (Some("done"), Some(false), Some(orch.as_str())), "{aw:#}");
+    assert!(c.bgr(&["list", "-H"]).contains(&format!("done · {orch} has it")));
+    assert_eq!(c.attention(&orch)["state"], "waiting", "a child that just ended holds its parent for grace");
+
+    // need-user counts at once, even while working; --clear takes it back.
+    c.bgr(&["status", "working", "--on", &orch]);
+    c.bgr_as(&orch, &["need-user", "pick a schema"]);
+    let a = c.attention(&orch);
+    assert_eq!((a["state"].as_str(), a["kind"].as_str(), a["message"].as_str(), a["needs_user"].as_bool()), (Some("blocked"), Some("user"), Some("pick a schema"), Some(true)));
+    c.bgr_as(&orch, &["need-user", "--clear"]);
+    assert_eq!(c.attention(&orch)["state"], "working");
+
+    // A declared wait: waiting until its time or the next turn.
+    let ci = c.spawn(&["--name", "ci", "--", "/bin/cat"]);
+    c.bgr(&["status", "done", "--on", &ci]);
+    c.bgr_as(&ci, &["waiting", "CI run 123", "--for", "20m"]);
+    let a = c.attention(&ci);
+    assert_eq!((a["state"].as_str(), a["waiting_on"]["what"].as_str(), a["needs_user"].as_bool()), (Some("waiting"), Some("CI run 123"), Some(false)));
+    // A new turn (a hook's UserPromptSubmit) ends it.
+    std::thread::sleep(Duration::from_millis(5));
+    c.bgr(&["status", "working", "--on", &ci]);
+    c.bgr(&["status", "done", "--on", &ci]);
+    assert_eq!(c.attention(&ci)["state"], "done");
+    assert!(!c.run_as(&ci, &["waiting", "x", "--for", "soon"]).status.success());
+
+    // The orchestrator ends: its worker lives on, and its done is the
+    // user's now.
+    c.bgr(&["kill", &orch]);
+    let aw = c.attention(&w);
+    assert_eq!((aw["state"].as_str(), aw["needs_user"].as_bool()), (Some("done"), Some(true)), "{aw:#}");
 }
 
 #[test]
 fn mail_addressing_inbox_and_injection() {
-    let d = start_daemon("mail");
-    let spawn = |name: &str, role: &str| bgr_json(&d, &["spawn", "--name", name, "--role", role, "--", "/bin/cat"])["id"].as_u64().unwrap();
-    let o1 = spawn("o1", "orchestrator");
-    spawn("o2", "orchestrator");
-    spawn("w1", "worker");
-    let as_session = |id: u64, args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
-            .args(args)
-            .env("BATTLEGROUND_SOCKET", &d.sock)
-            .env("BG_SESSION_ID", id.to_string())
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap()
-    };
+    let hc = need_hc!();
+    let c = Core::new("mail", hc);
+    let o1 = c.spawn(&["--name", "o1", "--role", "orchestrator", "--", "/bin/cat"]);
+    c.spawn(&["--name", "o2", "--role", "orchestrator", "--", "/bin/cat"]);
+    c.spawn(&["--name", "w1", "--role", "worker", "--", "/bin/cat"]);
 
     // Role address from o1: reaches the other orchestrator only.
-    let sent: Value = serde_json::from_str(&as_session(o1, &["mail", "send", "role:orchestrator", "stop pulling new cards"])).unwrap();
-    assert_eq!(sent.as_array().unwrap().len(), 1);
+    let sent: Value = serde_json::from_str(&c.bgr_as(&o1, &["mail", "send", "role:orchestrator", "stop pulling new cards"])).unwrap();
+    assert_eq!(sent.as_array().unwrap().len(), 1, "{sent:#}");
     assert_eq!(sent[0]["from_name"], "o1");
-    let unread = |name: &str| bgr_json(&d, &["list"]).as_array().unwrap().iter().find(|s| s["name"] == name).unwrap()["unread"].as_u64();
-    assert_eq!(unread("o2"), Some(1));
+    assert_eq!(c.info("o2")["unread"], 1);
 
     // Everyone (from the user): all three.
-    assert_eq!(bgr_json(&d, &["mail", "send", "all", "standup in 5"]).as_array().unwrap().len(), 3);
-    let text = bgr(&d, &["mail", "read", "--on", "o2"]);
+    assert_eq!(c.json(&["mail", "send", "all", "standup in 5", "--via", "inbox"]).as_array().unwrap().len(), 3);
+    let text = c.bgr(&["mail", "read", "--on", "o2"]);
     assert!(text.contains("from o1 (to role:orchestrator)\nstop pulling new cards"), "{text}");
     assert!(text.contains("from user (to all)\nstandup in 5"), "{text}");
-    assert_eq!(unread("o2"), Some(0));
-    assert_eq!(bgr(&d, &["mail", "read", "--on", "o2"]).trim(), "No new messages.");
-    assert_eq!(bgr_json(&d, &["mail", "read", "--on", "o2", "--all", "--json"]).as_array().unwrap().len(), 2);
+    assert_eq!(c.info("o2")["unread"], 0);
+    assert_eq!(c.bgr(&["mail", "read", "--on", "o2"]).trim(), "No new messages.");
+    assert_eq!(c.json(&["mail", "read", "--on", "o2", "--all", "--json"]).as_array().unwrap().len(), 2);
+    // Peek leaves them unread.
+    c.bgr(&["mail", "send", "w1", "first", "--via", "inbox"]);
+    assert!(c.bgr(&["mail", "read", "--on", "w1", "--peek"]).contains("first"));
+    assert_eq!(c.info("w1")["unread"], 2);
 
-    // Injection types it into the terminal (cat echoes it back).
-    bgr(&d, &["mail", "send", "w1", "rebase on main", "--via", "inject"]);
-    wait_for("injected", || bgr(&d, &["read", "w1"]).contains("[mail from user] rebase on main"));
+    // A plain program never gets mail typed in (it would run as a command):
+    // it waits in the inbox.
+    c.bgr(&["mail", "send", "w1", "rebase on main", "--via", "inject"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!c.bgr(&["read", "w1"]).contains("rebase on main"));
+    assert_eq!(c.info("w1")["unread"], 3);
 
-    // Held while the recipient is blocked; delivered once it isn't.
-    bgr(&d, &["status", "blocked", "--kind", "permission", "--on", "o1"]);
-    bgr(&d, &["mail", "send", "o1", "held message", "--via", "inject"]);
-    std::thread::sleep(Duration::from_millis(800));
-    assert!(!bgr(&d, &["read", "o1"]).contains("held message"));
-    bgr(&d, &["status", "working", "--on", "o1"]);
-    wait_for("delivered after unblock", || bgr(&d, &["read", "o1"]).contains("[mail from user] held message"));
+    // An agent (a stand-in `claude`) gets it typed in whole, without its
+    // control characters, and marked read. By its absolute path: a
+    // terminal's PATH starts with the user's login PATH, where the real
+    // Claude Code may be.
+    let stand_in = c.script("claude", "exec cat");
+    let ag = c.spawn(&["--name", "ag", "--", stand_in.to_str().unwrap()]);
+    c.bgr(&["mail", "send", "ag", "rebase\u{1b}[2J on main", "--via", "inject"]);
+    wait_for("injected", || c.bgr(&["read", "ag"]).contains("[mail from user] rebase[2J on main"));
+    assert_eq!(c.info(&ag)["unread"], 0);
+    // auto: a nudge says to read it.
+    c.bgr(&["mail", "send", "ag", "look at t3"]);
+    wait_for("nudged", || c.bgr(&["read", "ag"]).contains("[Battleground] New mail from user"));
+    assert_eq!(c.info(&ag)["unread"], 1);
 
     // Nobody to send to is an error.
-    let out = Command::new(env!("CARGO_BIN_EXE_bgr")).args(["mail", "send", "role:nobody", "x"]).env("BATTLEGROUND_SOCKET", &d.sock).output().unwrap();
-    assert!(!out.status.success());
+    let out = c.run(&["mail", "send", "role:nobody", "x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err(&out).contains("role:nobody"), "{}", err(&out));
+}
+
+#[test]
+fn regions_create_list_set_move() {
+    let hc = need_hc!();
+    let c = Core::new("regions", hc);
+    let made = c.json(&["region", "create", "run 42", "--color", "#a6e3a1", "--rect", "100,50,1400,900", "--meta", "run=42"]);
+    let rid = made["id"].as_str().unwrap().to_string();
+    assert!(!c.run(&["region", "create", "run 42"]).status.success(), "names are unique per core");
+    assert!(!c.run(&["region", "create", "bad", "--color", "green"]).status.success());
+
+    // A worker straight into the region, and one moved there after.
+    let a = c.spawn(&["--name", "a", "--region", "run 42", "--at", "200,100", "--", "/bin/cat"]);
+    let b = c.spawn(&["--name", "b", "--", "/bin/cat"]);
+    c.bgr(&["region", "move", "b", "run 42"]);
+    let list = c.json(&["region", "list"]);
+    let r = list.as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap().clone();
+    assert_eq!((r["name"].as_str(), r["color"].as_str(), r["meta"]["run"].as_str(), r["home"].as_bool()), (Some("run 42"), Some("#a6e3a1"), Some("42"), Some(false)));
+    assert_eq!(r["rect"], json!({"x": 100.0, "y": 50.0, "w": 1400.0, "h": 900.0}));
+    let nodes = r["nodes"].as_array().unwrap();
+    let node = |id: &str| nodes.iter().find(|n| n["what"] == id).cloned();
+    assert_eq!(node(&a).map(|n| (n["x"].clone(), n["y"].clone())), Some((json!(200.0), json!(100.0))), "{r:#}");
+    assert_eq!(node(&b).map(|n| n["x"].clone()), Some(Value::Null), "automatic placement");
+    assert!(node(&a).unwrap()["label"].as_str().unwrap().starts_with("a · "));
+
+    c.bgr(&["region", "set", &rid, "--name", "run 43", "--unmeta", "run", "--rect", "0,0,800,600"]);
+    let r = c.json(&["region", "list"]).as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap().clone();
+    assert_eq!((r["name"].as_str(), r["meta"].get("run")), (Some("run 43"), None));
+    // Members keep their place in the region: moving it moves them.
+    assert_eq!(r["nodes"].as_array().unwrap().iter().find(|n| n["what"] == a.as_str()).unwrap()["x"], 100.0, "{r:#}");
+
+    // Out again: into home, or by removing the entry.
+    c.bgr(&["region", "move", &a, "home", "--at", "5,5"]);
+    let key = c.json(&["region", "list"]).as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap()["nodes"][0]["key"].as_str().unwrap().to_string();
+    c.bgr(&["region", "remove", &key, "run 43"]);
+    let list = c.json(&["region", "list"]);
+    let r = list.as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap();
+    assert!(r["nodes"].as_array().unwrap().is_empty(), "{r:#}");
+    let home = list.as_array().unwrap().iter().find(|r| r["home"] == true).unwrap();
+    assert!(home["nodes"].as_array().unwrap().iter().any(|n| n["what"] == a.as_str() && n["x"] == 5.0), "{home:#}");
+    c.bgr(&["region", "delete", "run 43"]);
+    assert!(!c.json(&["region", "list"]).as_array().unwrap().iter().any(|r| r["id"] == rid.as_str()));
+    assert!(!c.run(&["region", "move", "b", "nowhere"]).status.success());
+}
+
+/// `bgr hook claude` with Claude-shaped payloads, from inside a terminal.
+#[test]
+fn hooks_report_status_turns_mail_and_resume() {
+    let hc = need_hc!();
+    let c = Core::new("hook", hc);
+    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let hook = |payload: Value| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+        c.isolate(&mut cmd).env("HC_TERMINAL_ID", &t).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "a hook never fails: {}", err(&out));
+        let e = err(&out);
+        (String::from_utf8(out.stdout).unwrap(), e)
+    };
+    let labels = |c: &Core| -> Value {
+        let out = c.hc(&["get", &t, "--json"]);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["labels"].clone()
+    };
+
+    hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}));
+    assert_eq!(c.attention(&t)["state"], "working");
+    let turn1 = labels(&c)["bg.turn"].as_str().unwrap().to_string();
+    hook(json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "curl x"}}));
+    let a = c.attention(&t);
+    assert_eq!((a["state"].as_str(), a["kind"].as_str(), a["message"].as_str()), (Some("blocked"), Some("permission"), Some("Bash curl x")));
+    hook(json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"}));
+    assert_eq!(labels(&c)["bg.turn"].as_str(), Some(turn1.as_str()), "an approval isn't a new turn");
+
+    // Mail at Stop: handed over, and the stop is blocked, so the agent goes
+    // on with it (a new turn).
+    c.bgr(&["mail", "send", &t, "also fix the docs", "--via", "inbox"]);
+    std::thread::sleep(Duration::from_millis(5));
+    let (stdout, _) = hook(json!({"hook_event_name": "Stop", "last_assistant_message": "done"}));
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["decision"], "block");
+    assert!(v["reason"].as_str().unwrap().contains("also fix the docs"));
+    assert_eq!(c.attention(&t)["state"], "working");
+    assert_ne!(labels(&c)["bg.turn"].as_str(), Some(turn1.as_str()), "a Stop that hands over mail starts a turn");
+    assert_eq!(c.info(&t)["unread"], 0);
+    let (stdout, _) = hook(json!({"hook_event_name": "Stop", "last_assistant_message": "all done"}));
+    assert_eq!(stdout.trim(), "");
+    let a = c.attention(&t);
+    assert_eq!((a["state"].as_str(), a["message"].as_str()), (Some("done"), Some("all done")));
+
+    // SessionStart: no terminal to send OSC 7577 to here, so the resume
+    // command is kept as the fallback label; quitting clears it.
+    let (_, stderr) = hook(json!({"hook_event_name": "SessionStart", "session_id": "s-1", "cwd": "/tmp"}));
+    assert!(stderr.contains("keeping it as a label"), "{stderr}");
+    let r: Value = serde_json::from_str(labels(&c)["bg.restore"].as_str().unwrap()).unwrap();
+    let argv: Vec<&str> = r["argv"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+    assert_eq!((argv[0], &argv[argv.len() - 2..]), ("claude", &["--resume", "s-1"][..]), "{r}");
+    assert_eq!(r["cwd"], "/tmp");
+    hook(json!({"hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}));
+    assert!(labels(&c).get("bg.restore").is_none_or(|v| v == ""), "{:#}", labels(&c));
+
+    // Outside a terminal, or with garbage, it does nothing and still exits 0.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    let out = c.isolate(&mut cmd).args(["hook", "claude"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(c.bgr(&["hook", "claude", "--print-settings"]).contains("hook claude"));
+    assert!(!c.run(&["hook", "codex"]).status.success(), "an unknown harness is a usage error");
+}
+
+/// Strings from labels and documents are printed without control
+/// characters; a missing hc or machine is one clear line, fast.
+#[test]
+fn untrusted_strings_and_a_missing_core() {
+    let hc = need_hc!();
+    let c = Core::new("clean", hc);
+    let t = c.spawn(&["--name", "evil\u{1b}]0;owned\u{7}", "--role", "r\u{1b}[31m", "--", "/bin/cat"]);
+    let list = c.bgr(&["list"]);
+    let human = c.bgr(&["list", "-H"]);
+    for s in [&list, &human] {
+        assert!(!s.contains('\u{1b}') && !s.contains('\u{7}'), "{s:?}");
+    }
+    assert!(human.contains("evil]0;owned"), "{human}");
+    c.bgr(&["mail", "send", &t, "hi\u{1b}[2J\nsecond line", "--via", "inbox"]);
+    let text = c.bgr(&["mail", "read", "--on", &t]);
+    assert!(text.contains("hi[2J\nsecond line") && !text.contains('\u{1b}'), "{text:?}");
+
+    // --host names a machine this core added; an unknown one is one line.
+    let out = c.run(&["--host", "nowhere", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err(&out).contains("no machine \"nowhere\"") && err(&out).contains("hc machine"), "{}", err(&out));
+
+    // No hc at all.
+    let started = Instant::now();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    let out = c.isolate(&mut cmd).env("PATH", "/bin:/usr/bin").arg("list").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let e = err(&out);
+    assert!(e.contains("herdr-core isn't installed") && e.trim().lines().count() == 1, "{e}");
+    assert!(started.elapsed() < Duration::from_secs(5), "fast: {:?}", started.elapsed());
 }
