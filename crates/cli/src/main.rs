@@ -961,7 +961,7 @@ fn wait_ready(c: &Ctx, a: &Addr) {
 /// One line for a worker's system prompt.
 fn worker_note(parent: &Addr) -> String {
     format!(
-        "You run in a Battleground terminal, started by terminal {parent} (your parent). When your task is done, or you are stuck, tell your parent in one line with `hc send {parent} \"<what happened>\"` before you end your turn."
+        "You run in a Battleground terminal, started by terminal {parent} (your parent). When your task is done, or you are stuck, tell your parent in one line with `hc send {parent} \"<what happened>\"` before you end your turn; if that says your parent is blocked, use `bgr mail send {parent} \"<what happened>\"` instead (its hooks hand it over)."
     )
 }
 
@@ -1172,7 +1172,7 @@ mod tests {
     #[test]
     fn the_worker_note_is_one_line() {
         let n = worker_note(&Addr::local("t3"));
-        assert!(!n.contains('\n') && n.contains("hc send t3"));
+        assert!(!n.contains('\n') && n.contains("hc send t3") && n.contains("bgr mail send t3"));
         assert!(battleground_harness::osc7577::encode(
             &battleground_harness::Resume::Set { argv: vec!["claude".into(), "--append-system-prompt".into(), n], cwd: None },
             1,

@@ -890,7 +890,8 @@ as a dev server; `--no-parent` is passed through. `bgr list` shows
 `waiting` as not done; `bgr region` lists foreign members by key and label
 and moves or removes their entries; the agent instructions say when to
 declare (a wait as the last action of a turn) and tell workers to `hc send`
-their parent when done. A hook, and a command about one terminal by
+their parent when done (`bgr mail send` when hc refuses because the parent is
+blocked). A hook, and a command about one terminal by
 address (`status`, `need-user`, `waiting`, `on-restart`, `mail read`,
 `type`, `read`, `kill`), starts with `State::bare`: no listing of every
 machine, which hc holds ~3 s for one that doesn't answer (a hook took 3.07 s

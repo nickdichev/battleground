@@ -18,6 +18,8 @@ If you are a worker
   When your task is done, or you are stuck, tell your parent in one line
   before you end your turn:
     hc send <parent> "done: <what you did>"
+  If that says your parent is blocked (typing would answer its dialog):
+    bgr mail send <parent> "done: <what you did>"    (its hooks hand it over)
   Your parent is "parent" in `bgr whoami`. Its next turn gets it; your own
   `done` then goes to your parent, not to the user.
 
