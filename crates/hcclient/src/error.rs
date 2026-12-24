@@ -123,6 +123,12 @@ impl Error {
         matches!(self, Error::MachineUnreachable { .. } | Error::MachineSilent { .. } | Error::LineLost { .. })
     }
 
+    /// True when hc typed nothing because the program's status wasn't the
+    /// one asked for when it typed ([`crate::Client::send_text_if`]).
+    pub fn is_status_mismatch(&self) -> bool {
+        matches!(self, Error::Rpc(e) if e.kind == "status_mismatch")
+    }
+
     /// True when the call may have happened although it failed: the
     /// connection ([`Error::ConnectionLost`]) or the machine's line
     /// ([`Error::LineLost`]) went while it was out.

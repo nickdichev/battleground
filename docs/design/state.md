@@ -711,7 +711,16 @@ hook's report for the program running now (`State::typing_held`,
 says otherwise. The typed Enter would answer
 the dialog (on ExitPlanMode it approves the plan), and a hook-only block
 (AskUserQuestion, elicitation) isn't in hc's status. The mail waits in the
-inbox. Each `Sent` says what happened:
+inbox. That hold covers every signal **at the check**; hc types later, once
+the program is quiet (up to ~60 s for a person's draft), and then re-checks
+only its own 7501 status. So two more rules cover a dialog that opens in that
+wait: a Claude its hook calls `working` gets neither a nudge nor an
+injection (its next PostToolUse or Stop hook hands the mail over, sooner than
+typing would), and where the recipient reports a 7501 status of `idle` or
+`working`, it goes to hc as `terminal.send`'s `if` (`send_text_if`,
+`state::typing_if`): hc types only if that is still the status when it
+types, else nothing (`status_mismatch`, so `typed: false`). `spawn --type`
+does the same. Each `Sent` says what happened:
 `typed` (the whole message, taken by hc, then marked read) or not (it waits in
 the inbox: a plain program, a blocked one, or one hc found never quiet), and
 `nudged`; `bgr mail send` prints `"delivery": "typed" | "inbox"`. Nothing

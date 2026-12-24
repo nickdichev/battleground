@@ -941,7 +941,14 @@ fn type_prompt_in(c: &Ctx, a: &Addr, prompt: &str) -> Result<()> {
     if let Some(why) = c.state.typing_held(&now) {
         bail!("{a} started, but it is blocked ({why}), so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
     }
-    block(c.client.send_text(a, prompt, false)).map_err(|e| CallError::write(e).context(format!("{a} started, but typing the prompt failed")))
+    // hc types after its wait for quiet; `if`: only if the program's own
+    // status is still the one just read then.
+    match block(c.client.send_text_if(a, prompt, false, state::typing_if(&now))) {
+        Err(e) if e.is_status_mismatch() => {
+            bail!("{a} started, but its status changed before the prompt could be typed, so it wasn't; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it")
+        }
+        r => r.map_err(|e| CallError::write(e).context(format!("{a} started, but typing the prompt failed"))),
+    }
 }
 
 /// Until `a`'s screen shows something and has stayed the same for 1.5 s,

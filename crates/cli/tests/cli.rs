@@ -530,6 +530,57 @@ fn nothing_is_typed_into_a_blocked_agent() {
     assert!(!c.bgr(&["read", &id]).contains("do-the-task"));
 }
 
+/// R1: a dialog that opens while hc waits to type gets nothing. hc types
+/// only after the program goes quiet, so a block that starts in that wait
+/// is past `send_mail`'s check. An agent its hook calls working gets the
+/// message from its next hook instead; one whose own status (OSC 7501)
+/// says idle is typed into only if hc still sees idle when it types.
+#[test]
+fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
+    let hc = need_hc!();
+    let c = Core::new("dialog", hc);
+    let bgr = env!("CARGO_BIN_EXE_bgr");
+    let d = c.dir.display();
+
+    // Working by its hook, a spinner for 3 s, then a question by its hook
+    // (an ExitPlanMode: an Enter approves the plan), read from the keyboard.
+    let hooked = c.script(
+        "claude",
+        &format!("'{bgr}' status working\ni=0; while [ $i -lt 30 ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve the plan?'\necho; echo 'Approve the plan?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-hooked'\nexec cat"),
+    );
+    let ag = c.spawn(&["--name", "ag", "--", hooked.to_str().unwrap()]);
+    wait_for("the spinner", || c.bgr(&["read", "ag"]).contains("spin") && c.attention(&ag)["state"] == "working");
+    let sent = c.json(&["mail", "send", "ag", "approve-me", "--via", "inject"]);
+    assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
+    wait_for("the dialog", || c.bgr(&["read", "ag"]).contains("Approve the plan?") && c.attention(&ag)["state"] == "blocked");
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!c.dir.join("dialog-hooked").exists(), "typed into the dialog: {:?}", std::fs::read_to_string(c.dir.join("dialog-hooked")));
+    assert_eq!(c.info(&ag)["unread"], 1);
+    // The dialog answered, the tool ran: its next hook hands the mail over.
+    let (stdout, _, _) = hook(&c, &ag, &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
+    assert!(stdout.contains("approve-me"), "{stdout}");
+    assert_eq!(c.info(&ag)["unread"], 0);
+
+    // Idle by its own status while it draws (so hc waits for quiet), then
+    // working, with a dialog no status shows: hc refuses at type time.
+    let osc = c.script(
+        "osc-agent",
+        &format!("printf '\\033]7501;state=idle:app=x\\007'\ni=0; while [ $i -lt 20 ]; do printf 'tick %s\\r' $i; sleep 0.1; i=$((i+1)); done\nprintf '\\033]7501;state=working:app=x\\007'\necho; echo 'Continue?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-osc'\nexec cat"),
+    );
+    // Named `claude` (by its path), so mail is typed into it.
+    let dir = c.dir.join("osc");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&osc, dir.join("claude")).unwrap();
+    let ag2 = c.spawn(&["--name", "ag2", "--", dir.join("claude").to_str().unwrap()]);
+    wait_for("the ticks", || c.bgr(&["read", "ag2"]).contains("tick") && c.attention(&ag2)["state"] == "idle");
+    let sent = c.json(&["mail", "send", "ag2", "continue-me", "--via", "inject"]);
+    assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
+    wait_for("the second dialog", || c.bgr(&["read", "ag2"]).contains("Continue?"));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!c.dir.join("dialog-osc").exists(), "typed into the dialog: {:?}", std::fs::read_to_string(c.dir.join("dialog-osc")));
+    assert_eq!(c.info(&ag2)["unread"], 1);
+}
+
 #[test]
 fn regions_create_list_set_move() {
     let hc = need_hc!();

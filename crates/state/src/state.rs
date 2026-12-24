@@ -318,6 +318,16 @@ pub(crate) fn typed(s: &str) -> String {
 }
 
 /// A terminal's name for labels and mail: `bg.name`, else its program.
+/// The program's own status (OSC 7501) when it is one hc can be asked to
+/// still see when it types (`terminal.send`'s `if`): `idle` or `working`.
+pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
+    match t.status.as_ref()?.state.as_str() {
+        "idle" => Some("idle"),
+        "working" => Some("working"),
+        _ => None,
+    }
+}
+
 pub(crate) fn name_of(t: &TerminalInfo) -> String {
     if let Some(n) = t.labels.get(labels::NAME).filter(|n| !n.is_empty()) {
         return clean(n);
@@ -775,10 +785,13 @@ impl State {
             let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
             let policy = harness::for_argv(&t.argv).mail();
             let att = self.attention(&t.addr, now_ms());
+            // Working by its hook: its next hook (PostToolUse, Stop) hands
+            // the mail over, sooner than typing, and never into a dialog it
+            // opens while hc waits for quiet (hc sees no hook's status).
             let hooked_and_busy = policy.hooks && att.state == Shown::Working && att.source == Some(harness::Source::Hook);
             let h = harness::for_argv(&t.argv);
             let text = match d {
-                Delivery::Inject if policy.inject => Some(h.inject_text(&from_name, &typed(body))),
+                Delivery::Inject if policy.inject && !hooked_and_busy => Some(h.inject_text(&from_name, &typed(body))),
                 Delivery::Auto if policy.nudge && !hooked_and_busy => Some(h.nudge_text(&from_name)),
                 _ => None,
             };
@@ -795,7 +808,10 @@ impl State {
             if att.state == Shown::Blocked || self.typing_held(&now).is_some() {
                 continue;
             }
-            if self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_err() {
+            // hc types only once the program is quiet, and then re-checks
+            // only its own status: ask it to type only if that status is
+            // still the one just read. Refused (or any error): not typed.
+            if self.inner.term(&t.addr, self.inner.client.send_text_if(&t.addr, &text, false, typing_if(&now))).await.is_err() {
                 continue;
             }
             if d == Delivery::Inject && policy.inject {
