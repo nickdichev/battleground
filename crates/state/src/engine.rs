@@ -164,7 +164,8 @@ impl Inner {
                 Ok(self.cached(m, name).filter(|c| c.version >= d.version).unwrap_or(Cached { version: d.version, value: d.value }))
             }
             Some(Err(e)) => Err(self.client_error(m, e)),
-            None => Err(Error::MayNotHaveBeenSaved { what: format!("reading {name} on {m}") }),
+            // A read that times out changed nothing: the machine isn't answering.
+            None => Err(Error::DidNotHappen { machine: m.clone(), silent: true }),
         }
     }
 

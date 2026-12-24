@@ -266,7 +266,8 @@ async fn on_terminal(inner: &Inner, addr: &Addr, change: &hc::Change) {
 }
 
 /// A child whose `Created` this client hears goes into its parent's
-/// region, as an automatic entry (any real move beats it).
+/// region, else its machine's `home`, as an automatic entry (any real move
+/// beats it). A child found later stays unplaced.
 async fn place_child(inner: &Inner, t: &TerminalInfo) {
     if t.labels.get(labels::BG).is_none_or(|v| v != "1") {
         return;
@@ -278,13 +279,17 @@ async fn place_child(inner: &Inner, t: &TerminalInfo) {
     };
     let (Some(pn), Some(cn)) = (pn, cn) else { return };
     let canvas = inner.canvas();
-    let Some(r) = canvas.node(&pn).and_then(|v| v.region.clone()).filter(|r| !r.is_home()) else { return };
+    let r = match canvas.node(&pn).and_then(|v| v.region.clone()).filter(|r| !r.is_home()) {
+        Some(r) => r,
+        None => RegionKey::home(t.addr.machine.clone()),
+    };
     let mut e = Map::new();
     if let Some(l) = inner.label_for(&cn) {
         e.insert("label".into(), l.into());
     }
     let key = cn.key();
-    let _ = inner.update(&r.machine, &r.doc(), |c| ops::node_put_if_absent(c, false, &key, &e)).await;
+    let home = r.is_home();
+    let _ = inner.update(&r.machine, &r.doc(), |c| ops::node_put_if_absent(c, home, &key, &e)).await;
 }
 
 /// Every cached region document holding a usable entry for `n` on a

@@ -302,6 +302,31 @@ fn mail_between_terminals() {
     assert!(matches!(after, Err(Error::NotFound { .. })), "{after:?}");
 }
 
+/// A child whose creation the app hears goes into its parent's region, as
+/// an automatic entry; a real move beats it.
+#[test]
+fn a_new_child_goes_into_its_parents_region() {
+    let hc = need_hc!();
+    let root = Root::new("child");
+    let a = Core::new(&root, &hc, "a");
+    let (w, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let parent = cat(w.client(), Machine::Local, "orch");
+    until(T, "watched", || w.node_of(&parent).is_some() && w.terminals().iter().any(|t| t.addr == parent));
+    let r = within(T, w.create_region(&Machine::Local, new_region("run", 0.0))).unwrap();
+    let pn = w.node_of(&parent).unwrap();
+    within(T, w.place(&pn, &r, Some((10.0, 10.0)))).unwrap();
+    let mut spec = battleground_hcclient::Spec { argv: vec!["sh".into(), "-c".into(), "exec cat".into()], size: Some((80, 24)), parent: battleground_hcclient::Parent::Of(parent.clone()), outlive_parent: true, ..Default::default() };
+    spec.labels.insert("bg".into(), "1".into());
+    spec.labels.insert("bg.name".into(), "worker".into());
+    let kid = within(T, w.client().create(&spec)).unwrap().addr;
+    let kn = w.node_of(&kid).unwrap();
+    until(T, "placed with its parent", || shown_in(&w, &kn).as_deref() == Some(r.id.as_str()));
+    let v = w.canvas().node(&kn).cloned().unwrap();
+    assert_eq!((v.placed, v.pos, v.label.as_deref()), (0, None, Some("worker · core-a")));
+    within(T, w.place(&kn, &home(), Some((5000.0, 5000.0)))).unwrap();
+    assert_eq!(shown_in(&w, &kn).as_deref(), Some("home"));
+}
+
 #[test]
 fn labels_status_and_attention() {
     let hc = need_hc!();
@@ -361,6 +386,44 @@ fn the_resume_fallback_types_only_on_a_click() {
     until(T, "typed", || within(T, w.client().read(&t, 0)).unwrap().text.contains("resumed-42"));
     assert!(matches!(within(T, other.resume(&t, true)), Err(Error::NotFound { .. })), "claimed for this pid already");
     assert!(!w.resume_offered(&t));
+
+    // zsh, and an argument with newlines and a control character (an
+    // `--append-system-prompt`): typed as one `$'…'` word.
+    let mut spec = battleground_hcclient::Spec { argv: vec!["/bin/zsh".into(), "-f".into()], size: Some((120, 30)), ..Default::default() };
+    spec.labels.insert("bg".into(), "1".into());
+    let info = within(T, w.client().create(&spec)).unwrap();
+    let z = info.addr.clone();
+    until(T, "a bare zsh", || within(T, w.client().get(&z)).unwrap().foreground.is_some_and(|f| Some(f.pid) == info.pid && f.name.ends_with("zsh")));
+    let restore = json!({"v": 1, "argv": ["printf", "<%s>\\n", "line one\nline 'two'\u{1}end"], "pid": 1}).to_string();
+    within(T, w.client().label(&z, &std::collections::BTreeMap::from([("bg.restore".to_string(), restore)]))).unwrap();
+    until(T, "offered", || w.resume_offered(&z));
+    // Dismissed: claimed, nothing typed.
+    let before = within(T, w.client().read(&z, 0)).unwrap().text;
+    within(T, w.resume(&z, false)).unwrap();
+    assert!(!w.resume_offered(&z));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(within(T, w.client().read(&z, 0)).unwrap().text, before);
+    // A new program and a new resume command (pid 2): offered again; typed.
+    let restore = json!({"v": 1, "argv": ["printf", "<%s>\\n", "line one\nline 'two'\u{1}end"], "pid": 2}).to_string();
+    within(T, w.client().label(&z, &std::collections::BTreeMap::from([("bg.restore".to_string(), restore)]))).unwrap();
+    let claimed = raw(w.client(), &Machine::Local, "bg-restore").1;
+    assert_eq!(claimed["claims"][&z.id]["pid"], json!(info.pid), "the claim names the shell's pid, so it stays dismissed");
+    assert!(!w.resume_offered(&z));
+
+    // Another zsh: clicked, the whole argument arrives.
+    let info = within(T, w.client().create(&spec)).unwrap();
+    let z2 = info.addr.clone();
+    until(T, "a bare zsh", || within(T, w.client().get(&z2)).unwrap().foreground.is_some_and(|f| Some(f.pid) == info.pid && f.name.ends_with("zsh")));
+    let script = r#"[ "$1" = "$(printf 'line one\nline %s\001end' "'two'")" ] && echo same-$((1+1))-ok"#;
+    let restore = json!({"v": 1, "argv": ["sh", "-c", script, "x", "line one\nline 'two'\u{1}end"], "pid": 1}).to_string();
+    within(T, w.client().label(&z2, &std::collections::BTreeMap::from([("bg.restore".to_string(), restore)]))).unwrap();
+    until(T, "offered", || w.resume_offered(&z2));
+    within(T, w.resume(&z2, true)).unwrap();
+    // The argument arrived whole: its newline and \001 as themselves.
+    until(T, "typed whole", || {
+        let text = within(T, w.client().read(&z2, 0)).unwrap().text;
+        text.contains("same-2-ok")
+    });
 }
 
 /// The importer, on fixtures made here (never the user's files): regions

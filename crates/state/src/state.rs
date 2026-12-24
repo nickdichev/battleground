@@ -464,7 +464,8 @@ impl State {
             match got {
                 Created::Ours => {
                     let ms = now_ms();
-                    self.inner.update(on, keys::INDEX, |c| Ok(ops::index_add(c, &id, ms, &[]))).await?;
+                    let dead = self.inner.dead_regions(on);
+                    self.inner.update(on, keys::INDEX, |c| Ok(ops::index_add(c, &id, ms, &dead))).await?;
                     return Ok(RegionKey::new(on.clone(), id));
                 }
                 Created::Taken if new.id.is_some() => return Err(Error::NotFound { what: format!("region id {id} (taken)") }),
@@ -520,7 +521,8 @@ impl State {
         }
         // 3.
         let id = r.id.clone();
-        self.inner.update(&r.machine, keys::INDEX, |c| Ok(ops::index_remove(c, &id, &[]))).await
+        let dead = self.inner.dead_regions(&r.machine);
+        self.inner.update(&r.machine, keys::INDEX, |c| Ok(ops::index_remove(c, &id, &dead))).await
     }
 
     /// Move a node into a region, at an absolute point (`None`: automatic
@@ -733,7 +735,7 @@ impl State {
                 _ => None,
             };
             if let Some(text) = text
-                && self.inner.client.send_text(&t.addr, &text, false).await.is_ok()
+                && self.inner.term(&t.addr, self.inner.client.send_text(&t.addr, &text, false)).await.is_ok()
                 && d == Delivery::Inject
                 && policy.inject
             {
@@ -791,7 +793,7 @@ impl State {
     /// turn start (`new_turn`, or `working` after a state other than
     /// `working` or `blocked`) always writes `bg.turn`.
     pub async fn report_hook(&self, t: &Addr, s: Option<HStatus>, new_turn: bool) -> Result<(), Error> {
-        let info = self.inner.client.get(t).await.map_err(|e| self.inner.client_error(&t.machine, e))?;
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
         let pid = info.pid;
         let prev = info.labels.get(labels::HOOK).and_then(|h| Hook::parse(h)).filter(|h| h.pid == pid && pid.is_some());
         let now = now_ms();
@@ -819,7 +821,7 @@ impl State {
         if set.is_empty() {
             return Ok(());
         }
-        let labels = self.inner.client.label(t, &set).await.map_err(|e| self.inner.client_error(&t.machine, e))?;
+        let labels = self.inner.term(t, self.inner.client.label(t, &set)).await?;
         if let Some(rec) = self.inner.lock().terminals.get_mut(t) {
             rec.labels = labels;
         }
@@ -834,7 +836,7 @@ impl State {
                 set.insert(labels::DECL.to_string(), String::new());
             }
             Some(d) => {
-                let info = self.inner.client.get(t).await.map_err(|e| self.inner.client_error(&t.machine, e))?;
+                let info = self.inner.term(t, self.inner.client.get(t)).await?;
                 let now = now_ms();
                 let working = info.status.as_ref().is_some_and(|s| s.state == "working");
                 let (want, msg, until_ms) = match d {
@@ -866,7 +868,7 @@ impl State {
         let value = match r {
             None => String::new(),
             Some((argv, cwd)) => {
-                let info = self.inner.client.get(t).await.map_err(|e| self.inner.client_error(&t.machine, e))?;
+                let info = self.inner.term(t, self.inner.client.get(t)).await?;
                 Restore { argv, cwd, pid: info.pid }.to_label()
             }
         };
@@ -883,7 +885,7 @@ impl State {
     /// A click on the resume button: claim it (one client wins), then
     /// type the command (`go`), or type nothing (dismiss).
     pub async fn resume(&self, t: &Addr, go: bool) -> Result<(), Error> {
-        let info = self.inner.client.get(t).await.map_err(|e| self.inner.client_error(&t.machine, e))?;
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
         let claims = doc::claims(&self.inner.read(&t.machine, keys::RESTORE).await?.value);
         let r = resume::offered(&info, claims.get(&t.id)).ok_or_else(|| Error::NotFound { what: format!("a resume for {t}") })?;
         let pid = info.pid.unwrap_or(0);
@@ -902,12 +904,12 @@ impl State {
     async fn type_resume(&self, t: &Addr, pid: u64, r: &Restore) -> Result<(), Error> {
         // Let output settle, then check it is still the same bare shell.
         let _ = within(Duration::from_secs(7), self.inner.client.call_raw("terminal.wait", json!({"terminal": t.to_string(), "timeout": 5}), &t.machine)).await;
-        let again = self.inner.client.get(t).await.map_err(|e| self.inner.client_error(&t.machine, e))?;
+        let again = self.inner.term(t, self.inner.client.get(t)).await?;
         if again.pid != Some(pid) || !attention::is_bare_shell(&again) {
             return Err(Error::NotFound { what: format!("the same bare shell in {t}") });
         }
         let line = resume::line(&again, r).ok_or_else(|| Error::Invalid("the command can't be typed into this shell".into()))?;
-        self.inner.client.send_text(t, &line, true).await.map_err(|e| self.inner.client_error(&t.machine, e))
+        self.inner.term(t, self.inner.client.send_text(t, &line, true)).await
     }
 
     /// "Resume all" on one machine.
@@ -1042,6 +1044,22 @@ impl State {
 }
 
 impl Inner {
+    /// Listed regions whose document was read as `null` (deleted): dropped
+    /// by the next index write.
+    pub(crate) fn dead_regions(&self, m: &Machine) -> Vec<String> {
+        let st = self.lock();
+        let ix = st.docs.get(&(m.clone(), keys::INDEX.to_string())).map(|c| doc::index_entries(&c.value)).unwrap_or_default();
+        ix.into_iter().map(|(id, _)| id).filter(|id| st.docs.get(&(m.clone(), keys::region_doc(id))).is_some_and(|c| c.value.is_null() && c.version > 0)).collect()
+    }
+
+    /// A terminal call, inside the call timeout.
+    pub(crate) async fn term<T>(&self, t: &Addr, f: impl std::future::Future<Output = Result<T, hc::Error>>) -> Result<T, Error> {
+        match within(self.o.call_timeout, f).await {
+            Some(r) => r.map_err(|e| self.client_error(&t.machine, e)),
+            None => Err(Error::MayNotHaveBeenSaved { what: format!("a call to {t}") }),
+        }
+    }
+
     pub(crate) fn usable_machines(&self) -> Vec<Machine> {
         let st = self.lock();
         let mut out = vec![Machine::Local];

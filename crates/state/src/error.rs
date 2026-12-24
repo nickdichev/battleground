@@ -47,9 +47,13 @@ pub enum Error {
 }
 
 impl Error {
-    /// The change didn't happen: the caller can undo it on screen.
+    /// The change didn't happen (refused before anything was sent, or a
+    /// document it may not write): the caller can undo it on screen.
     pub fn did_not_happen(&self) -> bool {
-        matches!(self, Error::DidNotHappen { .. } | Error::ReadOnly { .. } | Error::Unreadable { .. })
+        matches!(
+            self,
+            Error::DidNotHappen { .. } | Error::ReadOnly { .. } | Error::Unreadable { .. } | Error::Client(battleground_hcclient::Error::MachineTooOld { .. })
+        )
     }
 }
 

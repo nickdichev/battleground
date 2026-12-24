@@ -169,3 +169,29 @@ fn a_machine_removed_and_added_again() {
     until(T, "b's region back", || w.canvas().region(&rb).is_some());
     assert_eq!(w.canvas().node(&cn).map(|v| v.what.clone()), Some(NodeWhat::Card(card)));
 }
+
+/// A local node moved into a host's region (near to far), stopped after
+/// the target's write: the move is undone (the near entry ranks first),
+/// with a hidden entry left in the host's region, which repair keeps.
+#[test]
+fn a_crash_moving_a_local_node_into_a_hosts_region() {
+    let hc = need_hc!();
+    let p = pair("nearfar", &hc);
+    let ca = p.a.client();
+    p.add_b(&ca);
+    let (w, _e) = within(T, State::watch(ca.clone(), Options::default())).unwrap();
+    let ta = cat(&ca, Machine::Local, "ta");
+    until(T, "watched", || w.terminals().iter().any(|t| t.addr == ta));
+    let na = w.node_of(&ta).unwrap();
+    let ra = within(T, w.create_region(&Machine::Local, region("here", 0.0))).unwrap();
+    let rb = within(T, w.create_region(&b(), region("there", 2000.0))).unwrap();
+    within(T, w.place(&na, &ra, Some((10.0, 10.0)))).unwrap();
+
+    let dying = within(T, State::once(ca.clone(), Options { halt_after_writes: Some(1), ..Options::default() })).unwrap();
+    assert_eq!(within(T, dying.place(&na, &rb, Some((2010.0, 10.0)))), Err(Error::Halted));
+    assert!(has_entry(&ca, &rb, &na) && has_entry(&ca, &ra, &na));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(shown_in(&w, &na), Some(ra.clone()), "the move is undone");
+    assert!(has_entry(&ca, &rb, &na), "the hidden far entry stays");
+    assert!(has_entry(&ca, &ra, &na));
+}
