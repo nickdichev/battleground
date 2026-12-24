@@ -814,7 +814,11 @@ impl State {
             self.refresh().await?;
         }
         if let Address::Terminal(id) = to {
-            let _ = self.read_unlisted(&Addr::on(on.clone(), id.clone())).await;
+            // Not there: as on a listed machine. Other errors: the mail is
+            // still sent (by id it needs no listing).
+            if let Err(Error::Client(hc::Error::NotFound { .. })) = self.read_unlisted(&Addr::on(on.clone(), id.clone())).await {
+                return Err(Error::NotFound { what: format!("anyone at {to} on {on}") });
+            }
         }
         let terms: Vec<TerminalInfo> = self.inner.lock().terminals.values().filter(|t| &t.addr.machine == on && t.is_live()).cloned().collect();
         let ours = |t: &TerminalInfo| t.labels.get(labels::BG).is_some_and(|v| v == "1");
