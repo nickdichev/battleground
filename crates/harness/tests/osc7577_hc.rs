@@ -3,7 +3,7 @@
 //! resume command in the same terminal.
 //!
 //! The hook is started the way a real one can be: through a `sh -c` that does
-//! not exec it (`...; true`), so its parent is a shell that exits with it. The
+//! not exec it (`...; s=$?; exit $s`), so its parent is a shell that exits with it. The
 //! agent is signalled 4 s after the hook finished, past the core's 2 s grace
 //! (`EXIT_GRACE_MS`) for a record whose owner has exited.
 //!   - owner = the agent (found with `osc7577::ancestor_pid`): the resume runs;

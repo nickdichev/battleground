@@ -124,7 +124,7 @@ program (OSC 7501) and its hooks.
     normal Claude frame is about 2.2 KB. The caller then uses the state
     layer's restore label (`state.md`, "Resume fallback"), when `encode`
     fails as well as when there's no token.
-  - `tests/osc7577_hc.rs` puts a non-exec `sh -c '…; true'` between the
+  - `tests/osc7577_hc.rs` puts a non-exec `sh -c '…; s=$?; exit $s'` between the
     "agent" and the "hook", waits past the 2 s grace, and checks both ways:
     the agent's pid resumes, the shell's pid doesn't. The positive case
     fails if the MAC is corrupted.
