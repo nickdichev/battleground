@@ -2152,6 +2152,36 @@ impl CanvasView {
                 eprintln!("scene: {}", self.scene_report());
                 None
             }
+            // The core restarts under the app: terminals come back and take typing.
+            ("restart", k) if k < 24 => {
+                let local: Vec<String> = self
+                    .nodes
+                    .iter()
+                    .filter_map(|n| {
+                        let a = n.addr.as_ref()?;
+                        let kind = match &n.kind {
+                            NodeKind::Terminal { .. } if self.links.contains_key(a) => "attached",
+                            NodeKind::Terminal { .. } => "detached",
+                            _ => "placeholder",
+                        };
+                        Some(format!("{a}:{kind}"))
+                    })
+                    .collect();
+                eprintln!("restart {k}s: state={} {local:?} status={:?}", self.state.is_some(), self.status);
+                if k == 23
+                    && let Some(i) = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1"))
+                    && let NodeKind::Terminal { session } = self.nodes[i].kind
+                {
+                    let id = self.nodes[i].id;
+                    self.set_focused_node(Some(id));
+                    self.terminals[session].commit_text("echo after-restart", None);
+                    let enter = Self::synth_key("enter", Some("\n"), false).keystroke;
+                    self.terminals[session].key_down(&enter);
+                    self.after_input();
+                    eprintln!("restart: typed; status={:?}", self.status);
+                }
+                Some(("restart", 1000))
+            }
             // Start-up with a slow machine: what is usable, second by second.
             ("watch", k) if k < 20 => {
                 let local: Vec<String> = self
