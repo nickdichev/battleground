@@ -72,6 +72,35 @@
 //! - **Import:** [`State::import_needed`], [`State::import`]
 //!   ([`ImportSources::defaults`]). Its sources are never changed.
 //!
+//! # Where callers start
+//!
+//! **T5 (`bgr`):** `State::once` with `pending_expiry` 10 s; exit 75 on
+//! [`Error::MayNotHaveBeenSaved`]. `bgr region create|list|set|move` →
+//! [`State::create_region`] / [`State::regions`] (members it can't reach
+//! are [`NodeWhat::Placeholder`]s with their `label`) / [`State::update_region`]
+//! / [`State::place`] with `None` (or [`State::remove_entry`]). `bgr spawn
+//! --region R [--at X,Y]` → create the terminal (hcclient `Spec::parent =
+//! Parent::Caller($HC_TERMINAL_ID)`, `outlive_parent` unless
+//! `--die-with-parent`), then [`State::place`]. `bgr hook` →
+//! [`State::report_hook`] (`new_turn` on `UserPromptSubmit` and a `Stop`
+//! that hands over mail) and [`State::set_restore`]; `bgr need-user` /
+//! `bgr waiting [--for]` / `--clear` → [`State::declare`]; `bgr seen` →
+//! [`State::mark_seen`]; `bgr wait` → [`State::wait`]; `bgr mail` →
+//! [`State::send_mail`] / [`State::read_mail`]; `bgr card` →
+//! [`State::add_card`] / [`State::update_card`] / [`State::remove_card`];
+//! `bgr state import` → [`State::import`]. Never [`State::resume`].
+//!
+//! **T6 (the app):** `State::watch`; draw [`State::canvas`] and redraw on
+//! [`Change`]s; count only [`Attention::needs_user`]; draw `waiting`
+//! ([`Attention::waiting_on`]) and `done · t3 has it`
+//! ([`Attention::reports_to`]) apart from `done`; [`State::mark_seen`] on
+//! focus; a resume button on [`Change::ResumeOffered`] → [`State::resume`],
+//! "resume all" → [`State::resume_all`]; drags → [`Canvas::drop_target`] then
+//! [`State::place`] (on [`Error::did_not_happen`], move it back); nudges and
+//! resizes → [`State::set_layout`], and [`State::flush`] on quit; camera and
+//! panels → [`State::set_view`] at most once a second; first start →
+//! [`State::import_needed`] / [`State::import`].
+//!
 //! Strings from documents and labels are untrusted: `bgr` strips control
 //! characters before printing them ([`clean`]); the app draws them as text
 //! only.

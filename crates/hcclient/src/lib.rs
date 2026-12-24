@@ -48,7 +48,9 @@
 //!   `Machine`; every [`Event`] says which machine it is about. The same
 //!   document name exists separately on each machine: **key state by
 //!   (machine, name).**
-//! - **Sessions:** [`Client::list`], [`Client::create`], [`Client::attach`]
+//! - **Sessions:** [`Client::list`], [`Client::create`] (with a parent:
+//!   [`Spec::parent`], [`Spec::outlive_parent`]; records carry `parent`,
+//!   `turn` and `reported`), [`Client::attach`]
 //!   (first paint is the restored screen; [`Client::attach_with`] to watch
 //!   only or paint scrollback first), [`Terminal::input`],
 //!   [`Terminal::resize`], [`Client::kill`], [`Client::label`],
