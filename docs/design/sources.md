@@ -178,6 +178,20 @@ Recorded here and in `console:README.md` as the plan asks.
 4. **A `read` the source refuses or doesn't know** (`error` reply, or no
    reply within 5 s) falls back to Battleground's own text view of the
    record. So a minimal source needs only join and `action`.
+5. **`history`** (2026-12-25, for the fleet visuals, `fleet-viz.md`): right
+   after the join the client pushes `history` `{"since": <unix s>,
+   "agents"?: [name]}` (since = now − 7 d) → reply `ok` `{"since", "until",
+   "truncated", "runs": [{"run_id", "agent", "outcome", "started_at",
+   "ended_at"?, "turns"?, "cost_usd"?, "failure_reason"?}]}`, oldest first
+   (the console: default 7 d, at most 31 d and 5000 rows, newest kept). The
+   rows merge with the snapshot's runs and `run` pushes (`Model::history`).
+   An `error` reply (an older source) is fine: the history is then what the
+   snapshot and pushes bring. If the channel closes while `history` is out,
+   the client doesn't ask again. A week is one frame of ~70 KB; the
+   websocket client takes messages up to tungstenite's defaults (64 MiB).
+6. **Agent `timeout_sec`, `max_turns`; `live.tokens`** (cumulative
+   `{in, out}`): used for bar heights and the elapsed-against-timeout meter.
+   Event `tokens` and `cost_usd` are read as running totals.
 
 ## Nodes and views
 
@@ -401,6 +415,13 @@ nodes), which is the beads card idea of the Plugin System note.
   the card with its argv until "Run here", and
   `BG_SHOT_SCENE=fleet` (`docs/fleet/`).
 
+**Fleet visuals** (`fleet-viz.md`, 2026-12-25) replace the agent and run
+cards above: agents as dots, chips or cards by zoom, clusters with a KPI
+row, run nodes opened on demand (no runs drawn beside agents any more), the
+HUD (⌘⇧F) and failure toasts; `bgr open <source>:run/<id>` (or `agent/…`)
+asks the app on this computer to show a node (through `bg-view`'s `open`
+field, which hc reports as `Change::View`).
+
 **Not built:** `bgr seen` for source nodes, the `bg-seen` document, layout
 in region documents (`s/<source>/<path>`), the `machine` map, `wss://`,
 "Send" in the app (agents get jobs from `bgr send` only), a confirm before
@@ -411,6 +432,8 @@ in region documents (`s/<source>/<path>`), the `machine` map, `wss://`,
 ```sh
 # A fake console on :4000 that plays runs (token "tok"):
 devenv shell -- cargo run -p battleground-source --bin bg-fake-fleet -- --token tok --play
+# Or the mockups' nine agents with a busy week, playing forever:
+#   ... bg-fake-fleet -- --token tok --fleet --play   (--no-history: an older console)
 # Another shell: point bgr (./target/debug/bgr) at it, or put the line in
 # ~/.config/battleground/config.kdl.
 printf 'source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"\n' > /tmp/bg-fleet.kdl
@@ -422,6 +445,7 @@ bgr wait portal:run/d4e5f60718293a4b      # blocks until --play finishes it (~8 
 bgr wait portal:run/b2c3d4e5f6071829      # finished already: at once
 bgr send portal:agent/o11y-triage "look at X"        # refused: control disabled (exit 1)
 bgr action portal:run/b2c3d4e5f6071829 step_in --json
+bgr open portal:run/b2c3d4e5f6071829       # the app (with herdr-core) opens its run node
 ```
 
 Against the real console, the same config line with its URL and
@@ -434,6 +458,7 @@ D=$(mktemp -d /tmp/bgshot-XXXXXX)
 env -u XDG_RUNTIME_DIR -u HC_TERMINAL_SOCKET -u HC_TERMINAL_ID \
   XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bgshot HC_SOCKET=$D/hc.sock \
   BG_SHOT_DIR=docs/fleet BG_SHOT_SCENE=fleet devenv shell -- cargo run --features screenshot
+# The fleet visuals (zoom levels, HUD and toast, run nodes): BG_SHOT_DIR=docs/fleet/viz BG_SHOT_SCENE=fleetviz
 env -u XDG_RUNTIME_DIR XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bgshot HC_SOCKET=$D/hc.sock \
   devenv shell -- hc server stop      # stop that core
 ```

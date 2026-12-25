@@ -1,5 +1,30 @@
 # Fleet demo against the real agent-console (I1, Battleground half)
 
+## Fleet visuals (2026-12-25)
+
+What the app shows of a source now (`docs/design/fleet-viz.md`; screenshots
+in [`docs/fleet/viz/`](fleet/viz/)):
+
+- **Zoom out** (pinch, ⌘-scroll): agents become dots (blue halo live, red
+  glow and a badge when a failure needs you); **middle**: chips with a 24 h
+  sparkline; **zoom in** past 1.45: cards with the 24 h strip, the live run's
+  tool and progress against its timeout, and the 7 × 24 heat grid. The
+  region header shows live now · runs 24 h · success 24 h · needs you ·
+  spend 24 h; agents sharing a prefix (`pr-review-*`) are boxed together.
+- **Open a run**: click a card's footer, double-click an agent, ⌘J (a
+  failed run), a toast's *Open run*, or `bgr open portal:run/<id>`. The run
+  node streams the trace, shows turns, tools, tokens, cost and elapsed
+  against the timeout, and has **Step in** (the gated path below), **Pin**
+  (keep it when another run of the agent opens), × or ⌘W to close.
+- **HUD** at the top of the window, **⌘⇧F** toggles it: every agent's 12 h
+  micro-timeline, `● live ✗ need you ⌘J $ 24h`; click an agent to fly to
+  its card. A run failing live raises a **toast** (9 s): *Step in*, *Open
+  run*, *Dismiss* (acknowledges it, like visiting it with ⌘J).
+
+Try it without the console: `bg-fake-fleet --fleet --play` (nine agents, a
+busy week of history, runs forever) and the config line below with its URL;
+or `BG_SHOT_SCENE=fleetviz` (`docs/design/sources.md` "Try it").
+
 Run on 2026-12-24 on the Mac, with no remote machine. The console was the
 agent-console `feat/fleet-live` branch running `scripts/fleet-demo.sh`: a scratch
 ledger (schema 2), a manifest with three agents, the Replay source looping two
