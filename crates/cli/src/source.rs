@@ -93,7 +93,7 @@ pub fn list(json: bool) -> Result<()> {
         let token = e.token_env.as_ref().map(|v| json!({"env": v, "set": std::env::var(v).is_ok_and(|t| !t.is_empty())}));
         let mut row = json!({
             "name": e.name, "transport": kind_of(e), "where": c.describe(),
-            "status": match c.status() { Status::Connected => "connected", Status::Connecting => "connecting", Status::Down { .. } => "unreachable" },
+            "status": match c.status() { Status::Connected => "connected", Status::Connecting if c.last_down().is_none() => "connecting", _ => "unreachable" },
             "token": token,
         });
         match r {
@@ -183,12 +183,9 @@ pub fn read(e: &SourceEntry, n: &NodeAddr, lines: Option<usize>, json: bool) -> 
 fn settled(m: &source::Model, n: &NodeAddr) -> Option<bool> {
     match n.kind() {
         "run" => m.runs.get(&n.path).map(|r| !r.is_running()),
-        // The runs say it when the model has any (the agent's `live_runs`
-        // may lag its runs by a push); else the agent's counter.
-        "agent" => m.agent(&n.path).map(|a| {
-            let runs = m.runs_of(&a.name);
-            if runs.is_empty() { a.live_runs == 0 } else { !runs.iter().any(|r| r.is_running()) }
-        }),
+        // Both must say so: the agent's counter (a run the snapshot lacks,
+        // or one just started for a job) and the runs the model holds.
+        "agent" => m.agent(&n.path).map(|a| a.live_runs == 0 && !m.runs_of(&a.name).iter().any(|r| r.is_running())),
         _ => None,
     }
 }
@@ -200,6 +197,30 @@ fn wait_line(m: &source::Model, n: &NodeAddr) -> String {
             let last = m.agent(&n.path).and_then(|a| m.runs_of(&a.name).into_iter().find(|r| !r.is_running()).map(|r| format!("{} {}", text::run_label(r), text::run_status(r))).or_else(|| a.last_run.as_ref().map(|l| format!("{} {}", l.id, l.outcome))));
             format!("{n} idle{}", last.map(|l| format!("; last run {l}")).unwrap_or_default())
         }
+    }
+}
+
+/// Block until `f` gives a value, an update at a time, or `end`.
+fn until<T>(c: &Client, updates: &async_channel::Receiver<Update>, end: Instant, mut f: impl FnMut(&source::Model) -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(v) = f(&c.model()) {
+            return Some(v);
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let _: Option<Update> = futures_lite::future::block_on(futures_lite::future::or(async { updates.recv().await.ok() }, async {
+            async_io::Timer::after(left.min(Duration::from_secs(1))).await;
+            None
+        }));
+    }
+}
+
+fn down_note(c: &Client) -> String {
+    match c.status() {
+        Status::Down { reason } => format!(" (source unreachable: {reason})"),
+        _ => String::new(),
     }
 }
 
@@ -232,10 +253,7 @@ pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool) -> Res
         }
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            let down = match c.status() {
-                Status::Down { reason } => format!(" (source unreachable: {reason})"),
-                _ => String::new(),
-            };
+            let down = down_note(&c);
             bail!("timed out; {} {}{down}", n, if n.kind() == "run" { "is still running" } else { "still has a live run" });
         }
         let _: Option<Update> = futures_lite::future::block_on(futures_lite::future::or(async { updates.recv().await.ok() }, async {
@@ -247,7 +265,10 @@ pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool) -> Res
 
 /// Run an action and wait for its reply. A refusal is a reply, not an error.
 pub fn action(e: &SourceEntry, n: &NodeAddr, action: &str, args: Value) -> Result<ActionReply> {
-    let c = connect(e)?;
+    action_on(&connect(e)?, n, action, args)
+}
+
+fn action_on(c: &Client, n: &NodeAddr, action: &str, args: Value) -> Result<ActionReply> {
     let m = c.model();
     let listed = m.agents.get(&n.path).map(|a| a.actions.clone()).or_else(|| m.runs.get(&n.path).and_then(|r| m.agents.get(&r.agent_path())).map(|a| a.actions.clone()));
     if let Some(actions) = &listed
@@ -280,12 +301,43 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
 }
 
 /// `bgr send <source>:agent/<name> "text"`: the `enqueue_job` action.
-pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, json: bool) -> Result<()> {
+/// With `wait`: then until a run of the agent that started after the send
+/// has finished (the job's run, as far as the source tells: it has no job id).
+pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, json: bool) -> Result<()> {
     if n.kind() != "agent" {
         bail!("{n}: send goes to an agent (<source>:agent/<name>); a run takes no messages");
     }
-    let r = action(e, n, "enqueue_job", json!({ "message": text }))?;
-    print_reply(n, "enqueue_job", &r, json)
+    let end = wait.map(|w| Instant::now() + w);
+    let c = connect(e)?;
+    let updates = c.subscribe();
+    // The runs there before the send, and when it was (the source's clock may
+    // differ a little: a minute of slack, only to skip runs the model lacked).
+    let m = c.model();
+    let before: std::collections::HashSet<String> = m.agent(&n.path).map(|a| m.runs_of(&a.name).iter().map(|r| r.id.clone()).collect()).unwrap_or_default();
+    let sent = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let r = action_on(&c, n, "enqueue_job", json!({ "message": text }))?;
+    let Some(end) = end.filter(|_| r.accepted()) else { return print_reply(n, "enqueue_job", &r, json) };
+    if !json {
+        print_reply(n, "enqueue_job", &r, false)?;
+    }
+    let new_run = |m: &source::Model| -> Option<source::Run> {
+        let a = m.agent(&n.path)?;
+        m.runs_of(&a.name).into_iter().find(|r| !before.contains(&r.id) && text::num(&r.started_at).is_none_or(|t| t >= sent - 60.0)).cloned()
+    };
+    let Some(run) = until(&c, &updates, end, |m| new_run(m).filter(|r| !r.is_running())) else {
+        let what = match new_run(&c.model()) {
+            Some(r) => format!("its run {}:{} is still running", n.source, r.id),
+            None => "no run started for the job yet".into(),
+        };
+        bail!("timed out; {what}{}", down_note(&c));
+    };
+    let rn = NodeAddr::new(&n.source, &run.id);
+    if json {
+        print_json(&json!({ "reply": serde_json::to_value(&r)?, "run": node_json(&c, &rn)? }));
+    } else {
+        println!("{}", battleground_state::clean(&wait_line(&c.model(), &rn)));
+    }
+    Ok(())
 }
 
 /// `--arg k=v` pairs as an object of strings.

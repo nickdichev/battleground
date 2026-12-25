@@ -50,4 +50,12 @@ Declared agents and other sources
   bgr read portal:run/<id>                   a run's fields and timeline
   bgr wait portal:run/<id> --timeout 900     until it finishes (exit 0; the outcome is printed)
   bgr send portal:agent/o11y-triage "look at X"    a job for it (exit 1 when refused)
-  bgr action portal:run/<id> step_in --open        a terminal with the same rig, resumed
+  bgr send portal:agent/o11y-triage "X" --wait --timeout 900
+                                             the job, then until its run (one that started
+                                             after the send) finishes; prints that run
+  bgr wait portal:agent/o11y-triage          until it has no live run (its counter and its
+                                             runs); right after a send it may still be idle,
+                                             so wait on the job with send --wait instead
+  bgr action portal:run/<id> step_in --open        a terminal with the same rig, resumed,
+                                             on the spec's host (one of hc's machines);
+                                             prints the argv; --allow-local to run it here

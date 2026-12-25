@@ -1243,9 +1243,15 @@ fn step_in_opens_a_terminal_from_the_spawn_spec() {
     std::fs::write(&cfg, text).unwrap();
     // The spec names the agent's interactive launcher; here, a stand-in on PATH.
     c.script("agent-portal-review-database-interactive", "echo \"stepped in $*\"; exec cat");
+    // The spec's host isn't a machine of this core: not opened, the argv shown.
     let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
-    // The spec's host isn't a machine of this core: here, and said.
-    assert!(err(&out).contains("isn't a machine here"), "{}", err(&out));
+    assert_eq!(out.status.code(), Some(1));
+    let e = err(&out);
+    assert!(e.contains("isn't one of hc's machines") && e.contains("agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829") && e.contains("--allow-local"), "{e}");
+    // Asked for: here, and said.
+    let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open", "--allow-local"]);
+    let e = err(&out);
+    assert!(e.contains("on this computer") && e.contains("opening on this computer: agent-portal-review-database-interactive"), "{e}");
     let v: Value = serde_json::from_str(&ok(out, &["action"])).unwrap();
     let id = v["id"].as_str().unwrap().to_string();
     assert_eq!(v["node"], "portal:run/b2c3d4e5f6071829");

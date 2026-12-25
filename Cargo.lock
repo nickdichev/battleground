@@ -595,6 +595,7 @@ name = "battleground-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-io",
  "battleground-config",
  "battleground-harness",

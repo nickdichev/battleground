@@ -152,6 +152,13 @@ enum Cmd {
         target: String,
         /// Message text ("-" = stdin).
         text: String,
+        /// For a source agent: then wait until the run the job started has
+        /// finished (a run that began after the send). Exit 1 on timeout.
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up after this many seconds.
+        #[arg(long, default_value = "600")]
+        timeout: u64,
         #[arg(long)]
         json: bool,
     },
@@ -164,10 +171,15 @@ enum Cmd {
         /// KEY=VALUE argument (repeatable).
         #[arg(long = "arg")]
         args: Vec<String>,
-        /// A reply with a spawn spec: open that terminal (on its host when hc
-        /// has that machine, else here). Prints {"id"}.
+        /// `step_in` only: open the reply's spawn spec as a terminal on its
+        /// host, which must be one of hc's machines. Prints the argv first
+        /// (stderr) and {"id", "argv"}.
         #[arg(long)]
         open: bool,
+        /// With --open: when the spec's host isn't one of hc's machines (or
+        /// is empty or `local`), run it on this computer anyway.
+        #[arg(long, requires = "open")]
+        allow_local: bool,
         #[arg(long)]
         json: bool,
     },
@@ -655,15 +667,21 @@ fn run(cli: Cli) -> Result<()> {
                 return source::wait(&e, &n, Duration::from_secs(*timeout), *json);
             }
         }
-        Cmd::Send { target, text, json } => {
+        Cmd::Send { target, text, wait, timeout, json } => {
             if let Some((e, n)) = source::target(target)? {
-                return source::send(&e, &n, &read_body(text.clone())?, *json);
+                return source::send(&e, &n, &read_body(text.clone())?, wait.then(|| Duration::from_secs(*timeout)), *json);
+            }
+            if *wait {
+                bail!("--wait is for source agents; for a terminal, `bgr wait {target}` after the send");
             }
             // A terminal: mail, delivered as `bgr mail send` does by default.
             cli.cmd = Cmd::Mail(MailCmd::Send { to: target.clone(), body: text.clone(), via: "auto".into() });
         }
-        Cmd::Action { target, action, args, open, json } => {
+        Cmd::Action { target, action, args, open, allow_local, json } => {
             let Some((e, n)) = source::target(target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
+            if *open && action != "step_in" {
+                bail!("--open is for step_in: only a step_in reply's spawn spec is opened (got {action:?})");
+            }
             let r = source::action(&e, &n, action, source::args_of(args)?)?;
             if !*open || !r.accepted() || r.spawn.is_none() {
                 if *open && r.accepted() && r.spawn.is_none() {
@@ -671,7 +689,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 return source::print_reply(&n, action, &r, *json);
             }
-            return open_spawn(cli.host.as_deref(), &n, r.spawn.as_ref().expect("checked"));
+            return open_spawn(cli.host.as_deref(), &n, r.spawn.as_ref().expect("checked"), *allow_local);
         }
         _ => {}
     }
@@ -957,22 +975,38 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// `bgr action ... --open`: the reply's spawn spec as a terminal, on its
-/// host when this core has that machine, else here (and said).
-fn open_spawn(host: Option<&str>, node: &battleground_source::NodeAddr, s: &battleground_source::Spawn) -> Result<()> {
+/// Where a spawn spec runs: its host when it is one of hc's machines;
+/// anything else (empty, `local`, unknown) only with `allow_local`, since a
+/// source must not be able to start programs on this computer by naming no
+/// host.
+fn spawn_machine(spawn_host: &str, machines: &[&str], allow_local: bool, argv: &str) -> Result<Machine> {
+    if !spawn_host.is_empty() && spawn_host != "local" && machines.contains(&spawn_host) {
+        return Ok(Machine::named(spawn_host));
+    }
+    let why = if spawn_host.is_empty() || spawn_host == "local" { "names no host".to_string() } else { format!("names host {:?}, which isn't one of hc's machines (`hc machine ls`)", clean(spawn_host)) };
+    if !allow_local {
+        bail!("not opened: the spawn spec {why}, so it would run on this computer: {argv}\n  (--allow-local runs it here)");
+    }
+    eprintln!("bgr: the spawn spec {why}; running it on this computer (--allow-local)");
+    Ok(Machine::Local)
+}
+
+/// `bgr action ... step_in --open`: the reply's spawn spec as a terminal, on
+/// its host (one of this core's machines), or here with `--allow-local`.
+fn open_spawn(host: Option<&str>, node: &battleground_source::NodeAddr, s: &battleground_source::Spawn, allow_local: bool) -> Result<()> {
     if s.argv.is_empty() {
         bail!("the spawn spec from {node} has no argv");
     }
+    let argv = clean(&s.argv.join(" "));
+    // No core needed to refuse a spec that names no host.
+    if !allow_local && (s.host.is_empty() || s.host == "local") {
+        spawn_machine(&s.host, &[], false, &argv)?;
+    }
     let c = Ctx::open(host, PENDING, ctx::Start::Bare)?;
     let machines = block(c.client.machines()).unwrap_or_default();
-    let machine = if s.host.is_empty() || s.host == "local" {
-        Machine::Local
-    } else if machines.iter().any(|m| m.name == s.host) {
-        Machine::named(s.host.clone())
-    } else {
-        eprintln!("bgr: host {:?} isn't a machine here (`hc machine ls`); starting it on this computer, where it may not run", clean(&s.host));
-        Machine::Local
-    };
+    let names: Vec<&str> = machines.iter().map(|m| m.name.as_str()).collect();
+    let machine = spawn_machine(&s.host, &names, allow_local, &argv)?;
+    eprintln!("bgr: opening on {}: {argv}", if machine.is_local() { "this computer".to_string() } else { clean(&s.host) });
     // A directory on the agent's host means nothing here.
     let cwd = s.cwd.clone().filter(|d| !machine.is_local() || std::path::Path::new(d).is_dir());
     let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string()), ("bg.source".to_string(), node.to_string()), ("bg.role".to_string(), "step-in".to_string())]);
@@ -1327,6 +1361,17 @@ fn card_cmd(c: &Ctx, cmd: CardCmd) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_specs_open_only_on_hc_machines() {
+        let ms = ["netc-man-agents-1"];
+        assert_eq!(spawn_machine("netc-man-agents-1", &ms, false, "x").unwrap(), Machine::named("netc-man-agents-1"));
+        for host in ["", "local", "elsewhere"] {
+            let e = spawn_machine(host, &ms, false, "rm -rf ~").unwrap_err().to_string();
+            assert!(e.contains("not opened") && e.contains("rm -rf ~") && e.contains("--allow-local"), "{e}");
+            assert!(spawn_machine(host, &ms, true, "x").unwrap().is_local());
+        }
+    }
 
     #[test]
     fn durations() {

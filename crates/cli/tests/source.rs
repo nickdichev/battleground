@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use battleground_source::Agent;
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, finished_run};
 use serde_json::{Value, json};
 
@@ -29,7 +30,9 @@ impl Env {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
-        c.args(args).env("BG_CONFIG", self.dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("BG_HOST");
+        c.args(args).env("BG_CONFIG", self.dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
+        // Never the user's herdr-core: a private (absent) one that can't start.
+        c.env("XDG_STATE_HOME", self.dir.join("state")).env("XDG_CONFIG_HOME", self.dir.join("xdg")).env("HC_SESSION", "bgsrc").env("HC_SOCKET", self.dir.join("hc.sock")).env("BG_HC", "/nonexistent/hc");
         c
     }
 
@@ -117,6 +120,9 @@ fn wait_on_runs_and_agents() {
     let mut done = finished_run("o11y-triage", "d4e5f60718293a4b", "succeeded", 1_766_500_000, 42, None);
     done.session_id = Some("5e55d4e5".into());
     e.fake.state.push_run(done);
+    // As the console does: the agent's counter follows.
+    let a = e.fake.state.0.lock().unwrap().model.agents["agent/o11y-triage"].clone();
+    e.fake.state.push_agent(Agent { live_runs: 0, ..a });
     let out = child.wait_with_output().unwrap();
     let v = json_of(&out);
     assert_eq!((v["outcome"].as_str(), v["node"].as_str()), (Some("succeeded"), Some("portal:run/d4e5f60718293a4b")));
@@ -186,4 +192,64 @@ fn a_command_source() {
     let v = json_of(&o);
     assert_eq!(v["node"], "fake:agent/o11y-triage");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_with_a_live_run_counted_is_not_settled() {
+    let e = Env::new("livecount", None);
+    // No running run in the model, but the agent counts one (a job's run
+    // the snapshot lacks, or a push still to come): not idle.
+    let a = e.fake.state.0.lock().unwrap().model.agents["agent/morning-report"].clone();
+    assert!(!e.fake.state.0.lock().unwrap().model.runs_of("morning-report").iter().any(|r| r.is_running()));
+    e.fake.state.push_agent(Agent { live_runs: 1, ..a });
+    let (code, msg) = err(&e.bgr(&["wait", "portal:agent/morning-report", "--timeout", "1"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("still has a live run"), "{msg}");
+}
+
+#[test]
+fn send_wait_waits_for_the_jobs_run() {
+    let e = Env::new("sendwait", None);
+    e.fake.state.set_control(Control::Accept);
+    // morning-report is idle with finished runs: the old ones don't count.
+    let child = e.cmd(&["send", "portal:agent/morning-report", "go", "--wait", "--timeout", "30", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let t0 = Instant::now();
+    while e.fake.state.actions().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "no action came");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let mut live = finished_run("morning-report", "3333333333333333", "running", now, 0, None);
+    live.ended_at = None;
+    e.fake.state.push_run(live);
+    std::thread::sleep(Duration::from_millis(800));
+    let mut child = child;
+    assert!(child.try_wait().unwrap().is_none(), "returned while the job's run was running");
+    e.fake.state.push_run(finished_run("morning-report", "3333333333333333", "succeeded", now, 3, None));
+    let v = json_of(&child.wait_with_output().unwrap());
+    assert_eq!(v["reply"]["status"], "accepted");
+    assert_eq!((v["run"]["node"].as_str(), v["run"]["outcome"].as_str()), (Some("portal:run/3333333333333333"), Some("succeeded")));
+    // No run comes: a timeout that says so.
+    let (code, msg) = err(&e.bgr(&["send", "portal:agent/morning-report", "again", "--wait", "--timeout", "1"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("no run started for the job"), "{msg}");
+    let (_, msg) = err(&e.bgr(&["send", "t7", "hi", "--wait"]));
+    assert!(msg.contains("--wait is for source agents"), "{msg}");
+}
+
+#[test]
+fn open_is_step_in_only_and_never_local_by_default() {
+    let e = Env::new("open", None);
+    e.fake.state.set_control(Control::Accept);
+    let (code, msg) = err(&e.bgr(&["action", "portal:agent/o11y-triage", "run_now", "--open"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("--open is for step_in"), "{msg}");
+    assert!(e.fake.state.actions().is_empty(), "the action was sent: {:?}", e.fake.state.actions());
+    // A spec that names no host would run here: refused, with its argv.
+    let a = e.fake.state.0.lock().unwrap().model.agents["agent/o11y-triage"].clone();
+    e.fake.state.push_agent(Agent { host: None, ..a });
+    let (code, msg) = err(&e.bgr(&["action", "portal:agent/o11y-triage", "step_in", "--open"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("not opened") && msg.contains("agent-o11y-triage-interactive") && msg.contains("--allow-local"), "{msg}");
 }
