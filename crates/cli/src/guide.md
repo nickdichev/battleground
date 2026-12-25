@@ -48,7 +48,8 @@ Declared agents and other sources
   bgr source list                            which sources, connected or why not
   bgr read portal:agent/o11y-triage          its settings and last runs (--json: the record)
   bgr read portal:run/<id>                   a run's fields and timeline
-  bgr wait portal:run/<id> --timeout 900     until it finishes (exit 0; the outcome is printed)
+  bgr wait portal:run/<id> --timeout 900     until it finishes (exit 0; the outcome is printed;
+                                             exit 3 when the source removes it: it took no job)
   bgr send portal:agent/o11y-triage "look at X"    a job for it (exit 1 when refused)
   bgr send portal:agent/o11y-triage "X" --wait --timeout 900
                                              the job, then until its run (one that started

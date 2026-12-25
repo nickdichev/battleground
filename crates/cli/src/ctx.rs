@@ -336,6 +336,9 @@ pub fn failure(e: &anyhow::Error) -> (i32, String) {
         if let Some(h) = c.downcast_ref::<hc::Error>() {
             return (1, hc_error(h));
         }
+        if c.downcast_ref::<crate::source::RunRemoved>().is_some() {
+            return (crate::source::EXIT_RUN_REMOVED, one_line(&format!("{e:#}")));
+        }
         if c.downcast_ref::<crate::source::MayHaveHappened>().is_some() {
             return (EXIT_UNKNOWN, one_line(&format!("{e:#}")));
         }

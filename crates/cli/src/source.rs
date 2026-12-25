@@ -48,6 +48,23 @@ impl std::fmt::Display for MayHaveHappened {
 
 impl std::error::Error for MayHaveHappened {}
 
+/// `bgr wait` on a run the source deleted (`run_removed`: it took no job):
+/// exit [`EXIT_RUN_REMOVED`].
+#[derive(Debug)]
+pub struct RunRemoved(pub String);
+
+/// The exit code for [`RunRemoved`]: not 0 (nothing finished), not 1 (no
+/// failure or timeout), not 75 (nothing is unknown).
+pub const EXIT_RUN_REMOVED: i32 = 3;
+
+impl std::fmt::Display for RunRemoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: run removed (took no job)", self.0)
+    }
+}
+
+impl std::error::Error for RunRemoved {}
+
 fn connect(e: &SourceEntry) -> Result<Client> {
     let c = source::start(e);
     c.wait_connected(CONNECT).map_err(|err| anyhow!("source {} ({}): {}", e.name, c.describe(), err_text(&err, e)))?;
@@ -240,6 +257,8 @@ pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool) -> Res
     loop {
         let m = c.model();
         match settled(&m, n) {
+            // It was there (in the snapshot, or joined above): the source deleted it.
+            None if n.kind() == "run" => return Err(RunRemoved(n.to_string()).into()),
             None => return Err(no_node(n, &m)),
             Some(true) => {
                 if json {

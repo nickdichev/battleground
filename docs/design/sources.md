@@ -136,7 +136,15 @@ client relies on. Field names are not renamed here; additions are listed in
 - Join `fleet` (params: none needed; the token is a socket param): reply
   `ok` `{"source": {"name", "protocol": 1}, "agents": [Agent], "runs": [Run]}`.
 - Pushes on `fleet`: `agent` `{"agent": Agent}`, `run` `{"run": Run}`,
-  `event` `{"run_id", "event": Event}`.
+  `event` `{"run_id", "event": Event}`, and `run_removed` `{"run_id"}`
+  (also on `agent:<name>` and `run:<id>`): the console deleted the run's
+  ledger row, a run that took no job. The client drops the run and its
+  events and tells `Update::RunRemoved`; the app drops the node; `bgr wait`
+  on it exits **3** with `<node>: run removed (took no job)`.
+- Pushes may repeat what the snapshot already holds, or arrive twice:
+  `agent` and `run` are upserts, `run_removed` of a run not held is
+  ignored, and an `event` is kept once per (run, `seq`) (an event without
+  `seq`: once per equal event).
 - Client push `action` `{"node": "agent/<name>" | "run/<id>", "action",
   "args"}` → reply `ok` `{"result": {"status": "accepted" | "refused",
   "message", "spawn"?}}` or `error` `{"reason"}`.
@@ -199,7 +207,7 @@ user, so they need no layout.
 | Verb | Terminal | Source node |
 |---|---|---|
 | `bgr read X` | its screen | the text view (the source's `read`, else ours); `--json`: the record, plus `events` for a run |
-| `bgr wait X` | until blocked or done | a run: until `outcome != running`; an agent: until it has no live run (its `live_runs` is 0 and none of its runs in the model is running), so right after a `send` it may return at once, before the job's run starts. Returns at once if already so. `--timeout S` (default 600), exit 1 on timeout. Prints one line, or the record with `--json`. Exit 0 for every finished outcome: the outcome is in the output |
+| `bgr wait X` | until blocked or done | a run: until `outcome != running` (exit 3 if the source removes it: `run_removed`); an agent: until it has no live run (its `live_runs` is 0 and none of its runs in the model is running), so right after a `send` it may return at once, before the job's run starts. Returns at once if already so. `--timeout S` (default 600), exit 1 on timeout. Prints one line, or the record with `--json`. Exit 0 for every finished outcome: the outcome is in the output |
 | `bgr send X "text"` | mail (`bgr mail send X`, delivery `auto`) | an agent: action `enqueue_job` `{"message"}`; prints the reply's message, `--json` the reply. Exit 1 when refused. `--wait [--timeout S]`: then until a run of the agent that wasn't in the model at the send (and started no earlier than a minute before it) has finished; prints that run (`--json`: `{"reply", "run"}`), exit 1 on timeout. The protocol has no job id, so "the job's run" is the agent's next new run |
 | `bgr action X ACTION [--arg k=v]... [--open [--allow-local]]` | (none) | any action the node lists. `--open` (`step_in` only): the reply's spawn spec as a terminal on its host (below), the argv on stderr, prints `{"id", "argv"}`; a spec for this computer only with `--allow-local` |
 | `bgr source list` | | each source: transport, connected or why not, counts of agents, live runs and runs needing attention. `--json` |

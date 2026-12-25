@@ -300,14 +300,25 @@ impl Model {
         self.runs.insert(r.id.clone(), r);
     }
 
-    /// Adds an event to a run's timeline; an event whose `seq` is already
-    /// there is dropped (a `run:<id>` join and the `fleet` feed overlap).
-    /// Returns whether it was new.
+    /// A run the source deleted (`run_removed`), with its events. Returns
+    /// whether the model had it.
+    pub fn remove_run(&mut self, run_id: &str) -> bool {
+        let path = run_path(run_id);
+        let had = self.runs.remove(&path).is_some();
+        self.events.remove(&path).is_some() || had
+    }
+
+    /// Adds an event to a run's timeline; one already there is dropped: the
+    /// same (run, `seq`), or for an event without `seq`, an equal one (a
+    /// `run:<id>` join and the `fleet` feed overlap, and a source may repeat
+    /// pushes). Returns whether it was new.
     pub fn add_event(&mut self, run_id: &str, e: Event) -> bool {
         let list = self.events.entry(run_path(run_id)).or_default();
-        if let Some(s) = e.seq
-            && list.iter().any(|x| x.seq == Some(s))
-        {
+        let dup = match e.seq {
+            Some(s) => list.iter().any(|x| x.seq == Some(s)),
+            None => list.iter().any(|x| *x == e),
+        };
+        if dup {
             return false;
         }
         list.push_back(e);

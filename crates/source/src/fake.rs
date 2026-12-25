@@ -91,6 +91,12 @@ impl FakeState {
         self.broadcast("event", json!({ "run_id": run_id.trim_start_matches("run/"), "event": e }));
     }
 
+    /// The console deleted a run's ledger row (it took no job).
+    pub fn remove_run(&self, run_id: &str) {
+        self.0.lock().unwrap().model.remove_run(run_id);
+        self.broadcast("run_removed", json!({ "run_id": run_id.trim_start_matches("run/") }));
+    }
+
     /// Close every connection (clients reconnect).
     pub fn drop_all(&self) {
         self.0.lock().unwrap().conns.clear();
@@ -402,6 +408,19 @@ pub fn demo_model() -> Model {
         m.upsert_agent(Agent { live_runs, last_run: last, ..a });
     }
     m
+}
+
+/// A run of `agent` that starts and, after `after`, is deleted (it took no
+/// job): `run`, then `run_removed`, sent twice as the console may. Returns
+/// the run id.
+pub fn play_removed_run(state: &FakeState, agent: &str, after: Duration) -> String {
+    let id = format!("{:016x}", fastrand::u64(..));
+    let run = Run { id: run_path(&id), run_id: id.clone(), agent: agent.into(), host: Some("netc-man-agents-1".into()), outcome: "running".into(), started_at: Some(now().into()), ..Run::default() };
+    state.push_run(run);
+    std::thread::sleep(after);
+    state.remove_run(&id);
+    state.remove_run(&id);
+    id
 }
 
 /// Play one run of `agent` through the fake: begin, events every `step`,

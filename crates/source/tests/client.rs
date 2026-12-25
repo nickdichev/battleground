@@ -230,3 +230,35 @@ fn no_reply_to_the_join_reconnects() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn run_removed_drops_the_run_and_repeats_are_harmless() {
+    let f = fake(None);
+    let c = ws(&f, None);
+    let rx = c.subscribe();
+    c.wait_connected(T).unwrap();
+    let mut r = finished_run("morning-report", "5555555555555555", "running", 1_766_600_000, 0, None);
+    r.ended_at = None;
+    f.state.push_run(r.clone());
+    // A push repeated, and an event twice: one event in the model.
+    f.state.push_run(r);
+    let e = Event { seq: Some(1), kind: "tool".into(), tool: Some("Bash".into()), summary: "Bash".into(), ..Event::default() };
+    f.state.push_event("5555555555555555", e.clone());
+    f.state.push_event("5555555555555555", e);
+    next(&rx, |u| matches!(u, Update::Event { .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(c.model().events_of("run/5555555555555555").len(), 1);
+    // Removed (sent twice): gone, and told once.
+    f.state.remove_run("5555555555555555");
+    f.state.remove_run("5555555555555555");
+    match next(&rx, |u| matches!(u, Update::RunRemoved(_))) {
+        Update::RunRemoved(p) => assert_eq!(p, "run/5555555555555555"),
+        _ => unreachable!(),
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    while let Ok(u) = rx.try_recv() {
+        assert!(!matches!(u, Update::RunRemoved(_)), "told twice");
+    }
+    assert!(!c.model().runs.contains_key("run/5555555555555555"));
+    assert!(c.model().events_of("run/5555555555555555").is_empty());
+}

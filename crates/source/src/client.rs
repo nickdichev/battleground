@@ -358,7 +358,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                 if f.topic == "fleet" && matches!(f.event.as_str(), "phx_error" | "phx_close") {
                     break 'conn Some(format!("the source closed the channel ({})", f.event));
                 }
-                if f.topic == "fleet" || f.topic.starts_with("run:") {
+                if f.topic == "fleet" || f.topic.starts_with("run:") || f.topic.starts_with("agent:") {
                     push(shared, &f);
                 }
             }
@@ -446,6 +446,12 @@ fn push(shared: &Shared, f: &Frame) {
             if let Ok(r) = serde_json::from_value::<Run>(p.get("run").cloned().unwrap_or_default()) {
                 shared.model.lock().unwrap().upsert_run(r.clone());
                 shared.tell(Update::Run(r));
+            }
+        }
+        "run_removed" => {
+            let Some(id) = p.get("run_id").and_then(Value::as_str).map(String::from).or_else(|| f.topic.strip_prefix("run:").map(String::from)) else { return };
+            if shared.model.lock().unwrap().remove_run(&id) {
+                shared.tell(Update::RunRemoved(run_path(&id)));
             }
         }
         "event" => {

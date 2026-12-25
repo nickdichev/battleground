@@ -8,11 +8,13 @@
 //!
 //! `--play` finishes the demo's live run (`run/d4e5f60718293a4b`) after
 //! 8 s, then plays runs in a loop: o11y-triage succeeds, morning-report
-//! succeeds, portal-review-database fails, each about 6 s, 3 s apart.
+//! succeeds, portal-review-database fails, each about 6 s, 3 s apart; then a
+//! morning-report run that took no job appears for 2 s and is removed
+//! (`run_removed`).
 
 use std::time::Duration;
 
-use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, play_run};
+use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, play_removed_run, play_run};
 
 
 fn main() {
@@ -58,6 +60,9 @@ fn main() {
                     eprintln!("bg-fake-fleet: run/{id} of {agent} {outcome}");
                     std::thread::sleep(Duration::from_secs(3));
                 }
+                let id = play_removed_run(&s, "morning-report", Duration::from_secs(2));
+                eprintln!("bg-fake-fleet: run/{id} of morning-report removed (took no job)");
+                std::thread::sleep(Duration::from_secs(3));
             }
         });
     }

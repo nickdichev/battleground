@@ -253,3 +253,17 @@ fn open_is_step_in_only_and_never_local_by_default() {
     assert_eq!(code, 1);
     assert!(msg.contains("not opened") && msg.contains("agent-o11y-triage-interactive") && msg.contains("--allow-local"), "{msg}");
 }
+
+#[test]
+fn wait_on_a_removed_run_says_so() {
+    let e = Env::new("removed", None);
+    let mut live = finished_run("morning-report", "4444444444444444", "running", 1_766_600_000, 0, None);
+    live.ended_at = None;
+    e.fake.state.push_run(live);
+    let child = e.cmd(&["wait", "portal:run/4444444444444444", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    e.fake.state.remove_run("4444444444444444");
+    let (code, msg) = err(&child.wait_with_output().unwrap());
+    assert_eq!(code, 3);
+    assert!(msg.contains("portal:run/4444444444444444: run removed (took no job)"), "{msg}");
+}

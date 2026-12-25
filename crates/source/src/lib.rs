@@ -87,6 +87,9 @@ pub enum Update {
     Snapshot,
     Agent(Agent),
     Run(Run),
+    /// The source deleted a run (`run_removed`: a ledger row for a run that
+    /// took no job): its path, `run/<id>`.
+    RunRemoved(String),
     /// An event on run `run` (`run/<id>`).
     Event { run: String, event: Event },
 }
@@ -254,6 +257,7 @@ impl StaticSource {
             match &u {
                 Update::Agent(a) => m.upsert_agent(a.clone()),
                 Update::Run(r) => m.upsert_run(r.clone()),
+                Update::RunRemoved(path) => drop(m.remove_run(path)),
                 Update::Event { run, event } => {
                     m.add_event(run, event.clone());
                 }
