@@ -48,7 +48,10 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
     (
         "Agents",
         &[
-            ("⌘J", "jump to the next node that needs you"),
+            ("⌘J", "jump to the next node that needs you (a failed fleet run opens its run node)"),
+            ("⌘⇧F", "fleet HUD: a strip of every source agent at the top; click one to go there"),
+            ("double-click an agent · its card footer", "open its run node (live, else the one that needs you, else the latest)"),
+            ("⌘W · × on a run node", "close it (Pin keeps it when another run of the agent opens)"),
             ("⌘\\", "agents panel: machines, workspaces, blocked, done, waiting, working"),
             ("⟲ resume · resume all", "type an agent's saved resume command (only on a click)"),
         ],
@@ -211,6 +214,9 @@ impl CanvasView {
         }
         add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id, _| v.toggle_minimize(id));
         add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id, _| v.toggle_maximize(id));
+        if self.source_node_of(n).is_some_and(|a| a.kind() == "run") {
+            add("×".into(), false, |v, id, _| v.close_run_node(id));
+        }
         out
     }
 

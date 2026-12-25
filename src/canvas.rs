@@ -23,6 +23,7 @@ use crate::terminal::{self, TerminalSession};
 mod arrange;
 mod cards;
 mod fleet;
+mod fleetviz;
 mod attention;
 mod hosts;
 mod palette;
@@ -645,7 +646,7 @@ impl CanvasView {
     fn zone(&self, index: usize, world: Point<f32>) -> Zone {
         let n = &self.nodes[index];
         let (lx, ly) = (world.x - n.pos.x, world.y - n.pos.y);
-        if ly <= HEADER_H {
+        if ly <= HEADER_H || self.is_fleet_agent(n) {
             Zone::Header
         } else if (self.session_of(index).is_some() || matches!(n.kind, NodeKind::Card { .. }))
             && !n.minimized
@@ -736,6 +737,12 @@ impl CanvasView {
 
         let maximized = self.maximized.is_some();
         match (self.zone(i, world), ev.button) {
+            (Zone::Header, MouseButton::Left) if ev.click_count == 2 && self.is_fleet_agent(&self.nodes[i]) => {
+                // An agent: open its live run (else the one that needs you, else its latest).
+                if let Some(run) = self.agent_run_to_open(&self.nodes[i]) {
+                    self.open_run_and_fly(&run, cx);
+                }
+            }
             (Zone::Header, MouseButton::Left) if ev.click_count == 2 => {
                 self.toggle_maximize(id);
             }
@@ -1629,6 +1636,8 @@ impl Render for CanvasView {
         }
         self.save_camera_soon(cx);
         self.follow_pins();
+        self.refresh_fleet_viz();
+        self.size_fleet_nodes();
         let vp = window.viewport_size();
         let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
         self.last_viewport = (vw, vh);
@@ -1659,8 +1668,15 @@ impl Render for CanvasView {
             if p.x > vw || p.y > vh || p.x + w < 0. || p.y + h < 0. {
                 continue;
             }
+            if self.is_fleet_agent(n) {
+                node_elements.push(self.render_agent_node(i, cx));
+                continue;
+            }
             node_elements.push(self.render_node(i, cx));
         }
+        let fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
+        let hud = self.render_hud(cx);
+        let toasts = self.render_toasts(cx);
         self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
         div()
             .size_full()
@@ -1682,7 +1698,7 @@ impl Render for CanvasView {
                     .size_full(),
             )
             .children(self.regions.iter().enumerate().filter(|_| maximized.is_none()).map(|(k, r)| self.render_region(k, r)))
-            .children(if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() })
+            .children(fleet_regions)
             .child(
                 canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, window))
                     .absolute()
@@ -1715,8 +1731,10 @@ impl Render for CanvasView {
                 _ => None,
             })
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
+            .children(hud)
             .children(self.render_sidebar(cx))
             .children(minimap)
+            .children(toasts)
             .children(self.render_note(cx))
             .when(self.show_help, |d| d.child(self.render_help()))
             .children(self.render_palette(cx))
@@ -1833,6 +1851,21 @@ impl CanvasView {
         self.camera = Camera { pos, zoom };
     }
 
+    /// Point the camera at the first fleet region (or its cluster `k`) at `zoom`, below the HUD.
+    fn fleet_shot_camera(&mut self, zoom: f32, cluster: Option<usize>) {
+        self.flight = None;
+        self.size_fleet_nodes();
+        self.layout_fleet_boxes();
+        let Some(r) = self.fleet.regions.first() else { return };
+        let at = match cluster.and_then(|k| r.clusters.get(k)) {
+            Some(c) => point(c.pos.x - 20. / zoom, c.pos.y - 80. / zoom),
+            None => point(r.pos.x - 30. / zoom, r.pos.y - 70. / zoom),
+        };
+        let at = point(at.x - self.sidebar_width() / zoom, at.y);
+        self.camera = Camera { pos: at, zoom };
+        self.size_fleet_nodes();
+    }
+
     pub fn status_line(&self) -> String {
         self.status.clone()
     }
@@ -1869,16 +1902,15 @@ impl CanvasView {
                 Some(("live", 500))
             }
             ("fleet", 2) => {
-                // Close-up of the failed run (not focused: it keeps its glow).
-                let n = &self.nodes[self.nodes.iter().position(|n| self.source_attention(n).is_some())?];
-                self.camera = Camera { pos: point(n.pos.x - 520., n.pos.y - 80.), zoom: 1.0 };
-                self.status = "● a failed run needs you: ⌘J goes there".into();
-                Some(("attention", 400))
+                // ⌘J: the failed run's node opens and the camera goes there
+                // (focus marks it seen, so the shot is taken before that matters).
+                self.jump_to_next_attention_now(cx);
+                Some(("attention", 900))
             }
             ("fleet", 3) => {
                 // Step in: the spec's host isn't one of hc's machines here, so
-                // the card shows its argv and waits for "Run here".
-                let id = self.nodes.iter().find(|n| self.source_attention(n).is_some())?.id;
+                // the run node shows its argv and waits for "Run here".
+                let id = self.focused_node.filter(|id| self.node_index(*id).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")))?;
                 self.source_action(id, "step_in", cx);
                 Some(("step-in", 1500))
             }
@@ -1890,6 +1922,61 @@ impl CanvasView {
             ("fleet", 5) => {
                 self.demo_fit_all(viewport);
                 Some(("after", 800))
+            }
+            // BG_SHOT_SCENE=fleetviz: the roster fake (in-process, playing),
+            // reached over a websocket: the zoom levels, the HUD and a toast,
+            // run nodes.
+            ("fleetviz", 0) => {
+                // The agents panel off: the fleet gets the window.
+                self.show_sidebar = false;
+                self.sync_fleet();
+                self.fleet_shot_camera(fleet::FAR - 0.2, None);
+                Some(("far", 1500))
+            }
+            ("fleetviz", 1) => {
+                self.fleet_shot_camera(0.9, None);
+                Some(("mid", 1200))
+            }
+            ("fleetviz", 2) => {
+                self.fleet_shot_camera(1.6, Some(0));
+                Some(("near", 1200))
+            }
+            ("fleetviz", 3) => {
+                self.fleet_shot_camera(1.6, Some(1));
+                Some(("near-o11y", 1000))
+            }
+            ("fleetviz", 4) => {
+                // A run that fails live: a toast, and the HUD counts it.
+                let st = self.fleet.fake.as_ref()?.state.clone();
+                std::thread::spawn(move || {
+                    battleground_source::fake::play_live_run(&st, "pr-review-risk", battleground_source::fake::Play { outcome: "failed", reason: Some("error_max_turns"), secs: 2.5, deadline: 60.0, subject: serde_json::json!({"kind": "pr", "number": 812}) }, 99)
+                });
+                self.fleet_shot_camera(1.0, None);
+                Some(("hud-toast", 5000))
+            }
+            ("fleetviz", 5) => {
+                // A live run's node, streaming (start one that runs long enough).
+                let st = self.fleet.fake.as_ref()?.state.clone();
+                std::thread::spawn(move || {
+                    battleground_source::fake::play_live_run(&st, "o11y-triage", battleground_source::fake::Play { outcome: "succeeded", reason: None, secs: 40.0, deadline: 60.0, subject: serde_json::json!({"kind": "alert", "name": "HighErrorRate cms-web"}) }, 5)
+                });
+                Some(("starting", 6000))
+            }
+            ("fleetviz", 6) => {
+                let m = self.fleet_model("portal")?;
+                let r = m.runs.values().filter(|r| r.is_running() && r.agent == "o11y-triage").max_by(|a, b| a.started().total_cmp(&b.started()))?.id.clone();
+                self.open_run_and_fly(&battleground_source::NodeAddr::new("portal", r), cx);
+                Some(("run-live", 2500))
+            }
+            ("fleetviz", 7) => {
+                // The toast's failed run: Open run (the finished trace, needs-you).
+                let run = self.fleet_model("portal")?.runs.values().filter(|r| r.agent == "pr-review-risk" && !r.is_running()).max_by(|a, b| a.started().total_cmp(&b.started()))?.id.clone();
+                self.open_run_and_fly(&battleground_source::NodeAddr::new("portal", run), cx);
+                Some(("run-failed", 1500))
+            }
+            ("fleetviz", 8) => {
+                self.fleet_shot_camera(fleet::FAR - 0.25, None);
+                Some(("far-after", 800))
             }
             // BG_SHOT_SCENE=fleetlive: the configured sources (a real console),
             // not the scene's fake one. Wait for the snapshot, then two shots.

@@ -12,8 +12,8 @@ use super::{CanvasView, STATUS_H, attention, hosts};
 use crate::camera::{Camera, CameraFlight};
 
 pub const SIDEBAR_W: f32 = 270.0;
-const MINIMAP: (f32, f32) = (240., 160.);
-const MINIMAP_MARGIN: f32 = 12.0;
+pub(super) const MINIMAP: (f32, f32) = (240., 160.);
+pub(super) const MINIMAP_MARGIN: f32 = 12.0;
 
 /// How the minimap maps to the world, from the last render.
 #[derive(Clone, Copy)]
@@ -493,6 +493,10 @@ impl CanvasView {
 pub fn is_over(view: &CanvasView, screen: Point<f32>) -> bool {
     let (vw, vh) = view.last_viewport;
     if screen.x < view.sidebar_width() {
+        return true;
+    }
+    let inside = |r: Option<(Point<f32>, gpui::Size<f32>)>| r.is_some_and(|(p, s)| screen.x >= p.x && screen.x <= p.x + s.width && screen.y >= p.y && screen.y <= p.y + s.height);
+    if inside(view.fleet.hud_rect) || inside(view.fleet.toast_rect) {
         return true;
     }
     view.minimap_xf.is_some()

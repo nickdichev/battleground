@@ -128,7 +128,12 @@ impl CanvasView {
             ),
             None => return,
         };
-        self.fly_to_node(nid, cx);
+        // A fleet agent whose run needs you: open that run's node and go there.
+        let run = self.node_index(nid).and_then(|i| self.agent_attention_run(&self.nodes[i]));
+        match run.and_then(|r| self.open_run(&r, cx)) {
+            Some(rid) => self.fly_to_node(rid, cx),
+            None => self.fly_to_node(nid, cx),
+        }
         self.status = format!(
             "→ {label} ({} of {}){}",
             q.iter().position(|&x| x == nid).unwrap_or(0) + 1,

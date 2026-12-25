@@ -1,0 +1,919 @@
+//! How the fleet looks (`docs/design/fleet-viz.md`, after the approved
+//! mockups in `docs/design/fleet-node-mockups/`): agents as dots, chips or
+//! cards by zoom; the regions with their clusters and KPI row; the run
+//! node; the docked HUD and the failure toasts. Everything here reads the
+//! [`FleetViz`] computed once per change (`fleet.rs`) and paints; strips
+//! and heat grids are quads in a `canvas`, not elements.
+
+use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, FleetViz, State};
+use battleground_source::{NodeAddr, text};
+use gpui::{
+    AnyElement, BorderStyle, Bounds, BoxShadow, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill,
+    point, prelude::*, px, quad, rgb, size,
+};
+
+use super::fleet::{self, FAR, Level, NEAR, level};
+use super::{CanvasView, STATUS_H};
+
+pub const MONO: &str = "Menlo";
+
+/// The mockups' palette.
+pub mod pal {
+    pub const CANVAS: u32 = 0x111419;
+    pub const PANEL: u32 = 0x161a21;
+    pub const PANEL2: u32 = 0x1c212a;
+    pub const LINE: u32 = 0x2a313c;
+    pub const TEXT: u32 = 0xe6e9ee;
+    pub const DIM: u32 = 0x8d96a5;
+    pub const FAINT: u32 = 0x565e6b;
+    pub const OK: u32 = 0x3fb950;
+    pub const FAIL: u32 = 0xf85149;
+    pub const TIMEOUT: u32 = 0xd29922;
+    pub const INTR: u32 = 0x7d8590;
+    pub const RUN: u32 = 0x4aa8ff;
+    pub const ACCENT: u32 = 0xa78bfa;
+    pub const TERM: u32 = 0x07090c;
+}
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+pub fn class_color(k: Class) -> Hsla {
+    c(match k {
+        Class::Ok => pal::OK,
+        Class::Fail => pal::FAIL,
+        Class::Timeout => pal::TIMEOUT,
+        Class::Interrupted => pal::INTR,
+        Class::Running => pal::RUN,
+        Class::Other => pal::FAINT,
+    })
+}
+
+pub fn state_color(s: State) -> Hsla {
+    match s {
+        State::Live => c(pal::RUN),
+        State::NeedsYou => c(pal::FAIL),
+        State::Last(k) => class_color(k),
+        State::Idle => c(pal::FAINT),
+    }
+}
+
+/// An agent's size on screen (px) at a zoom: dot, chip, or card (which
+/// grows a little as you zoom further in).
+pub fn form_px(zoom: f32) -> (f32, f32) {
+    match level(zoom) {
+        Level::Far => (20., 20.),
+        Level::Mid => (150., 50.),
+        Level::Near => {
+            let k = card_scale(zoom);
+            (262. * k, 222. * k)
+        }
+    }
+}
+
+pub fn card_scale(zoom: f32) -> f32 {
+    (zoom / NEAR).clamp(1.0, 1.8)
+}
+
+fn glow(color: Hsla, blur: f32, spread: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(blur), spread_radius: px(spread), inset: false }]
+}
+
+/// A state dot; live ones get a blue halo, ones that need you a red one.
+fn dot(s: State, d: f32) -> gpui::Div {
+    let col = state_color(s);
+    let d0 = div().flex_none().size(px(d)).rounded_full().bg(col);
+    match s {
+        State::Live => d0.shadow(glow(col.opacity(0.55), d * 0.6, d * 0.25)),
+        State::NeedsYou => d0.shadow(glow(col.opacity(0.6), d * 0.7, d * 0.3)),
+        _ => d0,
+    }
+}
+
+/// Run bars along a baseline: colour by outcome, height by duration over
+/// the timeout (at least `min_h` px).
+fn strip_canvas(bars: Vec<Bar>, w: f32, h: f32, min_h: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let (x, y) = (b.origin.x, b.origin.y);
+            let (bw, bh): (f32, f32) = (b.size.width.into(), b.size.height.into());
+            window.paint_quad(fill(Bounds::new(point(x, y + px(bh - 1.)), size(px(bw), px(1.))), c(pal::LINE)));
+            for bar in &bars {
+                let hh = (min_h + bar.h * (bh - min_h)).min(bh);
+                let wd = ((bar.x1 - bar.x0) * bw).max(1.6);
+                let bx = (bar.x0 * bw).min(bw - wd);
+                window.paint_quad(fill(Bounds::new(point(x + px(bx), y + px(bh - hh)), size(px(wd), px(hh))), class_color(bar.class)));
+            }
+        },
+    )
+    .w(px(w))
+    .h(px(h))
+}
+
+/// The 7 × 24 heat grid: worst outcome per hour, opacity by count, future
+/// cells outlined.
+fn heat_canvas(cells: Vec<Option<Cell>>, now_i: usize, cell: f32, gap: f32) -> impl IntoElement {
+    let w = 24. * cell + 23. * gap;
+    let h = 7. * cell + 6. * gap;
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            for (i, cl) in cells.iter().enumerate() {
+                let (row, col) = (i / 24, i % 24);
+                let o = point(b.origin.x + px(col as f32 * (cell + gap)), b.origin.y + px(row as f32 * (cell + gap)));
+                let r = Bounds::new(o, size(px(cell), px(cell)));
+                let radius = px((cell * 0.22).max(1.));
+                if i > now_i {
+                    window.paint_quad(quad(r, radius, gpui::transparent_black(), px(1.), Hsla::from(rgb(0xffffff)).opacity(0.06), BorderStyle::Dashed));
+                    continue;
+                }
+                let bg = match cl {
+                    Some(cl) => class_color(cl.worst).opacity(0.45 + 0.55 * (cl.n as f32 / 3.).min(1.)),
+                    None => Hsla::from(rgb(0xffffff)).opacity(0.04),
+                };
+                window.paint_quad(quad(r, radius, bg, px(0.), gpui::transparent_black(), BorderStyle::Solid));
+            }
+        },
+    )
+    .w(px(w))
+    .h(px(h))
+}
+
+fn chip(t: impl Into<String>, color: Hsla, fs: f32) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(fs * 0.55))
+        .rounded(px(fs * 0.45))
+        .border_1()
+        .border_color(c(pal::LINE))
+        .bg(c(pal::PANEL2))
+        .font_family(MONO)
+        .text_size(px(fs))
+        .text_color(color)
+        .whitespace_nowrap()
+        .child(t.into())
+}
+
+/// `pr·backend` for `pr-review-backend` (a clustered name), else the name.
+fn short_name(name: &str, clustered: bool) -> String {
+    match name.rsplit_once('-') {
+        Some((p, rest)) if clustered => format!("{}·{rest}", p.split('-').next().unwrap_or(p)),
+        _ => name.to_string(),
+    }
+}
+
+impl CanvasView {
+    /// An agent node, drawn by zoom level: a dot, a chip, or a card.
+    pub(super) fn render_agent_node(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let z = self.camera.zoom;
+        let n = &self.nodes[i];
+        let p = self.camera.world_to_screen(n.pos);
+        let (w, h) = (n.size.width * z, n.size.height * z);
+        let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
+        let Some(a) = self.fleet.viz.get(&addr.source).and_then(|v| v.agent(&addr.path).cloned()) else {
+            return div().absolute().left(px(p.x)).top(px(p.y)).w(px(w)).h(px(h)).rounded(px(6.)).bg(c(pal::PANEL)).into_any_element();
+        };
+        let focused = self.focused_node == Some(n.id) || self.selected.contains(&n.id);
+        let down = self.fleet.regions.iter().any(|r| r.source == addr.source && r.down);
+        let attn = a.needs.is_some() && self.source_attention(n).is_some();
+        let root = div().absolute().left(px(p.x)).top(px(p.y)).w(px(w)).h(px(h)).when(down, |d| d.opacity(0.45));
+        let el = match level(z) {
+            Level::Far => {
+                let col = state_color(a.state);
+                let mut d = div().size_full().rounded_full().bg(col).border_2().border_color(c(pal::CANVAS));
+                if a.state == State::Live {
+                    d = d.shadow(glow(col.opacity(0.55), 10., 4.));
+                }
+                if attn {
+                    d = d.shadow(glow(c(pal::FAIL).opacity(0.65), 14., 5.));
+                }
+                if focused {
+                    d = d.border_color(c(pal::ACCENT));
+                }
+                root.child(d).when(attn && a.fails24 > 0, |r| {
+                    r.child(
+                        div()
+                            .absolute()
+                            .right(px(-10.))
+                            .top(px(-10.))
+                            .px(px(4.))
+                            .rounded(px(8.))
+                            .bg(c(pal::FAIL))
+                            .text_color(c(0xffffff))
+                            .font_family(MONO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(9.5))
+                            .line_height(px(15.))
+                            .child(a.fails24.to_string()),
+                    )
+                })
+            }
+            Level::Mid => root.child(self.agent_chip(&a, attn, focused)),
+            Level::Near => root.child(self.agent_card(&addr, &a, attn, focused, card_scale(z), cx)),
+        };
+        el.into_any_element()
+    }
+
+    fn agent_border(a: &AgentViz, attn: bool, focused: bool) -> (Hsla, Vec<BoxShadow>) {
+        if focused {
+            (c(pal::ACCENT), Vec::new())
+        } else if attn {
+            (c(pal::FAIL).opacity(0.7), glow(c(pal::FAIL).opacity(0.45), 22., 0.))
+        } else if a.state == State::Live {
+            (c(pal::RUN).opacity(0.55), Vec::new())
+        } else {
+            (c(pal::LINE), Vec::new())
+        }
+    }
+
+    fn agent_chip(&self, a: &AgentViz, attn: bool, focused: bool) -> gpui::Div {
+        let (border, shadow) = Self::agent_border(a, attn, focused);
+        div()
+            .size_full()
+            .bg(c(pal::PANEL))
+            .border_1()
+            .border_color(border)
+            .shadow(shadow)
+            .rounded(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(15.))
+                    .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 8.))
+                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(11.)).text_color(c(pal::TEXT)).child(a.name.clone())),
+            )
+            .child(strip_canvas(a.strip24.clone(), 132., 16., 3.))
+    }
+
+    fn agent_card(&self, addr: &NodeAddr, a: &AgentViz, attn: bool, focused: bool, k: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let (border, shadow) = Self::agent_border(a, attn, focused);
+        let s = |v: f32| px(v * k);
+        let mono = |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * k)).text_color(c(col)).whitespace_nowrap();
+        let inner = 238. * k;
+        let foot_row = |l: gpui::Div, r: gpui::Div| div().flex().justify_between().gap(s(8.)).child(l.min_w_0().truncate()).child(r.flex_none());
+        let footer: gpui::Div = match &a.live {
+            Some(l) => {
+                let pct = (l.elapsed / l.timeout).clamp(0.0, 1.0) as f32;
+                let bar = if pct > 0.8 { pal::TIMEOUT } else { pal::RUN };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(s(4.))
+                    .child(foot_row(
+                        mono(11.5, pal::RUN).child(l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| "starting…".into())),
+                        mono(11.5, pal::DIM).child(format!("t{} · {}", l.turn, viz::fmt_dur(l.elapsed))),
+                    ))
+                    .child(div().h(s(4.)).w_full().rounded(s(3.)).bg(c(pal::PANEL2)).child(div().h_full().w(px(inner * pct)).rounded(s(3.)).bg(c(bar))))
+                    .child(foot_row(
+                        mono(11.5, pal::DIM).child(format!("{}{}", l.subject, if l.more > 0 { format!(" · +{} more", l.more) } else { String::new() })),
+                        mono(11.5, pal::DIM).child(l.cost.map(|c| format!("${c:.2}")).unwrap_or_default()),
+                    ))
+            }
+            None => {
+                let last = match &a.last {
+                    Some(l) => div()
+                        .flex()
+                        .gap(s(5.))
+                        .child(mono(11.5, 0).text_color(class_color(l.class)).child(l.class.glyph()))
+                        .child(mono(11.5, pal::DIM).child(format!("{} ago{}", viz::short(l.ago), l.duration.map(|d| format!(" · {}", viz::short(d))).unwrap_or_default()))),
+                    None => mono(11.5, pal::DIM).child("no runs"),
+                };
+                let rate = a.rate7d().map(|r| format!("7d {:.0}% · {}", r * 100., a.runs7d)).unwrap_or_else(|| "7d —".into());
+                let second = if attn {
+                    foot_row(mono(11.5, pal::FAIL).child(format!("{} failed · needs you", a.fails24.max(1))), mono(11.5, pal::DIM).child(a.next.clone()))
+                } else {
+                    foot_row(mono(11.5, pal::FAINT).child(a.model.trim_start_matches("claude-").to_string()), mono(11.5, pal::FAINT).child(a.next.clone()))
+                };
+                div().flex().flex_col().gap(s(3.)).child(foot_row(last, mono(11.5, pal::DIM).child(rate))).child(second)
+            }
+        };
+        let open = addr.clone();
+        let cell = ((inner - 14. * k - 23. * 2.) / 24.).max(3.);
+        div()
+            .size_full()
+            .bg(c(pal::PANEL))
+            .border_1()
+            .border_color(border)
+            .shadow(shadow)
+            .rounded(s(10.))
+            .pt(s(11.))
+            .pb(s(10.))
+            .px(s(12.))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(s(7.))
+                    .h(s(18.))
+                    .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 9. * k))
+                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(12.5 * k)).text_color(c(pal::TEXT)).child(a.name.clone()))
+                    .child(chip(a.trigger.clone(), c(pal::DIM), 11. * k)),
+            )
+            .child(div().mt(s(8.)).child(strip_canvas(a.strip24.clone(), inner, 30. * k, 5. * k)))
+            .child(div().flex().justify_between().mt(s(2.)).child(mono(10., pal::FAINT).child("−24h")).child(mono(10., pal::FAINT).child("−12h")).child(mono(10., pal::FAINT).child("now")))
+            .child(
+                div()
+                    .mt(s(6.))
+                    .cursor_pointer()
+                    .child(footer)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            // The live run, else the one that needs you, else the latest.
+                            if let Some(n) = v.fleet.nodes.get(&open).and_then(|id| v.node_index(*id)).map(|i| &v.nodes[i])
+                                && let Some(run) = v.agent_run_to_open(n)
+                            {
+                                v.open_run_and_fly(&run, cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(s(8.))
+                    .flex()
+                    .gap(px(2.))
+                    .child(div().w(s(12.)).flex().flex_col().gap(px(2.)).children(a.heat_days.iter().map(|d| div().h(px(cell)).flex().items_center().font_family(MONO).text_size(px((cell + 1.5).min(9.5 * k))).text_color(c(pal::FAINT)).child(d.to_string()))))
+                    .child(heat_canvas(a.heat.clone(), a.heat_now, cell, 2.)),
+            )
+    }
+
+    /// The Fleet regions and their clusters, under the nodes.
+    pub(super) fn render_fleet_regions(&mut self) -> Vec<AnyElement> {
+        self.layout_fleet_boxes();
+        let z = self.camera.zoom;
+        let lvl = level(z);
+        let accent = c(pal::ACCENT);
+        let mut out = Vec::new();
+        for r in &self.fleet.regions {
+            let p = self.camera.world_to_screen(r.pos);
+            let v = self.fleet.viz.get(&r.source).cloned();
+            let mut region = div()
+                .absolute()
+                .left(px(p.x))
+                .top(px(p.y))
+                .w(px(r.size.width * z))
+                .h(px(r.size.height * z))
+                .rounded(px(14. * z))
+                .bg(c(pal::CANVAS).opacity(if r.down { 0.35 } else { 0.7 }))
+                .border_1()
+                .border_color(accent.opacity(0.3))
+                .flex()
+                .flex_col()
+                .overflow_hidden();
+            let summary = v.as_ref().map(|v| {
+                let mut s = Vec::new();
+                if v.kpis.live > 0 {
+                    s.push((format!("{} live", v.kpis.live), pal::RUN));
+                }
+                if v.kpis.needs > 0 {
+                    s.push((format!("{} ✗ need you", v.kpis.needs), pal::FAIL));
+                }
+                s
+            });
+            region = region.child(
+                div()
+                    .h(px(fleet::LABEL_H * z))
+                    .flex_none()
+                    .px(px(14. * z))
+                    .flex()
+                    .items_center()
+                    .gap(px(10. * z))
+                    .font_family(MONO)
+                    .text_size(px((13. * z).max(9.)))
+                    .child(div().text_color(if r.down { c(pal::FAIL) } else { accent }).truncate().child(crate::remote::clean(&r.label)))
+                    .children(summary.into_iter().flatten().map(|(t, col)| div().flex_none().text_color(c(col)).child(t))),
+            );
+            if lvl != Level::Far
+                && let Some(v) = &v
+            {
+                region = region.child(kpi_row(v, z));
+            }
+            out.push(region.into_any_element());
+            for cb in &r.clusters {
+                let q = self.camera.world_to_screen(cb.pos);
+                let fs = (11. * z).clamp(8., 16.);
+                out.push(
+                    div()
+                        .absolute()
+                        .left(px(q.x))
+                        .top(px(q.y))
+                        .w(px(cb.size.width * z))
+                        .h(px(cb.size.height * z))
+                        .rounded(px(12. * z))
+                        .border_1()
+                        .border_dashed()
+                        .border_color(accent.opacity(0.35))
+                        .bg(accent.opacity(0.035))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(10. * z))
+                                .top(px(-fs * 0.7))
+                                .px(px(6.))
+                                .bg(c(pal::CANVAS))
+                                .flex()
+                                .gap(px(6.))
+                                .font_family(MONO)
+                                .text_size(px(fs))
+                                .whitespace_nowrap()
+                                .child(div().text_color(accent).child(cb.label.clone()))
+                                .when(cb.live > 0, |d| d.child(div().text_color(c(pal::RUN)).child(format!("· {} live", cb.live))))
+                                .when(cb.needs > 0, |d| d.child(div().text_color(c(pal::FAIL)).child(format!("· {} ✗", cb.needs)))),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    /// A run node's body (the mockups' F): header line, the trace streaming,
+    /// meters, actions and the step-in command.
+    pub(super) fn source_body(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+        let z = self.camera.zoom;
+        let n = &self.nodes[i];
+        let id = n.id;
+        let u = |v: f32| px(v * z);
+        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col)).whitespace_nowrap();
+        let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
+        let Some(m) = self.fleet_model(&addr.source) else { return div().into_any_element() };
+        let Some(r) = m.runs.get(&addr.path).cloned() else {
+            return div().flex_1().p(u(14.)).child(mono(12., pal::DIM).child("loading the run (run:<id> join)…")).into_any_element();
+        };
+        let agent = m.agents.get(&r.agent_path()).cloned();
+        let trace = m.trace_of(&r.id).cloned().unwrap_or_default();
+        let events: Vec<_> = m.events_of(&r.id).into_iter().cloned().collect();
+        let class = viz::class(&r.outcome, r.failure_reason.as_deref());
+        let running = r.is_running();
+        let now = fleet::now_secs();
+        let started = r.started();
+        let ended = text::num(&r.ended_at);
+        let elapsed = (ended.unwrap_or(now) - started).max(0.0);
+        let hist = m.history_of(&r.agent);
+        let timeout = r.deadline_at.as_ref().and_then(|d| d.as_f64()).map(|d| d - started).filter(|t| *t > 0.0).unwrap_or_else(|| viz::agent_timeout(agent.as_ref(), &hist));
+        let pct = (elapsed / timeout).clamp(0.0, 1.0) as f32;
+        let live = r.live.clone().unwrap_or_default();
+        let turns = trace.turns.max(r.turns.unwrap_or(0)).max(live.turn.unwrap_or(0));
+        let (tin, tout) = live.tokens.as_ref().map_or((trace.tokens_in, trace.tokens_out), |t| (t.input.max(trace.tokens_in), t.out.max(trace.tokens_out)));
+        let cost = r.cost_usd.or(live.cost_usd).or(trace.cost_usd);
+        let subject = r.subjects.first().map(viz::subject_label).unwrap_or_else(|| agent.as_ref().map(viz::trigger_label).unwrap_or_default());
+        let host = r.host.clone().or_else(|| agent.as_ref().and_then(|a| a.host.clone())).unwrap_or_default();
+        let session = r.session_id.clone().unwrap_or_else(|| "-".into());
+        let st = if running { State::Live } else { State::Last(class) };
+
+        // Left: the title line, meta, and the trace.
+        let outcome_chip = if running { chip("live", c(pal::RUN), 11. * z) } else { chip(format!("{} {}", class.glyph(), class.word()), class_color(class), 11. * z) };
+        let meta = format!("{host} · {subject} · started {} · session {session}", text::time(started + self.fleet.tz_offset as f64)[11..16].to_string() + if self.fleet.tz_offset == 0 { "Z" } else { "" });
+        let row_h = 18.;
+        let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. };
+        let rows = ((trace_h / row_h) as usize).max(3);
+        let shown: Vec<_> = events.iter().rev().take(rows).rev().collect();
+        let fade = shown.len().min(4);
+        let trace_rows = shown.iter().enumerate().map(|(k, e)| {
+            let (label, col) = match e.kind.as_str() {
+                "tool" => (format!("▸ {}", e.tool.clone().unwrap_or_else(|| e.summary.clone())), pal::RUN),
+                "tool_done" if e.is_error == Some(true) => (format!("✗ error {}", e.tool.clone().unwrap_or_default()), pal::FAIL),
+                "tool_done" => (format!("✓ {}", e.tool.clone().unwrap_or_else(|| e.summary.clone())), pal::OK),
+                "turn" => (e.turn.map(|t| format!("turn {t}")).unwrap_or_else(|| e.summary.clone()), pal::ACCENT),
+                "result" if e.is_error != Some(true) => (e.summary.clone(), pal::OK),
+                "result" | "error" => (e.summary.clone(), pal::FAIL),
+                _ => (e.summary.clone(), pal::FAINT),
+            };
+            let off = e.at().map(|t| format!("+{}", viz::fmt_dur(t - started))).unwrap_or_default();
+            let opacity = if shown.len() >= rows && k < fade { 0.25 + 0.2 * k as f32 } else { 1.0 };
+            div()
+                .h(u(row_h))
+                .flex()
+                .items_center()
+                .gap(u(10.))
+                .opacity(opacity)
+                .child(div().flex_none().size(u(10.)).rounded_full().bg(c(col)).border_2().border_color(c(pal::PANEL)))
+                .child(mono(12., pal::FAINT).w(u(62.)).flex_none().text_right().child(off))
+                .child(mono(12., pal::DIM).w(u(66.)).flex_none().child(e.kind.clone()))
+                .child(mono(12., pal::TEXT).flex_1().min_w_0().truncate().child(crate::remote::clean(&label)))
+        });
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .h(u(22.))
+                    .child(dot(st, 9. * z))
+                    .child(div().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(14. * z)).text_color(c(pal::TEXT)).whitespace_nowrap().child(r.agent.clone()))
+                    .child(chip(format!("run {}", fleet::short_run(&r.id)), c(pal::DIM), 11. * z))
+                    .child(outcome_chip),
+            )
+            .child(mono(11., pal::DIM).mt(u(3.)).truncate().child(crate::remote::clean(&meta)))
+            .children(r.attention.as_ref().map(|a| mono(11., pal::FAIL).mt(u(3.)).truncate().child(crate::remote::clean(&format!("{}: {}", a.reason, a.text)))))
+            .child(
+                div()
+                    .mt(u(10.))
+                    .flex_1()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .overflow_hidden()
+                    .child(div().absolute().left(u(4.5)).top_0().bottom_0().w(px(1.)).bg(c(pal::LINE)))
+                    .when(shown.is_empty(), |d| d.child(mono(12., pal::FAINT).child(if self.fleet.models.get(&addr.source).is_some_and(|m| m.trace_of(&r.id).is_none()) { "no events yet" } else { "" })))
+                    .children(trace_rows),
+            );
+
+        // Right: meters, actions, the command, the note.
+        let meter = |k: &str, v: AnyElement| div().flex_1().min_w_0().bg(c(pal::PANEL2)).rounded(u(8.)).px(u(10.)).py(u(7.)).child(mono(10.5, pal::DIM).child(k.to_string())).child(v);
+        let big = move |t: String, col: Hsla| div().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(17. * z)).text_color(col).whitespace_nowrap().child(t);
+        let bar_col = if pct > 0.8 { pal::TIMEOUT } else { pal::RUN };
+        let elapsed_meter = div()
+            .bg(c(pal::PANEL2))
+            .rounded(u(8.))
+            .px(u(10.))
+            .py(u(7.))
+            .child(mono(10.5, pal::DIM).child(format!("elapsed / timeout {}", viz::fmt_dur(timeout))))
+            .child(big(viz::fmt_dur(elapsed), if running { c(pal::RUN) } else { c(pal::TEXT) }))
+            .child(div().mt(u(5.)).h(u(4.)).w_full().rounded(u(3.)).bg(c(0x0f1217)).child(div().h_full().w(gpui::relative(pct)).rounded(u(3.)).bg(c(bar_col))));
+        let tools = if trace.tool_errors > 0 { format!("{} · {}✗", trace.tools, trace.tool_errors) } else { trace.tools.to_string() };
+        let tokens = div().flex().gap(u(6.)).child(big(viz::kilo(tin), c(pal::TEXT))).child(big(format!("/ {}", viz::kilo(tout)), c(pal::DIM)));
+        let has_step_in = agent.as_ref().is_some_and(|a| a.actions.iter().any(|x| x == "step_in"));
+        let pinned = self.fleet.open_runs.iter().any(|o| o.node == id && o.pinned);
+        let held = self.fleet.pending_spawn.as_ref().filter(|(nid, ..)| *nid == id).map(|(_, _, s)| s.argv.join(" "));
+        let btn = move |label: &str, primary: bool, enabled: bool| {
+            div()
+                .flex_none()
+                .px(u(10.))
+                .py(u(4.))
+                .rounded(u(6.))
+                .border_1()
+                .border_color(c(if primary { pal::RUN } else { pal::LINE }))
+                .bg(c(if primary { pal::RUN } else { pal::PANEL2 }))
+                .text_size(px(12. * z))
+                .text_color(c(if primary { 0x061223 } else { pal::TEXT }))
+                .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .when(!enabled, |d| d.opacity(0.45))
+                .when(enabled, |d| d.cursor_pointer())
+                .whitespace_nowrap()
+                .child(label.to_string())
+        };
+        let mut acts: Vec<AnyElement> = Vec::new();
+        if has_step_in {
+            acts.push(
+                btn("Step in ⏎", true, true)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.source_action(id, "step_in", cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        acts.push(
+            btn(if pinned { "Pinned" } else { "Pin to canvas" }, false, true)
+                .when(pinned, |d| d.border_color(c(pal::ACCENT)).text_color(c(pal::ACCENT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.toggle_pin_run(id);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        );
+        acts.push(btn("Send…", false, false).into_any_element());
+        acts.push(btn("Cancel", false, false).into_any_element());
+        if held.is_some() {
+            for (label, confirm) in [("Run here", true), ("Dismiss", false)] {
+                acts.push(
+                    btn(label, false, true)
+                        .when(confirm, |d| d.bg(c(0x8a6d1f)).border_color(c(pal::TIMEOUT)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.answer_pending_spawn(confirm, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        let cmd = format!("bgr action {}:run/{} step_in --open", addr.source, fleet::short_run(&r.id));
+        let spawn = self.fleet.last_spawn.get(&id).cloned();
+        let mut term_lines: Vec<AnyElement> = vec![div().flex().gap(u(7.)).child(mono(11.5, pal::OK).child("$")).child(mono(11.5, 0xc9d1d9).truncate().child(cmd)).into_any_element()];
+        match (&held, &spawn) {
+            (Some(argv), _) => term_lines.push(mono(11.5, pal::TIMEOUT).truncate().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element()),
+            (None, Some(s)) => term_lines.push(mono(11.5, pal::DIM).truncate().child(crate::remote::clean(&format!("→ {} -- {}", if s.host.is_empty() { "local" } else { &s.host }, s.argv.join(" ")))).into_any_element()),
+            (None, None) => {
+                term_lines.push(mono(11.5, pal::DIM).truncate().child(crate::remote::clean(&format!("→ {host} -- agent-{}-interactive", r.agent))).into_any_element());
+                term_lines.push(mono(11.5, pal::DIM).truncate().child(crate::remote::clean(&format!("    --resume {session}   (the reply names the exact argv)"))).into_any_element());
+            }
+        }
+        let right = div()
+            .w(u(440.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .child(elapsed_meter)
+            .child(div().flex().gap(u(8.)).child(meter("turns", big(turns.to_string(), c(pal::TEXT)).into_any_element())).child(meter("tool calls", big(tools, c(pal::TEXT)).into_any_element())))
+            .child(div().flex().gap(u(8.)).child(meter("tokens in / out", tokens.into_any_element())).child(meter("cost", big(cost.map(|c| format!("${c:.3}")).unwrap_or_else(|| "—".into()), c(pal::TEXT)).into_any_element())))
+            .child(div().mt(u(2.)).flex().gap(u(8.)).children(acts))
+            .child(div().bg(c(pal::TERM)).border_1().border_color(c(pal::LINE)).rounded(u(8.)).px(u(11.)).py(u(8.)).flex().flex_col().gap(u(3.)).overflow_hidden().children(term_lines))
+            .child(div().font_family(MONO).text_size(px(10.5 * z)).text_color(c(pal::FAINT)).child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."));
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .bg(c(pal::PANEL))
+            .p(u(14.))
+            .flex()
+            .gap(u(16.))
+            .overflow_hidden()
+            .child(left)
+            .child(right)
+            .into_any_element()
+    }
+
+    /// The HUD docked at the top of the window: one segment per agent (dot,
+    /// short name, 12 h strip), then live · need you · spend.
+    pub(super) fn render_hud(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.fleet.hud_rect = None;
+        if !self.fleet.hud || self.fleet.viz.is_empty() || self.maximized.is_some() {
+            return None;
+        }
+        let left = self.sidebar_width() + 12.;
+        let (vw, _) = self.last_viewport;
+        let width = (vw - left - 12.).max(200.);
+        let height = 46.;
+        self.fleet.hud_rect = Some((point(left, 10.), size(width, height)));
+        let mut segs: Vec<AnyElement> = Vec::new();
+        let (mut live, mut needs, mut spend) = (0, 0, 0.0);
+        let agents: usize = self.fleet.viz.values().map(|v| v.agents.len()).sum();
+        let seg_w = ((width - 300.) / agents.max(1) as f32).clamp(58., 96.);
+        for src in &self.fleet.sources {
+            let Some(v) = self.fleet.viz.get(src.name()).cloned() else { continue };
+            live += v.kpis.live;
+            needs += v.kpis.needs;
+            spend += v.kpis.spend24;
+            let clustered: std::collections::HashSet<usize> = v.clusters.iter().filter(|c| c.label.ends_with("-*")).flat_map(|c| c.agents.iter().copied()).collect();
+            for cl in &v.clusters {
+                for &ai in &cl.agents {
+                    let a = &v.agents[ai];
+                    let attn = a.needs.is_some();
+                    let target = NodeAddr::new(src.name(), &a.path);
+                    segs.push(
+                        div()
+                            .flex_none()
+                            .w(px(seg_w))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .when(attn, |d| d.bg(c(pal::FAIL).opacity(0.12)))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(c(pal::PANEL2)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(dot(if attn { State::NeedsYou } else { a.state }, 7.))
+                                    .child(div().min_w_0().truncate().font_family(MONO).text_size(px(10.5)).text_color(c(pal::DIM)).child(short_name(&a.name, clustered.contains(&ai)))),
+                            )
+                            .child(strip_canvas(a.strip12.clone(), seg_w - 12., 12., 2.))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.fly_to_agent(&target);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        let sum = div()
+            .flex_none()
+            .ml_auto()
+            .pl(px(10.))
+            .border_l_1()
+            .border_color(c(pal::LINE))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .font_family(MONO)
+            .text_size(px(11.5))
+            .whitespace_nowrap()
+            .child(div().text_color(c(pal::RUN)).child(format!("● {live} live")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_color(c(if needs > 0 { pal::FAIL } else { pal::DIM }))
+                    .cursor_pointer()
+                    .child(format!("✗ {needs} need you"))
+                    .child(div().px(px(4.)).border_1().border_color(c(pal::LINE)).rounded(px(4.)).text_size(px(10.5)).text_color(c(pal::DIM)).child("⌘J"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.jump_to_next_attention(cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(div().text_color(c(pal::DIM)).child(format!("${spend:.2} 24h")));
+        Some(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(10.))
+                .w(px(width))
+                .h(px(height))
+                .bg(c(pal::PANEL).opacity(0.94))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .rounded(px(10.))
+                .shadow(vec![BoxShadow { color: Hsla::from(rgb(0x000000)).opacity(0.35), offset: point(px(0.), px(4.)), blur_radius: px(14.), spread_radius: px(0.), inset: false }])
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .px(px(6.))
+                .overflow_hidden()
+                .cursor(CursorStyle::Arrow)
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+                .child(div().flex_1().min_w_0().flex().items_center().gap(px(2.)).overflow_hidden().children(segs))
+                .child(sum)
+                .into_any_element(),
+        )
+    }
+
+    /// Failure toasts, bottom right (above the minimap): Step in · Open run
+    /// · Dismiss.
+    pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.fleet.toast_rect = None;
+        if self.fleet.toasts.is_empty() || self.maximized.is_some() {
+            return None;
+        }
+        let (vw, vh) = self.last_viewport;
+        let w = 320.;
+        let bottom = STATUS_H + if self.minimap_xf.is_some() { super::panels::MINIMAP.1 + 2. * super::panels::MINIMAP_MARGIN } else { 14. };
+        let n = self.fleet.toasts.len() as f32;
+        let h = n * 104. + (n - 1.) * 10.;
+        self.fleet.toast_rect = Some((point(vw - w - 16., vh - bottom - h), size(w, h)));
+        let btn = |label: &str, primary: bool| {
+            div()
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c(if primary { pal::RUN } else { pal::LINE }))
+                .bg(c(if primary { pal::RUN } else { pal::PANEL2 }))
+                .text_size(px(12.))
+                .text_color(c(if primary { 0x061223 } else { pal::TEXT }))
+                .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .cursor_pointer()
+                .child(label.to_string())
+        };
+        let toasts: Vec<AnyElement> = self
+            .fleet
+            .toasts
+            .iter()
+            .map(|t| {
+                let (a, b, d) = (t.run.clone(), t.run.clone(), t.run.clone());
+                let ago = t.at.elapsed().as_secs();
+                div()
+                    .w(px(w))
+                    .h(px(104.))
+                    .bg(c(pal::PANEL))
+                    .border_1()
+                    .border_color(c(pal::FAIL).opacity(0.7))
+                    .rounded(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .shadow(vec![BoxShadow { color: Hsla::from(rgb(0x000000)).opacity(0.5), offset: point(px(0.), px(10.)), blur_radius: px(30.), spread_radius: px(0.), inset: false }])
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .child(dot(State::NeedsYou, 9.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::TEXT)).truncate().child(format!("{} {}", t.agent, t.class.word())))
+                            .child(div().flex_none().text_color(c(pal::FAINT)).child(if ago < 5 { "just now".to_string() } else { format!("{ago}s ago") })),
+                    )
+                    .child(div().mt(px(3.)).mb(px(8.)).font_family(MONO).text_size(px(11.)).text_color(c(pal::DIM)).truncate().child(crate::remote::clean(&t.line)))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(btn("Step in", true).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.step_in_run(&a, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(btn("Open run", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.open_run_and_fly(&b, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(btn("Dismiss", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.dismiss_toast(&d);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .right(px(16.))
+                .bottom(px(bottom))
+                .w(px(w))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()))
+                .children(toasts)
+                .into_any_element(),
+        )
+    }
+}
+
+/// The region's KPI row: live now · runs 24h · success 24h · needs you · spend 24h.
+fn kpi_row(v: &FleetViz, z: f32) -> gpui::Div {
+    let k = &v.kpis;
+    let rate = k.success24.map(|r| format!("{:.0}%", r * 100.)).unwrap_or_else(|| "—".into());
+    let rate_col = match k.success24 {
+        Some(r) if r < 0.9 => pal::TIMEOUT,
+        Some(_) => pal::OK,
+        None => pal::DIM,
+    };
+    let items = [
+        ("live now", k.live.to_string(), pal::RUN),
+        ("runs · 24h", k.runs24.to_string(), pal::TEXT),
+        ("success · 24h", rate, rate_col),
+        ("needs you", k.needs.to_string(), if k.needs > 0 { pal::FAIL } else { pal::DIM }),
+        ("spend · 24h", format!("${:.2}", k.spend24), pal::TEXT),
+    ];
+    div().flex_none().h(px(fleet::KPI_H * z)).px(px(14. * z)).pb(px(8. * z)).flex().gap(px(10. * z)).children(items.into_iter().map(|(label, value, col)| {
+        div()
+            .w(px(150. * z))
+            .flex_none()
+            .bg(c(pal::PANEL))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .rounded(px(10. * z))
+            .px(px(12. * z))
+            .py(px(6. * z))
+            .overflow_hidden()
+            .child(div().font_family(MONO).text_size(px(11. * z)).text_color(c(pal::DIM)).whitespace_nowrap().child(label))
+            .child(div().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(22. * z)).line_height(px(26. * z)).text_color(c(col)).whitespace_nowrap().child(value))
+    }))
+}
+
+#[allow(dead_code)]
+const _ZOOMS: (f32, f32) = (FAR, NEAR);

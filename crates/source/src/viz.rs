@@ -240,10 +240,10 @@ pub fn trigger_label(a: &Agent) -> String {
     }
 }
 
-/// An agent's timeout: the agent's `timeout_secs` (or `timeout`), else
+/// An agent's timeout: the agent's `timeout_sec` (the console's; or `timeout_secs`, `timeout`), else
 /// what its runs' deadlines say, else [`DEFAULT_TIMEOUT`].
 pub fn agent_timeout(a: Option<&Agent>, runs: &[&HistoryRun]) -> f64 {
-    if let Some(t) = a.and_then(|a| ["timeout_secs", "timeout_s", "timeout"].iter().find_map(|k| a.extra.get(*k).and_then(Value::as_f64))).filter(|t| *t > 0.0) {
+    if let Some(t) = a.and_then(|a| ["timeout_sec", "timeout_secs", "timeout_s", "timeout"].iter().find_map(|k| a.extra.get(*k).and_then(Value::as_f64))).filter(|t| *t > 0.0) {
         return t;
     }
     runs.iter()

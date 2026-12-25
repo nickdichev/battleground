@@ -26,6 +26,10 @@ fn main() {
                 // busy terminals must stay at the display rate while another app has focus.
                 // low_power_frame_interval stays at gpui's default (30 fps in Low Power Mode).
                 inactive_frame_interval: None,
+                // Screenshots: a pop-up window, which tiling window managers
+                // leave at its size (the shots are 1200 × 800).
+                #[cfg(feature = "screenshot")]
+                kind: if std::env::var_os("BG_SHOT_DIR").is_some() { gpui::WindowKind::PopUp } else { gpui::WindowKind::Normal },
                 ..Default::default()
             },
             |window, cx| {

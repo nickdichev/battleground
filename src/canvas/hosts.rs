@@ -1284,6 +1284,15 @@ impl CanvasView {
                     self.toggle_maximize(id);
                 }
             }
+            ("f", true) => {
+                self.fleet.hud = !self.fleet.hud;
+                self.status = format!("Fleet HUD {}", if self.fleet.hud { "on" } else { "off (⌘⇧F)" });
+            }
+            ("w", false) if fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
+                if let Some(id) = fid {
+                    self.close_run_node(id);
+                }
+            }
             (_, true) => return false,
             _ if self.hc.is_none() => return false,
             _ => return self.handle_host_key(ks, cx),

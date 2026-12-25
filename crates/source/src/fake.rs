@@ -200,11 +200,7 @@ pub fn history_reply(m: &Model, ask: &Value) -> Value {
             v
         })
         .collect();
-    let mut out = json!({"since": since, "until": until, "runs": rows});
-    if truncated {
-        out["truncated"] = json!(true);
-    }
-    out
+    json!({"since": since, "until": until, "runs": rows, "truncated": truncated})
 }
 
 /// A run known from the history only, as a `run:<id>` join gives it.
@@ -785,7 +781,8 @@ pub fn roster_agents() -> Vec<Agent> {
                 actions: ["run_now", "enqueue_job", "step_in"].map(String::from).to_vec(),
                 ..Agent::default()
             };
-            a.extra.insert("timeout_secs".into(), json!(s.timeout));
+            a.extra.insert("timeout_sec".into(), json!(s.timeout));
+            a.extra.insert("max_turns".into(), json!(40));
             a
         })
         .collect()
