@@ -1876,12 +1876,18 @@ impl CanvasView {
                 Some(("attention", 400))
             }
             ("fleet", 3) => {
-                // Step in: the spawn spec becomes a terminal below the run.
+                // Step in: the spec's host isn't one of hc's machines here, so
+                // the card shows its argv and waits for "Run here".
                 let id = self.nodes.iter().find(|n| self.source_attention(n).is_some())?.id;
                 self.source_action(id, "step_in", cx);
-                Some(("step-in", 3000))
+                Some(("step-in", 1500))
             }
             ("fleet", 4) => {
+                // "Run here": the spawn spec becomes a terminal below the run.
+                self.answer_pending_spawn(true, cx);
+                Some(("run-here", 3000))
+            }
+            ("fleet", 5) => {
                 self.demo_fit_all(viewport);
                 Some(("after", 800))
             }

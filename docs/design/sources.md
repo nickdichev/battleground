@@ -30,10 +30,13 @@ for this kind of plugin; see [Plugins](#how-this-relates-to-the-plugin-notes).
    sends `{node, action, args}` and shows the reply (`accepted` / `refused`
    and a message). The source decides who may do what; Battleground adds no
    gate of its own in this spike.
-6. **An action may return a spawn spec** (`host`, `argv`, `cwd`, `title`).
-   Battleground turns it into an **ordinary terminal through the state
-   layer**, on that host when it is one of hc's machines, labelled with the
-   node it came from. From then on it is a terminal like any other.
+6. **A `step_in` reply may carry a spawn spec** (`host`, `argv`, `cwd`,
+   `title`). Battleground turns it into an **ordinary terminal through the
+   state layer**, on that host when it is one of hc's machines, labelled
+   with the node it came from, and always shows the argv. A spec that would
+   run on this computer is held until the user confirms it
+   ([Security](#security-what-a-source-can-make-this-computer-do)). From
+   then on it is a terminal like any other.
 7. **One protocol, two transports.** Phoenix Channels v2 frames
    (`[join_ref, ref, topic, event, payload]`): over a websocket, or one frame
    per line on a child's stdio (`command=`). The same client code speaks
@@ -196,9 +199,9 @@ user, so they need no layout.
 | Verb | Terminal | Source node |
 |---|---|---|
 | `bgr read X` | its screen | the text view (the source's `read`, else ours); `--json`: the record, plus `events` for a run |
-| `bgr wait X` | until blocked or done | a run: until `outcome != running`; an agent: until it has no live run. Returns at once if already so. `--timeout S` (default 600), exit 1 on timeout. Prints one line, or the record with `--json`. Exit 0 for every finished outcome: the outcome is in the output |
-| `bgr send X "text"` | mail (`bgr mail send X`, delivery `auto`) | an agent: action `enqueue_job` `{"message"}`; prints the reply's message, `--json` the reply. Exit 1 when refused |
-| `bgr action X ACTION [--arg k=v]... [--open]` | (none) | any action the node lists. With a spawn spec in the reply, `--open` makes the terminal (below) and prints its `{"id"}` |
+| `bgr wait X` | until blocked or done | a run: until `outcome != running`; an agent: until it has no live run (its `live_runs` is 0 and none of its runs in the model is running), so right after a `send` it may return at once, before the job's run starts. Returns at once if already so. `--timeout S` (default 600), exit 1 on timeout. Prints one line, or the record with `--json`. Exit 0 for every finished outcome: the outcome is in the output |
+| `bgr send X "text"` | mail (`bgr mail send X`, delivery `auto`) | an agent: action `enqueue_job` `{"message"}`; prints the reply's message, `--json` the reply. Exit 1 when refused. `--wait [--timeout S]`: then until a run of the agent that wasn't in the model at the send (and started no earlier than a minute before it) has finished; prints that run (`--json`: `{"reply", "run"}`), exit 1 on timeout. The protocol has no job id, so "the job's run" is the agent's next new run |
+| `bgr action X ACTION [--arg k=v]... [--open [--allow-local]]` | (none) | any action the node lists. `--open` (`step_in` only): the reply's spawn spec as a terminal on its host (below), the argv on stderr, prints `{"id", "argv"}`; a spec for this computer only with `--allow-local` |
 | `bgr source list` | | each source: transport, connected or why not, counts of agents, live runs and runs needing attention. `--json` |
 
 `bgr guide` teaches agents the source verbs in five lines (see
@@ -221,19 +224,27 @@ is `no run …` (exit 1) rather than an endless wait.
 default (`Fleet.Control.Refuse`) and authenticates the socket (token or
 Tailscale login). Battleground shows a refusal as it comes, in the status
 bar or on stdout, and never retries an action by itself (an action is not
-known to be safe to repeat). An action with no reply in 10 s is reported
-as "may have happened" (exit 75, as for a write whose outcome is unknown).
+known to be safe to repeat). An action with no reply in 10 s (`bgr`) or
+15 s (the app) is reported as "may have happened" (exit 75, as for a write
+whose outcome is unknown); a reply that comes later is dropped. An action
+asked for while the source is down or not yet joined fails at once
+(`source not connected`): it is never queued and sent after a reconnect,
+when whoever asked has stopped waiting.
 
-**A spawn spec becomes a terminal** like this:
+**A spawn spec becomes a terminal** like this. Only a `step_in` reply's
+spec is opened; one in the reply to any other action is shown and ignored
+(`bgr action X run_now --open` is refused before the action is sent).
 
 1. `host` is looked up among hc's machines (`machine.list` names), then in
    the source's `machine` map in the config (`source "portal" … { machine
    "netc-man-agents-1" "agents" }`, proposal, not built). Found: the
-   terminal is made there (`terminal.run on=<machine>`).
-2. Not found: the app makes it **on this computer, with a note** in the
-   status bar (`host netc-man-agents-1 isn't a machine here; started on
-   this computer`); `bgr action --open` does the same and says so on
-   stderr. (The command will usually fail there; the note says why.)
+   terminal is made there (`terminal.run on=<machine>`), and the status
+   bar (app) or stderr (`bgr`) says where and the whole argv.
+2. Not found, or `host` empty or `local`: **not opened**. The app shows
+   the argv on the node's card (`would run on this computer: …`) and in
+   the status bar, with "Run here" and "Dismiss" buttons; only "Run here"
+   starts it, on this computer. `bgr action … step_in --open` refuses
+   (exit 1, the argv in the message) unless given `--allow-local`.
 3. The terminal gets `argv`, `cwd`, the name from `title` (made hc-safe),
    and labels `bg=1`, `bg.name`, **`bg.source=portal:run/<id>`**,
    `bg.role=step-in`. It is placed beside the node it came from.
@@ -242,9 +253,30 @@ as "may have happened" (exit 75, as for a write whose outcome is unknown).
    link to it, and lets a later "Step in" focus it instead of making a
    second one.
 
-Battleground never runs a spawn spec without a user's click or an explicit
-`bgr action --open`: a source can't start programs on its own (decision 11
-of `state.md` in another form).
+### Security: what a source can make this computer do
+
+A source is a remote program, and its replies are input, not orders. A
+compromised or buggy source must not be able to run commands on the
+computer the app runs on. So:
+
+- Battleground runs a spawn spec only after a user's act that **saw its
+  argv**: "Step in" opens a spec on its host (a machine the user added to
+  hc), and the status bar names the host and the argv; a spec for this
+  computer needs a second click, "Run here", on a card that shows the
+  argv. `bgr action … step_in --open` prints the argv on stderr and runs
+  a spec here only with `--allow-local`. Clicking "Step in" is consent to
+  run the agent's command **on the agent's host**, not to run whatever the
+  reply names on this computer.
+- Only `step_in` replies open anything; `run_now` and `enqueue_job` never
+  do, whatever the reply carries.
+- Nothing is opened from a push, a snapshot or a late reply: an action's
+  reply that comes after its caller gave up is dropped, and an action is
+  never sent after a reconnect on the caller's behalf.
+
+This is decision 11 of `state.md` in another form: a source can't start
+programs on its own. It does not protect a machine in hc's list from the
+source: a spec for `netc-man-agents-1` runs there once "Step in" is
+clicked, as the agent's own runs do.
 
 ## Attention
 
@@ -357,7 +389,8 @@ nodes), which is the beads card idea of the Plugin System note.
 - The app (`src/canvas/fleet.rs`): a computed Fleet region per source with
   agent and run nodes, badges and a timeline, failed runs in ⌘J, "Step in"
   and "Run now" buttons, the spawn spec opened through the state layer
-  (`create`, labels `bg.source`, `bg.role=step-in`), and
+  (`create`, labels `bg.source`, `bg.role=step-in`) on its host, or held on
+  the card with its argv until "Run here", and
   `BG_SHOT_SCENE=fleet` (`docs/fleet/`).
 
 **Not built:** `bgr seen` for source nodes, the `bg-seen` document, layout

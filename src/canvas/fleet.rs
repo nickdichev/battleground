@@ -7,11 +7,14 @@
 //! - A failed or interrupted run that is its agent's latest needs the user
 //!   (⌘J) until it is focused.
 //! - "Step in" sends `step_in`; the reply's spawn spec becomes an ordinary
-//!   terminal through the state layer, on its host when hc has that machine,
-//!   else on this computer with a note.
+//!   terminal through the state layer, on its host when hc has that machine.
+//!   A spec whose host isn't one (empty, `local`, unknown) is only shown,
+//!   with its argv, until the user clicks "Run here" on the card. Only a
+//!   `step_in` reply's spec is opened at all.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use battleground_hcclient::{Machine, Spec};
 use battleground_source::{self as source, Model, NodeAddr, Run, Source, Spawn, Status, text};
@@ -30,6 +33,8 @@ const LABEL_H: f32 = 44.;
 /// Runs drawn beside an agent: live ones, then its latest, then any that
 /// needs the user.
 const RUNS_SHOWN: usize = 3;
+/// How long the app waits for an action's reply; a later one is dropped.
+const REPLY: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub struct Fleet {
@@ -42,6 +47,9 @@ pub struct Fleet {
     origin: Option<Point<f32>>,
     /// Per source: the region drawn around its nodes, and its label.
     pub regions: Vec<(Point<f32>, Size<f32>, String, bool)>,
+    /// A spawn spec that would run on this computer, waiting for "Run here"
+    /// on the node it came from: (canvas node id, node, spec).
+    pub pending_spawn: Option<(usize, NodeAddr, Spawn)>,
     /// The `fleet` scene's in-memory source, to play updates into.
     #[cfg(feature = "screenshot")]
     pub scene: Option<Arc<battleground_source::StaticSource>>,
@@ -244,42 +252,70 @@ impl CanvasView {
         }
     }
 
-    /// Send an action; show the reply; open a spawn spec.
+    /// Send an action; show the reply; open a `step_in` reply's spawn spec.
     pub(super) fn source_action(&mut self, node_id: usize, action: &'static str, cx: &mut Context<Self>) {
         let Some(addr) = self.node_index(node_id).and_then(|i| self.source_node_of(&self.nodes[i]).cloned()) else { return };
         let Some(src) = self.fleet_source(&addr.source) else { return };
         self.status = format!("{action} on {addr}…");
         let pending = src.action(&addr.path, action, json!({}));
-        self.run(cx, async move { pending.get().await }, move |v, r, cx| match r {
+        self.run(cx, async move { pending.within(REPLY).await }, move |v, r, cx| match r {
             Ok(reply) if reply.accepted() => {
                 v.status = format!("{action} on {addr}: {}", crate::remote::clean(&reply.message));
-                if let Some(spawn) = reply.spawn {
-                    v.open_spawn(node_id, &addr, &spawn, cx);
+                match reply.spawn {
+                    Some(spawn) if action == "step_in" => v.open_spawn(node_id, &addr, &spawn, false, cx),
+                    Some(_) => v.status.push_str(" (its spawn spec is ignored: only step_in opens one)"),
+                    None => {}
                 }
             }
             Ok(reply) => v.status = format!("{action} on {addr} {}: {}", reply.status, crate::remote::clean(&reply.message)),
+            Err(source::Error::Timeout) => v.status = format!("{action} on {addr}: no reply in {} s; it may have happened", REPLY.as_secs()),
             Err(e) => v.status = format!("{action} on {addr}: {}", crate::remote::clean(&e.to_string())),
         });
     }
 
-    /// A spawn spec as a terminal, below the node it came from.
-    fn open_spawn(&mut self, node_id: usize, addr: &NodeAddr, s: &Spawn, cx: &mut Context<Self>) {
+    /// The hc machine a spawn spec's host names, if it names one.
+    fn spawn_machine(&self, s: &Spawn) -> Option<Machine> {
+        let named = !s.host.is_empty() && s.host != "local";
+        (named && self.hc.is_some() && self.machines.get(&s.host).is_some_and(|r| r.info.is_some())).then(|| Machine::named(s.host.clone()))
+    }
+
+    /// "Run here" (`confirm`) or "Dismiss" on the card of a spec held back.
+    pub(super) fn answer_pending_spawn(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        let Some((node_id, addr, s)) = self.fleet.pending_spawn.take() else { return };
+        if confirm {
+            self.open_spawn(node_id, &addr, &s, true, cx);
+        } else {
+            self.status = format!("not started: the spawn spec from {addr}");
+        }
+    }
+
+    /// A spawn spec as a terminal, below the node it came from: on its host
+    /// when that is one of hc's machines; on this computer only when the
+    /// user confirmed (`here_ok`), else held on the card with its argv.
+    fn open_spawn(&mut self, node_id: usize, addr: &NodeAddr, s: &Spawn, here_ok: bool, cx: &mut Context<Self>) {
         let Some(ni) = self.node_index(node_id) else { return };
         let pos = point(self.nodes[ni].pos.x, self.nodes[ni].pos.y + self.nodes[ni].size.height + 40.);
         let Some((prog, args)) = s.argv.split_first() else {
             self.status = format!("the spawn spec from {addr} has no argv");
             return;
         };
-        let here = s.host.is_empty() || s.host == "local";
-        let machine = if !here && self.machines.contains_key(&s.host) { Machine::named(s.host.clone()) } else { Machine::Local };
-        let note = (!here && machine.is_local()).then(|| format!(" · {} isn't a machine here; started on this computer", crate::remote::clean(&s.host)));
+        let argv = crate::remote::clean(&s.argv.join(" "));
+        let resolved = self.spawn_machine(s);
+        if resolved.is_none() && !here_ok {
+            let why = if s.host.is_empty() || s.host == "local" { "names no host".to_string() } else { format!("names {}, which isn't one of hc's machines", crate::remote::clean(&s.host)) };
+            self.status = format!("{addr}: the spawn spec {why}; it would run on this computer: {argv} · \"Run here\" on the card starts it");
+            self.fleet.pending_spawn = Some((node_id, addr.clone(), s.clone()));
+            return;
+        }
+        let machine = resolved.unwrap_or(Machine::Local);
+        let note = format!(" on {}: {argv}", if machine.is_local() { "this computer".to_string() } else { crate::remote::clean(&s.host) });
         if self.hc.is_none() {
             // BG_NO_DAEMON: a terminal the app runs itself.
             let id = self.next_id;
             self.next_id += 1;
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             self.add_terminal(id, crate::remote::clean(&s.title), pos, (100, 28), prog, &args, cx);
-            self.status = format!("stepped in to {addr}{} (no herdr-core: a terminal of the app's own)", note.unwrap_or_default());
+            self.status = format!("stepped in to {addr}{note} (no herdr-core: a terminal of the app's own)");
             return;
         }
         let cwd = s.cwd.clone().filter(|d| !machine.is_local() || std::path::Path::new(d).is_dir());
@@ -290,7 +326,7 @@ impl CanvasView {
             spec.labels.insert("bg.name".into(), s.title.chars().take(64).collect());
         }
         self.create(Some(pos), spec, cx);
-        self.status = format!("stepped in to {addr}{}", note.unwrap_or_default());
+        self.status = format!("stepped in to {addr}{note}");
     }
 
     /// The Fleet regions, drawn under the nodes.
@@ -379,7 +415,11 @@ impl CanvasView {
         } else {
             lines.push(("not in the source's model".into(), grey));
         }
-        let buttons: Vec<AnyElement> = actions
+        let held = self.fleet.pending_spawn.as_ref().filter(|(nid, ..)| *nid == id).map(|(_, _, s)| s.argv.join(" "));
+        if let Some(argv) = &held {
+            lines.insert(0, (format!("would run on this computer: {argv}"), rgb(0xf9e2af).into()));
+        }
+        let mut buttons: Vec<AnyElement> = actions
             .iter()
             .filter_map(|a| match a.as_str() {
                 "step_in" => Some(("Step in", "step_in")),
@@ -408,6 +448,31 @@ impl CanvasView {
                     .into_any_element()
             })
             .collect();
+        if held.is_some() {
+            for (label, confirm) in [("Run here", true), ("Dismiss", false)] {
+                buttons.push(
+                    div()
+                        .flex_none()
+                        .px(px(8. * z))
+                        .py(px(2. * z))
+                        .rounded(px(4. * z))
+                        .bg(Hsla::from(rgb(if confirm { 0x8a6d1f } else { 0x45475a })))
+                        .text_size(px(12. * z))
+                        .text_color(rgb(0xcdd6f4))
+                        .cursor_pointer()
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.answer_pending_spawn(confirm, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
         div()
             .flex_1()
             .w_full()
