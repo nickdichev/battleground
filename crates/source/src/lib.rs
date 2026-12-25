@@ -130,12 +130,19 @@ impl<T> Pending<T> {
         self.0.recv().await.unwrap_or_else(|_| Err(Error::Down("the source's thread ended".into())))
     }
 
-    /// Block for at most `timeout`.
-    pub fn wait(self, timeout: Duration) -> Result<T, Error> {
-        futures_lite::future::block_on(futures_lite::future::or(self.get(), async {
+    /// Await it for at most `timeout` (any executor). Giving up drops the
+    /// receiver, so a reply that comes later is thrown away.
+    pub async fn within(self, timeout: Duration) -> Result<T, Error> {
+        futures_lite::future::or(self.get(), async {
             async_io::Timer::after(timeout).await;
             Err(Error::Timeout)
-        }))
+        })
+        .await
+    }
+
+    /// Block for at most `timeout`.
+    pub fn wait(self, timeout: Duration) -> Result<T, Error> {
+        futures_lite::future::block_on(self.within(timeout))
     }
 }
 
@@ -182,15 +189,19 @@ pub trait Source: Send + Sync {
 }
 
 /// The text `bgr read` prints: the source's `read`, else ours from the model
-/// (a source that refuses or doesn't answer `read` in `timeout`).
+/// (a source that refuses or doesn't answer `read`). `timeout` bounds the
+/// whole call, the fallback's run join included.
 pub fn read_text(src: &dyn Source, path: &str, timeout: Duration) -> Result<String, Error> {
+    let end = Instant::now() + timeout;
     match src.read(path).wait(timeout) {
         Ok(t) => Ok(t),
         Err(Error::Reply(_) | Error::Timeout) => {
             let mut m = src.model();
+            let left = end.saturating_duration_since(Instant::now());
             if path.starts_with("run/")
                 && m.events_of(path).is_empty()
-                && let Ok((run, events)) = src.run(path).wait(timeout)
+                && !left.is_zero()
+                && let Ok((run, events)) = src.run(path).wait(left)
             {
                 m.upsert_run(run.clone());
                 for e in events {

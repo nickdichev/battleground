@@ -17,6 +17,10 @@ use crate::{Error, Pending, Source, Status, Update};
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
 const HEARTBEAT_DEAD: Duration = Duration::from_secs(60);
+/// No `phx_join` reply in this long: reconnect.
+pub const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long dropping a [`Client`] waits for its thread to end.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Reconnect delays: 250 ms doubling to 30 s, ±20 %, reset after 20 s up
 /// (the same numbers as hosts, `transport.md`).
@@ -59,6 +63,21 @@ impl Cmd {
             Cmd::RunJoin { tx, .. } => drop(tx.try_send(Err(e))),
         }
     }
+
+    /// The caller stopped waiting for the reply (its `Pending` was dropped).
+    fn abandoned(&self) -> bool {
+        match self {
+            Cmd::Action { tx, .. } => tx.is_closed(),
+            Cmd::Read { tx, .. } => tx.is_closed(),
+            Cmd::RunJoin { tx, .. } => tx.is_closed(),
+        }
+    }
+}
+
+/// A command that came while the source isn't joined: refused at once,
+/// never queued (an action sent later would surprise a caller that gave up).
+fn not_connected(status: &Status) -> Error {
+    Error::Down(format!("source not connected ({})", status.describe()))
 }
 
 enum Want {
@@ -97,10 +116,13 @@ impl Shared {
 }
 
 /// A source reached over a websocket or a command: the engine's handle.
-/// Dropping it stops the thread (and kills a command source's child).
+/// Dropping it stops the thread (and kills a command source's child),
+/// waiting up to 2 s for that.
 pub struct Client {
     shared: Arc<Shared>,
-    cmds: Mutex<mpsc::Sender<Cmd>>,
+    cmds: Mutex<Option<mpsc::Sender<Cmd>>>,
+    ended: Mutex<Option<mpsc::Receiver<()>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Client {
@@ -115,13 +137,28 @@ impl Client {
             stop: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel();
+        let (ended_tx, ended) = mpsc::channel();
         let s = shared.clone();
-        std::thread::Builder::new().name(format!("bg-source-{}", s.name)).spawn(move || engine(s, rx)).expect("spawn the source thread");
-        Client { shared, cmds: Mutex::new(tx) }
+        let thread = std::thread::Builder::new()
+            .name(format!("bg-source-{}", s.name))
+            .spawn(move || {
+                engine(s, rx);
+                let _ = ended_tx.send(());
+            })
+            .expect("spawn the source thread");
+        Client { shared, cmds: Mutex::new(Some(tx)), ended: Mutex::new(Some(ended)), thread: Mutex::new(Some(thread)) }
     }
 
     fn send(&self, c: Cmd) {
-        if let Err(mpsc::SendError(c)) = self.cmds.lock().unwrap().send(c) {
+        // Not joined: fail now rather than when the engine gets to it (it
+        // may be inside a connect that takes seconds).
+        let status = self.status();
+        if status != Status::Connected {
+            return c.fail(not_connected(&status));
+        }
+        let cmds = self.cmds.lock().unwrap();
+        let Some(tx) = cmds.as_ref() else { return c.fail(Error::Down("the source was stopped".into())) };
+        if let Err(mpsc::SendError(c)) = tx.send(c) {
             c.fail(Error::Down("the source's thread ended".into()));
         }
     }
@@ -130,6 +167,16 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.cmds.lock().unwrap().take();
+        // The thread sees `stop` within a poll (100 ms) and drops its wire,
+        // which kills a command's child. A connect in progress can take
+        // longer; then the thread is left to finish on its own.
+        let ended = self.ended.lock().unwrap().take();
+        if ended.is_some_and(|e| e.recv_timeout(STOP_WAIT).is_ok())
+            && let Some(t) = self.thread.lock().unwrap().take()
+        {
+            let _ = t.join();
+        }
     }
 }
 
@@ -175,15 +222,15 @@ impl Source for Client {
     }
 }
 
-/// Wait `d`, still taking commands (queued) and stopping when asked.
-fn idle(shared: &Shared, rx: &mpsc::Receiver<Cmd>, queue: &mut Vec<Cmd>, d: Duration) -> bool {
+/// Wait `d`, refusing commands (not connected) and stopping when asked.
+fn idle(shared: &Shared, rx: &mpsc::Receiver<Cmd>, d: Duration) -> bool {
     let end = Instant::now() + d;
     while Instant::now() < end {
         if shared.stop.load(Ordering::SeqCst) {
             return false;
         }
         match rx.recv_timeout(Duration::from_millis(50).min(end.saturating_duration_since(Instant::now()))) {
-            Ok(c) => queue.push(c),
+            Ok(c) => c.fail(not_connected(&shared.status.lock().unwrap().clone())),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return false,
         }
@@ -193,7 +240,6 @@ fn idle(shared: &Shared, rx: &mpsc::Receiver<Cmd>, queue: &mut Vec<Cmd>, d: Dura
 
 fn engine(shared: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
     let mut backoff = Backoff::default();
-    let mut queue: Vec<Cmd> = Vec::new();
     let mut next_ref: u64 = 0;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
@@ -203,27 +249,29 @@ fn engine(shared: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
             Ok(w) => w,
             Err(reason) => {
                 shared.set_status(Status::Down { reason });
-                if !idle(&shared, &rx, &mut queue, backoff.delay()) {
+                if !idle(&shared, &rx, backoff.delay()) {
                     return;
                 }
                 continue;
             }
         };
+        // The line is open; the join is next.
+        shared.set_status(Status::Connecting);
         let up = Instant::now();
-        let reason = session(&shared, &rx, &mut queue, &mut next_ref, wire.as_mut());
+        let reason = session(&shared, &rx, &mut next_ref, wire.as_mut());
         wire.close();
         drop(wire);
         backoff.connected_for(up.elapsed());
         let Some(reason) = reason else { return };
         shared.set_status(Status::Down { reason });
-        if !idle(&shared, &rx, &mut queue, backoff.delay()) {
+        if !idle(&shared, &rx, backoff.delay()) {
             return;
         }
     }
 }
 
 /// One connection. `None`: stop for good; `Some(reason)`: reconnect.
-fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, queue: &mut Vec<Cmd>, next_ref: &mut u64, wire: &mut dyn Wire) -> Option<String> {
+fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: &mut dyn Wire) -> Option<String> {
     let mut mk_ref = || {
         *next_ref += 1;
         next_ref.to_string()
@@ -235,6 +283,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, queue: &mut Vec<Cmd>, next
     }
     pending.insert(fleet_ref.clone(), Want::Join);
     let mut joined = false;
+    let join_sent = Instant::now();
     let mut last_beat = Instant::now();
     let mut beat_out: Option<Instant> = None;
 
@@ -305,12 +354,20 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, queue: &mut Vec<Cmd>, next
             Ok(None) => {}
             Err(e) => break 'conn Some(e),
         }
-        // Commands: sent once joined, queued until then.
-        while let Ok(c) = rx.try_recv() {
-            queue.push(c);
+        if !joined && join_sent.elapsed() > JOIN_TIMEOUT {
+            break 'conn Some(format!("no reply to the join in {} s", JOIN_TIMEOUT.as_secs()));
         }
-        if joined {
-            for c in std::mem::take(queue) {
+        // Commands: sent when joined, refused until then; dropped when the
+        // caller has stopped waiting.
+        while let Ok(c) = rx.try_recv() {
+            if c.abandoned() {
+                continue;
+            }
+            if !joined {
+                c.fail(not_connected(&Status::Connecting));
+                continue;
+            }
+            {
                 let r = mk_ref();
                 let (frame, want) = match c {
                     Cmd::Action { path, action, args, tx } => (Frame::new(Some(&fleet_ref), Some(&r), "fleet", "action", json!({"node": path, "action": action, "args": args})), Want::Action(tx)),

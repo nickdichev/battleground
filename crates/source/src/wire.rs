@@ -80,9 +80,19 @@ pub fn host_port(url: &str) -> Result<(String, u16), String> {
     }
     let rest = url.strip_prefix("ws://").ok_or_else(|| format!("{url:?} should start with ws://"))?;
     let authority = rest.split(['/', '?']).next().unwrap_or("");
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in {url:?}"))?),
-        None => (authority, 80),
+    let port_of = |p: &str| p.parse::<u16>().map_err(|_| format!("bad port in {url:?}"));
+    let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+        // `[::1]:4000`, `[::1]`: the brackets go, for the socket address.
+        let (h, after) = v6.split_once(']').ok_or_else(|| format!("unclosed [ in {url:?}"))?;
+        match after {
+            "" => (h, 80),
+            p => (h, port_of(p.strip_prefix(':').ok_or_else(|| format!("bad port in {url:?}"))?)?),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, port_of(p)?),
+            None => (authority, 80),
+        }
     };
     if host.is_empty() {
         return Err(format!("no host in {url:?}"));
@@ -170,6 +180,29 @@ impl Stdio_ {
     }
 }
 
+/// After its stdout closes, how long a command gets to exit before it is
+/// killed (one that closed stdout and kept running would block a `wait`).
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+impl Stdio_ {
+    /// Stdout closed: the exit status, killing the child if it lingers.
+    fn ended(&mut self) -> String {
+        let end = std::time::Instant::now() + EXIT_GRACE;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(s)) => return format!("the command ended ({s})"),
+                Ok(None) if std::time::Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+                Ok(None) => {
+                    let _ = self.child.kill();
+                    let s = self.child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
+                    return format!("the command closed its stdout and was killed ({s})");
+                }
+                Err(e) => return format!("the command ended ({e})"),
+            }
+        }
+    }
+}
+
 impl Wire for Stdio_ {
     fn send(&mut self, text: &str) -> Result<(), String> {
         writeln!(self.stdin, "{text}").and_then(|_| self.stdin.flush()).map_err(|e| format!("write to the command: {e}"))
@@ -179,10 +212,7 @@ impl Wire for Stdio_ {
         match self.lines.recv_timeout(POLL) {
             Ok(Some(l)) if l.trim().is_empty() => Ok(None),
             Ok(Some(l)) => Ok(Some(l)),
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let status = self.child.wait().map(|s| s.to_string()).unwrap_or_else(|e| e.to_string());
-                Err(format!("the command ended ({status})"))
-            }
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.ended()),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
         }
     }
@@ -215,5 +245,9 @@ mod tests {
         assert_eq!(host_port("ws://box/fleet").unwrap(), ("box".into(), 80));
         assert!(host_port("wss://box/fleet").unwrap_err().contains("wss"));
         assert!(host_port("http://box").is_err());
+        assert_eq!(host_port("ws://[::1]:4000/fleet").unwrap(), ("::1".into(), 4000));
+        assert_eq!(host_port("ws://[fe80::1]/fleet").unwrap(), ("fe80::1".into(), 80));
+        assert!(host_port("ws://[::1/fleet").is_err());
+        assert!(host_port("ws://[::1]x/fleet").is_err());
     }
 }

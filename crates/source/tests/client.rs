@@ -86,7 +86,7 @@ fn pushes_change_the_model() {
 fn actions_get_replies() {
     let f = fake(None);
     let c = ws(&f, None);
-    // Sent before the join completes: queued, then sent.
+    c.wait_connected(T).unwrap();
     let refused = c.action("agent/o11y-triage", "enqueue_job", json!({"message": "look at X"})).wait(T).unwrap();
     assert_eq!(refused.status, "refused");
     assert!(refused.message.contains("o11y-triage") && refused.message.contains("control disabled"), "{}", refused.message);
@@ -170,4 +170,63 @@ fn a_command_that_ends_is_down_with_why() {
     }
     let c = Client::start("missing", Endpoint::Command { argv: vec!["/nonexistent/bg-source".into()] });
     assert!(matches!(c.wait_connected(Duration::from_secs(1)), Err(Error::Down(r)) if r.contains("start")));
+}
+
+#[test]
+fn actions_while_not_joined_fail_fast_and_are_never_sent() {
+    let f = fake(None);
+    let c = ws(&f, None);
+    // Before the join: refused at once, not queued.
+    let t0 = Instant::now();
+    match c.action("agent/o11y-triage", "run_now", json!({})).wait(T) {
+        Err(Error::Down(r)) => assert!(r.contains("not connected"), "{r}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    let rx = c.subscribe();
+    c.wait_connected(T).unwrap();
+    // While down: the same.
+    f.state.drop_all();
+    next(&rx, |u| matches!(u, Update::Status(Status::Down { .. })));
+    match c.action("agent/o11y-triage", "run_now", json!({})).wait(T) {
+        Err(Error::Down(r)) => assert!(r.contains("not connected"), "{r}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(c.read("agent/o11y-triage").wait(T), Err(Error::Down(_))));
+    // Back up: neither refused action was sent late.
+    next(&rx, |u| matches!(u, Update::Snapshot));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(f.state.actions().is_empty(), "{:?}", f.state.actions());
+    assert!(c.action("agent/o11y-triage", "step_in", json!({})).wait(T).unwrap().accepted());
+}
+
+#[test]
+fn a_command_that_closes_stdout_and_lingers_is_killed() {
+    let c = Client::start("lingers", Endpoint::Command { argv: vec!["sh".into(), "-c".into(), "exec >&-; sleep 30".into()] });
+    let rx = c.subscribe();
+    let t0 = Instant::now();
+    match next(&rx, |u| matches!(u, Update::Status(Status::Down { .. }))) {
+        Update::Status(Status::Down { reason }) => assert!(reason.contains("killed"), "{reason}"),
+        _ => unreachable!(),
+    }
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // Dropping the client returns promptly too.
+    let t0 = Instant::now();
+    drop(c);
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn no_reply_to_the_join_reconnects() {
+    // Takes the join and never answers.
+    let c = Client::start("mute", Endpoint::Command { argv: vec!["sh".into(), "-c".into(), "exec sleep 60".into()] });
+    let end = Instant::now() + battleground_source::client::JOIN_TIMEOUT + T;
+    loop {
+        if let Status::Down { reason } = c.status() {
+            assert!(reason.contains("no reply to the join"), "{reason}");
+            break;
+        }
+        assert!(Instant::now() < end, "still {:?}", c.status());
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
