@@ -576,6 +576,7 @@ dependencies = [
  "battleground-config",
  "battleground-harness",
  "battleground-hcclient",
+ "battleground-source",
  "battleground-state",
  "battleground-transport",
  "futures-lite",
@@ -598,6 +599,7 @@ dependencies = [
  "battleground-config",
  "battleground-harness",
  "battleground-hcclient",
+ "battleground-source",
  "battleground-state",
  "battleground-transport",
  "clap",
@@ -689,6 +691,7 @@ version = "0.0.1"
 dependencies = [
  "async-channel",
  "async-io",
+ "battleground-config",
  "fastrand",
  "futures-lite",
  "serde",

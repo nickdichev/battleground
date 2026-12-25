@@ -11,6 +11,8 @@ name = "bg-fake-fleet"
 path = "src/bin/fake_fleet.rs"
 
 [dependencies]
+# Source entries and name rules.
+battleground-config = { path = "../config" }
 # Runtime-neutral like hcclient: the engine is a thread of its own; callers
 # await channels (gpui's executor in the app, block_on in `bgr`).
 async-channel = "2"

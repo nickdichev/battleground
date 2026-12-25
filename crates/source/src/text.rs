@@ -136,7 +136,7 @@ pub fn agent_text(m: &Model, source: &str, a: &Agent) -> String {
     } else {
         s.push_str("runs\n");
         for r in runs.iter().take(10) {
-            s.push_str(&format!("  {}  {:<28} {}{}\n", run_label(r), run_status(r), num(&r.started_at).map(time).unwrap_or_default(), r.failure_reason.as_ref().map(|f| format!("  ({f})")).unwrap_or_default()));
+            s.push_str(&format!("  {}  {:<34} {}{}\n", run_label(r), run_status(r), num(&r.started_at).map(time).unwrap_or_default(), r.failure_reason.as_ref().map(|f| format!("  ({f})")).unwrap_or_default()));
         }
     }
     s

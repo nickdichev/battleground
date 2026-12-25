@@ -15,6 +15,7 @@
 mod ctx;
 mod hook;
 mod out;
+mod source;
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -129,9 +130,10 @@ enum Cmd {
         #[arg(long, short = 'H')]
         human: bool,
     },
-    /// Print a terminal's screen as plain text.
+    /// Print a terminal's screen as plain text, or a source node's text view
+    /// (`portal:agent/o11y-triage`, `portal:run/<id>`).
     Read {
-        /// Terminal: id (t7, box/t7), name, or "self".
+        /// Terminal: id (t7, box/t7), name, or "self"; or a source node.
         target: String,
         /// Include scrollback history.
         #[arg(long, short = 's')]
@@ -139,7 +141,39 @@ enum Cmd {
         /// Only the last N lines.
         #[arg(long, short = 'n')]
         lines: Option<usize>,
+        /// JSON: {"id", "text"} for a terminal, the record for a source node.
+        #[arg(long)]
+        json: bool,
     },
+    /// Send a message to a node: a terminal gets mail (`bgr mail send`), a
+    /// source's agent gets a job (its `enqueue_job` action).
+    Send {
+        /// A terminal (id, name, role:R, tag:T, all) or <source>:agent/<name>.
+        target: String,
+        /// Message text ("-" = stdin).
+        text: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`).
+    /// Prints the reply; exit 1 when refused, 75 when no reply came.
+    Action {
+        /// <source>:<kind>/<id>, e.g. portal:agent/o11y-triage.
+        target: String,
+        action: String,
+        /// KEY=VALUE argument (repeatable).
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// A reply with a spawn spec: open that terminal (on its host when hc
+        /// has that machine, else here). Prints {"id"}.
+        #[arg(long)]
+        open: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sources: programs that own nodes (config `source` entries).
+    #[command(subcommand)]
+    Source(SourceCmd),
     /// Type text into a terminal (raw terminal input). Types also into a
     /// blocked terminal (answering its dialog), and says so.
     Type {
@@ -239,8 +273,10 @@ enum Cmd {
         #[arg(long)]
         print_settings: bool,
     },
-    /// Wait until a terminal reaches one of the given states. Prints its info.
+    /// Wait until a terminal reaches one of the given states (prints its
+    /// info), or until a source's run finishes / agent has no live run.
     Wait {
+        /// Terminal, or <source>:run/<id>, <source>:agent/<name>.
         target: String,
         /// States to wait for (default: blocked, done). `waiting` isn't done.
         #[arg(long = "until", value_delimiter = ',')]
@@ -248,6 +284,10 @@ enum Cmd {
         /// Give up after this many seconds (exit 1).
         #[arg(long, default_value = "600")]
         timeout: u64,
+        /// For a source node: print the record as JSON (a terminal's info is
+        /// JSON anyway).
+        #[arg(long)]
+        json: bool,
     },
     /// Mark a terminal as seen (a counted done becomes idle).
     Seen { target: String },
@@ -376,6 +416,15 @@ enum MailCmd {
         /// Don't mark them read.
         #[arg(long)]
         peek: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SourceCmd {
+    /// Each configured source: connected or why not, and its counts.
+    List {
         #[arg(long)]
         json: bool,
     },
@@ -587,6 +636,43 @@ fn run(cli: Cli) -> Result<()> {
             print!("{GUIDE}");
             return Ok(());
         }
+        Cmd::Source(SourceCmd::List { json }) => return source::list(*json),
+        _ => {}
+    }
+    // Source nodes: no herdr-core needed (but `action --open`).
+    let mut cli = cli;
+    match &cli.cmd {
+        Cmd::Read { target, lines, json, .. } => {
+            if let Some((e, n)) = source::target(target)? {
+                return source::read(&e, &n, *lines, *json);
+            }
+        }
+        Cmd::Wait { target, until, timeout, json } => {
+            if let Some((e, n)) = source::target(target)? {
+                if !until.is_empty() {
+                    bail!("--until is for terminals; a source node is waited on until it finishes");
+                }
+                return source::wait(&e, &n, Duration::from_secs(*timeout), *json);
+            }
+        }
+        Cmd::Send { target, text, json } => {
+            if let Some((e, n)) = source::target(target)? {
+                return source::send(&e, &n, &read_body(text.clone())?, *json);
+            }
+            // A terminal: mail, delivered as `bgr mail send` does by default.
+            cli.cmd = Cmd::Mail(MailCmd::Send { to: target.clone(), body: text.clone(), via: "auto".into() });
+        }
+        Cmd::Action { target, action, args, open, json } => {
+            let Some((e, n)) = source::target(target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
+            let r = source::action(&e, &n, action, source::args_of(args)?)?;
+            if !*open || !r.accepted() || r.spawn.is_none() {
+                if *open && r.accepted() && r.spawn.is_none() {
+                    eprintln!("bgr: the reply has no spawn spec; nothing to open");
+                }
+                return source::print_reply(&n, action, &r, *json);
+            }
+            return open_spawn(cli.host.as_deref(), &n, r.spawn.as_ref().expect("checked"));
+        }
         _ => {}
     }
     // Commands about one terminal (by address) don't list every machine.
@@ -676,7 +762,7 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&Value::Array(v));
             Ok(())
         }
-        Cmd::Read { target, scrollback, lines } => {
+        Cmd::Read { target, scrollback, lines, json } => {
             let a = c.resolve(&target)?;
             let screen = block(c.client.read(&a, if scrollback { 100_000 } else { 0 })).map_err(CallError::read)?;
             let text = out::clean_text(&screen.text);
@@ -685,6 +771,11 @@ fn run(cli: Cli) -> Result<()> {
                 all.pop();
             }
             let from = lines.map_or(0, |n| all.len().saturating_sub(n));
+            if json {
+                let text: Vec<&str> = all[from..].iter().map(|l| l.trim_end()).collect();
+                print_json(&json!({ "id": out::addr(&a), "text": text.join("\n") }));
+                return Ok(());
+            }
             for l in &all[from..] {
                 println!("{}", l.trim_end());
             }
@@ -804,7 +895,7 @@ fn run(cli: Cli) -> Result<()> {
             let r = (!argv.is_empty()).then_some((argv, cwd));
             Ok(block(c.state.set_restore(&a, r))?)
         }
-        Cmd::Wait { target, until, timeout } => {
+        Cmd::Wait { target, until, timeout, json: _ } => {
             let a = c.resolve(&target)?;
             let until: Vec<Shown> = if until.is_empty() { vec![Shown::Blocked, Shown::Done] } else { until.iter().map(|s| shown_of(s)).collect::<Result<_>>()? };
             let end = Instant::now() + Duration::from_secs(timeout);
@@ -862,8 +953,49 @@ fn run(cli: Cli) -> Result<()> {
             }));
             Ok(())
         }
-        Cmd::Hook { .. } | Cmd::Config { .. } | Cmd::Guide => unreachable!("handled before connecting"),
+        Cmd::Hook { .. } | Cmd::Config { .. } | Cmd::Guide | Cmd::Source(_) | Cmd::Send { .. } | Cmd::Action { .. } => unreachable!("handled before connecting"),
     }
+}
+
+/// `bgr action ... --open`: the reply's spawn spec as a terminal, on its
+/// host when this core has that machine, else here (and said).
+fn open_spawn(host: Option<&str>, node: &battleground_source::NodeAddr, s: &battleground_source::Spawn) -> Result<()> {
+    if s.argv.is_empty() {
+        bail!("the spawn spec from {node} has no argv");
+    }
+    let c = Ctx::open(host, PENDING, ctx::Start::Bare)?;
+    let machines = block(c.client.machines()).unwrap_or_default();
+    let machine = if s.host.is_empty() || s.host == "local" {
+        Machine::Local
+    } else if machines.iter().any(|m| m.name == s.host) {
+        Machine::named(s.host.clone())
+    } else {
+        eprintln!("bgr: host {:?} isn't a machine here (`hc machine ls`); starting it on this computer, where it may not run", clean(&s.host));
+        Machine::Local
+    };
+    // A directory on the agent's host means nothing here.
+    let cwd = s.cwd.clone().filter(|d| !machine.is_local() || std::path::Path::new(d).is_dir());
+    let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string()), ("bg.source".to_string(), node.to_string()), ("bg.role".to_string(), "step-in".to_string())]);
+    if !s.title.is_empty() {
+        labels.insert("bg.name".into(), s.title.chars().take(64).collect());
+    }
+    let spec = Spec {
+        machine,
+        argv: s.argv.clone(),
+        cwd,
+        labels,
+        name: Some(source::terminal_name(s)),
+        size: Some((120, 36)),
+        parent: match ctx::me() {
+            Some(p) => Parent::Caller(p),
+            None => Parent::None,
+        },
+        outlive_parent: true,
+        ..Spec::default()
+    };
+    let info = block(c.client.create(&spec)).map_err(CallError::write)?;
+    print_json(&json!({ "id": out::addr(&info.addr), "node": node.to_string(), "argv": s.argv }));
+    Ok(())
 }
 
 fn print_terminal(c: &Ctx, a: &Addr) -> Result<()> {

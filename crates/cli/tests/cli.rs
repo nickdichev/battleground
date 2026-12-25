@@ -1230,3 +1230,27 @@ fn untrusted_strings_and_a_missing_core() {
     assert!(e.contains("herdr-core isn't installed") && e.trim().lines().count() == 1, "{e}");
     assert!(started.elapsed() < Duration::from_secs(5), "fast: {:?}", started.elapsed());
 }
+
+#[test]
+fn step_in_opens_a_terminal_from_the_spawn_spec() {
+    use battleground_source::fake::{FakeFleet, FakeState, demo_model};
+    let hc = need_hc!();
+    let c = Core::new("stepin", hc);
+    let fake = FakeFleet::serve("127.0.0.1:0", FakeState::new(demo_model())).unwrap();
+    let cfg = c.dir.join("config/battleground/config.kdl");
+    let mut text = std::fs::read_to_string(&cfg).unwrap();
+    text.push_str(&format!("source \"portal\" url=\"{}\"\n", fake.url()));
+    std::fs::write(&cfg, text).unwrap();
+    // The spec names the agent's interactive launcher; here, a stand-in on PATH.
+    c.script("agent-portal-review-database-interactive", "echo \"stepped in $*\"; exec cat");
+    let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
+    // The spec's host isn't a machine of this core: here, and said.
+    assert!(err(&out).contains("isn't a machine here"), "{}", err(&out));
+    let v: Value = serde_json::from_str(&ok(out, &["action"])).unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["node"], "portal:run/b2c3d4e5f6071829");
+    wait_for("the launcher's output", || c.bgr(&["read", &id]).contains("stepped in --resume 5e55b2c3d4e5f6071829"));
+    let t = c.info(&id);
+    assert_eq!(t["role"], "step-in");
+    c.bgr(&["kill", &id]);
+}

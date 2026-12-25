@@ -24,6 +24,37 @@ pub struct Config {
     pub browser: Browser,
     /// Daemons to connect to besides this machine's (`BG_HOSTS` adds more).
     pub hosts: Vec<Host>,
+    /// Programs that own nodes (`docs/design/sources.md`).
+    pub sources: Vec<SourceEntry>,
+}
+
+/// `source NAME url=… [token-env=…]` or `source NAME command=…`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SourceEntry {
+    pub name: String,
+    /// A Phoenix Channels websocket (`ws://…/websocket`).
+    pub url: Option<String>,
+    /// The environment variable holding the token (never the token itself).
+    pub token_env: Option<String>,
+    /// A program speaking the frames on stdio, split on whitespace.
+    pub command: Vec<String>,
+}
+
+/// Names that already mean something before a `:` in `bgr` arguments
+/// (`role:worker`, `tag:x`, `card:3`, ...); no source can be called these.
+pub const RESERVED_SOURCE_NAMES: &[&str] = &["role", "tag", "card", "self", "all", "local", "t"];
+
+/// Why a source name can't be used, if it can't: 1-32 of `a-z 0-9 - _`,
+/// starting with a letter, not reserved.
+pub fn check_source_name(name: &str) -> Result<(), String> {
+    let ok_chars = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if name.is_empty() || name.len() > 32 || !ok_chars || !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return Err(format!("source name {name:?} should be 1-32 of a-z 0-9 - _, starting with a letter"));
+    }
+    if RESERVED_SOURCE_NAMES.contains(&name) {
+        return Err(format!("source name {name:?} is reserved (it already means something in bgr addresses)"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +128,7 @@ impl Default for Config {
             agent: vec!["claude".into()],
             browser: Browser { home: "https://example.com".into(), cols: 120, rows: 38 },
             hosts: Vec::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -128,6 +160,12 @@ browser home="https://example.com" size="120x38"
 // host "box" transport="ssh" target="me@box" port=2222 service="hc connect"
 // host "mini" transport="iroh" id="<battleground-link id>"
 // host "lab" transport="tailscale" machine="lab"   // runs battleground-net-tailscale
+
+// Sources: programs that own nodes (docs/design/sources.md). The agent
+// console's Fleet feed, with its token read from an environment variable:
+// source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
+// A program speaking the same frames on stdio:
+// source "fake" command="bg-fake-fleet --stdio --play"
 "#;
 
 /// `$BG_CONFIG`, else `$XDG_CONFIG_HOME/battleground/config.kdl`, else
@@ -252,6 +290,32 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 }
                 if node.get("transport").is_none() {
                     p.only(node, &["command", "daemon"], 1);
+                }
+            }
+            "source" => {
+                let Some(name) = p.arg_str(node, 0) else { continue };
+                let name = name.to_string();
+                let url = p.prop_str(node, "url").map(String::from);
+                let token_env = p.prop_str(node, "token-env").map(String::from);
+                let command: Vec<String> = p.prop_str(node, "command").map(|c| c.split_whitespace().map(String::from).collect()).unwrap_or_default();
+                p.only(node, &["url", "token-env", "command"], 1);
+                if let Err(e) = check_source_name(&name) {
+                    p.at(node, e);
+                    continue;
+                }
+                let problem = match (&url, command.is_empty()) {
+                    (Some(_), false) => Some("source takes url= or command=, not both"),
+                    (None, true) => Some("source needs url=\"ws://…\" or command=\"…\""),
+                    (None, false) if token_env.is_some() => Some("token-env= goes with url="),
+                    (Some(u), true) if !u.starts_with("ws://") && !u.starts_with("wss://") => Some("url= should start with ws:// (or wss://)"),
+                    _ => None,
+                };
+                if let Some(msg) = problem {
+                    p.at(node, msg.into());
+                } else if c.sources.iter().any(|s| s.name == name) {
+                    p.at(node, format!("source {name:?} is listed twice"));
+                } else {
+                    c.sources.push(SourceEntry { name, url, token_env, command });
                 }
             }
             other => p.at(node, format!("unknown setting {other:?}")),
@@ -456,6 +520,35 @@ host "dev" command="fly ssh console -C 'hc connect'"
                 "line 4: transport \"command\" isn't a transport name (for a command, use command=)",
                 "line 5: transport \"iroh\" can't choose what runs on the far side yet (drop session=)",
                 "line 6: transport wants text, got 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn sources() {
+        let (c, problems) = parse(
+            r#"
+source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
+source "fake" command="bg-fake-fleet --stdio --play"
+"#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new() });
+        assert_eq!(c.sources[1].command, ["bg-fake-fleet", "--stdio", "--play"]);
+        let (c, problems) = parse(
+            "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\n",
+        );
+        assert_eq!(c.sources.len(), 1);
+        assert_eq!(
+            problems,
+            [
+                "line 1: source name \"role\" is reserved (it already means something in bgr addresses)",
+                "line 2: source takes url= or command=, not both",
+                "line 3: source needs url=\"ws://…\" or command=\"…\"",
+                "line 4: token-env= goes with url=",
+                "line 5: url= should start with ws:// (or wss://)",
+                "line 6: source has no setting \"bogus\"",
+                "line 7: source \"e\" is listed twice",
             ]
         );
     }

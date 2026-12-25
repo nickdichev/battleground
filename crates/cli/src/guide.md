@@ -42,3 +42,12 @@ Canvas
   bgr region create "run 42"; bgr region list; bgr region move t7 "run 42"
   bgr spawn --region "run 42" ...            a worker inside a region
   bgr card add "waiting on CI" -c red        a card pinned to you
+
+Declared agents and other sources
+  Nodes a source owns are <source>:<kind>/<id>; the same verbs work on them.
+  bgr source list                            which sources, connected or why not
+  bgr read portal:agent/o11y-triage          its settings and last runs (--json: the record)
+  bgr read portal:run/<id>                   a run's fields and timeline
+  bgr wait portal:run/<id> --timeout 900     until it finishes (exit 0; the outcome is printed)
+  bgr send portal:agent/o11y-triage "look at X"    a job for it (exit 1 when refused)
+  bgr action portal:run/<id> step_in --open        a terminal with the same rig, resumed

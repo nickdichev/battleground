@@ -13,6 +13,7 @@ battleground-config = { path = "../config" }
 battleground-harness = { path = "../harness" }
 battleground-hcclient = { path = "../hcclient" }
 battleground-state = { path = "../state" }
+battleground-source = { path = "../source" }
 battleground-transport = { path = "../transport" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
@@ -22,4 +23,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+battleground-source = { path = "../source" }
 libc = "0.2"

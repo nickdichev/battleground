@@ -46,6 +46,20 @@ pub use client::Client;
 pub use model::{ActionReply, Agent, Event, Model, Run, Spawn};
 pub use wire::Endpoint;
 
+/// Where a configured source is. The token is read from `token-env` now;
+/// a missing variable means no token (the source refuses, and says so).
+pub fn endpoint(e: &battleground_config::SourceEntry) -> Endpoint {
+    match &e.url {
+        Some(url) => Endpoint::Url { url: url.clone(), token: e.token_env.as_deref().and_then(|v| std::env::var(v).ok()).filter(|t| !t.is_empty()) },
+        None => Endpoint::Command { argv: e.command.clone() },
+    }
+}
+
+/// Start a client for a configured source.
+pub fn start(e: &battleground_config::SourceEntry) -> Client {
+    Client::start(e.name.clone(), endpoint(e))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Connecting,
@@ -175,7 +189,7 @@ pub fn read_text(src: &dyn Source, path: &str, timeout: Duration) -> Result<Stri
         Err(Error::Reply(_) | Error::Timeout) => {
             let mut m = src.model();
             if path.starts_with("run/")
-                && !m.runs.contains_key(path)
+                && m.events_of(path).is_empty()
                 && let Ok((run, events)) = src.run(path).wait(timeout)
             {
                 m.upsert_run(run.clone());

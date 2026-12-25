@@ -2,24 +2,10 @@
 
 use std::fmt;
 
-/// Names that already mean something before a `:` in `bgr` arguments
-/// (`role:worker`, `tag:x`, `card:3`, ...). A source can't be called these.
-pub const RESERVED: &[&str] = &["role", "tag", "card", "self", "all", "local", "t"];
+pub use battleground_config::{RESERVED_SOURCE_NAMES as RESERVED, check_source_name as check_name};
 
 /// The node kinds Battleground has views for.
 pub const KINDS: &[&str] = &["agent", "run"];
-
-/// Why a source name can't be used, if it can't.
-pub fn check_name(name: &str) -> Result<(), String> {
-    let ok_chars = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if name.is_empty() || name.len() > 32 || !ok_chars || !name.starts_with(|c: char| c.is_ascii_lowercase()) {
-        return Err(format!("source name {name:?} should be 1-32 of a-z 0-9 - _, starting with a letter"));
-    }
-    if RESERVED.contains(&name) {
-        return Err(format!("source name {name:?} is reserved (it already means something in bgr addresses)"));
-    }
-    Ok(())
-}
 
 /// `portal:agent/o11y-triage`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

@@ -6,12 +6,14 @@
 //! bg-fake-fleet --stdio [--play]          (the command= transport)
 //! ```
 //!
-//! `--play` plays runs in a loop: o11y-triage succeeds, morning-report
+//! `--play` finishes the demo's live run (`run/d4e5f60718293a4b`) after
+//! 8 s, then plays runs in a loop: o11y-triage succeeds, morning-report
 //! succeeds, portal-review-database fails, each about 6 s, 3 s apart.
 
 use std::time::Duration;
 
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, play_run};
+
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -43,6 +45,13 @@ fn main() {
     if play {
         let s = state.clone();
         std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            let live = s.0.lock().unwrap().model.runs.get("run/d4e5f60718293a4b").cloned();
+            if let Some(r) = live {
+                let end = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                s.push_run(battleground_source::Run { outcome: "succeeded".into(), ended_at: Some(end.into()), turns: Some(3), cost_usd: Some(0.21), live: None, ..r });
+                eprintln!("bg-fake-fleet: run/d4e5f60718293a4b of o11y-triage succeeded");
+            }
             loop {
                 for (agent, outcome) in [("o11y-triage", "succeeded"), ("morning-report", "succeeded"), ("portal-review-database", "failed")] {
                     let id = play_run(&s, agent, outcome, Duration::from_millis(700));
