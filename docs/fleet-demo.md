@@ -129,3 +129,38 @@ portal:run/439a9402dda24be6f63d07d8ba478a97 succeeded · 7s · $0.19
 exit=0
 18:38:53
 ```
+
+## After the review fixes (re-run 2026-12-24 ~19:05 PT)
+
+```
+$ bgr source list
+portal     connected   ws://127.0.0.1:4000/fleet/socket/websocket           3 agents, 1 live runs, 0 need attention  token $BG_PORTAL_TOKEN
+
+$ bgr read portal:agent/morning-report
+agent morning-report on netc-man-staging-private-app-1
+trigger: timer OnCalendar=Mon..Fri 07:30
+model: claude-sonnet-4-5  slots: 1
+riglets: self.portal-board, self.slack-webhook
+outputs: slack:#morning, board
+live runs: 1
+last run: 8ba8c03dbe83bdbcb8a3aefe41ba7f9e running, started 2026-12-25 03:05:47 UTC
+actions: run_now, enqueue_job, step_in
+
+$ bgr send portal:agent/o11y-triage "look at X"
+bgr: enqueue_job on portal:agent/o11y-triage refused: control disabled: enqueue_job for o11y-triage was recorded and refused
+exit=1
+
+$ bgr wait portal:agent/portal-review-database --timeout 40   # until no live runs
+19:05:52
+portal:agent/portal-review-database idle; last run run/a62f2e515442 succeeded · 7s · $0.19
+exit=0
+19:05:52
+
+$ bgr action portal:run/8ba8c03dbe83bdbcb8a3aefe41ba7f9e step_in --open   # spec host is not an hc machine
+bgr: not opened: the spawn spec names host "netc-man-staging-private-app-1", which isn't one of hc's machines (`hc machine ls`), so it would run on this computer: /nix/store/00000000000000000000000000000000-agent-morning-report-interactive/bin/agent-morning-report-interactive --resume fc476f67-6b14-2cf5-d417-3c9e52a74350   (--allow-local runs it here)
+exit=1
+
+$ bgr action portal:agent/o11y-triage run_now --open   # only step_in may open
+bgr: --open is for step_in: only a step_in reply's spawn spec is opened (got "run_now")
+exit=1
+```
