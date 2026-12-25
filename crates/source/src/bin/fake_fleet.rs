@@ -2,9 +2,16 @@
 //! the app without the console.
 //!
 //! ```text
-//! bg-fake-fleet [--listen 127.0.0.1:4000] [--token T] [--accept] [--no-read] [--play]
+//! bg-fake-fleet [--listen 127.0.0.1:4000] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play]
 //! bg-fake-fleet --stdio [--play]          (the command= transport)
 //! ```
+//!
+//! Both rosters answer `history` with a week of runs (`--no-history`: an
+//! older console that replies `error`). `--fleet`: the mockups' nine agents
+//! (5 PR reviewers, 3 observability agents, the morning report) with a
+//! busy week; with `--play` they keep running forever: pull requests (all
+//! five reviewers), alerts and timers, 8–40 s runs streaming events, with
+//! failures and timeouts sometimes.
 //!
 //! `--play` finishes the demo's live run (`run/d4e5f60718293a4b`) after
 //! 8 s, then plays runs in a loop: o11y-triage succeeds, morning-report
@@ -14,12 +21,12 @@
 
 use std::time::Duration;
 
-use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, play_removed_run, play_run};
-
+use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, fleet_model, play_fleet, play_removed_run, play_run};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut listen, mut token, mut stdio, mut accept, mut read, mut play) = ("127.0.0.1:4000".to_string(), None, false, false, true, false);
+    let (mut history, mut fleet, mut seed) = (true, false, 20261225u64);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--listen" => listen = args.next().expect("--listen ADDR"),
@@ -28,8 +35,11 @@ fn main() {
             "--accept" => accept = true,
             "--no-read" => read = false,
             "--play" => play = true,
+            "--no-history" => history = false,
+            "--fleet" => fleet = true,
+            "--seed" => seed = args.next().and_then(|s| s.parse().ok()).expect("--seed N"),
             "-h" | "--help" => {
-                eprintln!("bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--play] | --stdio [--play]");
+                eprintln!("bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play]");
                 return;
             }
             other => {
@@ -38,13 +48,17 @@ fn main() {
             }
         }
     }
-    let mut state = FakeState::new(demo_model());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut state = FakeState::new(if fleet { fleet_model(now, seed) } else { demo_model() });
     if let Some(t) = &token {
         state = state.with_token(t);
     }
     state.set_control(if accept { Control::Accept } else { Control::Refuse });
     state.set_read(read);
-    if play {
+    state.set_history(history);
+    if play && fleet {
+        play_fleet(state.clone(), seed);
+    } else if play {
         let s = state.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(8));

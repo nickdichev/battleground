@@ -34,6 +34,7 @@ pub mod fake;
 pub mod frame;
 pub mod model;
 pub mod text;
+pub mod viz;
 pub mod wire;
 
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,7 @@ use serde_json::Value;
 
 pub use addr::{NodeAddr, Parsed};
 pub use client::Client;
-pub use model::{ActionReply, Agent, Event, Model, Run, Spawn};
+pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Model, Run, Spawn, Trace};
 pub use wire::Endpoint;
 
 /// Where a configured source is. The token is read from `token-env` now;
@@ -92,6 +93,8 @@ pub enum Update {
     RunRemoved(String),
     /// An event on run `run` (`run/<id>`).
     Event { run: String, event: Event },
+    /// The `history` reply came (or was refused): see `Model::history_state`.
+    History,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,9 +214,7 @@ pub fn read_text(src: &dyn Source, path: &str, timeout: Duration) -> Result<Stri
                 && let Ok((run, events)) = src.run(path).wait(left)
             {
                 m.upsert_run(run.clone());
-                for e in events {
-                    m.add_event(&run.id, e);
-                }
+                m.set_backlog(&run.id, events);
             }
             text::node_text(&m, src.name(), path).ok_or_else(|| Error::Reply(format!("no node {}:{path}", src.name())))
         }
@@ -262,7 +263,7 @@ impl StaticSource {
                     m.add_event(run, event.clone());
                 }
                 Update::Status(s) => *self.status.lock().unwrap() = s.clone(),
-                Update::Snapshot => {}
+                Update::Snapshot | Update::History => {}
             }
         }
         self.subs.lock().unwrap().retain(|s| s.try_send(u.clone()).is_ok());

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::frame::Frame;
-use crate::model::{ActionReply, Agent, Event, Model, Run, run_path};
+use crate::model::{ActionReply, Agent, Event, HistoryState, Model, Run, run_path};
 use crate::wire::{Endpoint, Wire};
 use crate::{Error, Pending, Source, Status, Update};
 
@@ -86,6 +86,14 @@ enum Want {
     Read(async_channel::Sender<Result<String, Error>>),
     RunJoin { topic: String, join_ref: String, tx: async_channel::Sender<Result<(Run, Vec<Event>), Error>> },
     Heartbeat,
+    History,
+}
+
+/// How far back the `history` request asks (a week).
+pub const HISTORY_SPAN: f64 = 7.0 * 86_400.0;
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
 struct Shared {
@@ -96,6 +104,9 @@ struct Shared {
     last_down: Mutex<Option<String>>,
     subs: Mutex<Vec<async_channel::Sender<Update>>>,
     stop: AtomicBool,
+    /// The channel closed while a `history` request was out: never ask
+    /// again on this client (an older source may crash on it).
+    history_off: AtomicBool,
 }
 
 impl Shared {
@@ -142,6 +153,7 @@ impl Client {
             last_down: Mutex::new(None),
             subs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
+            history_off: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel();
         let (ended_tx, ended) = mpsc::channel();
@@ -311,10 +323,42 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                     let why = || resp.get("reason").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("{status}: {resp}"));
                     match want {
                         Want::Join if ok => {
-                            *shared.model.lock().unwrap() = Model::from_snapshot(resp);
+                            let ask = !shared.history_off.load(Ordering::SeqCst);
+                            {
+                                let mut m = shared.model.lock().unwrap();
+                                let old = std::mem::take(&mut *m);
+                                *m = Model::from_snapshot(resp);
+                                m.carry_over(old);
+                                m.prune_history(now_secs() - HISTORY_SPAN);
+                                if ask {
+                                    m.history_state = HistoryState::Asked;
+                                } else if !matches!(m.history_state, HistoryState::Unsupported(_)) {
+                                    m.history_state = HistoryState::Unsupported("the channel closed on a history request".into());
+                                }
+                            }
                             joined = true;
                             shared.set_status(Status::Connected);
                             shared.tell(Update::Snapshot);
+                            if ask {
+                                // The week's runs, to draw history with (protocol addition).
+                                let r = mk_ref();
+                                if let Err(e) = wire.send(&Frame::new(Some(&fleet_ref), Some(&r), "fleet", "history", json!({"since": (now_secs() - HISTORY_SPAN).floor() as u64})).encode()) {
+                                    break 'conn Some(e);
+                                }
+                                pending.insert(r, Want::History);
+                            }
+                        }
+                        Want::History => {
+                            {
+                                let mut m = shared.model.lock().unwrap();
+                                if ok {
+                                    m.merge_history(resp);
+                                    m.prune_history(now_secs() - HISTORY_SPAN);
+                                } else {
+                                    m.history_state = HistoryState::Unsupported(why());
+                                }
+                            }
+                            shared.tell(Update::History);
                         }
                         Want::Join => break 'conn Some(format!("join refused: {}", why())),
                         Want::Action(tx) => {
@@ -336,9 +380,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                                         let events: Vec<Event> = resp.get("events").and_then(Value::as_array).into_iter().flatten().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
                                         let mut m = shared.model.lock().unwrap();
                                         m.upsert_run(run.clone());
-                                        for e in &events {
-                                            m.add_event(&run.id, e.clone());
-                                        }
+                                        m.set_backlog(&run.id, events.clone());
                                         Ok((run, events))
                                     }
                                     Err(e) => Err(Error::Reply(format!("bad run reply: {e}"))),
@@ -356,6 +398,9 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                     continue;
                 }
                 if f.topic == "fleet" && matches!(f.event.as_str(), "phx_error" | "phx_close") {
+                    if pending.values().any(|w| matches!(w, Want::History)) {
+                        shared.history_off.store(true, Ordering::SeqCst);
+                    }
                     break 'conn Some(format!("the source closed the channel ({})", f.event));
                 }
                 if f.topic == "fleet" || f.topic.starts_with("run:") || f.topic.starts_with("agent:") {
@@ -428,7 +473,7 @@ fn fail(w: Want, e: Error) {
         Want::Action(tx) => drop(tx.try_send(Err(e))),
         Want::Read(tx) => drop(tx.try_send(Err(e))),
         Want::RunJoin { tx, .. } => drop(tx.try_send(Err(e))),
-        Want::Join | Want::Heartbeat => {}
+        Want::Join | Want::Heartbeat | Want::History => {}
     }
 }
 

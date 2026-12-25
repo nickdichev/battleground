@@ -88,6 +88,9 @@ pub struct Live {
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Cumulative tokens so far (the console's `live.tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event_at: Option<Number>,
     #[serde(flatten)]
@@ -189,9 +192,170 @@ pub struct Event {
     pub tokens: Option<Tokens>,
     #[serde(default)]
     pub summary: String,
+    /// `result`/`error`: the SDK's subtype (`success`, `error_max_turns`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    /// `tool_done`, `result`: whether it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
     #[serde(flatten)]
     pub extra: Extra,
 }
+
+impl Event {
+    pub fn at(&self) -> Option<f64> {
+        self.at.as_ref().and_then(Number::as_f64)
+    }
+}
+
+/// One row of the `history` reply: a run, without its live state. Live
+/// `run` pushes and the snapshot's runs are kept here too, so an agent's
+/// history is one list whichever way a run arrived.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HistoryRun {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Number>,
+    /// Not in the `history` reply (v1); known for runs that came as `Run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl HistoryRun {
+    pub fn from_run(r: &Run) -> HistoryRun {
+        HistoryRun {
+            run_id: if r.run_id.is_empty() { r.id.trim_start_matches("run/").to_string() } else { r.run_id.clone() },
+            agent: r.agent.clone(),
+            outcome: r.outcome.clone(),
+            started_at: r.started_at.clone(),
+            ended_at: r.ended_at.clone(),
+            deadline_at: r.deadline_at.clone(),
+            turns: r.turns.or(r.live.as_ref().and_then(|l| l.turn)),
+            cost_usd: r.cost_usd.or(r.live.as_ref().and_then(|l| l.cost_usd)),
+            failure_reason: r.failure_reason.clone(),
+            extra: Extra::new(),
+        }
+    }
+
+    /// `run/<run_id>`.
+    pub fn path(&self) -> String {
+        run_path(&self.run_id)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.outcome.is_empty() || self.outcome == "running"
+    }
+
+    pub fn started(&self) -> f64 {
+        self.started_at.as_ref().and_then(Number::as_f64).unwrap_or(0.0)
+    }
+
+    pub fn ended(&self) -> Option<f64> {
+        self.ended_at.as_ref().and_then(Number::as_f64)
+    }
+}
+
+/// Where the `history` request stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum HistoryState {
+    #[default]
+    Unasked,
+    Asked,
+    Loaded { since: f64, until: f64, truncated: bool },
+    /// The source refused or doesn't know `history`: the history is the
+    /// snapshot's runs and what was pushed since.
+    Unsupported(String),
+}
+
+/// A run's trace folded from its events: counts that keep going after the
+/// event list (bounded) drops old events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trace {
+    pub events: u64,
+    pub turns: u64,
+    pub tools: u64,
+    pub tool_errors: u64,
+    /// Cumulative (the digest's `tokens` and `cost_usd` are running totals).
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cost_usd: Option<f64>,
+    pub first_at: Option<f64>,
+    pub last_at: Option<f64>,
+    /// The tool running now (a `tool` not yet followed by its `tool_done`).
+    pub tool: Option<String>,
+    /// The `result`/`error` event's summary, once there is one.
+    pub result: Option<String>,
+}
+
+impl Trace {
+    pub fn fold(&mut self, e: &Event) {
+        self.events += 1;
+        if let Some(t) = e.turn {
+            self.turns = self.turns.max(t);
+        }
+        if let Some(at) = e.at() {
+            self.first_at = Some(self.first_at.map_or(at, |f| f.min(at)));
+            self.last_at = Some(self.last_at.map_or(at, |l| l.max(at)));
+        }
+        if let Some(t) = &e.tokens {
+            self.tokens_in = self.tokens_in.max(t.input);
+            self.tokens_out = self.tokens_out.max(t.out);
+        }
+        if let Some(c) = e.cost_usd {
+            self.cost_usd = Some(self.cost_usd.map_or(c, |x| x.max(c)));
+        }
+        match e.kind.as_str() {
+            "tool" => {
+                self.tools += 1;
+                self.tool = e.tool.clone().or_else(|| Some(e.summary.clone()));
+            }
+            "tool_done" => {
+                if e.is_error == Some(true) {
+                    self.tool_errors += 1;
+                }
+                self.tool = None;
+            }
+            "result" | "error" => {
+                self.tool = None;
+                self.result = Some(if e.summary.is_empty() { e.subtype.clone().unwrap_or_else(|| e.kind.clone()) } else { e.summary.clone() });
+            }
+            "turn" => {
+                self.tool = None;
+                if e.turn.is_none() {
+                    self.turns += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn of(events: &[&Event]) -> Trace {
+        let mut t = Trace::default();
+        for e in events {
+            t.fold(e);
+        }
+        t
+    }
+}
+
+/// Runs whose events and trace are kept; past it, the finished run whose
+/// last event is oldest loses them (a run node fetches them again).
+pub const TRACED_RUNS: usize = 256;
 
 /// `Spawn`: a terminal an action asks Battleground to open.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -247,6 +411,12 @@ pub struct Model {
     pub events: BTreeMap<String, VecDeque<Event>>,
     /// Records that didn't parse, by list (`"agents"`, `"runs"`), for a warning.
     pub skipped: usize,
+    /// Every run known, by path: the `history` reply, the snapshot's runs
+    /// and live `run` pushes (a week; see [`Model::prune_history`]).
+    pub history: BTreeMap<String, HistoryRun>,
+    pub history_state: HistoryState,
+    /// By run path: the trace folded from its events.
+    pub traces: BTreeMap<String, Trace>,
 }
 
 /// The run node path for a raw run id.
@@ -277,10 +447,108 @@ impl Model {
             m.agents.insert(a.id.clone(), a);
         }
         for r in parse_list::<Run>(v.get("runs"), &mut skipped) {
+            m.history.insert(r.id.clone(), HistoryRun::from_run(&r));
             m.runs.insert(r.id.clone(), r);
         }
         m.skipped = skipped;
         m
+    }
+
+    /// After a rejoin: keep what the old model learnt that a snapshot
+    /// doesn't carry (the history, traces and events), under the new
+    /// snapshot's runs.
+    pub fn carry_over(&mut self, old: Model) {
+        for (k, h) in old.history {
+            self.history.entry(k).or_insert(h);
+        }
+        // A run the old model saw running and the new snapshot no longer
+        // lists stays as it was: the history reply that follows settles it.
+        self.history_state = old.history_state;
+        for (k, ev) in old.events {
+            self.events.entry(k).or_insert(ev);
+        }
+        for (k, t) in old.traces {
+            self.traces.entry(k).or_insert(t);
+        }
+    }
+
+    /// The `history` reply: `{since, until, runs, truncated?}`. A run held
+    /// as a full record (snapshot, push) wins over its history row; a
+    /// finished row is not replaced by a running one. Returns how many rows
+    /// were read.
+    pub fn merge_history(&mut self, v: &Value) -> usize {
+        let mut skipped = 0;
+        let rows = parse_list::<HistoryRun>(v.get("runs"), &mut skipped);
+        let n = rows.len();
+        for h in rows.into_iter().filter(|h| !h.run_id.is_empty()) {
+            let path = h.path();
+            if self.runs.contains_key(&path) {
+                continue;
+            }
+            match self.history.get(&path) {
+                Some(cur) if !cur.is_running() && h.is_running() => {}
+                _ => {
+                    self.history.insert(path, h);
+                }
+            }
+        }
+        let f = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        self.history_state = HistoryState::Loaded { since: f("since"), until: f("until"), truncated: v.get("truncated").and_then(Value::as_bool).unwrap_or(false) };
+        n
+    }
+
+    /// Drop history rows that started before `before` (unix seconds),
+    /// except runs still going.
+    pub fn prune_history(&mut self, before: f64) {
+        self.history.retain(|_, h| h.is_running() || h.started() >= before);
+    }
+
+    /// An agent's history, oldest first.
+    pub fn history_of(&self, agent_name: &str) -> Vec<&HistoryRun> {
+        let mut v: Vec<&HistoryRun> = self.history.values().filter(|h| h.agent == agent_name).collect();
+        v.sort_by(|a, b| a.started().total_cmp(&b.started()).then_with(|| a.run_id.cmp(&b.run_id)));
+        v
+    }
+
+    /// A `run:<id>` join's backlog: merged with the events held, the trace
+    /// folded again from all of them (the backlog may hold more than the
+    /// bounded list), then the list bounded again.
+    pub fn set_backlog(&mut self, run_id: &str, events: Vec<Event>) {
+        let path = run_path(run_id);
+        let mut all: Vec<Event> = self.events.remove(&path).map(Vec::from).unwrap_or_default();
+        for e in events {
+            let dup = match e.seq {
+                Some(s) => all.iter().any(|x| x.seq == Some(s)),
+                None => all.contains(&e),
+            };
+            if !dup {
+                all.push(e);
+            }
+        }
+        all.sort_by_key(|e| e.seq.unwrap_or(u64::MAX));
+        let trace = Trace::of(&all.iter().collect::<Vec<_>>());
+        let keep = all.len().saturating_sub(EVENTS_PER_RUN);
+        self.events.insert(path.clone(), all.into_iter().skip(keep).collect());
+        self.traces.insert(path, trace);
+        self.evict_traces();
+    }
+
+    pub fn trace_of(&self, run_id: &str) -> Option<&Trace> {
+        self.traces.get(&run_path(run_id))
+    }
+
+    fn evict_traces(&mut self) {
+        while self.traces.len() > TRACED_RUNS {
+            let victim = self
+                .traces
+                .iter()
+                .filter(|(k, _)| !self.runs.get(*k).is_some_and(Run::is_running))
+                .min_by(|a, b| a.1.last_at.unwrap_or(0.0).total_cmp(&b.1.last_at.unwrap_or(0.0)))
+                .map(|(k, _)| k.clone());
+            let Some(k) = victim else { break };
+            self.traces.remove(&k);
+            self.events.remove(&k);
+        }
     }
 
     /// The snapshot again, as the protocol shapes it.
@@ -297,6 +565,7 @@ impl Model {
     }
 
     pub fn upsert_run(&mut self, r: Run) {
+        self.history.insert(r.id.clone(), HistoryRun::from_run(&r));
         self.runs.insert(r.id.clone(), r);
     }
 
@@ -305,6 +574,8 @@ impl Model {
     pub fn remove_run(&mut self, run_id: &str) -> bool {
         let path = run_path(run_id);
         let had = self.runs.remove(&path).is_some();
+        let had = self.history.remove(&path).is_some() || had;
+        self.traces.remove(&path);
         self.events.remove(&path).is_some() || had
     }
 
@@ -321,9 +592,15 @@ impl Model {
         if dup {
             return false;
         }
+        let path = run_path(run_id);
+        let fresh = !self.traces.contains_key(&path);
+        self.traces.entry(path).or_default().fold(&e);
         list.push_back(e);
         while list.len() > EVENTS_PER_RUN {
             list.pop_front();
+        }
+        if fresh {
+            self.evict_traces();
         }
         true
     }
@@ -422,5 +699,76 @@ mod tests {
         }
         assert_eq!(m.events_of("1").len(), EVENTS_PER_RUN);
         assert_eq!(m.events_of("run/1").last().unwrap().seq, Some(299));
+    }
+
+    fn ev(seq: u64, kind: &str, turn: Option<u64>, tool: Option<&str>, tokens: Option<(u64, u64)>, cost: Option<f64>) -> Event {
+        Event { seq: Some(seq), at: Some((100 + seq).into()), kind: kind.into(), turn, tool: tool.map(String::from), tokens: tokens.map(|(i, o)| Tokens { input: i, out: o, ..Tokens::default() }), cost_usd: cost, summary: kind.into(), ..Event::default() }
+    }
+
+    #[test]
+    fn traces_fold_events_cumulatively_and_once() {
+        let mut m = Model::default();
+        m.add_event("r", ev(1, "init", None, None, None, None));
+        m.add_event("r", ev(2, "turn", Some(1), None, Some((1000, 100)), Some(0.01)));
+        m.add_event("r", ev(3, "tool", Some(1), Some("Bash"), None, None));
+        assert_eq!(m.trace_of("r").unwrap().tool.as_deref(), Some("Bash"));
+        m.add_event("r", Event { is_error: Some(true), ..ev(4, "tool_done", Some(1), Some("Bash"), None, None) });
+        m.add_event("r", ev(5, "turn", Some(2), None, Some((2500, 300)), Some(0.03)));
+        // A repeat is not counted again.
+        m.add_event("r", ev(3, "tool", Some(1), Some("Bash"), None, None));
+        let t = m.trace_of("run/r").unwrap();
+        assert_eq!((t.turns, t.tools, t.tool_errors, t.tokens_in, t.tokens_out, t.cost_usd, t.tool.clone()), (2, 1, 1, 2500, 300, Some(0.03), None));
+        assert_eq!((t.first_at, t.last_at), (Some(101.0), Some(105.0)));
+    }
+
+    #[test]
+    fn a_backlog_refolds_the_trace_from_everything() {
+        let mut m = Model::default();
+        // Live events seen first (the run node opened mid-run)...
+        m.add_event("r", ev(300, "tool", Some(101), Some("Read"), None, None));
+        // ...then the backlog: 300 events, more than the list keeps.
+        let backlog: Vec<Event> = (0..300).map(|i| if i % 3 == 0 { ev(i, "tool", Some(i / 3), Some("Grep"), None, None) } else { ev(i, "turn", Some(i / 3), None, None, None) }).collect();
+        m.set_backlog("r", backlog);
+        let t = m.trace_of("r").unwrap();
+        assert_eq!((t.tools, t.events, t.turns), (101, 301, 101));
+        assert_eq!(m.events_of("r").len(), EVENTS_PER_RUN);
+        assert_eq!(m.events_of("r").last().unwrap().seq, Some(300));
+    }
+
+    #[test]
+    fn history_merges_with_runs_and_survives_a_rejoin() {
+        let mut m = Model::from_snapshot(&json!({"source": {"name": "p", "protocol": 1}, "agents": [], "runs": [
+            {"id": "run/a", "run_id": "a", "agent": "x", "outcome": "succeeded", "started_at": 500}
+        ]}));
+        assert_eq!(m.history.len(), 1);
+        m.upsert_run(Run { id: "run/b".into(), run_id: "b".into(), agent: "x".into(), outcome: "running".into(), started_at: Some(600.into()), ..Run::default() });
+        let n = m.merge_history(&json!({"since": 0, "until": 700, "truncated": true, "runs": [
+            {"run_id": "a", "agent": "x", "outcome": "failed", "started_at": 500},
+            {"run_id": "b", "agent": "x", "outcome": "succeeded", "started_at": 600},
+            {"run_id": "c", "agent": "x", "outcome": "failed", "started_at": 100, "ended_at": 160, "failure_reason": "timeout"},
+            {"agent": "x"}
+        ]}));
+        assert_eq!(n, 4);
+        // Full records win over their rows.
+        assert_eq!(m.history["run/a"].outcome, "succeeded");
+        assert_eq!(m.history["run/b"].outcome, "running");
+        assert_eq!(m.history_of("x").iter().map(|h| h.run_id.as_str()).collect::<Vec<_>>(), ["c", "a", "b"]);
+        assert_eq!(m.history_state, HistoryState::Loaded { since: 0.0, until: 700.0, truncated: true });
+        // A finished run's push updates its row; a running row never replaces a finished one.
+        m.upsert_run(Run { id: "run/b".into(), run_id: "b".into(), agent: "x".into(), outcome: "succeeded".into(), started_at: Some(600.into()), ..Run::default() });
+        m.runs.remove("run/b");
+        m.merge_history(&json!({"runs": [{"run_id": "b", "agent": "x", "outcome": "running", "started_at": 600}]}));
+        assert_eq!(m.history["run/b"].outcome, "succeeded");
+        m.add_event("c", Event { seq: Some(1), kind: "turn".into(), turn: Some(3), ..Event::default() });
+        // A rejoin: the new snapshot's runs, the old history and traces kept.
+        let mut fresh = Model::from_snapshot(&json!({"agents": [], "runs": []}));
+        fresh.carry_over(m.clone());
+        assert_eq!(fresh.history.len(), 3);
+        assert_eq!(fresh.trace_of("c").unwrap().turns, 3);
+        fresh.prune_history(300.0);
+        assert!(!fresh.history.contains_key("run/c"));
+        // run_removed drops the row and the trace.
+        m.remove_run("c");
+        assert!(!m.history.contains_key("run/c") && m.trace_of("c").is_none());
     }
 }

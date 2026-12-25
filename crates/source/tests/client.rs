@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, finished_run};
-use battleground_source::{Client, Endpoint, Error, Event, Source, Status, Update, read_text};
+use battleground_source::{Client, Endpoint, Error, Event, HistoryState, Source, Status, Update, read_text};
 use serde_json::json;
 
 const T: Duration = Duration::from_secs(5);
@@ -261,4 +261,77 @@ fn run_removed_drops_the_run_and_repeats_are_harmless() {
     }
     assert!(!c.model().runs.contains_key("run/5555555555555555"));
     assert!(c.model().events_of("run/5555555555555555").is_empty());
+}
+
+#[test]
+fn history_is_asked_after_the_join_and_merged() {
+    let f = fake(None);
+    let c = ws(&f, None);
+    let rx = c.subscribe();
+    c.wait_connected(T).unwrap();
+    next(&rx, |u| matches!(u, Update::History));
+    let m = c.model();
+    assert!(matches!(m.history_state, HistoryState::Loaded { .. }), "{:?}", m.history_state);
+    // A week for each of the three agents, plus the snapshot's runs.
+    assert!(m.history_of("portal-review-database").len() > 20);
+    assert!(m.history.contains_key("run/d4e5f60718293a4b"));
+    let ask = &f.state.history_asks()[0];
+    let since = ask["since"].as_u64().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!((now - 7 * 86_400).abs_diff(since) < 60, "{ask}");
+    // An older run, known from the history only, opens with a timeline.
+    let old = m.history_of("morning-report")[0].run_id.clone();
+    let (run, events) = c.run(&old).wait(T).unwrap();
+    assert_eq!(run.agent, "morning-report");
+    assert!(events.len() > 3);
+    assert!(c.model().trace_of(&old).unwrap().turns >= 1);
+}
+
+#[test]
+fn a_source_without_history_degrades_to_snapshot_and_pushes() {
+    let f = fake(None);
+    f.state.set_history(false);
+    let c = ws(&f, None);
+    let rx = c.subscribe();
+    c.wait_connected(T).unwrap();
+    next(&rx, |u| matches!(u, Update::History));
+    let m = c.model();
+    assert!(matches!(&m.history_state, HistoryState::Unsupported(r) if r.contains("unknown event")), "{:?}", m.history_state);
+    assert_eq!(m.history.len(), m.runs.len());
+    // Pushes still land in the history.
+    let mut r = finished_run("o11y-triage", "abcdabcdabcdabcd", "succeeded", 1_766_500_000, 30, None);
+    r.subjects = vec![json!("x")];
+    f.state.push_run(r);
+    next(&rx, |u| matches!(u, Update::Run(_)));
+    assert!(c.model().history.contains_key("run/abcdabcdabcdabcd"));
+    assert_eq!(c.status(), Status::Connected);
+}
+
+#[test]
+fn the_fleet_roster_has_a_week_and_plays_live_runs() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let s = FakeState::new(battleground_source::fake::fleet_model(now, 1));
+    let f = FakeFleet::serve("127.0.0.1:0", s).unwrap();
+    let c = ws(&f, None);
+    let rx = c.subscribe();
+    c.wait_connected(T).unwrap();
+    next(&rx, |u| matches!(u, Update::History));
+    let m = c.model();
+    assert_eq!(m.agents.len(), 9);
+    // The 2-hourly observer: about 84 runs a week.
+    let obs = m.history_of("o11y-observer").len();
+    assert!((75..=90).contains(&obs), "{obs}");
+    let v = battleground_source::viz::compute(&m, now as f64, 0, |_| false);
+    assert!(v.kpis.runs24 > 10, "{:?}", v.kpis);
+    assert_eq!(v.clusters[0].label, "pr-review-*");
+    // A live run streams events, then ends.
+    let st = f.state.clone();
+    let h = std::thread::spawn(move || battleground_source::fake::play_live_run(&st, "o11y-triage", battleground_source::fake::Play { outcome: "failed", reason: Some("error_max_turns"), secs: 2.5, deadline: 30.0, subject: json!("x") }, 3));
+    next(&rx, |u| matches!(u, Update::Event { .. }));
+    let id = h.join().unwrap();
+    next(&rx, |u| matches!(u, Update::Run(r) if r.run_id == id && !r.is_running()));
+    let m = c.model();
+    let t = m.trace_of(&id).unwrap();
+    assert!(t.result.is_some() && t.events >= 2, "{t:?}");
+    assert_eq!(m.history[&format!("run/{id}")].outcome, "failed");
 }
