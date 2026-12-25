@@ -39,6 +39,9 @@ pub struct Inner {
     pub history: bool,
     /// `history` requests received.
     pub history_asks: Vec<Value>,
+    /// Close the channel (`phx_close`) on this many `history` requests
+    /// instead of answering (a source that crashes on it).
+    pub history_close: u32,
     /// Every `action` payload received.
     pub actions: Vec<Value>,
     pub joins: u64,
@@ -51,7 +54,7 @@ pub struct FakeState(pub Arc<Mutex<Inner>>);
 
 impl FakeState {
     pub fn new(model: Model) -> FakeState {
-        FakeState(Arc::new(Mutex::new(Inner { model, token: None, control: Control::Refuse, read: true, history: true, history_asks: Vec::new(), actions: Vec::new(), joins: 0, conns: Vec::new() })))
+        FakeState(Arc::new(Mutex::new(Inner { model, token: None, control: Control::Refuse, read: true, history: true, history_asks: Vec::new(), history_close: 0, actions: Vec::new(), joins: 0, conns: Vec::new() })))
     }
 
     pub fn with_token(self, t: &str) -> Self {
@@ -69,6 +72,10 @@ impl FakeState {
 
     pub fn set_history(&self, on: bool) {
         self.0.lock().unwrap().history = on;
+    }
+
+    pub fn set_history_close(&self, n: u32) {
+        self.0.lock().unwrap().history_close = n;
     }
 
     pub fn history_asks(&self) -> Vec<Value> {
@@ -133,6 +140,10 @@ impl FakeState {
             (_, "phx_leave") => reply("ok", json!({})),
             ("fleet", "history") => {
                 g.history_asks.push(f.payload.clone());
+                if g.history_close > 0 {
+                    g.history_close -= 1;
+                    return vec![Frame::new(f.join_ref.as_deref(), None, "fleet", "phx_close", json!({}))];
+                }
                 if !g.history {
                     return reply("error", json!({"reason": "unknown event \"history\""}));
                 }

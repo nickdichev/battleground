@@ -335,3 +335,30 @@ fn the_fleet_roster_has_a_week_and_plays_live_runs() {
     assert!(t.result.is_some() && t.events >= 2, "{t:?}");
     assert_eq!(m.history[&format!("run/{id}")].outcome, "failed");
 }
+
+#[test]
+fn a_close_during_history_retries_on_rejoin_then_gives_up() {
+    let f = fake(None);
+    // Closes once, then answers.
+    f.state.set_history_close(1);
+    let c = ws(&f, None);
+    let end = Instant::now() + T;
+    while !matches!(c.model().history_state, HistoryState::Loaded { .. }) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(c.model().history_state, HistoryState::Loaded { .. }), "{:?} asks {} joins {}", c.model().history_state, f.state.history_asks().len(), f.state.joins());
+    assert_eq!(f.state.history_asks().len(), 2);
+    // A source that always closes on it: asked three times, then not again.
+    let f = fake(None);
+    f.state.set_history_close(100);
+    let c = ws(&f, None);
+    let end = Instant::now() + Duration::from_secs(8);
+    while f.state.history_asks().len() < 3 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.wait_connected(T).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(f.state.history_asks().len(), 3);
+    assert!(matches!(c.model().history_state, HistoryState::Unsupported(_)));
+    assert_eq!(c.status(), Status::Connected);
+}

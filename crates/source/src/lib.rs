@@ -164,6 +164,11 @@ pub trait Source: Send + Sync {
     }
     /// The last snapshot plus the changes since.
     fn model(&self) -> Model;
+    /// The same, shared: no copy on the caller's thread when the source
+    /// keeps its model in an `Arc` (the client does).
+    fn model_arc(&self) -> Arc<Model> {
+        Arc::new(self.model())
+    }
     /// A new receiver of every change from now on.
     fn subscribe(&self) -> async_channel::Receiver<Update>;
     /// The source's own text view of a node (`read`).

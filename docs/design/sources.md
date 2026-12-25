@@ -186,8 +186,9 @@ Recorded here and in `console:README.md` as the plan asks.
    (the console: default 7 d, at most 31 d and 5000 rows, newest kept). The
    rows merge with the snapshot's runs and `run` pushes (`Model::history`).
    An `error` reply (an older source) is fine: the history is then what the
-   snapshot and pushes bring. If the channel closes while `history` is out,
-   the client doesn't ask again. A week is one frame of ~70 KB; the
+   snapshot and pushes bring ("unknown event": not asked again). If the
+   channel closes while `history` is out, the client asks again on the
+   rejoin, and stops after three closes in a row. A week is one frame of ~70 KB; the
    websocket client takes messages up to tungstenite's defaults (64 MiB).
 6. **Agent `timeout_sec`, `max_turns`; `live.tokens`** (cumulative
    `{in, out}`): used for bar heights and the elapsed-against-timeout meter.

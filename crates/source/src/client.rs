@@ -4,7 +4,7 @@
 //! transport; only the [`Wire`] differs.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,11 @@ enum Want {
     History,
 }
 
+/// Closes during a `history` request before the client stops asking.
+pub const HISTORY_CLOSES: u32 = 3;
+/// How often the engine drops history rows older than [`HISTORY_SPAN`].
+const PRUNE_EVERY: Duration = Duration::from_secs(30);
+
 /// How far back the `history` request asks (a week).
 pub const HISTORY_SPAN: f64 = 7.0 * 86_400.0;
 
@@ -99,17 +104,28 @@ fn now_secs() -> f64 {
 struct Shared {
     name: String,
     endpoint: Endpoint,
-    model: Mutex<Model>,
+    /// Copy on write: readers get an `Arc` (no copy on the caller's
+    /// thread); the engine copies when it changes a model someone holds.
+    model: Mutex<Arc<Model>>,
     status: Mutex<Status>,
     last_down: Mutex<Option<String>>,
     subs: Mutex<Vec<async_channel::Sender<Update>>>,
     stop: AtomicBool,
-    /// The channel closed while a `history` request was out: never ask
-    /// again on this client (an older source may crash on it).
+    /// The source answered `history` with "unknown event": never ask again
+    /// on this client.
     history_off: AtomicBool,
+    /// Channel closes in a row while a `history` request was out: asked
+    /// again on each rejoin, given up after [`HISTORY_CLOSES`] (a source
+    /// that crashes on it would otherwise loop).
+    history_closes: AtomicU32,
 }
 
 impl Shared {
+    fn edit<R>(&self, f: impl FnOnce(&mut Model) -> R) -> R {
+        let mut g = self.model.lock().unwrap();
+        f(Arc::make_mut(&mut g))
+    }
+
     fn tell(&self, u: Update) {
         self.subs.lock().unwrap().retain(|s| s.try_send(u.clone()).is_ok());
     }
@@ -148,12 +164,13 @@ impl Client {
         let shared = Arc::new(Shared {
             name: name.into(),
             endpoint,
-            model: Mutex::new(Model::default()),
+            model: Mutex::new(Arc::new(Model::default())),
             status: Mutex::new(Status::Connecting),
             last_down: Mutex::new(None),
             subs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             history_off: AtomicBool::new(false),
+            history_closes: AtomicU32::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let (ended_tx, ended) = mpsc::channel();
@@ -217,6 +234,10 @@ impl Source for Client {
     }
 
     fn model(&self) -> Model {
+        (**self.shared.model.lock().unwrap()).clone()
+    }
+
+    fn model_arc(&self) -> Arc<Model> {
         self.shared.model.lock().unwrap().clone()
     }
 
@@ -309,10 +330,19 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
     let join_sent = Instant::now();
     let mut last_beat = Instant::now();
     let mut beat_out: Option<Instant> = None;
+    let mut pruned = Instant::now();
 
     let reason = 'conn: loop {
         if shared.stop.load(Ordering::SeqCst) {
             break 'conn None;
+        }
+        if joined && pruned.elapsed() >= PRUNE_EVERY {
+            pruned = Instant::now();
+            let before = now_secs() - HISTORY_SPAN;
+            let stale = shared.model.lock().unwrap().history.values().any(|h| !h.is_running() && h.started() < before);
+            if stale {
+                shared.edit(|m| m.prune_history(before));
+            }
         }
         match wire.recv() {
             Ok(Some(text)) => {
@@ -323,10 +353,11 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                     let why = || resp.get("reason").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("{status}: {resp}"));
                     match want {
                         Want::Join if ok => {
-                            let ask = !shared.history_off.load(Ordering::SeqCst);
+                            let ask = !shared.history_off.load(Ordering::SeqCst) && shared.history_closes.load(Ordering::SeqCst) < HISTORY_CLOSES;
                             {
-                                let mut m = shared.model.lock().unwrap();
-                                let old = std::mem::take(&mut *m);
+                                let mut g = shared.model.lock().unwrap();
+                                let m = Arc::make_mut(&mut g);
+                                let old = std::mem::take(m);
                                 *m = Model::from_snapshot(resp);
                                 m.carry_over(old);
                                 m.prune_history(now_secs() - HISTORY_SPAN);
@@ -350,12 +381,18 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                         }
                         Want::History => {
                             {
-                                let mut m = shared.model.lock().unwrap();
+                                let mut g = shared.model.lock().unwrap();
+                                let m = Arc::make_mut(&mut g);
+                                shared.history_closes.store(0, Ordering::SeqCst);
                                 if ok {
                                     m.merge_history(resp);
                                     m.prune_history(now_secs() - HISTORY_SPAN);
                                 } else {
-                                    m.history_state = HistoryState::Unsupported(why());
+                                    let reason = why();
+                                    if reason.contains("unknown event") {
+                                        shared.history_off.store(true, Ordering::SeqCst);
+                                    }
+                                    m.history_state = HistoryState::Unsupported(reason);
                                 }
                             }
                             shared.tell(Update::History);
@@ -378,7 +415,8 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                                 match serde_json::from_value::<Run>(resp.get("run").cloned().unwrap_or_default()) {
                                     Ok(run) => {
                                         let events: Vec<Event> = resp.get("events").and_then(Value::as_array).into_iter().flatten().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
-                                        let mut m = shared.model.lock().unwrap();
+                                        let mut g = shared.model.lock().unwrap();
+                                        let m = Arc::make_mut(&mut g);
                                         m.upsert_run(run.clone());
                                         m.set_backlog(&run.id, events.clone());
                                         Ok((run, events))
@@ -399,7 +437,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                 }
                 if f.topic == "fleet" && matches!(f.event.as_str(), "phx_error" | "phx_close") {
                     if pending.values().any(|w| matches!(w, Want::History)) {
-                        shared.history_off.store(true, Ordering::SeqCst);
+                        shared.history_closes.fetch_add(1, Ordering::SeqCst);
                     }
                     break 'conn Some(format!("the source closed the channel ({})", f.event));
                 }
@@ -483,26 +521,26 @@ fn push(shared: &Shared, f: &Frame) {
     match f.event.as_str() {
         "agent" => {
             if let Ok(a) = serde_json::from_value::<Agent>(p.get("agent").cloned().unwrap_or_default()) {
-                shared.model.lock().unwrap().upsert_agent(a.clone());
+                shared.edit(|m| m.upsert_agent(a.clone()));
                 shared.tell(Update::Agent(a));
             }
         }
         "run" => {
             if let Ok(r) = serde_json::from_value::<Run>(p.get("run").cloned().unwrap_or_default()) {
-                shared.model.lock().unwrap().upsert_run(r.clone());
+                shared.edit(|m| m.upsert_run(r.clone()));
                 shared.tell(Update::Run(r));
             }
         }
         "run_removed" => {
             let Some(id) = p.get("run_id").and_then(Value::as_str).map(String::from).or_else(|| f.topic.strip_prefix("run:").map(String::from)) else { return };
-            if shared.model.lock().unwrap().remove_run(&id) {
+            if shared.edit(|m| m.remove_run(&id)) {
                 shared.tell(Update::RunRemoved(run_path(&id)));
             }
         }
         "event" => {
             let run_id = p.get("run_id").and_then(Value::as_str).map(String::from).or_else(|| f.topic.strip_prefix("run:").map(String::from));
             let (Some(run_id), Ok(e)) = (run_id, serde_json::from_value::<Event>(p.get("event").cloned().unwrap_or_default())) else { return };
-            let new = shared.model.lock().unwrap().add_event(&run_id, e.clone());
+            let new = shared.edit(|m| m.add_event(&run_id, e.clone()));
             if new {
                 shared.tell(Update::Event { run: run_path(&run_id), event: e });
             }

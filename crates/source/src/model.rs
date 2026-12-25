@@ -300,6 +300,12 @@ pub struct Trace {
     pub tool: Option<String>,
     /// The `result`/`error` event's summary, once there is one.
     pub result: Option<String>,
+    /// When it was last changed ([`Model::touch`] order): eviction takes the
+    /// least recently touched.
+    pub touched: u64,
+    /// Its backlog was asked for (`run:<id>`: a run node shows it): evicted
+    /// only after every other.
+    pub kept: bool,
 }
 
 impl Trace {
@@ -342,6 +348,11 @@ impl Trace {
             }
             _ => {}
         }
+    }
+
+    /// The counts only (what two traces of the same events share).
+    pub fn counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        (self.events, self.turns, self.tools, self.tool_errors, self.tokens_in, self.tokens_out)
     }
 
     pub fn of(events: &[&Event]) -> Trace {
@@ -417,6 +428,8 @@ pub struct Model {
     pub history_state: HistoryState,
     /// By run path: the trace folded from its events.
     pub traces: BTreeMap<String, Trace>,
+    /// A counter for [`Trace::touched`].
+    pub touches: u64,
 }
 
 /// The run node path for a raw run id.
@@ -458,11 +471,15 @@ impl Model {
     /// doesn't carry (the history, traces and events), under the new
     /// snapshot's runs.
     pub fn carry_over(&mut self, old: Model) {
+        // A run the old model saw running that the new snapshot doesn't list
+        // is gone (removed, or ended unseen): its row goes; the history reply,
+        // if the source has one, brings it back as it ended.
         for (k, h) in old.history {
+            if h.is_running() && !self.runs.contains_key(&k) {
+                continue;
+            }
             self.history.entry(k).or_insert(h);
         }
-        // A run the old model saw running and the new snapshot no longer
-        // lists stays as it was: the history reply that follows settles it.
         self.history_state = old.history_state;
         for (k, ev) in old.events {
             self.events.entry(k).or_insert(ev);
@@ -480,6 +497,11 @@ impl Model {
         let mut skipped = 0;
         let rows = parse_list::<HistoryRun>(v.get("runs"), &mut skipped);
         let n = rows.len();
+        // A row we hold as running, neither a live record nor in the reply,
+        // has ended or gone without us hearing: drop it.
+        let listed: std::collections::BTreeSet<String> = rows.iter().map(HistoryRun::path).collect();
+        let runs = &self.runs;
+        self.history.retain(|k, h| !h.is_running() || runs.contains_key(k) || listed.contains(k));
         for h in rows.into_iter().filter(|h| !h.run_id.is_empty()) {
             let path = h.path();
             if self.runs.contains_key(&path) {
@@ -526,24 +548,34 @@ impl Model {
             }
         }
         all.sort_by_key(|e| e.seq.unwrap_or(u64::MAX));
-        let trace = Trace::of(&all.iter().collect::<Vec<_>>());
+        let mut trace = Trace::of(&all.iter().collect::<Vec<_>>());
+        trace.kept = true;
+        trace.touched = self.touch();
         let keep = all.len().saturating_sub(EVENTS_PER_RUN);
         self.events.insert(path.clone(), all.into_iter().skip(keep).collect());
-        self.traces.insert(path, trace);
-        self.evict_traces();
+        self.traces.insert(path.clone(), trace);
+        self.evict_traces(&path);
+    }
+
+    fn touch(&mut self) -> u64 {
+        self.touches += 1;
+        self.touches
     }
 
     pub fn trace_of(&self, run_id: &str) -> Option<&Trace> {
         self.traces.get(&run_path(run_id))
     }
 
-    fn evict_traces(&mut self) {
+    /// Past [`TRACED_RUNS`]: drop the least recently touched trace (and its
+    /// events), never `spare` (the one just changed) nor a running run's;
+    /// a kept one (asked for by a run node) only when nothing else is left.
+    fn evict_traces(&mut self, spare: &str) {
         while self.traces.len() > TRACED_RUNS {
             let victim = self
                 .traces
                 .iter()
-                .filter(|(k, _)| !self.runs.get(*k).is_some_and(Run::is_running))
-                .min_by(|a, b| a.1.last_at.unwrap_or(0.0).total_cmp(&b.1.last_at.unwrap_or(0.0)))
+                .filter(|(k, _)| k.as_str() != spare && !self.runs.get(*k).is_some_and(Run::is_running))
+                .min_by_key(|(_, t)| (t.kept, t.touched))
                 .map(|(k, _)| k.clone());
             let Some(k) = victim else { break };
             self.traces.remove(&k);
@@ -594,13 +626,17 @@ impl Model {
         }
         let path = run_path(run_id);
         let fresh = !self.traces.contains_key(&path);
-        self.traces.entry(path).or_default().fold(&e);
+        self.touches += 1;
+        let tick = self.touches;
+        let t = self.traces.entry(path.clone()).or_default();
+        t.fold(&e);
+        t.touched = tick;
         list.push_back(e);
         while list.len() > EVENTS_PER_RUN {
             list.pop_front();
         }
         if fresh {
-            self.evict_traces();
+            self.evict_traces(&path);
         }
         true
     }
@@ -770,5 +806,43 @@ mod tests {
         // run_removed drops the row and the trace.
         m.remove_run("c");
         assert!(!m.history.contains_key("run/c") && m.trace_of("c").is_none());
+    }
+
+    #[test]
+    fn a_backlog_just_loaded_is_not_evicted_and_kept_ones_go_last() {
+        let mut m = Model::default();
+        // A full set of traces, all with recent events.
+        for i in 0..TRACED_RUNS as u64 {
+            m.add_event(&format!("r{i}"), Event { seq: Some(1), at: Some((10_000 + i).into()), kind: "turn".into(), ..Event::default() });
+        }
+        // An old run's backlog (its events the oldest of all) comes in.
+        m.set_backlog("old", vec![Event { seq: Some(1), at: Some(5.into()), kind: "turn".into(), turn: Some(2), ..Event::default() }]);
+        assert_eq!(m.trace_of("old").unwrap().turns, 2);
+        assert_eq!(m.traces.len(), TRACED_RUNS);
+        // The least recently touched went instead.
+        assert!(m.trace_of("r0").is_none());
+        // More live traffic evicts unkept ones before the kept one.
+        for i in 0..10u64 {
+            m.add_event(&format!("n{i}"), Event { seq: Some(1), at: Some(1.into()), kind: "turn".into(), ..Event::default() });
+        }
+        assert!(m.trace_of("old").is_some());
+        assert!(m.trace_of("r10").is_none());
+    }
+
+    #[test]
+    fn running_rows_nobody_lists_any_more_are_dropped() {
+        let mut m = Model::default();
+        m.upsert_run(Run { id: "run/gone".into(), run_id: "gone".into(), agent: "x".into(), outcome: "running".into(), started_at: Some(10.into()), ..Run::default() });
+        m.upsert_run(Run { id: "run/still".into(), run_id: "still".into(), agent: "x".into(), outcome: "running".into(), started_at: Some(20.into()), ..Run::default() });
+        // A rejoin whose snapshot lists only one of them.
+        let mut fresh = Model::from_snapshot(&json!({"runs": [{"id": "run/still", "run_id": "still", "agent": "x", "outcome": "running", "started_at": 20}]}));
+        fresh.carry_over(m);
+        assert!(!fresh.history.contains_key("run/gone"));
+        assert!(fresh.history.contains_key("run/still"));
+        // A running row with no record, not in a history reply, goes too.
+        fresh.history.insert("run/orphan".into(), HistoryRun { run_id: "orphan".into(), agent: "x".into(), outcome: "running".into(), ..HistoryRun::default() });
+        fresh.merge_history(&json!({"since": 0, "until": 30, "truncated": false, "runs": []}));
+        assert!(!fresh.history.contains_key("run/orphan"));
+        assert!(fresh.history.contains_key("run/still"));
     }
 }

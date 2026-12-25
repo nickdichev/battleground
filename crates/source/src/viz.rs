@@ -115,6 +115,10 @@ pub struct LiveView {
     pub run: String,
     pub tool: Option<String>,
     pub turn: u64,
+    /// When it started (unix s): the elapsed time is drawn from it, so a
+    /// redraw needs no recompute.
+    pub started: f64,
+    /// At [`FleetViz::at`].
     pub elapsed: f64,
     pub timeout: f64,
     pub cost: Option<f64>,
@@ -228,10 +232,78 @@ pub fn subject_label(v: &Value) -> String {
     }
 }
 
-/// The trigger chip: `⚡ webhook`, `⏱ 07:00`, `▸ manual`.
+/// A systemd `OnCalendar` in a few words, for the common forms:
+/// `*-*-* 00/2:10:00 UTC` → `every 2h :10`, `Mon..Fri *-*-* 08:00:00
+/// America/Los_Angeles` → `Mon–Fri 08:00 PT`, `*-*-* 07:00:00` → `daily
+/// 07:00`; anything else as it is.
+pub fn humanize_calendar(cal: &str) -> String {
+    let parts: Vec<&str> = cal.split_whitespace().collect();
+    if parts.is_empty() {
+        return cal.to_string();
+    }
+    let zone = |z: &str| -> Option<&'static str> {
+        Some(match z {
+            "UTC" | "Etc/UTC" => "UTC",
+            "America/Los_Angeles" | "US/Pacific" | "PST8PDT" => "PT",
+            "America/New_York" | "US/Eastern" | "EST5EDT" => "ET",
+            "America/Chicago" | "US/Central" => "CT",
+            "Europe/London" => "UK",
+            "Europe/Berlin" | "Europe/Paris" | "CET" => "CET",
+            _ => return None,
+        })
+    };
+    let (mut rest, mut tz) = (&parts[..], None);
+    if let Some(last) = rest.last()
+        && let Some(z) = zone(last)
+    {
+        tz = Some(z);
+        rest = &rest[..rest.len() - 1];
+    } else if rest.last().is_some_and(|l| l.contains('/') && l.chars().next().is_some_and(char::is_alphabetic)) {
+        return cal.to_string();
+    }
+    let days = match rest.first() {
+        Some(d) if d.chars().next().is_some_and(char::is_alphabetic) => {
+            let d = *d;
+            rest = &rest[1..];
+            Some(d.replace("..", "–").replace(',', ", "))
+        }
+        _ => None,
+    };
+    if rest.first() == Some(&"*-*-*") {
+        rest = &rest[1..];
+    }
+    let [time] = rest else { return cal.to_string() };
+    let f: Vec<&str> = time.split(':').collect();
+    if f.len() < 2 || f.len() > 3 || f.get(2).is_some_and(|s| *s != "00" && *s != "0") {
+        return cal.to_string();
+    }
+    let (h, m) = (f[0], f[1]);
+    let num = |s: &str| s.parse::<u32>().ok();
+    let words = if let Some((start, step)) = h.split_once('/') {
+        let (Some(_), Some(step), Some(m)) = (num(start), num(step), num(m)) else { return cal.to_string() };
+        // Every N hours: the zone barely matters.
+        let every = if step == 1 { "hourly".to_string() } else { format!("every {step}h") };
+        return match days {
+            Some(d) => format!("{d} {every} :{m:02}"),
+            None => format!("{every} :{m:02}"),
+        };
+    } else if h == "*" {
+        let Some(m) = num(m) else { return cal.to_string() };
+        format!("hourly :{m:02}")
+    } else {
+        let (Some(h), Some(m)) = (num(h), num(m)) else { return cal.to_string() };
+        format!("{} {h:02}:{m:02}", days.clone().unwrap_or_else(|| "daily".into()))
+    };
+    match tz {
+        Some(z) => format!("{words} {z}"),
+        None => words,
+    }
+}
+
+/// The trigger chip: `⚡ webhook`, `⏱ every 2h :10`, `▸ manual`.
 pub fn trigger_label(a: &Agent) -> String {
     let Some(t) = &a.trigger else { return "? trigger".into() };
-    let detail = t.on_calendar.clone().filter(|c| !c.is_empty()).or_else(|| t.extra.get("path").or_else(|| t.extra.get("event")).and_then(Value::as_str).map(String::from));
+    let detail = t.on_calendar.as_deref().filter(|c| !c.is_empty()).map(humanize_calendar).or_else(|| t.extra.get("path").or_else(|| t.extra.get("event")).and_then(Value::as_str).map(String::from));
     match t.kind.as_str() {
         "timer" => format!("⏱ {}", detail.unwrap_or_else(|| "timer".into())),
         "webhook" => format!("⚡ {}", detail.unwrap_or_else(|| "webhook".into())),
@@ -240,10 +312,24 @@ pub fn trigger_label(a: &Agent) -> String {
     }
 }
 
-/// An agent's timeout: the agent's `timeout_sec` (the console's; or `timeout_secs`, `timeout`), else
-/// what its runs' deadlines say, else [`DEFAULT_TIMEOUT`].
+/// The timeout the agent declares (`timeout_sec`, the console's; or
+/// `timeout_secs`, `timeout`).
+pub fn configured_timeout(a: &Agent) -> Option<f64> {
+    ["timeout_sec", "timeout_secs", "timeout_s", "timeout"].iter().find_map(|k| a.extra.get(*k).and_then(Value::as_f64)).filter(|t| *t > 0.0)
+}
+
+/// A run's timeout: the agent's declared one, else the run's deadline
+/// minus its start, else `fallback`.
+pub fn run_timeout(a: Option<&Agent>, r: &Run, fallback: f64) -> f64 {
+    a.and_then(configured_timeout)
+        .or_else(|| r.deadline_at.as_ref().and_then(|d| d.as_f64()).map(|d| d - r.started()).filter(|t| *t > 0.0))
+        .unwrap_or(fallback)
+}
+
+/// An agent's timeout: [`configured_timeout`], else what its runs'
+/// deadlines say, else [`DEFAULT_TIMEOUT`].
 pub fn agent_timeout(a: Option<&Agent>, runs: &[&HistoryRun]) -> f64 {
-    if let Some(t) = a.and_then(|a| ["timeout_sec", "timeout_secs", "timeout_s", "timeout"].iter().find_map(|k| a.extra.get(*k).and_then(Value::as_f64))).filter(|t| *t > 0.0) {
+    if let Some(t) = a.and_then(configured_timeout) {
         return t;
     }
     runs.iter()
@@ -327,21 +413,33 @@ pub fn compute(m: &Model, now: f64, tz_offset: i64, seen: impl Fn(&str) -> bool)
     let mut agents: Vec<&Agent> = m.agents.values().collect();
     agents.sort_by(|a, b| (a.host.as_deref(), &a.name).cmp(&(b.host.as_deref(), &b.name)));
     let mut out = FleetViz { at: now, ..FleetViz::default() };
+    // One pass over the history, by agent (not agents × rows).
+    let mut by_agent: BTreeMap<&str, Vec<&HistoryRun>> = BTreeMap::new();
+    for h in m.history.values() {
+        by_agent.entry(h.agent.as_str()).or_default().push(h);
+    }
+    for v in by_agent.values_mut() {
+        v.sort_by(|a, b| a.started().total_cmp(&b.started()).then_with(|| a.run_id.cmp(&b.run_id)));
+    }
+    let mut live_by: BTreeMap<&str, Vec<&Run>> = BTreeMap::new();
+    for r in m.runs.values().filter(|r| r.is_running()) {
+        live_by.entry(r.agent.as_str()).or_default().push(r);
+    }
     for a in agents {
-        let hist = m.history_of(&a.name);
+        let hist = by_agent.remove(a.name.as_str()).unwrap_or_default();
         let timeout = agent_timeout(Some(a), &hist);
-        let mut live_runs: Vec<&Run> = m.runs_of(&a.name).into_iter().filter(|r| r.is_running()).collect();
+        let mut live_runs: Vec<&Run> = live_by.remove(a.name.as_str()).unwrap_or_default();
         live_runs.sort_by(|x, y| y.started().total_cmp(&x.started()));
         let live = live_runs.first().map(|r| {
             let trace = m.trace_of(&r.id);
             let l = r.live.as_ref();
-            let run_timeout = r.deadline_at.as_ref().and_then(|d| d.as_f64()).map(|d| d - r.started()).filter(|t| *t > 0.0).unwrap_or(timeout);
             LiveView {
                 run: r.id.clone(),
                 tool: l.and_then(|l| l.tool.clone()).or_else(|| trace.and_then(|t| t.tool.clone())),
                 turn: l.and_then(|l| l.turn).unwrap_or(0).max(trace.map_or(0, |t| t.turns)),
+                started: r.started(),
                 elapsed: (now - r.started()).max(0.0),
-                timeout: run_timeout,
+                timeout: run_timeout(Some(a), r, timeout),
                 cost: l.and_then(|l| l.cost_usd).or(trace.and_then(|t| t.cost_usd)).or(r.cost_usd),
                 subject: r.subjects.first().map(subject_label).unwrap_or_else(|| trigger_label(a)),
                 more: live_runs.len() - 1,
@@ -560,6 +658,29 @@ mod tests {
         let v = compute(&m, NOW, 0, |p| p == "run/f1");
         assert_eq!(v.agent("agent/solo").unwrap().state, State::Last(Class::Fail));
         assert_eq!(v.kpis.needs, 0);
+    }
+
+    #[test]
+    fn calendars_in_words() {
+        assert_eq!(humanize_calendar("*-*-* 00/2:10:00 UTC"), "every 2h :10");
+        assert_eq!(humanize_calendar("Mon..Fri *-*-* 08:00:00 America/Los_Angeles"), "Mon–Fri 08:00 PT");
+        assert_eq!(humanize_calendar("Mon..Fri 07:30"), "Mon–Fri 07:30");
+        assert_eq!(humanize_calendar("*-*-* 07:00:00"), "daily 07:00");
+        assert_eq!(humanize_calendar("*-*-* *:15:00"), "hourly :15");
+        assert_eq!(humanize_calendar("every 2h :10"), "every 2h :10");
+        assert_eq!(humanize_calendar("*-*-01 04:00:00"), "*-*-01 04:00:00");
+        assert_eq!(humanize_calendar("Sat 03:00 Asia/Tokyo"), "Sat 03:00 Asia/Tokyo");
+        assert_eq!(humanize_calendar("weekly"), "weekly");
+    }
+
+    #[test]
+    fn the_declared_timeout_wins_over_the_deadline() {
+        let mut a = agent("x");
+        let r = Run { started_at: Some(1000.into()), deadline_at: Some(2800.into()), ..Run::default() };
+        assert_eq!(run_timeout(Some(&a), &r, 60.0), 1800.0);
+        a.extra.insert("timeout_sec".into(), json!(1500));
+        assert_eq!(run_timeout(Some(&a), &r, 60.0), 1500.0);
+        assert_eq!(run_timeout(None, &Run::default(), 60.0), 60.0);
     }
 
     #[test]
