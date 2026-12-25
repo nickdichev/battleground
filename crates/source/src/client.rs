@@ -93,6 +93,7 @@ struct Shared {
     endpoint: Endpoint,
     model: Mutex<Model>,
     status: Mutex<Status>,
+    last_down: Mutex<Option<String>>,
     subs: Mutex<Vec<async_channel::Sender<Update>>>,
     stop: AtomicBool,
 }
@@ -103,6 +104,11 @@ impl Shared {
     }
 
     fn set_status(&self, s: Status) {
+        match &s {
+            Status::Down { reason } => *self.last_down.lock().unwrap() = Some(reason.clone()),
+            Status::Connected => *self.last_down.lock().unwrap() = None,
+            Status::Connecting => {}
+        }
         let changed = {
             let mut cur = self.status.lock().unwrap();
             let changed = *cur != s;
@@ -133,6 +139,7 @@ impl Client {
             endpoint,
             model: Mutex::new(Model::default()),
             status: Mutex::new(Status::Connecting),
+            last_down: Mutex::new(None),
             subs: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
         });
@@ -191,6 +198,10 @@ impl Source for Client {
 
     fn status(&self) -> Status {
         self.shared.status.lock().unwrap().clone()
+    }
+
+    fn last_down(&self) -> Option<String> {
+        self.shared.last_down.lock().unwrap().clone()
     }
 
     fn model(&self) -> Model {

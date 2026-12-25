@@ -152,6 +152,10 @@ pub trait Source: Send + Sync {
     /// Where it is, for status lines (never a token).
     fn describe(&self) -> String;
     fn status(&self) -> Status;
+    /// Why the line last went down, kept while it reconnects (`Connecting`).
+    fn last_down(&self) -> Option<String> {
+        None
+    }
     /// The last snapshot plus the changes since.
     fn model(&self) -> Model;
     /// A new receiver of every change from now on.
@@ -174,7 +178,7 @@ pub trait Source: Send + Sync {
                 s if Instant::now() >= end => {
                     return Err(match s {
                         Status::Down { reason } => Error::Down(reason),
-                        _ => Error::Timeout,
+                        _ => self.last_down().map_or(Error::Timeout, Error::Down),
                     });
                 }
                 _ => {}
