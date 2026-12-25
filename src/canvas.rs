@@ -1885,6 +1885,19 @@ impl CanvasView {
                 self.demo_fit_all(viewport);
                 Some(("after", 800))
             }
+            // BG_SHOT_SCENE=fleetlive: the configured sources (a real console),
+            // not the scene's fake one. Wait for the snapshot, then two shots.
+            ("fleetlive", 0) => Some(("connect", 3000)),
+            ("fleetlive", 1) => {
+                self.sync_fleet();
+                self.demo_fit_all(viewport);
+                Some(("real", 800))
+            }
+            ("fleetlive", 2) => {
+                self.sync_fleet();
+                self.demo_fit_all(viewport);
+                Some(("real-later", 6000))
+            }
             ("agents", 0) => {
                 self.demo_fit_all(viewport);
                 Some(("fit", 300))
