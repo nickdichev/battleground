@@ -1074,6 +1074,15 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        // ⏎ on a focused run node: Step in (as its button says).
+        if typing_target.is_none() && plain && !ks.modifiers.shift && ks.key == "enter"
+            && let Some(id) = self.focused_node.filter(|id| self.node_index(*id).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")))
+        {
+            self.source_action(id, "step_in", cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if typing_target.is_none() && plain && (ks.key_char.as_deref() == Some("?") || ks.key == "?") {
             self.show_help = !self.show_help;
             cx.stop_propagation();

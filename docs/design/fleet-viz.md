@@ -19,27 +19,43 @@ Screenshots: `docs/fleet/viz/` (`BG_SHOT_SCENE=fleetviz`, below).
    never replaced by a running one). `run_removed` drops the row. Rows older
    than 7 days are pruned. A reconnect keeps the history and asks again.
    - A source that answers `error` (an older console) leaves the history to
-     the snapshot's runs plus pushes (`HistoryState::Unsupported`). If the
-     channel *closes* while `history` is out, the client never asks again.
+     the snapshot's runs plus pushes (`HistoryState::Unsupported`); an
+     "unknown event" reply stops the client asking. If the channel *closes*
+     while `history` is out, it asks again on the rejoin, and gives up after
+     three closes in a row. A rejoin drops running rows the new snapshot
+     doesn't list, and a `history` reply drops running rows it doesn't list
+     (unless held as live records), so nothing stays "running" forever.
 3. Every `event` push folds into the run's **trace** (`Model::traces`):
    turns, tool calls, tool errors, cumulative tokens and cost (the digest's
    `tokens` and `cost_usd` are running totals), first and last event, the
    tool running now, the result. Events per run stay bounded (200); the
-   counts don't. Traces are kept for 256 runs (finished ones evicted first).
+   counts don't. Traces are kept for 256 runs: the least recently touched
+   goes first, never a running run's or the one just loaded, and a run
+   node's (joined) trace only after every other; a run node whose trace was
+   evicted asks for its backlog again.
 4. Opening a run node joins **`run:<id>`**: its backlog is merged with what
    is held and the trace is folded again from all of it.
-5. On each update (coalesced per burst) and once a second while something is
-   live, the app computes a **`FleetViz`** per source
+5. The app takes the model as an `Arc` (the client keeps it copy-on-write,
+   so the copy happens on the source's thread, not the UI's). On each
+   update (coalesced per burst) and every 30 s, it computes a **`FleetViz`**
+   per source (one pass over the history, grouped by agent)
    (`viz::compute`): per agent its state, the 24 h and 12 h strips, the
    7 × 24 heat grid, rates, spend, what needs the user; per source the KPI
    row and the clusters. Frames only paint it: no per-frame work over the
-   week of history (≈1000 runs for 9 agents).
+   week of history (≈1000 runs for 9 agents). While a run is live the app
+   redraws once a second; elapsed times are drawn from start times. Run
+   nodes borrow their events and trace and use a timeout worked out on
+   update. The client drops rows past 7 days every 30 s, and the heat
+   grid's local UTC offset is read again every 30 s (summer time).
 
 Outcome classes: `succeeded` green `#3fb950`, `failed` red `#f85149`,
 **timeout** (`failed` whose `failure_reason` says timeout) amber `#d29922`,
 `interrupted` grey `#7d8590`, running blue `#4aa8ff`; accent `#a78bfa`. An
 agent's timeout is its `timeout_sec` (the console sends it), else what its
-runs' deadlines say, else 30 min; strip bars are as tall as duration over
+runs' deadlines say, else 30 min; a run's is the agent's `timeout_sec`, else
+its deadline − start. Timer triggers are put in words (`*-*-* 00/2:10:00
+UTC` → `every 2h :10`, `Mon..Fri *-*-* 08:00:00 America/Los_Angeles` →
+`Mon–Fri 08:00 PT`), other calendars shown as they are; strip bars are as tall as duration over
 timeout.
 
 ## E: semantic zoom
@@ -111,6 +127,7 @@ while the run has no node: the jump opens the run node and focuses it
 | ⌘J | next thing that needs you; a failed fleet run opens its run node |
 | double-click an agent · click a card's footer | open its run node (live, else the one needing you, else the latest) |
 | ⌘W · × | close the focused run node |
+| ⏎ (a run node focused) | Step in |
 
 ## Screenshots (`BG_SHOT_SCENE=fleetviz`)
 

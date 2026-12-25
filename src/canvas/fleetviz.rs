@@ -263,7 +263,8 @@ impl CanvasView {
         let foot_row = |l: gpui::Div, r: gpui::Div| div().flex().justify_between().gap(s(8.)).child(l.min_w_0().truncate()).child(r.flex_none());
         let footer: gpui::Div = match &a.live {
             Some(l) => {
-                let pct = (l.elapsed / l.timeout).clamp(0.0, 1.0) as f32;
+                let elapsed = (fleet::now_secs() - l.started).max(0.0);
+                let pct = (elapsed / l.timeout).clamp(0.0, 1.0) as f32;
                 let bar = if pct > 0.8 { pal::TIMEOUT } else { pal::RUN };
                 div()
                     .flex()
@@ -271,7 +272,7 @@ impl CanvasView {
                     .gap(s(4.))
                     .child(foot_row(
                         mono(11.5, pal::RUN).child(l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| if l.turn > 0 { format!("turn {} · thinking", l.turn) } else { "starting…".into() })),
-                        mono(11.5, pal::DIM).child(format!("t{} · {}", l.turn, viz::fmt_dur(l.elapsed))),
+                        mono(11.5, pal::DIM).child(format!("t{} · {}", l.turn, viz::fmt_dur(elapsed))),
                     ))
                     .child(div().h(s(4.)).w_full().rounded(s(3.)).bg(c(pal::PANEL2)).child(div().h_full().w(px(inner * pct)).rounded(s(3.)).bg(c(bar))))
                     .child(foot_row(
@@ -453,27 +454,28 @@ impl CanvasView {
         let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col)).whitespace_nowrap();
         let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
         let Some(m) = self.fleet_model(&addr.source) else { return div().into_any_element() };
-        let Some(r) = m.runs.get(&addr.path).cloned() else {
+        let Some(r) = m.runs.get(&addr.path) else {
             return div().flex_1().p(u(14.)).child(mono(12., pal::DIM).child("loading the run (run:<id> join)…")).into_any_element();
         };
-        let agent = m.agents.get(&r.agent_path()).cloned();
-        let trace = m.trace_of(&r.id).cloned().unwrap_or_default();
-        let events: Vec<_> = m.events_of(&r.id).into_iter().cloned().collect();
+        // Borrowed from the model as of the last update: no copies per frame.
+        let agent = m.agents.get(&r.agent_path());
+        let empty = battleground_source::Trace::default();
+        let trace = m.trace_of(&r.id).unwrap_or(&empty);
+        let events = m.events.get(&r.id);
         let class = viz::class(&r.outcome, r.failure_reason.as_deref());
         let running = r.is_running();
         let now = fleet::now_secs();
         let started = r.started();
         let ended = text::num(&r.ended_at);
         let elapsed = (ended.unwrap_or(now) - started).max(0.0);
-        let hist = m.history_of(&r.agent);
-        let timeout = r.deadline_at.as_ref().and_then(|d| d.as_f64()).map(|d| d - started).filter(|t| *t > 0.0).unwrap_or_else(|| viz::agent_timeout(agent.as_ref(), &hist));
+        let timeout = self.fleet.open_runs.iter().find(|o| o.node == id).map_or(viz::DEFAULT_TIMEOUT, |o| o.timeout);
         let pct = (elapsed / timeout).clamp(0.0, 1.0) as f32;
         let live = r.live.clone().unwrap_or_default();
         let turns = trace.turns.max(r.turns.unwrap_or(0)).max(live.turn.unwrap_or(0));
         let (tin, tout) = live.tokens.as_ref().map_or((trace.tokens_in, trace.tokens_out), |t| (t.input.max(trace.tokens_in), t.out.max(trace.tokens_out)));
         let cost = r.cost_usd.or(live.cost_usd).or(trace.cost_usd);
-        let subject = r.subjects.first().map(viz::subject_label).unwrap_or_else(|| agent.as_ref().map(viz::trigger_label).unwrap_or_default());
-        let host = r.host.clone().or_else(|| agent.as_ref().and_then(|a| a.host.clone())).unwrap_or_default();
+        let subject = r.subjects.first().map(viz::subject_label).unwrap_or_else(|| agent.map(viz::trigger_label).unwrap_or_default());
+        let host = r.host.clone().or_else(|| agent.and_then(|a| a.host.clone())).unwrap_or_default();
         let session = r.session_id.clone().unwrap_or_else(|| "-".into());
         let st = if running { State::Live } else { State::Last(class) };
 
@@ -483,7 +485,8 @@ impl CanvasView {
         let row_h = 18.;
         let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. };
         let rows = ((trace_h / row_h) as usize).max(3);
-        let shown: Vec<_> = events.iter().rev().take(rows).rev().collect();
+        let mut shown: Vec<&battleground_source::Event> = events.map(|ev| ev.iter().rev().take(rows).collect()).unwrap_or_default();
+        shown.reverse();
         let fade = shown.len().min(4);
         let trace_rows = shown.iter().enumerate().map(|(k, e)| {
             let (label, col) = match e.kind.as_str() {
@@ -554,7 +557,7 @@ impl CanvasView {
             .child(div().mt(u(5.)).h(u(4.)).w_full().rounded(u(3.)).bg(c(0x0f1217)).child(div().h_full().w(gpui::relative(pct)).rounded(u(3.)).bg(c(bar_col))));
         let tools = if trace.tool_errors > 0 { format!("{} · {}✗", trace.tools, trace.tool_errors) } else { trace.tools.to_string() };
         let tokens = div().flex().gap(u(6.)).child(big(viz::kilo(tin), c(pal::TEXT))).child(big(format!("/ {}", viz::kilo(tout)), c(pal::DIM)));
-        let has_step_in = agent.as_ref().is_some_and(|a| a.actions.iter().any(|x| x == "step_in"));
+        let has_step_in = agent.is_some_and(|a| a.actions.iter().any(|x| x == "step_in"));
         let pinned = self.fleet.open_runs.iter().any(|o| o.node == id && o.pinned);
         let held = self.fleet.pending_spawn.as_ref().filter(|(nid, ..)| *nid == id).map(|(_, _, s)| s.argv.join(" "));
         let btn = move |label: &str, primary: bool, enabled: bool| {

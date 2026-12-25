@@ -82,6 +82,9 @@ pub struct OpenRun {
     pub node: usize,
     pub agent: String,
     pub pinned: bool,
+    /// Its timeout (the agent's `timeout_sec`, else deadline − start, else
+    /// the agent's usual), worked out on update, not per frame.
+    pub timeout: f64,
 }
 
 /// A run that failed or timed out live.
@@ -231,6 +234,7 @@ impl CanvasView {
                         .update(cx, |v, cx| {
                             v.fleet_updates(&name, &batch, cx);
                             v.sync_fleet();
+                            v.refetch_evicted(cx);
                             cx.notify();
                         })
                         .is_err()
@@ -272,36 +276,31 @@ impl CanvasView {
                     if r.is_running() {
                         self.fleet.live.insert(addr);
                     } else if self.fleet.live.remove(&addr) {
-                        let class = viz::class(&r.outcome, r.failure_reason.as_deref());
-                        if class.bad() {
-                            let dur = match (source::text::num(&r.started_at), source::text::num(&r.ended_at)) {
-                                (Some(a), Some(b)) => viz::fmt_dur(b - a),
-                                _ => String::new(),
-                            };
-                            let subject = r.subjects.first().map(viz::subject_label).unwrap_or_default();
-                            let mut parts: Vec<String> = [subject, dur].into_iter().filter(|s| !s.is_empty()).collect();
-                            if let Some(t) = r.turns {
-                                parts.push(format!("{t} turn{}", if t == 1 { "" } else { "s" }));
-                            }
-                            if let Some(c) = r.cost_usd {
-                                parts.push(format!("${c:.2}"));
-                            }
-                            self.fleet.toasts.retain(|t| t.run != addr);
-                            self.fleet.toasts.push(Toast { run: addr, agent: r.agent.clone(), class, line: parts.join(" · "), at: Instant::now() });
-                            // At most three at once: the oldest goes.
-                            while self.fleet.toasts.len() > 3 {
-                                self.fleet.toasts.remove(0);
-                            }
-                        }
+                        self.raise_toast(addr, r);
                     }
                 }
                 Update::RunRemoved(path) => {
                     self.fleet.live.remove(&NodeAddr::new(src, path));
                 }
                 Update::Snapshot => {
-                    // Runs the new snapshot shows running count as seen live.
+                    // Reconcile what we saw running with the new snapshot: a
+                    // run that ended while we were away (failed: a toast), or
+                    // that it no longer lists, stops counting as live.
                     if let Some(s) = self.fleet_source(src) {
-                        let m = s.model();
+                        let m = s.model_arc();
+                        let was: Vec<NodeAddr> = self.fleet.live.iter().filter(|a| a.source == src).cloned().collect();
+                        for a in was {
+                            match m.runs.get(&a.path) {
+                                Some(r) if r.is_running() => {}
+                                Some(r) => {
+                                    self.fleet.live.remove(&a);
+                                    self.raise_toast(a, r);
+                                }
+                                None => {
+                                    self.fleet.live.remove(&a);
+                                }
+                            }
+                        }
                         for r in m.runs.values().filter(|r| r.is_running()) {
                             self.fleet.live.insert(NodeAddr::new(src, &r.id));
                         }
@@ -317,15 +316,60 @@ impl CanvasView {
         }
     }
 
-    /// Once a second. Returns whether to redraw.
+    /// A run that the app saw running ended: a toast when it failed or timed out.
+    fn raise_toast(&mut self, addr: NodeAddr, r: &source::Run) {
+        let class = viz::class(&r.outcome, r.failure_reason.as_deref());
+        if !class.bad() {
+            return;
+        }
+        let dur = match (source::text::num(&r.started_at), source::text::num(&r.ended_at)) {
+            (Some(a), Some(b)) => viz::fmt_dur(b - a),
+            _ => String::new(),
+        };
+        let subject = r.subjects.first().map(viz::subject_label).unwrap_or_default();
+        let mut parts: Vec<String> = [subject, dur].into_iter().filter(|s| !s.is_empty()).collect();
+        if let Some(t) = r.turns {
+            parts.push(format!("{t} turn{}", if t == 1 { "" } else { "s" }));
+        }
+        if let Some(c) = r.cost_usd {
+            parts.push(format!("${c:.2}"));
+        }
+        self.fleet.toasts.retain(|t| t.run != addr);
+        self.fleet.toasts.push(Toast { run: addr, agent: r.agent.clone(), class, line: parts.join(" · "), at: Instant::now() });
+        // At most three at once: the oldest goes.
+        while self.fleet.toasts.len() > 3 {
+            self.fleet.toasts.remove(0);
+        }
+    }
+
+    /// An open run node whose trace the model evicted: ask for it again.
+    fn refetch_evicted(&mut self, cx: &mut Context<Self>) {
+        let lost: Vec<NodeAddr> = self
+            .fleet
+            .open_runs
+            .iter()
+            .map(|o| o.addr.clone())
+            .filter(|a| self.fleet.backlog.contains(a) && self.fleet_source(&a.source).is_some_and(|s| s.model_arc().trace_of(&a.path).is_none()))
+            .collect();
+        for a in lost {
+            self.fleet.backlog.remove(&a);
+            self.fetch_backlog(&a, cx);
+        }
+    }
+
+    /// Once a second. Returns whether to redraw: every second while a run
+    /// is live or a toast is up (elapsed times are drawn from start times);
+    /// what is drawn is computed again only every 30 s (and on updates),
+    /// with the local UTC offset read again (summer time).
     fn fleet_tick(&mut self, k: u64) -> bool {
         let before = self.fleet.toasts.len();
         self.fleet.toasts.retain(|t| t.at.elapsed() < TOAST);
-        let live = self.fleet.models.values().any(|m| m.runs.values().any(|r| r.is_running()));
-        if live || k.is_multiple_of(30) {
+        if k.is_multiple_of(30) {
+            self.fleet.tz_offset = local_offset();
             self.fleet.viz_dirty = true;
         }
-        self.fleet.viz_dirty || before != self.fleet.toasts.len()
+        let live = self.fleet.models.values().any(|m| m.runs.values().any(|r| r.is_running()));
+        live || self.fleet.viz_dirty || before != self.fleet.toasts.len() || !self.fleet.toasts.is_empty()
     }
 
     pub(super) fn fleet_source(&self, name: &str) -> Option<Arc<dyn Source>> {
@@ -374,7 +418,7 @@ impl CanvasView {
             return;
         }
         for src in self.fleet.sources.clone() {
-            self.fleet.models.insert(src.name().to_string(), Arc::new(src.model()));
+            self.fleet.models.insert(src.name().to_string(), src.model_arc());
         }
         self.fleet.viz_dirty = true;
         self.refresh_fleet_viz();
@@ -418,6 +462,7 @@ impl CanvasView {
             }
             y = bottom + 80.;
         }
+        self.refresh_run_timeouts();
         // Open run nodes: kept until closed; title and colour follow the run.
         for o in self.fleet.open_runs.clone() {
             want.insert(o.addr.clone());
@@ -435,6 +480,16 @@ impl CanvasView {
             }
         }
         self.size_fleet_nodes();
+    }
+
+    fn refresh_run_timeouts(&mut self) {
+        for k in 0..self.fleet.open_runs.len() {
+            let a = self.fleet.open_runs[k].addr.clone();
+            let (Some(m), Some(v)) = (self.fleet.models.get(&a.source), self.fleet.viz.get(&a.source)) else { continue };
+            let Some(r) = m.runs.get(&a.path) else { continue };
+            let usual = v.agent(&r.agent_path()).map_or(viz::DEFAULT_TIMEOUT, |x| x.timeout);
+            self.fleet.open_runs[k].timeout = viz::run_timeout(m.agents.get(&r.agent_path()), r, usual);
+        }
     }
 
     fn fleet_index(&self, a: &NodeAddr) -> Option<usize> {
@@ -589,7 +644,8 @@ impl CanvasView {
         n.badge = Some(run.source.clone());
         self.nodes.push(n);
         self.fleet.nodes.insert(run.clone(), id);
-        self.fleet.open_runs.push(OpenRun { addr: run.clone(), node: id, agent, pinned: false });
+        self.fleet.open_runs.push(OpenRun { addr: run.clone(), node: id, agent, pinned: false, timeout: viz::DEFAULT_TIMEOUT });
+        self.refresh_run_timeouts();
         self.fetch_backlog(run, cx);
         Some(id)
     }
