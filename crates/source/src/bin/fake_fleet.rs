@@ -1,0 +1,67 @@
+//! `bg-fake-fleet`: a fake agent-console Fleet Channel, for trying `bgr` and
+//! the app without the console.
+//!
+//! ```text
+//! bg-fake-fleet [--listen 127.0.0.1:4000] [--token T] [--accept] [--no-read] [--play]
+//! bg-fake-fleet --stdio [--play]          (the command= transport)
+//! ```
+//!
+//! `--play` plays runs in a loop: o11y-triage succeeds, morning-report
+//! succeeds, portal-review-database fails, each about 6 s, 3 s apart.
+
+use std::time::Duration;
+
+use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, play_run};
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let (mut listen, mut token, mut stdio, mut accept, mut read, mut play) = ("127.0.0.1:4000".to_string(), None, false, false, true, false);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--listen" => listen = args.next().expect("--listen ADDR"),
+            "--token" => token = Some(args.next().expect("--token T")),
+            "--stdio" => stdio = true,
+            "--accept" => accept = true,
+            "--no-read" => read = false,
+            "--play" => play = true,
+            "-h" | "--help" => {
+                eprintln!("bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--play] | --stdio [--play]");
+                return;
+            }
+            other => {
+                eprintln!("bg-fake-fleet: unknown argument {other:?}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let mut state = FakeState::new(demo_model());
+    if let Some(t) = &token {
+        state = state.with_token(t);
+    }
+    state.set_control(if accept { Control::Accept } else { Control::Refuse });
+    state.set_read(read);
+    if play {
+        let s = state.clone();
+        std::thread::spawn(move || {
+            loop {
+                for (agent, outcome) in [("o11y-triage", "succeeded"), ("morning-report", "succeeded"), ("portal-review-database", "failed")] {
+                    let id = play_run(&s, agent, outcome, Duration::from_millis(700));
+                    eprintln!("bg-fake-fleet: run/{id} of {agent} {outcome}");
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            }
+        });
+    }
+    if stdio {
+        battleground_source::fake::serve_stdio(state);
+        return;
+    }
+    let f = FakeFleet::serve(&listen, state).unwrap_or_else(|e| {
+        eprintln!("bg-fake-fleet: listen on {listen}: {e}");
+        std::process::exit(1);
+    });
+    eprintln!("bg-fake-fleet: listening on {}{}", f.url(), if token.is_some() { " (token required)" } else { "" });
+    loop {
+        std::thread::park();
+    }
+}

@@ -1,0 +1,212 @@
+//! Plain-text views of source nodes: what `bgr read` prints when the source
+//! has no `read` of its own, and the short labels the app draws. They hold
+//! only what the records say (never message text: the records don't have it).
+
+use serde_json::{Number, Value};
+
+use crate::model::{Agent, Event, Model, Run};
+
+/// `2026-12-24 07:00:03Z` from unix seconds.
+pub fn time(secs: f64) -> String {
+    let s = secs.floor() as i64;
+    let (days, rem) = (s.div_euclid(86_400), s.rem_euclid(86_400));
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+pub fn num(n: &Option<Number>) -> Option<f64> {
+    n.as_ref().and_then(Number::as_f64)
+}
+
+/// `42s`, `3m05s`, `1h02m`.
+pub fn duration(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// `timer 07:00`, `manual`, `webhook`.
+pub fn trigger(a: &Agent) -> String {
+    match &a.trigger {
+        Some(t) => match &t.on_calendar {
+            Some(c) if !c.is_empty() => format!("{} {c}", t.kind),
+            _ => t.kind.clone(),
+        },
+        None => "?".into(),
+    }
+}
+
+pub fn cost(c: f64) -> String {
+    format!("${c:.2}")
+}
+
+fn short_id(id: &str) -> &str {
+    let id = id.trim_start_matches("run/");
+    &id[..id.len().min(12)]
+}
+
+/// The run's short label: `run/8c1fd0e2a7b9`.
+pub fn run_label(r: &Run) -> String {
+    format!("run/{}", short_id(&r.id))
+}
+
+/// `turn 3 · Bash · $0.12` for a live run, else `failed · 3m05s · $0.40`.
+pub fn run_status(r: &Run) -> String {
+    let mut parts = Vec::new();
+    if r.is_running() {
+        parts.push("running".to_string());
+        if let Some(l) = &r.live {
+            if let Some(t) = l.turn {
+                parts.push(format!("turn {t}"));
+            }
+            if let Some(t) = &l.tool {
+                parts.push(t.clone());
+            }
+            if let Some(c) = l.cost_usd.or(r.cost_usd) {
+                parts.push(cost(c));
+            }
+        }
+    } else {
+        parts.push(r.outcome.clone());
+        if let (Some(a), Some(b)) = (num(&r.started_at), num(&r.ended_at)) {
+            parts.push(duration(b - a));
+        }
+        if let Some(c) = r.cost_usd {
+            parts.push(cost(c));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// One timeline line.
+pub fn event_line(e: &Event) -> String {
+    let at = num(&e.at).map(|t| time(t)[11..19].to_string()).unwrap_or_else(|| "--:--:--".into());
+    let summary = if e.summary.is_empty() { e.tool.clone().unwrap_or_default() } else { e.summary.clone() };
+    format!("{at}  {:<9} {summary}", e.kind)
+}
+
+fn list(v: &[Value]) -> String {
+    if v.is_empty() {
+        return "-".into();
+    }
+    v.iter()
+        .map(|x| match x {
+            Value::String(s) => s.clone(),
+            Value::Object(o) => o.get("name").or_else(|| o.get("id")).or_else(|| o.get("kind")).and_then(Value::as_str).map(String::from).unwrap_or_else(|| x.to_string()),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn row(out: &mut String, k: &str, v: impl AsRef<str>) {
+    out.push_str(&format!("{k:<10} {}\n", v.as_ref()));
+}
+
+pub fn agent_text(m: &Model, source: &str, a: &Agent) -> String {
+    let mut s = format!("{source}:{}  {}{}\n", a.id, a.name, a.host.as_ref().map(|h| format!(" on {h}")).unwrap_or_default());
+    row(&mut s, "trigger", trigger(a));
+    if let Some(model) = &a.model {
+        row(&mut s, "model", model);
+    }
+    if !a.slots.is_null() {
+        row(&mut s, "slots", a.slots.to_string());
+    }
+    row(&mut s, "riglets", list(&a.riglets));
+    row(&mut s, "outputs", list(&a.outputs));
+    row(&mut s, "actions", if a.actions.is_empty() { "-".into() } else { a.actions.join(", ") });
+    row(&mut s, "live runs", a.live_runs.to_string());
+    let runs = m.runs_of(&a.name);
+    if runs.is_empty() {
+        if let Some(l) = &a.last_run {
+            row(&mut s, "last run", format!("{} {}{}", l.id, l.outcome, num(&l.started_at).map(|t| format!(" {}", time(t))).unwrap_or_default()));
+        }
+    } else {
+        s.push_str("runs\n");
+        for r in runs.iter().take(10) {
+            s.push_str(&format!("  {}  {:<28} {}{}\n", run_label(r), run_status(r), num(&r.started_at).map(time).unwrap_or_default(), r.failure_reason.as_ref().map(|f| format!("  ({f})")).unwrap_or_default()));
+        }
+    }
+    s
+}
+
+pub fn run_text(m: &Model, source: &str, r: &Run) -> String {
+    let mut s = format!("{source}:{}  {} · {}\n", r.id, r.agent, run_status(r));
+    if let Some(a) = &r.attention {
+        row(&mut s, "attention", format!("{}: {}", a.reason, a.text));
+    }
+    if let Some(f) = &r.failure_reason {
+        row(&mut s, "failure", f);
+    }
+    if let Some(h) = &r.host {
+        row(&mut s, "host", h);
+    }
+    if let Some(t) = num(&r.started_at) {
+        row(&mut s, "started", time(t));
+    }
+    if let Some(t) = num(&r.ended_at) {
+        row(&mut s, "ended", time(t));
+    }
+    if let Some(t) = num(&r.deadline_at) {
+        row(&mut s, "deadline", time(t));
+    }
+    if let Some(t) = r.turns {
+        row(&mut s, "turns", t.to_string());
+    }
+    if let Some(c) = r.cost_usd {
+        row(&mut s, "cost", cost(c));
+    }
+    if let Some(x) = &r.model {
+        row(&mut s, "model", x);
+    }
+    if let Some(x) = &r.session_id {
+        row(&mut s, "session", x);
+    }
+    if !r.subjects.is_empty() {
+        row(&mut s, "subjects", list(&r.subjects));
+    }
+    let events = m.events_of(&r.id);
+    if !events.is_empty() {
+        s.push_str("timeline\n");
+        for e in events {
+            s.push_str(&format!("  {}\n", event_line(e)));
+        }
+    }
+    s
+}
+
+/// The text view of any node the model has.
+pub fn node_text(m: &Model, source: &str, path: &str) -> Option<String> {
+    if let Some(a) = m.agent(path).filter(|_| path.starts_with("agent/")) {
+        return Some(agent_text(m, source, a));
+    }
+    if let Some(r) = m.runs.get(path) {
+        return Some(run_text(m, source, r));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_and_durations() {
+        assert_eq!(time(0.0), "1970-01-01 00:00:00Z");
+        assert_eq!(time(1_766_534_400.0), "2025-12-24 00:00:00Z");
+        assert_eq!(time(951_782_400.0 + 3_723.0), "2000-02-29 01:02:03Z");
+        assert_eq!((duration(42.0), duration(185.0), duration(3720.0)), ("42s".into(), "3m05s".into(), "1h02m".into()));
+    }
+}
