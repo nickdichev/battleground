@@ -166,6 +166,7 @@ impl CanvasView {
         self.place_auto(&fresh);
         self.link_pins();
         self.attach_missing(cx);
+        self.sync_fleet();
         cx.notify();
     }
 

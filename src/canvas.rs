@@ -22,6 +22,7 @@ use crate::terminal::{self, TerminalSession};
 
 mod arrange;
 mod cards;
+mod fleet;
 mod attention;
 mod hosts;
 mod palette;
@@ -46,6 +47,9 @@ pub enum NodeKind {
     /// Nothing to show here, only why: a member this computer can't reach,
     /// a kind it doesn't know, or a terminal not attached (yet).
     Placeholder { text: String },
+    /// A source's node (`portal:agent/x`, `portal:run/<id>`): data drawn
+    /// from the source's model (`fleet.rs`).
+    Source { node: battleground_source::NodeAddr },
 }
 
 /// Where a node lives in the state documents.
@@ -317,6 +321,8 @@ pub struct CanvasView {
     /// Where the minimap was drawn last frame (for clicks on it).
     minimap_xf: Option<panels::MinimapXf>,
     pub frame_stats: FrameStats,
+    /// Sources and their nodes.
+    fleet: fleet::Fleet,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -484,6 +490,7 @@ impl CanvasView {
             show_minimap: true,
             minimap_xf: None,
             frame_stats: FrameStats::default(),
+            fleet: fleet::Fleet::default(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
@@ -509,6 +516,8 @@ impl CanvasView {
             // Terminals live in herdr-core, here and on the machines it reaches.
             view.init_hosts(cx);
         }
+        // Sources: nodes that are data (docs/design/sources.md).
+        view.init_fleet(cx);
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize =
@@ -1175,6 +1184,7 @@ impl CanvasView {
                     .child(grip(z))
                     .into_any_element()
             }
+            NodeKind::Source { .. } => self.source_body(i, cx),
             NodeKind::Placeholder { ref text } => div()
                 .flex_1()
                 .w_full()
@@ -1262,8 +1272,10 @@ impl CanvasView {
         let minimized = n.minimized;
         let p = self.camera.world_to_screen(n.pos);
         let attn = self.attention_of(n).filter(|_| !self.parked.contains(&n.id)).cloned();
-        let attn_color = attn.as_ref().and_then(attention::state_color);
-        let needs_user = attn.as_ref().is_some_and(|a| a.needs_user);
+        // A source's failed run: needs the user until looked at.
+        let src_attn = self.source_attention(n);
+        let attn_color = attn.as_ref().and_then(attention::state_color).or(src_attn.as_ref().map(|_| rgb(0xf38ba8).into()));
+        let needs_user = attn.as_ref().is_some_and(|a| a.needs_user) || src_attn.is_some();
         let selected = self.selected.contains(&n.id);
         // Its machine is down or not answering: dimmed, and it takes no input.
         let down = n.addr.as_ref().and_then(|a| self.down_word(a));
@@ -1290,7 +1302,10 @@ impl CanvasView {
                 inset: false,
             }],
         };
-        let attn_chip = attn.as_ref().and_then(|a| Some((attention::state_label(a, |t| self.addr_name(t))?, attention::state_color(a)?, a.needs_user)));
+        let attn_chip = attn
+            .as_ref()
+            .and_then(|a| Some((attention::state_label(a, |t| self.addr_name(t))?, attention::state_color(a)?, a.needs_user)))
+            .or(src_attn.as_ref().map(|_| ("needs you".to_string(), rgb(0xf38ba8).into(), true)));
         // An agent's `bgr need-user`: the user can dismiss it.
         let dismiss = attn.as_ref().is_some_and(|a| a.needs_user && a.kind.as_deref() == Some("user")).then(|| n.addr.clone()).flatten();
         let resume = n.addr.clone().filter(|a| self.offered.contains(a));
@@ -1667,6 +1682,7 @@ impl Render for CanvasView {
                     .size_full(),
             )
             .children(self.regions.iter().enumerate().filter(|_| maximized.is_none()).map(|(k, r)| self.render_region(k, r)))
+            .children(if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() })
             .child(
                 canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, window))
                     .absolute()
@@ -1830,6 +1846,45 @@ impl CanvasView {
     pub fn scene_step(&mut self, scene: &str, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) -> Option<(&'static str, u64)> {
         cx.notify();
         match (scene, step) {
+            ("fleet", 0) => {
+                // The fleet from the scene's source; a failed run glows (⌘J).
+                self.sync_fleet();
+                self.demo_fit_all(viewport);
+                Some(("overview", 600))
+            }
+            ("fleet", 1) => {
+                // A live update: the running run moves on.
+                let src = self.fleet.scene.clone()?;
+                if let Some(u) = fleet::scene_tick(&*src, 2) {
+                    src.apply(u);
+                }
+                let run = battleground_source::Source::model(&*src).runs.values().find(|r| r.is_running())?.id.clone();
+                src.apply(battleground_source::Update::Event {
+                    run: run.clone(),
+                    event: battleground_source::Event { seq: Some(99), at: None, kind: "tool".into(), turn: Some(5), tool: Some("Edit".into()), summary: "Edit".into(), ..Default::default() },
+                });
+                self.sync_fleet();
+                let n = &self.nodes[self.nodes.iter().position(|n| matches!(&n.kind, NodeKind::Source { node } if node.path == "agent/o11y-triage"))?];
+                self.camera = Camera { pos: point(n.pos.x - 300., n.pos.y - 60.), zoom: 1.0 };
+                Some(("live", 500))
+            }
+            ("fleet", 2) => {
+                // Close-up of the failed run (not focused: it keeps its glow).
+                let n = &self.nodes[self.nodes.iter().position(|n| self.source_attention(n).is_some())?];
+                self.camera = Camera { pos: point(n.pos.x - 520., n.pos.y - 80.), zoom: 1.0 };
+                self.status = "● a failed run needs you: ⌘J goes there".into();
+                Some(("attention", 400))
+            }
+            ("fleet", 3) => {
+                // Step in: the spawn spec becomes a terminal below the run.
+                let id = self.nodes.iter().find(|n| self.source_attention(n).is_some())?.id;
+                self.source_action(id, "step_in", cx);
+                Some(("step-in", 3000))
+            }
+            ("fleet", 4) => {
+                self.demo_fit_all(viewport);
+                Some(("after", 800))
+            }
             ("agents", 0) => {
                 self.demo_fit_all(viewport);
                 Some(("fit", 300))
@@ -2496,6 +2551,7 @@ impl CanvasView {
                     }
                     NodeKind::Card { .. } => "card".into(),
                     NodeKind::Placeholder { text } => format!("placeholder {text:?}"),
+                    NodeKind::Source { node } => format!("source {node}"),
                 };
                 let down = n.addr.as_ref().and_then(|a| self.down_word(a)).map(|w| format!(" DOWN:{w}")).unwrap_or_default();
                 let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|b| format!(" LOST:{}", b.0)).unwrap_or_default();

@@ -347,12 +347,55 @@ nodes), which is the beads card idea of the Plugin System note.
 
 - `crates/source`: records, addresses, the frame codec, the client engine
   (websocket and command), a `Source` trait with the client and an
-  in-memory `StaticSource` (tests, the screenshot scene).
+  in-memory `StaticSource` (tests, the screenshot scene), and
+  `bg-fake-fleet`, a fake console (websocket or stdio) that answers as the
+  protocol says and can play runs in a loop.
 - `bgr source list`, `bgr read|wait|send` on source nodes, `bgr action`
-  (with `--open`), config `source` entries, `bgr guide` lines.
-- The app: a Fleet region with agent and run nodes from each source,
-  attention from failed runs, "Step in" to a terminal, `BG_SHOT_SCENE=fleet`.
-  Details and gaps in the spike's commits and in `bg-6ar.*`.
+  (with `--open`), config `source` entries, `bgr guide` lines. `bgr send` to
+  a terminal is `bgr mail send` (delivery `auto`); `bgr read --json` on a
+  terminal prints `{"id", "text"}`.
+- The app (`src/canvas/fleet.rs`): a computed Fleet region per source with
+  agent and run nodes, badges and a timeline, failed runs in ⌘J, "Step in"
+  and "Run now" buttons, the spawn spec opened through the state layer
+  (`create`, labels `bg.source`, `bg.role=step-in`), and
+  `BG_SHOT_SCENE=fleet` (`docs/fleet/`).
+
+**Not built:** `bgr seen` for source nodes, the `bg-seen` document, layout
+in region documents (`s/<source>/<path>`), the `machine` map, `wss://`,
+"Send" in the app (agents get jobs from `bgr send` only), a confirm before
+`run_now`, and the agent's next timer and spool depth (not in protocol v1).
+
+### Try it
+
+```sh
+# A fake console on :4000 that plays runs (token "tok"):
+devenv shell -- cargo run -p battleground-source --bin bg-fake-fleet -- --token tok --play
+# Another shell: point bgr (./target/debug/bgr) at it, or put the line in
+# ~/.config/battleground/config.kdl.
+printf 'source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"\n' > /tmp/bg-fleet.kdl
+export BG_CONFIG=/tmp/bg-fleet.kdl BG_PORTAL_TOKEN=tok
+bgr source list
+bgr read portal:agent/o11y-triage
+bgr read portal:run/b2c3d4e5f6071829 --json
+bgr wait portal:run/d4e5f60718293a4b      # blocks until --play finishes it (~8 s), exit 0
+bgr wait portal:run/b2c3d4e5f6071829      # finished already: at once
+bgr send portal:agent/o11y-triage "look at X"        # refused: control disabled (exit 1)
+bgr action portal:run/b2c3d4e5f6071829 step_in --json
+```
+
+Against the real console, the same config line with its URL and
+`BG_PORTAL_TOKEN` set to one of its `FLEET_TOKENS`.
+
+The screenshot scene, with an isolated core (never the default one):
+
+```sh
+D=$(mktemp -d /tmp/bgshot-XXXXXX)
+env -u XDG_RUNTIME_DIR -u HC_TERMINAL_SOCKET -u HC_TERMINAL_ID \
+  XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bgshot HC_SOCKET=$D/hc.sock \
+  BG_SHOT_DIR=docs/fleet BG_SHOT_SCENE=fleet devenv shell -- cargo run --features screenshot
+env -u XDG_RUNTIME_DIR XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bgshot HC_SOCKET=$D/hc.sock \
+  devenv shell -- hc server stop      # stop that core
+```
 
 ## Open for Nick
 

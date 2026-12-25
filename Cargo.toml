@@ -17,6 +17,8 @@ battleground-transport = { path = "crates/transport" }
 battleground-hcclient = { path = "crates/hcclient" }
 battleground-state = { path = "crates/state" }
 battleground-harness = { path = "crates/harness" }
+# Sources: nodes that are data (docs/design/sources.md).
+battleground-source = { path = "crates/source" }
 futures-lite = "2"
 serde_json = "1"
 # Counting the old daemon's sessions, from a copy of its database (first run).

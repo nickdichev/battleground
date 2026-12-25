@@ -917,7 +917,7 @@ impl CanvasView {
 
     /// Start a terminal. `pos` None: place it like an agent's spawn (next
     /// to its parent, if it has one).
-    fn create(&mut self, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
+    pub(super) fn create(&mut self, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
@@ -1197,6 +1197,7 @@ impl CanvasView {
 
     /// The user saw this node: a counted `done` becomes idle.
     pub(super) fn mark_seen(&mut self, node_id: usize, cx: &mut Context<Self>) {
+        self.source_seen(node_id);
         let Some(a) = self.node_index(node_id).and_then(|i| self.nodes[i].addr.clone()) else { return };
         let counted = self.attn.get(&a).is_some_and(|x| x.needs_user && x.state == Shown::Done);
         let Some(s) = self.state.clone().filter(|_| counted) else { return };

@@ -96,6 +96,10 @@ impl CanvasView {
             self.nodes
                 .iter()
                 .filter_map(|n| {
+                    // A source's failed run: after blocked terminals, by when it ended.
+                    if let Some((_, since_ms)) = self.source_attention(n) {
+                        return Some(Entry { node: n.id, needs_user: true, blocked: false, since_ms, user_blocked: user_blocked.contains(&n.id) });
+                    }
                     let a = self.attention_of(n)?;
                     Some(Entry { node: n.id, needs_user: a.needs_user, blocked: a.state == Shown::Blocked, since_ms: a.since_ms, user_blocked: user_blocked.contains(&n.id) })
                 })
@@ -119,8 +123,8 @@ impl CanvasView {
         };
         let (label, msg) = match self.node_index(nid).map(|i| &self.nodes[i]) {
             Some(n) => (
-                self.term_name(n).or_else(|| n.addr.as_ref().map(|a| a.to_string())).unwrap_or_default(),
-                self.attention_of(n).and_then(|a| a.message.clone()).map(|m| crate::remote::clean(&m)),
+                self.term_name(n).or_else(|| n.addr.as_ref().map(|a| a.to_string())).or_else(|| self.source_node_of(n).map(|a| a.to_string())).unwrap_or_default(),
+                self.attention_of(n).and_then(|a| a.message.clone()).map(|m| crate::remote::clean(&m)).or_else(|| self.source_attention(n).map(|(why, _)| why)),
             ),
             None => return,
         };
