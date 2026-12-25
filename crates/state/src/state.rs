@@ -112,6 +112,9 @@ pub enum Change {
     Resynced,
     /// The client gave up (see `hcclient::Event::Failed`); nothing follows.
     Failed { why: String },
+    /// This computer's `bg-view` changed (its value): `bgr open` asks the
+    /// app to show a node there (`"open": {"node", "ms"}`).
+    View { value: serde_json::Value },
 }
 
 /// A `watch` client's changes.

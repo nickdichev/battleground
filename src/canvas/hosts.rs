@@ -566,6 +566,7 @@ impl CanvasView {
                     }
                     self.canvas_dirty = true;
                 }
+                Change::View { value } => self.on_view_open(&value, cx),
                 Change::Failed { why } => {
                     self.status = format!("herdr-core: {}; connecting again", remote::clean(&why));
                     self.state = None;

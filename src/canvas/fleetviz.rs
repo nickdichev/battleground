@@ -270,7 +270,7 @@ impl CanvasView {
                     .flex_col()
                     .gap(s(4.))
                     .child(foot_row(
-                        mono(11.5, pal::RUN).child(l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| "starting…".into())),
+                        mono(11.5, pal::RUN).child(l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| if l.turn > 0 { format!("turn {} · thinking", l.turn) } else { "starting…".into() })),
                         mono(11.5, pal::DIM).child(format!("t{} · {}", l.turn, viz::fmt_dur(l.elapsed))),
                     ))
                     .child(div().h(s(4.)).w_full().rounded(s(3.)).bg(c(pal::PANEL2)).child(div().h_full().w(px(inner * pct)).rounded(s(3.)).bg(c(bar))))
@@ -320,7 +320,7 @@ impl CanvasView {
                     .h(s(18.))
                     .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 9. * k))
                     .child(div().flex_1().min_w_0().truncate().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(12.5 * k)).text_color(c(pal::TEXT)).child(a.name.clone()))
-                    .child(chip(a.trigger.clone(), c(pal::DIM), 11. * k)),
+                    .child(chip(a.trigger.clone(), c(pal::DIM), 11. * k).flex_shrink_0().max_w(px(120. * k)).truncate()),
             )
             .child(div().mt(s(8.)).child(strip_canvas(a.strip24.clone(), inner, 30. * k, 5. * k)))
             .child(div().flex().justify_between().mt(s(2.)).child(mono(10., pal::FAINT).child("−24h")).child(mono(10., pal::FAINT).child("−12h")).child(mono(10., pal::FAINT).child("now")))
@@ -604,9 +604,10 @@ impl CanvasView {
         );
         acts.push(btn("Send…", false, false).into_any_element());
         acts.push(btn("Cancel", false, false).into_any_element());
+        let mut held_acts: Vec<AnyElement> = Vec::new();
         if held.is_some() {
             for (label, confirm) in [("Run here", true), ("Dismiss", false)] {
-                acts.push(
+                held_acts.push(
                     btn(label, false, true)
                         .when(confirm, |d| d.bg(c(0x8a6d1f)).border_color(c(pal::TIMEOUT)))
                         .on_mouse_down(
@@ -642,6 +643,7 @@ impl CanvasView {
             .child(div().flex().gap(u(8.)).child(meter("turns", big(turns.to_string(), c(pal::TEXT)).into_any_element())).child(meter("tool calls", big(tools, c(pal::TEXT)).into_any_element())))
             .child(div().flex().gap(u(8.)).child(meter("tokens in / out", tokens.into_any_element())).child(meter("cost", big(cost.map(|c| format!("${c:.3}")).unwrap_or_else(|| "—".into()), c(pal::TEXT)).into_any_element())))
             .child(div().mt(u(2.)).flex().gap(u(8.)).children(acts))
+            .when(!held_acts.is_empty(), |d| d.child(div().flex().items_center().gap(u(8.)).child(mono(11., pal::TIMEOUT).child("not on an hc machine:")).children(held_acts)))
             .child(div().bg(c(pal::TERM)).border_1().border_color(c(pal::LINE)).rounded(u(8.)).px(u(11.)).py(u(8.)).flex().flex_col().gap(u(3.)).overflow_hidden().children(term_lines))
             .child(div().font_family(MONO).text_size(px(10.5 * z)).text_color(c(pal::FAINT)).child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."));
         div()

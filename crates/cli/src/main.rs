@@ -162,6 +162,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show a source node in the app on this computer: a run opens its run
+    /// node (trace, meters, Step in), an agent's card is flown to.
+    Open {
+        /// <source>:run/<id> or <source>:agent/<name>.
+        target: String,
+    },
     /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`).
     /// Prints the reply; exit 1 when refused, 75 when no reply came.
     Action {
@@ -944,6 +950,19 @@ fn run(cli: Cli) -> Result<()> {
                     bail!("timed out; {a} is {}", out::attention_words(&att));
                 }
             }
+        }
+        Cmd::Open { target } => {
+            let Some((_, n)) = source::target(&target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
+            if !matches!(n.kind(), "run" | "agent") {
+                bail!("bgr open shows a run or an agent (got {n})");
+            }
+            if !c.machine.is_local() {
+                bail!("bgr open asks the app on this computer; drop --host");
+            }
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            block(c.state.set_view("open", serde_json::json!({"node": n.to_string(), "ms": ms})))?;
+            println!("{n}: asked the app to show it");
+            Ok(())
         }
         Cmd::Seen { target } => {
             let a = c.resolve(&target)?;

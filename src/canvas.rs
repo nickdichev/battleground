@@ -1975,8 +1975,49 @@ impl CanvasView {
                 Some(("run-failed", 1500))
             }
             ("fleetviz", 8) => {
+                // `bgr open` as the app sees it: bg-view's `open` written on
+                // the core (here by the app itself), for an old run known only
+                // from the history (opened through a run:<id> join).
+                let m = self.fleet_model("portal")?;
+                let old = m.history_of("o11y-observer").into_iter().find(|h| !m.runs.contains_key(&h.path()))?.path();
+                let s = self.state.clone()?;
+                let ms = (fleet::now_secs() * 1000.) as u64;
+                self.run(cx, async move { s.set_view("open", serde_json::json!({"node": format!("portal:{old}"), "ms": ms})).await }, |_, _, _| {});
+                Some(("bgr-open", 2500))
+            }
+            ("fleetviz", 9) => {
                 self.fleet_shot_camera(fleet::FAR - 0.25, None);
                 Some(("far-after", 800))
+            }
+            // BG_SHOT_SCENE=fleetvizlive: the fleet visuals of the configured
+            // sources (the real console's demo).
+            ("fleetvizlive", 0) => {
+                self.show_sidebar = false;
+                Some(("connect", 4000))
+            }
+            ("fleetvizlive", 1) => {
+                self.sync_fleet();
+                self.fleet_shot_camera(fleet::FAR - 0.2, None);
+                Some(("far", 800))
+            }
+            ("fleetvizlive", 2) => {
+                self.fleet_shot_camera(0.9, None);
+                Some(("mid", 800))
+            }
+            ("fleetvizlive", 3) => {
+                self.fleet_shot_camera(1.6, Some(0));
+                Some(("near", 800))
+            }
+            ("fleetvizlive", 4) => {
+                let src = self.fleet.sources.first()?.name().to_string();
+                let m = self.fleet_model(&src)?;
+                let r = m.runs.values().filter(|r| r.is_running()).max_by(|a, b| a.started().total_cmp(&b.started())).or_else(|| m.runs.values().max_by(|a, b| a.started().total_cmp(&b.started())))?.id.clone();
+                self.open_run_and_fly(&battleground_source::NodeAddr::new(src, r), cx);
+                Some(("run", 5000))
+            }
+            ("fleetvizlive", 5) => {
+                self.fleet_shot_camera(1.0, None);
+                Some(("later", 6000))
             }
             // BG_SHOT_SCENE=fleetlive: the configured sources (a real console),
             // not the scene's fake one. Wait for the snapshot, then two shots.

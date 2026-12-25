@@ -150,6 +150,9 @@ pub struct Fleet {
     /// A spawn spec that would run on this computer, waiting for "Run here"
     /// on the node it came from: (canvas node id, node, spec).
     pub pending_spawn: Option<(usize, NodeAddr, Spawn)>,
+    /// The newest `bgr open` handled (ms), and when the app started.
+    pub open_ms: u64,
+    pub started_ms: Option<u64>,
     /// The last spawn spec per run node (shown on it).
     pub last_spawn: HashMap<usize, Spawn>,
     /// The `fleet` scene's in-memory source, to play updates into.
@@ -186,6 +189,7 @@ impl CanvasView {
     /// Start the configured sources (or the scene's), and follow each.
     pub(super) fn init_fleet(&mut self, cx: &mut Context<Self>) {
         self.fleet.tz_offset = local_offset();
+        self.fleet.started_ms = Some((now_secs() * 1000.) as u64);
         self.fleet.hud = true;
         #[cfg(feature = "screenshot")]
         match std::env::var("BG_SHOT_SCENE").as_deref() {
@@ -655,6 +659,32 @@ impl CanvasView {
         let v = self.fleet.viz.get(&a.source)?.agent(&a.path)?.clone();
         let p = v.live.map(|l| l.run).or(v.needs).or(v.last.map(|l| l.run))?;
         Some(NodeAddr::new(&a.source, p))
+    }
+
+    /// `bgr open <source node>` wrote `bg-view`'s `open`: show that node
+    /// (a run: its node; an agent: its card). Each request once, and none
+    /// older than the app.
+    pub(super) fn on_view_open(&mut self, view: &serde_json::Value, cx: &mut Context<Self>) {
+        let Some(o) = view.get("open") else { return };
+        let ms = o.get("ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let started = self.fleet.started_ms.get_or_insert_with(|| (now_secs() * 1000.) as u64).to_owned();
+        if ms <= self.fleet.open_ms.max(started.saturating_sub(5_000)) {
+            return;
+        }
+        self.fleet.open_ms = ms;
+        let Some(node) = o.get("node").and_then(serde_json::Value::as_str) else { return };
+        let Some((src, path)) = node.split_once(':') else { return };
+        if self.fleet_source(src).is_none() {
+            self.status = format!("bgr open: no source {:?} here", crate::remote::clean(src));
+            return;
+        }
+        let addr = NodeAddr::new(src, path);
+        match addr.kind() {
+            "run" => self.open_run_and_fly(&addr, cx),
+            "agent" => self.fly_to_agent(&addr),
+            _ => self.status = format!("bgr open: {} isn't a run or an agent", crate::remote::clean(node)),
+        }
+        cx.notify();
     }
 
     /// A HUD segment: pan and zoom to the agent (its card).

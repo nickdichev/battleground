@@ -278,6 +278,11 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             let id = name.trim_start_matches("bg-mail-").to_string();
             mailbox(inner, m, &id, true, false).await;
         }
+        Some(Kind::View) if m.is_local() => {
+            if let Some(c) = inner.cached(m, name) {
+                inner.emit(Change::View { value: c.value.clone() });
+            }
+        }
         _ => {}
     }
 }
