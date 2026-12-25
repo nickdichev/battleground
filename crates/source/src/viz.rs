@@ -467,7 +467,7 @@ pub fn compute(m: &Model, now: f64, tz_offset: i64, seen: impl Fn(&str) -> bool)
         let (heat, heat_now, heat_days) = heat(&hist, now, tz_offset);
         let next = a.extra.get("next_run_at").and_then(Value::as_f64).map(|t| format!("next {}", short((t - now).max(0.0)))).unwrap_or_else(|| match a.trigger.as_ref().map(|t| t.kind.as_str()) {
             Some("webhook") => "on webhook".into(),
-            Some("timer") => a.trigger.as_ref().and_then(|t| t.on_calendar.clone()).map(|c| format!("timer {c}")).unwrap_or_else(|| "timer".into()),
+            Some("timer") => a.trigger.as_ref().and_then(|t| t.on_calendar.clone()).map(|c| humanize_calendar(&c)).unwrap_or_else(|| "timer".into()),
             Some(k) => k.to_string(),
             None => String::new(),
         });
