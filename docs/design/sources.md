@@ -1,0 +1,389 @@
+# Sources
+
+How Battleground shows things that are not terminals (the clan's declared
+agents and their runs, first; trackers and CI later) and lets people and
+agents act on them with the same verbs as on terminals. Code:
+`crates/source` (the client), `bgr source`, and `src/canvas/fleet.rs` (the
+app). Written 2026-12-24 for the Fleet Live spike
+(`clan:docs/plans/2026-12-24-1749-feat-fleet-live-plan.md`, units B1–B4).
+Status: **proposal**. It amends the Plugin System note's runtime decision
+for this kind of plugin; see [Plugins](#how-this-relates-to-the-plugin-notes).
+
+## Decisions in one screen
+
+1. **A source is a first-class thing, beside hosts.** A host gives
+   Battleground terminals; a source gives it **nodes that are data**. It is a
+   configured connection to a program that owns a namespace, and nothing
+   else: `source "portal" url=…` or `source "beads" command=…`.
+2. **A source owns its namespace.** Its nodes are `<source>:<kind>/<id>`:
+   `portal:agent/o11y-triage`, `portal:run/8c1f…`. Battleground never invents
+   or stores a node a source didn't send; it only keeps where to draw it.
+3. **Node verbs dispatch on the address.** `bgr read`, `bgr wait` and
+   `bgr send` take a terminal (`t7`, `box/t7`, a name) or a source node. An
+   orchestrator agent waits on a headless run exactly as it waits on a
+   worker. Every source verb has `--json`.
+4. **Nodes are declarative records with a few rich views.** The source sends
+   typed JSON (`Agent`, `Run`, `Event`); unknown fields and unknown kinds are
+   kept and shown as placeholders. Views are built in: badges, a timeline, a
+   text view. **No source code runs in the app or in `bgr`.**
+5. **Actions are the source's.** Each node lists its `actions`; Battleground
+   sends `{node, action, args}` and shows the reply (`accepted` / `refused`
+   and a message). The source decides who may do what; Battleground adds no
+   gate of its own in this spike.
+6. **An action may return a spawn spec** (`host`, `argv`, `cwd`, `title`).
+   Battleground turns it into an **ordinary terminal through the state
+   layer**, on that host when it is one of hc's machines, labelled with the
+   node it came from. From then on it is a terminal like any other.
+7. **One protocol, two transports.** Phoenix Channels v2 frames
+   (`[join_ref, ref, topic, event, payload]`): over a websocket, or one frame
+   per line on a child's stdio (`command=`). The same client code speaks
+   both; a source written in shell is a `jq` loop.
+8. **The snapshot wins.** Join gives the whole state; pushes change it; a
+   reconnect rejoins and replaces everything. Backoff as hosts: 250 ms
+   doubling to 30 s, ±20 %, reset after 20 s up.
+9. **Attention: a failed or interrupted run counts once, until seen or
+   superseded.** It joins the ⌘J queue like a blocked terminal; a later run of
+   the same agent that is not failed takes it away.
+10. **Layout (proposal):** agents get entries in region documents under a new
+    key kind `s/<source>/<path>`; runs are never stored, they are drawn with
+    their agent. The spike draws a computed "Fleet" region and stores
+    nothing.
+
+## What a source is
+
+A **source** is a program that knows about things, and a Battleground
+config entry that says how to reach it. Battleground connects to it, joins
+topic `fleet`, and receives:
+
+- a **snapshot**: the source's name and protocol version, and its nodes
+  (for Portal: `agents` and `runs`);
+- **changes**: a node upserted (`agent`, `run`) or an `event` on a run;
+- **replies** to the client's `read` and `action` pushes.
+
+The app and `bgr` both use `crates/source`. The app keeps one connection per
+source for its whole life and redraws on changes. `bgr` connects per
+command, reads the snapshot, does one thing and exits; a `wait` stays
+connected until its condition holds.
+
+What a source is **not**:
+
+- **Not a host.** It has no terminals, no PTYs, no hc. A source that wants a
+  terminal returns a spawn spec, and the state layer makes it on a host.
+- **Not a terminal-shaped plugin.** It doesn't draw. It can't type into
+  anything. It never sees Battleground's documents.
+- **Not a harness** (`harness.md`): a harness is in-process policy for an
+  agent program in a terminal. A source's agents run elsewhere, headless.
+
+## The node namespace
+
+```
+<source>:<kind>/<id>
+portal:agent/o11y-triage
+portal:run/8c1fd0e2a7b94c3e9a0f1d2c3b4a5e6f
+```
+
+- `<source>`: the config name, 1–32 of `a-z 0-9 - _`, starting with a letter.
+  **Reserved** because they already mean something before a `:` in `bgr`
+  arguments: `role`, `tag`, `card`, `self`, `all`, `local`, `t`.
+  `bgr config check` reports them.
+- `<kind>/<id>`: the node's `id` exactly as the source sends it (`Agent.id`
+  is `agent/<name>`, `Run.id` is `run/<run_id>`). Battleground treats the
+  path as opaque apart from the kind before the first `/`, which picks the
+  view.
+- **How `bgr` parses an argument:** if it contains `:` and the part before
+  the first `:` is a configured source, it is a source node. A reserved
+  prefix keeps its old meaning. Anything else shaped `x:kind/id` is
+  `no source "x" (bgr source list)`. Everything else is a terminal, as
+  before. A machine-qualified terminal (`box/t7`) has no `:`, so the two
+  never meet.
+- `bgr read portal:o11y-triage` (no kind) is refused with the list of kinds,
+  rather than guessed.
+
+## Transports
+
+| Config | Speaks | Heartbeat | Reconnect |
+|---|---|---|---|
+| `url="ws://…/websocket"` | Phoenix v2 frames, one per websocket text message | `phoenix` / `heartbeat` every 30 s; no reply within 60 s drops the line | backoff, then a fresh join |
+| `command="prog args"` | the same frames, one JSON array per line, on the child's stdin/stdout | none: the pipe is the liveness | the child is started again, with the same backoff |
+
+- The websocket URL gets `vsn=2.0.0` and, with `token-env=NAME`, the token
+  from `$NAME` as `token=` (the Fleet Channel's connect param). The token is
+  read from the environment, never from the config file, and never printed
+  (`bgr source list` says `token: from $BG_PORTAL_TOKEN` or `missing`).
+- `ws://` only in this spike. `wss://` (Tailscale Serve) needs a TLS feature
+  on the websocket crate; see Open.
+- `command=` is split on whitespace like `host command=`. The child's stderr
+  goes to ours. It is killed when the source is dropped.
+- **Why not `crates/transport`?** That crate gives an hc byte stream with
+  hc-specific child cleanup, on `async-io`. A source client needs message
+  framing and its own reconnect, and runs on a thread of its own (the
+  blocking `tungstenite` crate; no tokio in the app). The backoff numbers
+  are the same as `transport.md`'s, so a host and a source come back alike.
+- **Why the same frames over stdio:** one engine, one test suite, and a
+  command source can be developed against a recorded websocket session. A
+  `command=` source answers `phx_join` on `fleet` with the snapshot and
+  replies to `action`/`read` with `phx_reply`; that is the whole contract.
+
+## Protocol (Fleet Channel v1, as Battleground uses it)
+
+The contract is the plan's "Fleet Channel protocol v1"; this is what the
+client relies on. Field names are not renamed here; additions are listed in
+[Additions](#additions-to-the-protocol).
+
+- Join `fleet` (params: none needed; the token is a socket param): reply
+  `ok` `{"source": {"name", "protocol": 1}, "agents": [Agent], "runs": [Run]}`.
+- Pushes on `fleet`: `agent` `{"agent": Agent}`, `run` `{"run": Run}`,
+  `event` `{"run_id", "event": Event}`.
+- Client push `action` `{"node": "agent/<name>" | "run/<id>", "action",
+  "args"}` → reply `ok` `{"result": {"status": "accepted" | "refused",
+  "message", "spawn"?}}` or `error` `{"reason"}`.
+- Client push `read` `{"node"}` → reply `ok` `{"text"}`.
+- Join `run:<id>` → reply `{"run", "events": [Event]}`, then `event` and
+  `run` pushes on that topic.
+
+Node addresses on the wire are the path only (`agent/o11y-triage`): a
+source doesn't know what Battleground calls it.
+
+**Records keep what they don't know.** `Agent`, `Run`, `Event`, `Spawn` are
+typed for the fields above and carry every other field through
+(`#[serde(flatten)] extra`), so `--json` output shows a newer console's
+fields and nothing is lost on the way to the app.
+
+**A protocol other than 1** in the join reply: the client reads what it can
+and refuses actions (the same rule as a document with a newer `v`).
+
+### Additions to the protocol
+
+Recorded here and in `console:README.md` as the plan asks.
+
+1. **`enqueue_job` args are `{"message": "<text>"}`.** `bgr send` and the
+   app's "Send" use exactly this. (The plan leaves `args` open; AE3 says the
+   helper receives "the agent and message".)
+2. **`step_in` and `run_now` take `{}`.** `bgr action … --arg k=v` adds
+   string args for anything else.
+3. **Command transport framing:** the v2 frame as one JSON array per line
+   (above). The console doesn't need to implement it; it is for other
+   sources.
+4. **A `read` the source refuses or doesn't know** (`error` reply, or no
+   reply within 5 s) falls back to Battleground's own text view of the
+   record. So a minimal source needs only join and `action`.
+
+## Nodes and views
+
+| Kind | From | Header | Badges | Body | Colour |
+|---|---|---|---|---|---|
+| `agent` | `Agent` | name · host | trigger (`timer 07:00`, `manual`, `webhook`), model, `slots N` | live run (`turn 3 · Bash · $0.12`) or last run (`failed 2h ago: timeout`) | by last run's outcome; blue while a run is live |
+| `run` | `Run` | agent · short run id | outcome, turns, cost, model | timeline: one line per `Event.summary`, newest last; `failure_reason` and `attention.text` on top | by outcome |
+| anything else | the record | its `id` | none | the record's `title` or `text` field if any, else "unknown kind" | grey |
+
+Outcomes (the ledger's): `running` blue, `succeeded` green, `failed` red,
+`interrupted` orange, `skipped` grey; anything else grey.
+
+**The text view** (`bgr read`, and the fallback for `read`) is the same
+information as lines: for an agent, its settings and its last runs; for a
+run, its fields then its timeline. It contains only what the record says.
+The digest never carries message text, tool input or output (clan R3), so
+neither does any view: a "log tail" is the event summaries, not the
+journal.
+
+**Runs on the canvas.** The app draws an agent's live runs and its latest
+finished run (and any run needing attention) beside it, newest first, at
+most four; the rest are in `bgr read <agent>`. Runs are never moved by the
+user, so they need no layout.
+
+## Verbs
+
+| Verb | Terminal | Source node |
+|---|---|---|
+| `bgr read X` | its screen | the text view (the source's `read`, else ours); `--json`: the record, plus `events` for a run |
+| `bgr wait X` | until blocked or done | a run: until `outcome != running`; an agent: until it has no live run. Returns at once if already so. `--timeout S` (default 600), exit 1 on timeout. Prints one line, or the record with `--json`. Exit 0 for every finished outcome: the outcome is in the output |
+| `bgr send X "text"` | mail (`bgr mail send X`, delivery `auto`) | an agent: action `enqueue_job` `{"message"}`; prints the reply's message, `--json` the reply. Exit 1 when refused |
+| `bgr action X ACTION [--arg k=v]... [--open]` | (none) | any action the node lists. With a spawn spec in the reply, `--open` makes the terminal (below) and prints its `{"id"}` |
+| `bgr source list` | | each source: transport, connected or why not, counts of agents, live runs and runs needing attention. `--json` |
+
+`bgr guide` teaches agents the source verbs in five lines (see
+`crates/cli/src/guide.md`).
+
+`wait` on a run that the snapshot doesn't hold (older than the last 50
+finished) joins `run:<id>` to learn it; a run the source doesn't know at all
+is `no run …` (exit 1) rather than an endless wait.
+
+## Actions and spawn specs
+
+```json
+{"result": {"status": "accepted", "message": "step in on box",
+  "spawn": {"host": "netc-man-agents-1",
+            "argv": ["/run/current-system/sw/bin/agent-o11y-triage-interactive", "--resume", "5a1e…"],
+            "cwd": "/var/lib/agent-o11y-triage", "title": "o11y-triage (step in)"}}}
+```
+
+**Who may run them:** the source. The console refuses write actions by
+default (`Fleet.Control.Refuse`) and authenticates the socket (token or
+Tailscale login). Battleground shows a refusal as it comes, in the status
+bar or on stdout, and never retries an action by itself (an action is not
+known to be safe to repeat). An action with no reply in 10 s is reported
+as "may have happened" (exit 75, as for a write whose outcome is unknown).
+
+**A spawn spec becomes a terminal** like this:
+
+1. `host` is looked up among hc's machines (`machine.list` names), then in
+   the source's `machine` map in the config (`source "portal" … { machine
+   "netc-man-agents-1" "agents" }`, proposal, not built). Found: the
+   terminal is made there (`terminal.run on=<machine>`).
+2. Not found: the app makes it **on this computer, with a note** in the
+   status bar (`host netc-man-agents-1 isn't a machine here; started on
+   this computer`); `bgr action --open` does the same and says so on
+   stderr. (The command will usually fail there; the note says why.)
+3. The terminal gets `argv`, `cwd`, the name from `title` (made hc-safe),
+   and labels `bg=1`, `bg.name`, **`bg.source=portal:run/<id>`**,
+   `bg.role=step-in`. It is placed beside the node it came from.
+4. From then on it is an ordinary terminal: harness detection, attention,
+   mail and resume work as for any other. `bg.source` lets the node draw a
+   link to it, and lets a later "Step in" focus it instead of making a
+   second one.
+
+Battleground never runs a spawn spec without a user's click or an explicit
+`bgr action --open`: a source can't start programs on its own (decision 11
+of `state.md` in another form).
+
+## Attention
+
+A run with `attention` set (the console sets it for `failed` and
+`interrupted`) **needs the user** when:
+
+- it is the **latest finished run** of its agent (a later run that didn't
+  fail supersedes it, whether or not anyone looked), and
+- it hasn't been **seen**: focused in the app, or `bgr seen <node>` (not
+  built in the spike).
+
+It is queued in ⌘J after blocked terminals and before plain `done`s, as
+`portal:agent/o11y-triage · failed: timeout`. The spike keeps "seen" in
+memory per app run. Proposal: a `bg-seen` document on the local core,
+`{"bg": "seen", "v": 1, "nodes": {"portal:run/…": <ms>}}`, pruned to
+200 entries, so two laptops don't share it (unlike terminal `bg.seen`,
+which is a label because the terminal has one; a source node has nowhere
+shared to put it).
+
+A source that is **down** shows its nodes dimmed from the last snapshot,
+with `portal · unreachable` on the region, like an unreachable host. Its
+runs don't raise new attention while it is down.
+
+## Layout
+
+**Proposal:** an agent node is an entry in a region document under a new
+key kind:
+
+```json
+"nodes": { "s/portal/agent/o11y-triage": { "x": 40, "y": 60, "placed": 1766491290000, "label": "o11y-triage · portal" } }
+```
+
+- `s/<source>/<path>`. Older clients keep it as an unknown kind (state.md:
+  "anything else: kept, drawn as a placeholder"), so nothing breaks.
+- It is **near** only in a document on the local core: a source node has no
+  machine of its own, so another host's documents can place it but never
+  outrank this computer's.
+- An agent the source no longer lists keeps its entry, shown as a
+  placeholder with its label, until the user removes it. Nothing is cleaned
+  up because a source is down.
+- Runs are never entries.
+
+The alternative is one document per source (`bg-src-portal`) holding just
+that source's layout. It is simpler, but agents couldn't sit in a project's
+region next to the terminals working on the same thing, which is the point.
+
+**In the spike** the app draws the source's agents in a computed "Fleet"
+region to the right of everything else, in a grid by host, and writes
+nothing. Moving one works until the next snapshot.
+
+## Config (KDL)
+
+```kdl
+// A Phoenix Channels source: the agent console's Fleet feed.
+source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
+// The same through Tailscale Serve (needs wss, see Open):
+// source "portal" url="wss://agent-console.tailb22a98.ts.net/fleet/socket/websocket"
+// Any program that speaks the frames on stdio.
+// source "beads" command="bg-source-beads --db portal_clan"
+```
+
+- `url=` or `command=`, not both; `token-env=` only with `url=`.
+- Unknown settings and reserved or repeated names are reported by
+  `bgr config check` and in the app's status bar, and the entry is skipped.
+- `BG_SOURCES` is not read; sources come only from the file (they carry
+  tokens' names, so tests point `BG_CONFIG` at their own file).
+
+## How this relates to the plugin notes
+
+The Plugin System note decided (2026-10-22) that a plugin is **a process
+with a manifest and a scoped token, speaking the daemon protocol** like
+agents and the GUI, with declarative node cards and no plugin code in the
+GPU process. Since then the daemon protocol is gone (hc replaced it), and
+this first real plugin is a remote service, not a local process.
+
+**Proposed replacement, for plugins that own nodes:**
+
+| Plugin System (2026-10-22) | Sources (this proposal) |
+|---|---|
+| The plugin connects into Battleground's daemon protocol | **Battleground connects to the plugin**: it serves the Fleet Channel frames (a server, or a command on stdio) |
+| A manifest declares `needs: [nodes:create, …]` | The snapshot says what it has (`source`, node kinds); each node lists its `actions` |
+| A scoped token issued by Battleground | The **source's own auth** (a token from the environment, Tailscale login); Battleground holds no plugin capabilities |
+| `runs-on: local \| any \| host:<name>` | A source runs wherever it likes; **what it opens runs on the spawn spec's `host`** |
+| Declarative cards (`title, body, badges, actions, color`) | Typed records with built-in views for known kinds; a generic `title`/`text` fallback for unknown kinds, which is the card idea |
+| Hook into events | Pushes (`run`, `event`) on the source's own feed |
+
+Why: it is the only shape that works when the plugin is a web service run
+by someone else (the console is Portal's, on a server, behind Tailscale),
+it keeps Battleground free of any plugin runtime, and a local plugin loses
+nothing: it is a `command=` source.
+
+**Not replaced:** harness adapters stay in-process (`harness.md` rejected
+external harnesses), transports stay `battleground-net-NAME` commands
+(`transport.md`). The Providers note's interfaces (worktree, tracker,
+review, notifier) are a different thing: Battleground *calls* them during a
+playbook. A tracker provider could be a source as well (its issues as
+nodes), which is the beads card idea of the Plugin System note.
+
+## Built in the spike
+
+- `crates/source`: records, addresses, the frame codec, the client engine
+  (websocket and command), a `Source` trait with the client and an
+  in-memory `StaticSource` (tests, the screenshot scene).
+- `bgr source list`, `bgr read|wait|send` on source nodes, `bgr action`
+  (with `--open`), config `source` entries, `bgr guide` lines.
+- The app: a Fleet region with agent and run nodes from each source,
+  attention from failed runs, "Step in" to a terminal, `BG_SHOT_SCENE=fleet`.
+  Details and gaps in the spike's commits and in `bg-6ar.*`.
+
+## Open for Nick
+
+1. **Replace the plugin runtime decision for node-owning plugins** with
+   sources, as in [the table](#how-this-relates-to-the-plugin-notes)?
+   *Recommendation:* yes; keep the old note's "declarative, no code in the
+   GPU process" rule, which this keeps.
+2. **Layout in region documents (`s/<source>/<path>`)**, or a per-source
+   document? *Recommendation:* region documents, so agents can live in a
+   project's region.
+3. **Where "seen" lives** for source nodes: a local `bg-seen` document
+   (per computer), or ask the source to keep it (shared, needs a write
+   action)? *Recommendation:* local, until two laptops matter.
+4. **`wss://`**: add rustls to the websocket client (one feature flag, a
+   few crates) so the app can reach the console through Tailscale Serve, or
+   reach it over the tailnet's plain `ws://` on a private port?
+   *Recommendation:* rustls; Tailscale Serve sets the login header, which
+   is the console's real auth.
+5. **Should Battleground gate actions** (a confirm for `run_now`, an
+   allow-list per source in the config), or leave it entirely to the
+   source? *Recommendation:* leave it to the source, but confirm in the app
+   for any action that isn't `step_in`.
+6. **`bgr wait` exit code for a failed run:** 0 (the run finished; the
+   outcome is printed) as built, or 1 so `bgr wait … && next` stops?
+   *Recommendation:* keep 0 and add `--ok` (exit 1 unless `succeeded`) when
+   an orchestrator needs it.
+7. **Host mapping for spawn specs:** clan machine names
+   (`netc-man-agents-1`) aren't hc machine names. A `machine` map per
+   source, or name hc machines after clan machines? *Recommendation:* name
+   them alike, and add the map only if that fails.
+8. **Agents as mail targets:** should `bgr mail send portal:agent/x` work
+   too (mail becoming a job, as the Declared Agents note says), or is
+   `bgr send` enough? *Recommendation:* `bgr send` is the one verb; mail
+   stays terminal-to-terminal.
