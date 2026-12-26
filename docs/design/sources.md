@@ -106,15 +106,22 @@ portal:run/8c1fd0e2a7b94c3e9a0f1d2c3b4a5e6f
 
 | Config | Speaks | Heartbeat | Reconnect |
 |---|---|---|---|
-| `url="ws://…/websocket"` | Phoenix v2 frames, one per websocket text message | `phoenix` / `heartbeat` every 30 s; no reply within 60 s drops the line | backoff, then a fresh join |
+| `url="ws://…/websocket"` or `url="wss://…"` | Phoenix v2 frames, one per websocket text message | `phoenix` / `heartbeat` every 30 s; no reply within 60 s drops the line | backoff, then a fresh join |
 | `command="prog args"` | the same frames, one JSON array per line, on the child's stdin/stdout | none: the pipe is the liveness | the child is started again, with the same backoff |
 
 - The websocket URL gets `vsn=2.0.0` and, with `token-env=NAME`, the token
   from `$NAME` as `token=` (the Fleet Channel's connect param). The token is
   read from the environment, never from the config file, and never printed
   (`bgr source list` says `token: from $BG_PORTAL_TOKEN` or `missing`).
-- `ws://` only in this spike. `wss://` (Tailscale Serve) needs a TLS feature
-  on the websocket crate; see Open.
+- `wss://` is TLS with rustls (ring; no OpenSSL): the certificate is checked
+  by the platform's verifier (`rustls-platform-verifier`: the roots the
+  system trusts, Keychain on macOS), and its name against the URL's host,
+  which is also sent as SNI. There is no setting to skip the check. The
+  TLS handshake comes before the websocket's, within the same 10 s, and a
+  refusal says why (`tls agent-console.…: invalid peer certificate:
+  UnknownIssuer`), then reconnects with the usual backoff. The port
+  defaults to 443. Tests use `Client::start_with_tls` with a CA of their
+  own (`Tls::with_roots`) against `FakeFleet::serve_tls`.
 - `command=` is split on whitespace like `host command=`. The child's stderr
   goes to ours. It is killed when the source is dropped.
 - **Why not `crates/transport`?** That crate gives an hc byte stream with
@@ -355,8 +362,8 @@ nothing. Moving one works until the next snapshot.
 ```kdl
 // A Phoenix Channels source: the agent console's Fleet feed.
 source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
-// The same through Tailscale Serve (needs wss, see Open):
-// source "portal" url="wss://agent-console.tailb22a98.ts.net/fleet/socket/websocket"
+// The real console, through Tailscale Serve (a Let's Encrypt certificate):
+// source "portal" url="wss://agent-console.tailb22a98.ts.net/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 // Any program that speaks the frames on stdio.
 // source "beads" command="bg-source-beads --db portal_clan"
 ```
@@ -424,7 +431,7 @@ asks the app on this computer to show a node (through `bg-view`'s `open`
 field, which hc reports as `Change::View`).
 
 **Not built:** `bgr seen` for source nodes, the `bg-seen` document, layout
-in region documents (`s/<source>/<path>`), the `machine` map, `wss://`,
+in region documents (`s/<source>/<path>`), the `machine` map,
 "Send" in the app (agents get jobs from `bgr send` only), a confirm before
 `run_now`, and the agent's next timer and spool depth (not in protocol v1).
 
@@ -449,8 +456,13 @@ bgr action portal:run/b2c3d4e5f6071829 step_in --json
 bgr open portal:run/b2c3d4e5f6071829       # the app (with herdr-core) opens its run node
 ```
 
-Against the real console, the same config line with its URL and
-`BG_PORTAL_TOKEN` set to one of its `FLEET_TOKENS`.
+Against the real console (Tailscale Serve, `wss://`):
+
+```kdl
+source "portal" url="wss://agent-console.tailb22a98.ts.net/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
+```
+
+with `BG_PORTAL_TOKEN` set to one of its `FLEET_TOKENS`.
 
 The screenshot scene, with an isolated core (never the default one):
 
@@ -476,24 +488,19 @@ env -u XDG_RUNTIME_DIR XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESS
 3. **Where "seen" lives** for source nodes: a local `bg-seen` document
    (per computer), or ask the source to keep it (shared, needs a write
    action)? *Recommendation:* local, until two laptops matter.
-4. **`wss://`**: add rustls to the websocket client (one feature flag, a
-   few crates) so the app can reach the console through Tailscale Serve, or
-   reach it over the tailnet's plain `ws://` on a private port?
-   *Recommendation:* rustls; Tailscale Serve sets the login header, which
-   is the console's real auth.
-5. **Should Battleground gate actions** (a confirm for `run_now`, an
+4. **Should Battleground gate actions** (a confirm for `run_now`, an
    allow-list per source in the config), or leave it entirely to the
    source? *Recommendation:* leave it to the source, but confirm in the app
    for any action that isn't `step_in`.
-6. **`bgr wait` exit code for a failed run:** 0 (the run finished; the
+5. **`bgr wait` exit code for a failed run:** 0 (the run finished; the
    outcome is printed) as built, or 1 so `bgr wait … && next` stops?
    *Recommendation:* keep 0 and add `--ok` (exit 1 unless `succeeded`) when
    an orchestrator needs it.
-7. **Host mapping for spawn specs:** clan machine names
+6. **Host mapping for spawn specs:** clan machine names
    (`netc-man-agents-1`) aren't hc machine names. A `machine` map per
    source, or name hc machines after clan machines? *Recommendation:* name
    them alike, and add the map only if that fails.
-8. **Agents as mail targets:** should `bgr mail send portal:agent/x` work
+7. **Agents as mail targets:** should `bgr mail send portal:agent/x` work
    too (mail becoming a job, as the Declared Agents note says), or is
    `bgr send` enough? *Recommendation:* `bgr send` is the one verb; mail
    stays terminal-to-terminal.

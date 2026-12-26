@@ -1,5 +1,6 @@
 //! A fake Fleet Channel source: the protocol's server side, in memory. Tests
-//! use it in-process ([`FakeFleet::serve`]); `bg-fake-fleet` runs it on a
+//! use it in-process ([`FakeFleet::serve`], or [`FakeFleet::serve_tls`] for
+//! `wss://` with a certificate of the test's own); `bg-fake-fleet` runs it on a
 //! port or on stdio, optionally playing runs in a loop, for demos without the
 //! agent console.
 //!
@@ -8,6 +9,7 @@
 //! default, `step_in` with a spawn spec, `read` with a text view, and
 //! `run:<id>` joins.
 
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -318,14 +320,26 @@ pub struct FakeFleet {
     pub addr: SocketAddr,
     pub state: FakeState,
     stop: Arc<AtomicBool>,
+    /// `wss://` ([`FakeFleet::serve_tls`]).
+    tls: bool,
 }
 
 impl FakeFleet {
     pub fn serve(addr: &str, state: FakeState) -> std::io::Result<FakeFleet> {
+        FakeFleet::listen(addr, state, None)
+    }
+
+    /// The same over TLS (`wss://`), with `tls`'s certificate. A client
+    /// that refuses the certificate just ends its connection.
+    pub fn serve_tls(addr: &str, state: FakeState, tls: Arc<rustls::ServerConfig>) -> std::io::Result<FakeFleet> {
+        FakeFleet::listen(addr, state, Some(tls))
+    }
+
+    fn listen(addr: &str, state: FakeState, tls: Option<Arc<rustls::ServerConfig>>) -> std::io::Result<FakeFleet> {
         let listener = TcpListener::bind(addr)?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let (s, st) = (state.clone(), stop.clone());
+        let (s, st, secure) = (state.clone(), stop.clone(), tls.is_some());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if st.load(Ordering::SeqCst) {
@@ -333,14 +347,55 @@ impl FakeFleet {
                 }
                 let Ok(stream) = stream else { continue };
                 let s = s.clone();
-                std::thread::spawn(move || connection(s, stream));
+                let tls = tls.clone();
+                std::thread::spawn(move || match tls {
+                    None => connection(s, stream),
+                    Some(cfg) => {
+                        if let Some(t) = tls_accept(cfg, stream) {
+                            connection(s, t)
+                        }
+                    }
+                });
             }
         });
-        Ok(FakeFleet { addr, state, stop })
+        Ok(FakeFleet { addr, state, stop, tls: secure })
     }
 
     pub fn url(&self) -> String {
-        format!("ws://{}/fleet/socket/websocket", self.addr)
+        format!("{}://{}/fleet/socket/websocket", if self.tls { "wss" } else { "ws" }, self.addr)
+    }
+}
+
+/// The server's TLS handshake, blocking (bounded by 5 s); `None` when the
+/// client gave up on it (an untrusted certificate).
+fn tls_accept(cfg: Arc<rustls::ServerConfig>, mut tcp: TcpStream) -> Option<rustls::StreamOwned<rustls::ServerConnection, TcpStream>> {
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut conn = rustls::ServerConnection::new(cfg).ok()?;
+    while conn.is_handshaking() {
+        match conn.complete_io(&mut tcp) {
+            Ok((0, 0)) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+    tcp.set_read_timeout(None).ok()?;
+    Some(rustls::StreamOwned::new(conn, tcp))
+}
+
+/// A connection's socket, plain or TLS: the poll timeout goes on the TCP
+/// socket under it.
+trait Conn: Read + Write {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl Conn for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl Conn for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        &self.sock
     }
 }
 
@@ -376,7 +431,7 @@ fn unpercent(s: &str) -> String {
 }
 
 #[allow(clippy::result_large_err)] // tungstenite's callback signature
-fn connection(state: FakeState, stream: TcpStream) {
+fn connection(state: FakeState, stream: impl Conn) {
     let want = state.0.lock().unwrap().token.clone();
     let check = |req: &server::Request, resp: server::Response| -> Result<server::Response, server::ErrorResponse> {
         let uri = req.uri().to_string();
@@ -388,7 +443,7 @@ fn connection(state: FakeState, stream: TcpStream) {
         }
     };
     let Ok(mut ws) = tungstenite::accept_hdr(stream, check) else { return };
-    let _ = ws.get_ref().set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = ws.get_ref().tcp().set_read_timeout(Some(Duration::from_millis(20)));
     let pushes = state.register();
     let mut joined = false;
     loop {

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::frame::Frame;
 use crate::model::{ActionReply, Agent, Event, HistoryState, Model, Run, run_path};
-use crate::wire::{Endpoint, Wire};
+use crate::wire::{Endpoint, Tls, Wire};
 use crate::{Error, Pending, Source, Status, Update};
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -104,6 +104,8 @@ fn now_secs() -> f64 {
 struct Shared {
     name: String,
     endpoint: Endpoint,
+    /// How a `wss://` certificate is checked; `None`: the system's roots.
+    tls: Option<Tls>,
     /// Copy on write: readers get an `Arc` (no copy on the caller's
     /// thread); the engine copies when it changes a model someone holds.
     model: Mutex<Arc<Model>>,
@@ -161,9 +163,17 @@ pub struct Client {
 impl Client {
     /// Start connecting in the background. Returns at once.
     pub fn start(name: impl Into<String>, endpoint: Endpoint) -> Client {
+        Client::start_with_tls(name, endpoint, None)
+    }
+
+    /// [`Client::start`], a `wss://` certificate checked against `tls`
+    /// rather than the system's roots (tests use a CA of their own; see
+    /// [`Tls::with_roots`]). `None` is the system's roots.
+    pub fn start_with_tls(name: impl Into<String>, endpoint: Endpoint, tls: Option<Tls>) -> Client {
         let shared = Arc::new(Shared {
             name: name.into(),
             endpoint,
+            tls,
             model: Mutex::new(Arc::new(Model::default())),
             status: Mutex::new(Status::Connecting),
             last_down: Mutex::new(None),
@@ -289,7 +299,7 @@ fn engine(shared: Arc<Shared>, rx: mpsc::Receiver<Cmd>) {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
-        let mut wire = match shared.endpoint.open() {
+        let mut wire = match shared.endpoint.open_with(shared.tls.as_ref()) {
             Ok(w) => w,
             Err(reason) => {
                 shared.set_status(Status::Down { reason });

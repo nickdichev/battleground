@@ -2,12 +2,14 @@
 //! a child's stdio (one line per frame). Both are blocking, polled by the
 //! client's thread with a short timeout.
 
-use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use tungstenite::{Message, WebSocket};
 
 /// How long one `recv` waits for a frame.
@@ -26,7 +28,8 @@ pub trait Wire: Send {
 /// Where a source is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
-    /// `ws://host:port/path`; `token` goes in the query as `token=`.
+    /// `ws://host:port/path` or `wss://…` (TLS); `token` goes in the query
+    /// as `token=`.
     Url { url: String, token: Option<String> },
     /// A program speaking the frames on stdin/stdout.
     Command { argv: Vec<String> },
@@ -41,11 +44,55 @@ impl Endpoint {
         }
     }
 
+    /// Connect (a `wss://` URL checked against the system's roots).
     pub fn open(&self) -> Result<Box<dyn Wire>, String> {
+        self.open_with(None)
+    }
+
+    /// Connect, a `wss://` URL checked against `tls` when given.
+    pub fn open_with(&self, tls: Option<&Tls>) -> Result<Box<dyn Wire>, String> {
         match self {
-            Endpoint::Url { url, token } => Ok(Box::new(Ws::connect(url, token.as_deref())?)),
+            Endpoint::Url { url, token } => Ok(Box::new(Ws::connect(url, token.as_deref(), tls)?)),
             Endpoint::Command { argv } => Ok(Box::new(Stdio_::spawn(argv)?)),
         }
+    }
+}
+
+/// How a `wss://` server's certificate is checked. Always checked: the
+/// chain against trusted roots and the name against the URL's host (also
+/// sent as SNI). There is no way to turn that off.
+#[derive(Clone)]
+pub struct Tls(Arc<ClientConfig>);
+
+impl std::fmt::Debug for Tls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tls")
+    }
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+impl Tls {
+    /// The platform's verifier: the roots the system trusts (Keychain on
+    /// macOS), as a browser would. Built once.
+    pub fn platform() -> Result<Tls, String> {
+        static PLATFORM: OnceLock<Result<Tls, String>> = OnceLock::new();
+        PLATFORM
+            .get_or_init(|| {
+                use rustls_platform_verifier::BuilderVerifierExt as _;
+                let b = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(|e| format!("tls: {e}"))?;
+                Ok(Tls(Arc::new(b.with_platform_verifier().map_err(|e| format!("tls: the system's certificate verifier: {e}"))?.with_no_client_auth())))
+            })
+            .clone()
+    }
+
+    /// Only these roots (tests: a CA of their own). Checked as strictly as
+    /// [`Tls::platform`], name included.
+    pub fn with_roots(roots: RootCertStore) -> Tls {
+        let b = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().expect("ring supports the default TLS versions");
+        Tls(Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
     }
 }
 
@@ -73,25 +120,26 @@ pub fn socket_url(url: &str, token: Option<&str>) -> String {
     u
 }
 
-/// (host, port) of a `ws://` URL.
+/// (host, port) of a `ws://` or `wss://` URL; the port defaults to 80 or 443.
 pub fn host_port(url: &str) -> Result<(String, u16), String> {
-    if url.starts_with("wss://") {
-        return Err("wss:// isn't supported yet (spike: ws:// only; see docs/design/sources.md, Open)".into());
-    }
-    let rest = url.strip_prefix("ws://").ok_or_else(|| format!("{url:?} should start with ws://"))?;
+    let (rest, default) = match (url.strip_prefix("ws://"), url.strip_prefix("wss://")) {
+        (Some(r), _) => (r, 80),
+        (_, Some(r)) => (r, 443),
+        _ => return Err(format!("{url:?} should start with ws:// or wss://")),
+    };
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     let port_of = |p: &str| p.parse::<u16>().map_err(|_| format!("bad port in {url:?}"));
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         // `[::1]:4000`, `[::1]`: the brackets go, for the socket address.
         let (h, after) = v6.split_once(']').ok_or_else(|| format!("unclosed [ in {url:?}"))?;
         match after {
-            "" => (h, 80),
+            "" => (h, default),
             p => (h, port_of(p.strip_prefix(':').ok_or_else(|| format!("bad port in {url:?}"))?)?),
         }
     } else {
         match authority.rsplit_once(':') {
             Some((h, p)) => (h, port_of(p)?),
-            None => (authority, 80),
+            None => (authority, default),
         }
     };
     if host.is_empty() {
@@ -100,17 +148,87 @@ pub fn host_port(url: &str) -> Result<(String, u16), String> {
     Ok((host.to_string(), port))
 }
 
+/// The websocket's byte stream: plain TCP, or TLS over it.
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Stream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => &s.sock,
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(buf),
+            Stream::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(buf),
+            Stream::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// The TLS handshake, done before the websocket's so a refused certificate
+/// says so (rather than as an I/O error in the HTTP upgrade). The socket's
+/// read timeout ([`CONNECT_TIMEOUT`]) bounds it.
+fn tls_handshake(tls: &Tls, host: &str, mut tcp: TcpStream) -> Result<Stream, String> {
+    let name = ServerName::try_from(host.to_string()).map_err(|e| format!("tls: {host:?} isn't a server name: {e}"))?;
+    let mut conn = ClientConnection::new(tls.0.clone(), name).map_err(|e| format!("tls {host}: {e}"))?;
+    while conn.is_handshaking() {
+        match conn.complete_io(&mut tcp) {
+            Ok((0, 0)) => return Err(format!("tls {host}: the server closed the connection during the handshake")),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Err(format!("tls {host}: handshake timed out")),
+            Err(e) => return Err(format!("tls {host}: {e}")),
+        }
+    }
+    Ok(Stream::Tls(Box::new(StreamOwned::new(conn, tcp))))
+}
+
 struct Ws {
-    socket: WebSocket<TcpStream>,
+    socket: WebSocket<Stream>,
 }
 
 impl Ws {
-    fn connect(url: &str, token: Option<&str>) -> Result<Ws, String> {
+    fn connect(url: &str, token: Option<&str>, tls: Option<&Tls>) -> Result<Ws, String> {
         let (host, port) = host_port(url)?;
         let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or_else(|| format!("{host}: no address"))?;
-        let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("connect {host}:{port}: {e}"))?;
-        stream.set_read_timeout(Some(CONNECT_TIMEOUT)).ok();
-        let _ = stream.set_nodelay(true);
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        tcp.set_read_timeout(Some(CONNECT_TIMEOUT)).ok();
+        let _ = tcp.set_nodelay(true);
+        let stream = if url.starts_with("wss://") {
+            let platform;
+            let tls = match tls {
+                Some(t) => t,
+                None => {
+                    platform = Tls::platform()?;
+                    &platform
+                }
+            };
+            tls_handshake(tls, &host, tcp)?
+        } else {
+            Stream::Plain(tcp)
+        };
         let (socket, _) = tungstenite::client::client(socket_url(url, token), stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => {
                 let body = r.body().as_ref().map(|b| String::from_utf8_lossy(b).trim().chars().take(120).collect::<String>()).unwrap_or_default();
@@ -119,7 +237,7 @@ impl Ws {
             tungstenite::HandshakeError::Failure(e) => format!("websocket handshake: {e}"),
             tungstenite::HandshakeError::Interrupted(_) => "websocket handshake timed out".into(),
         })?;
-        socket.get_ref().set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
+        socket.get_ref().tcp().set_read_timeout(Some(POLL)).map_err(|e| e.to_string())?;
         Ok(Ws { socket })
     }
 }
@@ -243,11 +361,20 @@ mod tests {
         assert_eq!(socket_url("ws://h/x?y=1", None), "ws://h/x?y=1&vsn=2.0.0");
         assert_eq!(host_port("ws://127.0.0.1:4000/fleet").unwrap(), ("127.0.0.1".into(), 4000));
         assert_eq!(host_port("ws://box/fleet").unwrap(), ("box".into(), 80));
-        assert!(host_port("wss://box/fleet").unwrap_err().contains("wss"));
+        assert_eq!(host_port("wss://box.tailnet.ts.net/fleet").unwrap(), ("box.tailnet.ts.net".into(), 443));
+        assert_eq!(host_port("wss://box:8443/fleet").unwrap(), ("box".into(), 8443));
+        assert_eq!(host_port("wss://[::1]/fleet").unwrap(), ("::1".into(), 443));
+        assert_eq!(socket_url("wss://h/fleet/socket/websocket", Some("t")), "wss://h/fleet/socket/websocket?vsn=2.0.0&token=t");
         assert!(host_port("http://box").is_err());
         assert_eq!(host_port("ws://[::1]:4000/fleet").unwrap(), ("::1".into(), 4000));
         assert_eq!(host_port("ws://[fe80::1]/fleet").unwrap(), ("fe80::1".into(), 80));
         assert!(host_port("ws://[::1/fleet").is_err());
         assert!(host_port("ws://[::1]x/fleet").is_err());
+    }
+
+    #[test]
+    fn the_platform_verifier_builds() {
+        // The system's roots load (no connection is made).
+        Tls::platform().unwrap();
     }
 }

@@ -17,7 +17,8 @@
 //!   websocket or pipe, polled every 100 ms). Callers await channels:
 //!   [`Pending::get`] on gpui's executor, [`Pending::wait`] in `bgr`.
 //! - **Two transports, one engine:** [`Endpoint::Url`] (Phoenix Channels v2
-//!   frames over a websocket, heartbeats every 30 s) and
+//!   frames over a websocket, `ws://` or `wss://` with rustls and the
+//!   system's roots; heartbeats every 30 s) and
 //!   [`Endpoint::Command`] (the same frames, one per line, on a child's
 //!   stdio). Reconnects with [`client::Backoff`]; a rejoin replaces the
 //!   model with the new snapshot.
@@ -45,7 +46,7 @@ use serde_json::Value;
 pub use addr::{NodeAddr, Parsed};
 pub use client::Client;
 pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Model, Run, Spawn, Trace};
-pub use wire::Endpoint;
+pub use wire::{Endpoint, Tls};
 
 /// Where a configured source is. The token is read from `token-env` now;
 /// a missing variable means no token (the source refuses, and says so).
