@@ -41,6 +41,19 @@
             # The tests start herdr-core; run them with cargo in the dev shell.
             doCheck = false;
           };
+          infoPlist = pkgs.writeText "Info.plist" (
+            lib.generators.toPlist { escape = true; } {
+              CFBundleName = "Battleground";
+              CFBundleDisplayName = "Battleground";
+              CFBundleIdentifier = "dev.battleground.app";
+              CFBundleExecutable = "Battleground";
+              CFBundlePackageType = "APPL";
+              CFBundleShortVersionString = "0.0.1";
+              CFBundleVersion = "1";
+              LSMinimumSystemVersion = "14.0";
+              NSHighResolutionCapable = true;
+            }
+          );
           bgr = rustPlatform.buildRustPackage (
             common
             // {
@@ -56,14 +69,17 @@
             common
             // {
               pname = "battleground";
-              cargoBuildFlags = [ "-p" "battleground" ];
+              # bgr too: the app looks for it beside itself.
+              cargoBuildFlags = [ "-p" "battleground" "-p" "battleground-cli" ];
               nativeBuildInputs = [
                 pkgs.pkg-config
                 pkgs.zig_0_17
-                # The zig build runs `xcrun nmedit`; xcrun falls back to PATH.
-                (pkgs.runCommand "nmedit-only" { } ''
+                pkgs.makeWrapper
+                # The zig build runs `libtool` and `xcrun nmedit` (xcrun falls
+                # back to PATH). Just those two, not cctools' ar and ld.
+                (pkgs.runCommand "ghostty-cctools" { } ''
                   mkdir -p $out/bin
-                  ln -s ${pkgs.cctools}/bin/nmedit $out/bin/nmedit
+                  ln -s ${pkgs.cctools}/bin/{nmedit,libtool} $out/bin/
                 '')
               ];
               buildInputs = [
@@ -80,8 +96,20 @@
                 cp -r ${ghostty} $TMPDIR/ghostty
                 chmod -R u+w $TMPDIR/ghostty
                 export GHOSTTY_SOURCE_DIR=$TMPDIR/ghostty
+                # gpui_platform_apple's build.rs looks for ../gpui before it falls
+                # back to `cargo metadata`, which can't work on vendored crates.
+                ln -s gpui-0.3.0 $NIX_BUILD_TOP/cargo-vendor-dir/gpui
               '';
-              env.GHOSTTY_ZIG_SYSTEM_DIR = pkgs.callPackage "${ghostty}/build.zig.zon.nix" { };
+              env.GHOSTTY_ZIG_SYSTEM_DIR = pkgs.callPackage "${ghostty}/deps/packages.nix" { };
+              # An app for Finder and Spotlight. Opened from there, PATH is only the
+              # system's, so add where Nix puts hc and the user's own programs.
+              postInstall = ''
+                app=$out/Applications/Battleground.app/Contents
+                mkdir -p $app/MacOS
+                cp ${infoPlist} $app/Info.plist
+                makeWrapper $out/bin/battleground $app/MacOS/Battleground \
+                  --run 'export PATH="$PATH:/etc/profiles/per-user/$(id -un)/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"'
+              '';
               meta = {
                 mainProgram = "battleground";
                 platforms = [ "aarch64-darwin" ];
