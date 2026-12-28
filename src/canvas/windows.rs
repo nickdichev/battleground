@@ -39,13 +39,23 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("⇧-click header or workspace label · ⇧-drag a lasso", "select agents, cards and workspaces (drag one to move them all)"),
             ("⌘L then V · H · G · 1–9", "arrange the selection: column · row · tidy grid · N columns"),
             ("⌘T", "new terminal"),
-            ("⌘W", "close (ends the session); on a card, archive it"),
+            ("⌘W", "close (ends the program); on a card, archive it"),
             ("📥 · 🗑 in a card's header", "archive (restore from the agents panel) · delete"),
             ("click a todo item's box", "tick it (⌘K → Add item adds one)"),
             ("⌘B", "park: red \"don't touch\" card"),
         ],
     ),
-    ("Agents", &[("⌘J", "jump to the next node that needs you"), ("⌘\\", "agents panel: workspaces, blocked, done, working")]),
+    (
+        "Agents",
+        &[
+            ("⌘J", "jump to the next node that needs you (a failed fleet run opens its run node)"),
+            ("⌘⇧F", "fleet HUD: a strip of every source agent at the top; click one to go there"),
+            ("double-click an agent · its card footer", "open its run node (live, else the one that needs you, else the latest)"),
+            ("⌘W · × on a run node", "close it (Pin keeps it when another run of the agent opens)"),
+            ("⌘\\", "agents panel: machines, workspaces, blocked, done, waiting, working"),
+            ("⟲ resume · resume all", "type an agent's saved resume command (only on a click)"),
+        ],
+    ),
     (
         "Workspaces",
         &[
@@ -89,6 +99,7 @@ impl CanvasView {
         self.nodes.push(node);
         self.set_focused_node(Some(node_id));
         self.user_focused = true;
+        self.target_machine = None;
         self.fit_maximized();
     }
 
@@ -130,15 +141,10 @@ impl CanvasView {
         }
     }
 
-    /// Node indices of the sessions this node's session spawned.
+    /// Node indices of the terminals this node's terminal started.
     pub(super) fn workers_of(&self, ni: usize) -> Vec<usize> {
-        let Some((host, id)) = self.nodes[ni].remote else { return Vec::new() };
-        (0..self.nodes.len())
-            .filter(|&k| {
-                self.nodes[k].remote.is_some_and(|(h, _)| h == host)
-                    && self.nodes[k].info.as_ref().and_then(|s| s.parent) == Some(id)
-            })
-            .collect()
+        let Some(a) = self.nodes[ni].addr.clone() else { return Vec::new() };
+        (0..self.nodes.len()).filter(|&k| self.parent_of(&self.nodes[k]).as_ref() == Some(&a)).collect()
     }
 
     /// Turn "minimize workers" on or off for a node, and apply it to the
@@ -163,24 +169,6 @@ impl CanvasView {
         );
     }
 
-    /// A node the app is laying out for the first time: start it minimized
-    /// if the session that spawned it minimizes its workers.
-    pub(super) fn apply_worker_default(&mut self, ni: usize) {
-        // Orchestrators carry their workers along by default.
-        if self.nodes[ni].info.as_ref().and_then(|s| s.role.as_deref()) == Some("orchestrator") {
-            self.nodes[ni].lock_workers = true;
-        }
-        let Some((host, _)) = self.nodes[ni].remote else { return };
-        let Some(parent) = self.nodes[ni].info.as_ref().and_then(|s| s.parent) else { return };
-        let on = self
-            .session_node(host, parent)
-            .and_then(|nid| self.node_index(nid))
-            .is_some_and(|pi| self.nodes[pi].minimize_workers);
-        if on {
-            self.nodes[ni].minimized = true;
-        }
-    }
-
     /// Header buttons: the workers toggle (on nodes that have or may spawn
     /// workers), minimize, and maximize.
     pub(super) fn header_controls(&self, i: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -200,11 +188,11 @@ impl CanvasView {
                 .child(text)
         };
         let mut out = Vec::new();
-        let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize)| {
+        let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize, &mut Context<CanvasView>)| {
             out.push(
                 button(label, active)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        action(v, id);
+                        action(v, id, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }))
@@ -212,20 +200,23 @@ impl CanvasView {
             );
         };
         let workers = self.workers_of(i).len();
-        let is_orchestrator = n.info.as_ref().and_then(|s| s.role.as_deref()) == Some("orchestrator");
+        let is_orchestrator = self.role_of(n).as_deref() == Some("orchestrator");
         if workers > 0 || is_orchestrator || n.minimize_workers || n.lock_workers {
             let on = n.minimize_workers;
             let label = format!("{} {workers} worker{}", if on { "▶" } else { "▼" }, if workers == 1 { "" } else { "s" });
-            add(label, on, |v, id| v.toggle_minimize_workers(id));
+            add(label, on, |v, id, _| v.toggle_minimize_workers(id));
             let lock = if n.lock_workers { "🔒" } else { "🔓" };
-            add(lock.into(), n.lock_workers, |v, id| v.toggle_lock_workers(id));
+            add(lock.into(), n.lock_workers, |v, id, _| v.toggle_lock_workers(id));
         }
         if n.card.is_some() {
-            add("📥".into(), false, |v, id| v.archive_cards(vec![id]));
-            add("🗑".into(), false, |v, id| v.delete_cards(vec![id]));
+            add("📥".into(), false, |v, id, cx| v.archive_cards(vec![id], cx));
+            add("🗑".into(), false, |v, id, cx| v.delete_cards(vec![id], cx));
         }
-        add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id| v.toggle_minimize(id));
-        add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id| v.toggle_maximize(id));
+        add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id, _| v.toggle_minimize(id));
+        add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id, _| v.toggle_maximize(id));
+        if self.source_node_of(n).is_some_and(|a| a.kind() == "run") {
+            add("×".into(), false, |v, id, _| v.close_run_node(id));
+        }
         out
     }
 

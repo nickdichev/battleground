@@ -19,30 +19,35 @@ use libghostty_vt::kitty::graphics::{self, ImageFormat, PlacementIterator};
 /// Bytes of images one terminal may hold.
 pub const STORAGE_LIMIT: u64 = 128 * 1024 * 1024;
 
-/// Turn on Kitty graphics for a terminal. The PNG decoder is per thread.
-pub fn enable(term: &mut Terminal<'_, '_>) {
-    thread_local! { static DECODER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-    if !DECODER.with(|d| d.replace(true)) {
-        let _ = graphics::set_png_decoder(Some(Box::new(PngDecoder)));
-    }
+/// Install the PNG decoder. libghostty-vt's system hooks are process-wide and can only
+/// be installed before the first terminal exists, so call this before `Terminal::new`.
+pub fn install_png_decoder() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = libghostty_vt::sys::PNG_DECODER.install(&PngDecoder);
+    });
+}
+
+/// Turn on Kitty graphics for a terminal (the decoder is installed by `install_png_decoder`).
+pub fn enable(term: &mut Terminal<'_>) {
     let _ = term.set_kitty_image_storage_limit(STORAGE_LIMIT);
 }
 
 /// PNG images (`f=100`) decoded with the `image` crate into RGBA.
 struct PngDecoder;
 
-impl graphics::DecodePng for PngDecoder {
-    fn decode_png<'alloc, 'ctx>(
-        &mut self,
-        alloc: &'alloc libghostty_vt::alloc::Allocator<'ctx>,
+impl libghostty_vt::sys::DecodePng for PngDecoder {
+    fn decode_png<'alloc>(
+        &self,
+        alloc: &'alloc libghostty_vt::alloc::Allocator<'_>,
         data: &[u8],
-    ) -> Option<graphics::DecodedImage<'alloc>> {
+    ) -> Option<libghostty_vt::sys::DecodedImage<'alloc>> {
         let img = image::load_from_memory_with_format(data, image::ImageFormat::Png).ok()?.into_rgba8();
         let (width, height) = img.dimensions();
         let raw = img.into_raw();
-        let mut bytes = libghostty_vt::alloc::Bytes::new_with_alloc(alloc, raw.len()).ok()?;
+        let mut bytes = libghostty_vt::alloc::Bytes::new_zeroed_in(alloc, raw.len()).ok()?;
         bytes.copy_from_slice(&raw);
-        Some(graphics::DecodedImage { width, height, data: bytes })
+        Some(libghostty_vt::sys::DecodedImage { width, height, data: bytes })
     }
 }
 
@@ -70,7 +75,7 @@ pub struct Cache {
 
 impl Cache {
     /// The visible placements, converting any image that changed.
-    pub fn placements(&mut self, term: &Terminal<'_, '_>) -> Vec<Placed> {
+    pub fn placements(&mut self, term: &Terminal<'_>) -> Vec<Placed> {
         let Ok(storage) = term.kitty_graphics() else { return Vec::new() };
         let Ok(mut it) = PlacementIterator::new() else { return Vec::new() };
         let Ok(mut iter) = it.update(&storage) else { return Vec::new() };
@@ -83,11 +88,9 @@ impl Cache {
             }
             let Ok(id) = p.image_id() else { continue };
             let Some(image) = storage.image(id) else { continue };
-            let Ok(info) = p.placement_render_info(&image, term) else { continue };
-            if !info.viewport_visible {
-                continue;
-            }
-            let rect = [info.source_x, info.source_y, info.source_width, info.source_height];
+            let Ok(info) = p.render_info(&image, term) else { continue };
+            let Some(viewport) = info.viewport else { continue };
+            let rect = [info.source_rect.x, info.source_rect.y, info.source_rect.width, info.source_rect.height];
             let key = (id, rect);
             seen.push(key);
             let generation = image.generation().unwrap_or(0);
@@ -103,10 +106,10 @@ impl Cache {
             };
             out.push(Placed {
                 image: render,
-                col: info.viewport_col,
-                row: info.viewport_row,
+                col: viewport.col,
+                row: viewport.row,
                 offset: (p.x_offset().unwrap_or(0), p.y_offset().unwrap_or(0)),
-                pixels: (info.pixel_width, info.pixel_height),
+                pixels: (info.pixel_size.width, info.pixel_size.height),
                 below_text: p.z().unwrap_or(0) < 0,
             });
         }
@@ -127,7 +130,7 @@ impl Cache {
 /// Stored image → BGRA frame, cropped to the placement's source rectangle.
 fn convert(image: &graphics::Image<'_>, [sx, sy, sw, sh]: [u32; 4]) -> Option<Arc<RenderImage>> {
     let (w, h) = (image.width().ok()?, image.height().ok()?);
-    let data = image.data().ok()?;
+    let data = image.data().ok()??;
     let bpp = match image.format().ok()? {
         ImageFormat::Rgba => 4,
         ImageFormat::Rgb => 3,
@@ -167,7 +170,7 @@ pub fn paint(placed: &[Placed], below_text: bool, origin: gpui::Point<Pixels>, s
                 px((p.row as f32 * cell.1 + p.offset.1 as f32) * scale.1),
             );
         let bounds = Bounds::new(at, size(px(p.pixels.0 as f32 * scale.0), px(p.pixels.1 as f32 * scale.1)));
-        let _ = window.paint_image(bounds, Default::default(), p.image.clone(), 0, false);
+        let _ = window.paint_image(bounds, bounds, Default::default(), p.image.clone(), 0, false);
     }
 }
 
@@ -180,12 +183,14 @@ pub fn drop_stale(stale: &RefCell<Vec<Arc<RenderImage>>>, window: &mut Window) {
 
 #[cfg(test)]
 mod tests {
-    use libghostty_vt::{Terminal, TerminalOptions};
+    use libghostty_vt::Terminal;
 
     use super::*;
 
     fn placements_after(bytes: &[u8], cols: u16, rows: u16) -> (Vec<Placed>, Cache) {
-        let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: 0 }).unwrap();
+        install_png_decoder();
+        let mut term = Terminal::new(cols, rows).unwrap();
+        term.set_scrollback_max_lines(0).unwrap();
         let cell: (u32, u32) = std::env::var("BG_KITTY_CELL").ok().and_then(|g| { let (w, h) = g.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).unwrap_or((8, 16));
         term.resize(cols, rows, cell.0, cell.1).unwrap();
         enable(&mut term);

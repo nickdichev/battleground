@@ -1,0 +1,16 @@
+[package]
+name = "battleground-harness"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "Coding-agent harnesses (Claude Code, a plain shell): launch, resume, status, hooks, mail"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+libc = "0.2"
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

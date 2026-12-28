@@ -1,0 +1,700 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fleet Node Mockups</title>
+<style>
+:root{
+  --bg:#0c0e12; --canvas:#111419; --grid:#1b2029; --panel:#161a21; --panel2:#1c212a; --line:#2a313c;
+  --text:#e6e9ee; --dim:#8d96a5; --faint:#565e6b;
+  --ok:#3fb950; --fail:#f85149; --timeout:#d29922; --intr:#7d8590; --run:#4aa8ff; --accent:#a78bfa;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 var(--sans)}
+a{color:var(--run)}
+.wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}
+header.top{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-end;justify-content:space-between;margin-bottom:8px}
+h1{font-size:22px;margin:0 0 4px;letter-spacing:-.01em}
+.lede{color:var(--dim);max-width:720px;margin:0}
+.ctrl{display:flex;gap:10px;align-items:center;font-family:var(--mono);font-size:12px;color:var(--dim)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.seg button{background:transparent;color:var(--dim);border:0;padding:5px 10px;font:inherit;cursor:pointer}
+.seg button.on{background:var(--panel2);color:var(--text)}
+.legend{display:flex;flex-wrap:wrap;gap:14px;margin:14px 0 26px;color:var(--dim);font-size:12px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+section.opt{margin:0 0 44px}
+.opt-h{display:flex;gap:14px;align-items:baseline;flex-wrap:wrap;margin-bottom:6px}
+.badge{font:600 13px var(--mono);background:var(--accent);color:#14101f;border-radius:6px;padding:2px 8px}
+.opt-h h2{font-size:17px;margin:0}
+.pitch{color:var(--dim);margin:0 0 10px;max-width:860px}
+.tradeoffs{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--dim);margin:0 0 12px}
+.tradeoffs b{color:var(--text);font-weight:500}
+.cv{position:relative;background-color:var(--canvas);border:1px solid var(--line);border-radius:12px;padding:22px;overflow:hidden;
+  background-image:radial-gradient(var(--grid) 1px,transparent 1px);background-size:22px 22px}
+.mono{font-family:var(--mono)}
+.dim{color:var(--dim)} .faint{color:var(--faint)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+@keyframes halo{0%{box-shadow:0 0 0 0 rgba(74,168,255,.55)}100%{box-shadow:0 0 0 9px rgba(74,168,255,0)}}
+@keyframes halor{0%{box-shadow:0 0 0 0 rgba(248,81,73,.55)}100%{box-shadow:0 0 0 10px rgba(248,81,73,0)}}
+@keyframes svgpulse{0%,100%{opacity:1}50%{opacity:.45}}
+@keyframes fadein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@keyframes blink{50%{opacity:0}}
+.pz{animation:pulse 1.6s ease-in-out infinite}
+.sp{animation:svgpulse 1.6s ease-in-out infinite}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;flex:none}
+.dot.live{background:var(--run);animation:halo 1.6s ease-out infinite}
+.dot.success{background:var(--ok)} .dot.failed,.dot.timeout{background:var(--fail)} .dot.interrupted{background:var(--intr)}
+.dot.idle{background:var(--faint)}
+.dot.attn{background:var(--fail);animation:halor 1.6s ease-out infinite}
+.chip{font:11px var(--mono);color:var(--dim);background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:1px 6px;white-space:nowrap}
+.bar{height:4px;background:var(--panel2);border-radius:3px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--run);border-radius:3px}
+.btn{font:12px var(--sans);background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;cursor:pointer}
+.btn.primary{background:var(--run);border-color:var(--run);color:#061223;font-weight:600}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+
+/* A: pulse cards */
+.grid-a{display:grid;grid-template-columns:repeat(auto-fill,minmax(262px,1fr));gap:14px}
+.na{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 12px 10px;width:100%}
+.na.live{border-color:rgba(74,168,255,.55)}
+.na.attn{border-color:rgba(248,81,73,.7);box-shadow:0 0 0 1px rgba(248,81,73,.25),0 0 22px -6px rgba(248,81,73,.6)}
+.na-h{display:flex;align-items:center;gap:7px;margin-bottom:8px;min-width:0}
+.na-h b{font:600 12.5px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.na-h .chip{margin-left:auto}
+.axis{display:flex;justify-content:space-between;font:10px var(--mono);color:var(--faint);margin-top:2px}
+.na-f{display:flex;justify-content:space-between;gap:8px;margin-top:7px;font:11.5px var(--mono);color:var(--dim)}
+.na-f .live-t{color:var(--run)}
+.na-live{margin-top:7px}
+.na-live .row{display:flex;justify-content:space-between;font:11.5px var(--mono);margin-bottom:4px}
+.na-live .row span:first-child{color:var(--run);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* B: dials */
+.grid-b{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:18px 10px;justify-items:center}
+.dial{text-align:center;width:160px}
+.dial .nm{font:600 12px var(--mono);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dial .sub{font:11px var(--mono);color:var(--dim)}
+.grp-label{grid-column:1/-1;justify-self:start;font:11px var(--mono);color:var(--faint);text-transform:uppercase;letter-spacing:.08em;margin-top:6px}
+
+/* C: lanes */
+.lanes-h{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
+.lanes-h .ttl{font:600 13px var(--mono)}
+.lanes{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px 8px}
+.lane{display:grid;grid-template-columns:170px 1fr 74px;align-items:center;gap:10px;height:24px}
+.lane .ln{font:12px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:7px}
+.lane .tr{position:relative;height:14px;border-radius:3px;background:rgba(255,255,255,.025)}
+.lane .tr .blk{position:absolute;top:0;bottom:0;border-radius:2px;min-width:2px}
+.lane .tr .blk.live{background:repeating-linear-gradient(-45deg,var(--run) 0 5px,#2f7fd0 5px 10px)!important;box-shadow:0 0 8px rgba(74,168,255,.6)}
+.lane .tr .blk.bad::after{content:"";position:absolute;left:50%;top:-5px;width:6px;height:6px;margin-left:-3px;border-radius:50%;background:var(--fail)}
+.lane .rt{font:11px var(--mono);color:var(--dim);text-align:right}
+.lane-grp{font:10.5px var(--mono);color:var(--faint);text-transform:uppercase;letter-spacing:.08em;margin:8px 0 2px}
+.ticks{display:grid;grid-template-columns:170px 1fr 74px;gap:10px;margin-top:4px}
+.ticks .tk{position:relative;height:14px;font:10px var(--mono);color:var(--faint)}
+.ticks .tk span{position:absolute;transform:translateX(-50%);white-space:nowrap}
+.gridlines{position:absolute;inset:0;pointer-events:none}
+.gridlines i{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.05)}
+.nowline{position:absolute;top:-4px;bottom:-4px;right:0;width:2px;background:var(--run);opacity:.7}
+
+/* D: heat */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:16px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.kpi .k{font:11px var(--mono);color:var(--dim)}
+.kpi .v{font:600 22px var(--mono);letter-spacing:-.02em;margin-top:2px}
+.grid-d{display:grid;grid-template-columns:repeat(auto-fill,minmax(212px,1fr));gap:12px}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.tile.attn{border-color:rgba(248,81,73,.7)}
+.tile .th{display:flex;align-items:center;gap:7px;font:600 12px var(--mono);margin-bottom:7px}
+.tile .th .r{margin-left:auto;font-weight:400;color:var(--dim)}
+.hm{display:grid;grid-template-columns:22px repeat(24,1fr);gap:2px;align-items:center}
+.hm .dl{font:9.5px var(--mono);color:var(--faint)}
+.hm .c{aspect-ratio:1;border-radius:2px;background:rgba(255,255,255,.04)}
+.hm .c.fut{background:transparent;outline:1px dashed rgba(255,255,255,.05);outline-offset:-1px}
+
+/* E: semantic zoom */
+.ez-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;font:12px var(--mono);color:var(--dim)}
+.ez-bar input{width:220px;accent-color:var(--accent)}
+.ez{height:480px;padding:0;cursor:grab;touch-action:none}
+.ez.drag{cursor:grabbing}
+.ez .world{position:absolute;inset:0}
+.ez .region{position:absolute;border:1px dashed rgba(167,139,250,.35);border-radius:14px;background:rgba(167,139,250,.04)}
+.ez .region span{position:absolute;left:10px;top:-9px;background:var(--canvas);padding:0 6px;font:11px var(--mono);color:var(--accent);white-space:nowrap}
+.ez .node{position:absolute;transform:translate(-50%,-50%)}
+.ez .ndot{width:20px;height:20px;border-radius:50%;border:2px solid var(--canvas);position:relative}
+.ez .ndot .cnt{position:absolute;right:-9px;top:-9px;background:var(--fail);color:#fff;font:600 9.5px var(--mono);border-radius:8px;padding:0 4px;line-height:15px}
+.ez .nchip{width:150px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 8px}
+.ez .nchip.attn{border-color:rgba(248,81,73,.7)}
+.ez .nchip.live{border-color:rgba(74,168,255,.55)}
+.ez .nchip .t{display:flex;align-items:center;gap:6px;font:600 11px var(--mono);white-space:nowrap;overflow:hidden}
+.ez .nchip .t b{overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.ez .ncard{width:262px}
+.ez .hint{position:absolute;right:12px;bottom:10px;font:11px var(--mono);color:var(--faint);pointer-events:none}
+
+/* F: live run */
+.f-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.f-tabs button{font:11.5px var(--mono);background:var(--panel);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:4px 9px;cursor:pointer;display:flex;gap:6px;align-items:center}
+.f-tabs button.on{color:var(--text);border-color:var(--run)}
+.frun{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:14px;background:var(--panel);border:1px solid rgba(74,168,255,.55);border-radius:12px;padding:14px;box-shadow:0 0 30px -12px rgba(74,168,255,.5)}
+.frun.done{border-color:var(--line);box-shadow:none}
+.frun h3{margin:0;font:600 14px var(--mono);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.frun .meta{font:11px var(--mono);color:var(--dim);margin:3px 0 12px}
+.trace{list-style:none;margin:0;padding:0 0 0 14px;border-left:1px solid var(--line);height:316px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;
+  -webkit-mask-image:linear-gradient(to bottom,transparent,#000 22%);mask-image:linear-gradient(to bottom,transparent,#000 22%)}
+.trace li{position:relative;font:12px var(--mono);padding:2px 0;display:flex;gap:10px;animation:fadein .35s ease-out}
+.trace li::before{content:"";position:absolute;left:-18.5px;top:8px;width:8px;height:8px;border-radius:50%;background:var(--faint);border:2px solid var(--panel)}
+.trace li.turn::before{background:var(--accent)} .trace li.tool::before{background:var(--run)}
+.trace li.ok::before{background:var(--ok)} .trace li.err::before,.trace li.res-bad::before{background:var(--fail)}
+.trace li.res-ok::before{background:var(--ok)}
+.trace .ts{color:var(--faint);width:62px;flex:none;text-align:right}
+.trace .k{width:66px;flex:none;color:var(--dim)}
+.trace .l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.meters{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.meter{background:var(--panel2);border-radius:8px;padding:8px 10px}
+.meter .k{font:10.5px var(--mono);color:var(--dim)}
+.meter .v{font:600 17px var(--mono)}
+.term{background:#07090c;border:1px solid var(--line);border-radius:8px;padding:9px 11px;font:11.5px/1.55 var(--mono);color:#c9d1d9;margin-top:10px;overflow:hidden}
+.term .p{color:var(--ok)} .term .c{display:inline-block;width:7px;height:13px;background:#c9d1d9;vertical-align:-2px;animation:blink 1s steps(1) infinite}
+.term div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acts{display:flex;gap:8px;flex-wrap:wrap}
+.note{font:11px var(--mono);color:var(--faint);margin-top:10px}
+
+/* G: HUD */
+.g-cv{height:330px;padding:0}
+.hud{position:absolute;left:12px;right:12px;top:12px;background:rgba(22,26,33,.92);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:10px;
+  display:flex;align-items:center;gap:4px;padding:6px 8px;overflow-x:auto}
+.hud .seg2{display:flex;flex-direction:column;gap:3px;padding:2px 7px;border-radius:6px;min-width:84px;cursor:default}
+.hud .seg2.attn{background:rgba(248,81,73,.12)}
+.hud .seg2 .n{font:10.5px var(--mono);color:var(--dim);display:flex;gap:5px;align-items:center;white-space:nowrap}
+.hud .sum{margin-left:auto;display:flex;gap:12px;font:11.5px var(--mono);white-space:nowrap;padding-left:10px;border-left:1px solid var(--line)}
+.kbd{font:10.5px var(--mono);border:1px solid var(--line);border-radius:4px;padding:0 4px;color:var(--dim)}
+.fake{position:absolute;background:#0a0c10;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.fake .tb{font:10.5px var(--mono);color:var(--dim);padding:5px 9px;border-bottom:1px solid var(--line);background:var(--panel)}
+.fake pre{margin:0;padding:8px 10px;font:11px/1.5 var(--mono);color:#8b949e}
+.toast{position:absolute;right:16px;bottom:16px;width:300px;background:var(--panel);border:1px solid rgba(248,81,73,.7);border-radius:10px;padding:10px 12px;
+  box-shadow:0 10px 30px rgba(0,0,0,.5);animation:fadein .3s ease-out}
+.toast .t{font:600 12px var(--mono);display:flex;gap:7px;align-items:center}
+.toast .s{font:11px var(--mono);color:var(--dim);margin:3px 0 8px}
+footer{color:var(--faint);font-size:12px;margin-top:30px}
+@media (max-width:760px){
+  .frun{grid-template-columns:1fr}
+  .lane,.ticks{grid-template-columns:110px 1fr 50px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>Fleet nodes: seven ways to see the agents</h1>
+      <p class="lede">Mockups of how Battleground could show the declared agents on the canvas. The data is simulated, shaped like the 9 agents in the clan manifest: 5 PR reviewers on pull requests, 3 observability agents on SigNoz alerts and a 2-hourly timer, and the weekday morning report. The clock runs fast so you can watch runs start, stream and finish.</p>
+    </div>
+    <div class="ctrl">
+      <span id="clock">—</span>
+      <div class="seg" id="speed">
+        <button data-s="1">1×</button><button data-s="30" class="on">30×</button><button data-s="300">300×</button>
+      </div>
+    </div>
+  </header>
+  <div class="legend">
+    <span><i style="background:var(--run)"></i>running</span>
+    <span><i style="background:var(--ok)"></i>success</span>
+    <span><i style="background:var(--fail)"></i>failed</span>
+    <span><i style="background:var(--timeout)"></i>timeout</span>
+    <span><i style="background:var(--intr)"></i>interrupted</span>
+    <span>red glow = failed in the last 24 h and not dismissed (the ⌘J queue)</span>
+  </div>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">A</span><h2>Pulse cards</h2></div>
+    <p class="pitch">One card per agent. A 24-hour strip shows every run as a bar: the colour is the outcome and the height is how close it ran to its timeout. A running agent swaps the footer for its current tool and a progress bar against the timeout.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> reading one agent at a time, with exact detail</span><span><b>Costs:</b> takes up the most canvas space; nine cards is about the limit</span></div>
+    <div class="cv"><div class="grid-a" id="A"></div></div>
+  </section>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">B</span><h2>Orbit dials</h2></div>
+    <p class="pitch">Each agent is a 24-hour clock face with now at the top and the past running counter-clockwise. Runs are arcs on the ring. The dots inside are the last 7 days, one per day, coloured by that day's worst outcome. The centre shows the 7-day success rate, or the elapsed time while a run is live.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> taking in the whole fleet at a glance; rhythms (2-hourly timer, PR bursts) jump out</span><span><b>Costs:</b> exact times are harder to read; short runs are thin slivers</span></div>
+    <div class="cv"><div class="grid-b" id="B"></div></div>
+  </section>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">C</span><h2>Fleet timeline region</h2></div>
+    <p class="pitch">One region node holds the whole fleet as swimlanes, with the now line on the right edge. Live runs are striped and grow as you watch, and a red dot marks each failure. Bursts across lanes, like five reviewers firing on the same PR, line up vertically.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> "what happened overnight", and seeing which agents run together</span><span><b>Costs:</b> a wide node; less per-agent detail</span></div>
+    <div class="cv">
+      <div class="lanes-h"><span class="ttl">fleet · netc-man-staging-private-app-1</span>
+        <div class="seg" id="Crange"><button data-r="6">6h</button><button data-r="24" class="on">24h</button><button data-r="168">7d</button></div></div>
+      <div class="lanes" id="C"></div>
+    </div>
+  </section>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">D</span><h2>Heat tiles + fleet KPIs</h2></div>
+    <p class="pitch">Small multiples: each agent gets a 7-day by 24-hour grid, with each cell coloured by that hour's worst outcome. A KPI row on top answers "is anything on fire" in five numbers.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> weekly patterns, like a flaky hour or an agent that always fails on Mondays</span><span><b>Costs:</b> shows nothing live inside a run; better as a dashboard than a canvas node</span></div>
+    <div class="cv"><div class="kpis" id="Dk"></div><div class="grid-d" id="D"></div></div>
+  </section>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">E</span><h2>Semantic zoom (dots → chips → cards)</h2></div>
+    <p class="pitch">This one fits a canvas best. One set of nodes changes form with zoom level. Far out, each agent is a coloured dot with a failure badge, so a whole fleet fits in a corner. In the middle it's a chip with a sparkline. Close up it's the full card from A. Machines or groups are regions. Drag to pan, and use the slider or pinch to zoom.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> scaling from 9 agents to 90; always the right amount of detail</span><span><b>Costs:</b> three renderings to build and keep consistent</span></div>
+    <div class="ez-bar"><span>zoom</span><input type="range" id="Ez" min="0.35" max="2.2" step="0.01" value="1"><span id="Elvl"></span>
+      <button class="btn" id="Efar">far</button><button class="btn" id="Emid">mid</button><button class="btn" id="Enear">near</button></div>
+    <div class="cv ez" id="E"><div class="world" id="Ew"></div><div class="hint">drag to pan · pinch or slider to zoom</div></div>
+  </section>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">F</span><h2>Live run node (the drop-in)</h2></div>
+    <p class="pitch">What you get when you open a run: the digest streaming as a trace (turns, tools, results), meters for elapsed time against the timeout, turns, tokens and cost, and Step in front and centre, showing the exact command it will open. By design the digest has no message text or tool inputs; for those, you step in.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> deciding whether to step in, and watching a run you care about</span><span><b>Costs:</b> only useful for one run at a time; pairs with A, B or E rather than replacing them</span></div>
+    <div class="cv"><div class="f-tabs" id="Ft"></div><div id="F"></div></div>
+  </section>
+
+  <section class="opt">
+    <div class="opt-h"><span class="badge">G</span><h2>Docked HUD + failure toasts</h2></div>
+    <p class="pitch">Not a node at all. A thin strip docked to the top of the canvas, with one micro-timeline per agent, stays visible while you work in your own terminals. A failure raises a toast with Step in. It's the "keep an eye on it" mode with no canvas space spent.</p>
+    <div class="tradeoffs"><span><b>Good at:</b> background awareness while you do real work</span><span><b>Costs:</b> little room for detail; it needs one of the others behind it</span></div>
+    <div class="cv g-cv" id="G"></div>
+  </section>
+
+  <footer>Simulated data. Agent names, triggers, models and timeouts come from <span class="mono">docs/fleet/manifest-sample.json</span> in the clan worktree. Runs, outcomes, tokens and costs are made up.</footer>
+</div>
+
+<script>
+"use strict";
+// ---------- deterministic rng ----------
+let seed = 20261225;
+function rng(){ seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }
+const pick = a => a[Math.floor(rng() * a.length)];
+const hex = n => Array.from({length:n}, () => Math.floor(rng()*16).toString(16)).join("");
+const S = 1000, M = 60*S, H = 60*M, D = 24*H;
+
+const TOOLS = {
+  "PR reviews": ["Read","Grep","Glob","Bash(gh pr diff)","Bash(git log -p)","mcp__github__get_pull_request","mcp__github__get_file_contents","Bash(gh pr view)"],
+  "Observability": ["mcp__signoz__search_logs","mcp__signoz__get_trace","mcp__signoz__list_alerts","mcp__signoz__query_metrics","Bash(journalctl -u)","Read"],
+  "Reports": ["mcp__signoz__query_metrics","mcp__github__list_pull_requests","Read","mcp__slack__post_message"],
+};
+const AGENTS = [
+  {id:"pr-review-backend", group:"PR reviews", trig:"webhook", desc:"pull_request", model:"opus-5.5", timeout:1800, dur:[4,20], fail:.06},
+  {id:"pr-review-database",group:"PR reviews", trig:"webhook", desc:"pull_request", model:"opus-5.5", timeout:1800, dur:[3,16], fail:.05},
+  {id:"pr-review-react",   group:"PR reviews", trig:"webhook", desc:"pull_request", model:"opus-5.5", timeout:1800, dur:[4,22], fail:.07},
+  {id:"pr-review-risk",    group:"PR reviews", trig:"webhook", desc:"pull_request", model:"opus-5.5", timeout:1800, dur:[6,28], fail:.14},
+  {id:"pr-review-tests",   group:"PR reviews", trig:"webhook", desc:"pull_request", model:"opus-5.5", timeout:1800, dur:[3,14], fail:.05},
+  {id:"o11y-observer",     group:"Observability", trig:"timer", desc:"every 2h :10", model:"sonnet-5.5", timeout:1500, dur:[5,14], fail:.07},
+  {id:"o11y-triage",       group:"Observability", trig:"webhook", desc:"signoz-alert", model:"sonnet-5.5", timeout:1500, dur:[6,24], fail:.15},
+  {id:"rollout-alert",     group:"Observability", trig:"webhook", desc:"signoz-alert", model:"opus-5.5", timeout:1200, dur:[3,10], fail:.10},
+  {id:"morning-report",    group:"Reports", trig:"timer", desc:"Mon–Fri 08:00 PT", model:"sonnet-5.5", timeout:900, dur:[3,7], fail:.05},
+];
+const A_BY = Object.fromEntries(AGENTS.map(a => [a.id, a]));
+const GROUPS = ["PR reviews","Observability","Reports"];
+const MACHINE = "netc-man-staging-private-app-1";
+
+// ---------- state ----------
+let simNow = Date.now(), speed = 30, lastReal = performance.now();
+const runs = []; const byAgent = Object.fromEntries(AGENTS.map(a => [a.id, []]));
+let lastFailure = null; // {run, realT}
+
+function plan(a){
+  const r = rng(); let outcome = "success";
+  let dur = (a.dur[0] + rng()*(a.dur[1]-a.dur[0])) * M;
+  if (r < a.fail*.25){ outcome = "timeout"; dur = a.timeout*S; }
+  else if (r < a.fail){ outcome = "failed"; dur *= .25 + rng()*.7; }
+  else if (r < a.fail + .02){ outcome = "interrupted"; dur *= .2 + rng()*.6; }
+  return {dur, outcome};
+}
+function startRun(a, t, trigger){
+  const p = plan(a);
+  const run = {id:hex(16), session:`${hex(8)}-${hex(4)}-${hex(4)}`, a, agent:a.id, start:t, planEnd:t+p.dur, planOutcome:p.outcome,
+    end:null, outcome:null, turns:0, tools:0, tokIn:0, tokOut:0, cost:0, events:[], nextEvt:t, lastTool:null, ack:false, trigger};
+  runs.push(run); byAgent[a.id].push(run); return run;
+}
+function emit(run, t, kind, label, extra){ run.events.push({t, kind, label, ok:extra}); if (run.events.length > 120) run.events.splice(0, run.events.length-120); }
+function finish(run, t, live){
+  run.end = t; run.outcome = run.planOutcome;
+  emit(run, t, "result", run.outcome === "success" ? `success · ${run.turns} turns` : run.outcome === "timeout" ? `timeout after ${fmtDur(run.end-run.start)}` : run.outcome);
+  if (live && (run.outcome === "failed" || run.outcome === "timeout")) lastFailure = {run, realT: performance.now()};
+}
+function advanceRun(run, upto, live){
+  while (run.end == null && run.nextEvt <= upto){
+    const t = run.nextEvt;
+    if (t >= run.planEnd){ finish(run, run.planEnd, live); break; }
+    const last = run.events[run.events.length-1];
+    if (!last){ emit(run, t, "init", `${run.a.model} · session ${run.session.slice(0,8)}`); }
+    else if (last.kind === "tool"){ const ok = rng() > .08; emit(run, t, "tool_done", last.label, ok); }
+    else if (last.kind === "init" || (last.kind === "tool_done" && rng() < .35)){
+      run.turns++; const ti = 2500 + Math.floor(rng()*9000), to = 150 + Math.floor(rng()*1400);
+      run.tokIn += ti; run.tokOut += to;
+      const [ri, ro] = run.a.model.startsWith("opus") ? [5e-6, 25e-6] : [3e-6, 15e-6];
+      run.cost += ti*ri + to*ro;
+      emit(run, t, "turn", `turn ${run.turns}`);
+    } else { const tool = pick(TOOLS[run.a.group]); run.tools++; run.lastTool = tool; emit(run, t, "tool", tool); }
+    run.nextEvt = t + (4 + rng()*36) * S;
+  }
+}
+const isBiz = t => { const d = new Date(t); const h = d.getUTCHours(), wd = d.getUTCDay(); const wdPT = h < 8 ? (wd+6)%7 : wd; return (h >= 15 || h < 2) && wdPT >= 1 && wdPT <= 5; };
+function schedule(from, to, boost){
+  // o11y-observer: every 2h at :10 UTC
+  for (let t = Math.floor(from/(2*H))*2*H + 10*M; t <= to; t += 2*H) if (t > from) startRun(A_BY["o11y-observer"], t, "timer");
+  // morning-report: 16:00 UTC (08:00 PST), Mon–Fri
+  for (let t = Math.floor(from/D)*D + 16*H; t <= to; t += D){ const wd = new Date(t).getUTCDay(); if (t > from && wd >= 1 && wd <= 5) startRun(A_BY["morning-report"], t, "timer"); }
+  const dtH = (to-from)/H, biz = isBiz(to);
+  if (rng() < (biz ? .9 : .07) * dtH * boost){ // a pull request: all five reviewers
+    const pr = 700 + Math.floor(rng()*90);
+    AGENTS.filter(a => a.group === "PR reviews").forEach(a => startRun(a, to + rng()*20*S, `PR #${pr}`));
+  }
+  if (rng() < (biz ? .22 : .09) * dtH * boost){ // a signoz alert
+    const al = pick(["HighErrorRate cms-web","p95 latency checkout","5xx spike brand-builder","queue depth sidekiq"]);
+    startRun(A_BY["o11y-triage"], to, al);
+    if (rng() < .35) startRun(A_BY["rollout-alert"], to + 5*S, al);
+  }
+  if (rng() < .03 * dtH * boost) startRun(A_BY["rollout-alert"], to, "deploy rollout");
+}
+// history: 7 days
+(function seedHistory(){
+  const t0 = simNow - 7*D;
+  for (let t = t0; t < simNow; t += 5*M) schedule(t, t + 5*M, 1);
+  // make sure there's something live to look at
+  const pr = 791;
+  AGENTS.filter(a => a.group === "PR reviews").forEach(a => {
+    const r = startRun(a, simNow - (1 + rng()*3)*M, `PR #${pr}`);
+    r.planOutcome = a.id === "pr-review-risk" ? "failed" : "success";
+    r.planEnd = Math.max(r.planEnd, simNow + (2 + rng()*10)*M);
+  });
+  const tr = startRun(A_BY["o11y-triage"], simNow - 7*M, "HighErrorRate cms-web"); tr.planEnd = simNow + 9*M; tr.planOutcome = "success";
+  runs.sort((x, y) => x.start - y.start);
+  for (const id in byAgent) byAgent[id].sort((x, y) => x.start - y.start);
+  runs.forEach(r => advanceRun(r, simNow, false));
+  // older failures are treated as already dismissed; keep the last 8h in the queue
+  runs.forEach(r => { if (r.end && r.end < simNow - 8*H) r.ack = true; });
+})();
+
+// ---------- helpers ----------
+const C = {success:"var(--ok)", failed:"var(--fail)", timeout:"var(--timeout)", interrupted:"var(--intr)", live:"var(--run)"};
+const col = r => r.end ? C[r.outcome] : C.live;
+const bad = r => r.outcome === "failed" || r.outcome === "timeout";
+const liveOf = id => byAgent[id].filter(r => !r.end && r.start <= simNow);
+const lastDone = id => { const rs = byAgent[id]; for (let i = rs.length-1; i >= 0; i--) if (rs[i].end && rs[i].end <= simNow) return rs[i]; return null; };
+const needs = id => byAgent[id].filter(r => r.end && bad(r) && !r.ack && r.end > simNow - D);
+function stats(id, span){ const rs = byAgent[id].filter(r => r.end && r.end > simNow - span); const ok = rs.filter(r => r.outcome === "success").length; return {n:rs.length, ok, rate: rs.length ? ok/rs.length : 1}; }
+function state(id){ if (liveOf(id).length) return "live"; if (needs(id).length) return "attn"; const l = lastDone(id); return l ? l.outcome : "idle"; }
+function fmtDur(ms){ ms = Math.max(0, ms); const s = Math.floor(ms/S); if (s < 60) return `${s}s`; const m = Math.floor(s/60); if (m < 60) return `${m}m ${String(s%60).padStart(2,"0")}s`; const h = Math.floor(m/60); if (h < 48) return `${h}h ${String(m%60).padStart(2,"0")}m`; return `${Math.floor(h/24)}d ${h%24}h`; }
+const short = ms => { const m = Math.floor(ms/M); if (m < 1) return `${Math.floor(ms/S)}s`; if (m < 60) return `${m}m`; const h = Math.floor(m/60); return h < 48 ? `${h}h` : `${Math.floor(h/24)}d`; };
+const glyph = o => ({success:"✓", failed:"✗", timeout:"⏱", interrupted:"⊘"})[o] || "·";
+const pct = x => `${Math.round(x*100)}%`;
+const hhmm = t => new Date(t).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+// keep CSS pulses smooth across re-renders: phase-lock to wall clock
+const ph = () => `animation-delay:-${Math.floor(performance.now() % 1600)}ms`;
+function nextRunLabel(a){
+  if (a.id === "o11y-observer"){ const n = Math.ceil((simNow - 10*M)/(2*H))*2*H + 10*M; return `next ${short(n - simNow)}`; }
+  if (a.id === "morning-report"){ let n = Math.floor(simNow/D)*D + 16*H; while (n <= simNow || [0,6].includes(new Date(n).getUTCDay())) n += D; return `next ${short(n - simNow)}`; }
+  return "on webhook";
+}
+function strip(id, span, w, h){
+  const a = A_BY[id], from = simNow - span;
+  let out = `<svg width="100%" height="${h}" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="display:block">`;
+  out += `<line x1="0" y1="${h-.5}" x2="${w}" y2="${h-.5}" stroke="var(--line)"/>`;
+  for (const r of byAgent[id]){
+    if (r.start > simNow) continue; const e = r.end ?? simNow; if (e < from) continue;
+    const x = Math.max(0, (r.start - from)/span*w), wd = Math.max(1.6, (e - Math.max(r.start, from))/span*w);
+    const hh = Math.min(h, 5 + ((e - r.start)/(a.timeout*S))*(h-5));
+    out += `<rect x="${x.toFixed(2)}" y="${(h-hh).toFixed(2)}" width="${wd.toFixed(2)}" height="${hh.toFixed(2)}" rx="1" fill="${col(r)}" ${r.end ? "" : `class="sp" style="${ph()}"`}/>`;
+  }
+  return out + "</svg>";
+}
+
+// ---------- A: pulse cards ----------
+function cardA(a){
+  const live = liveOf(a.id), ls = lastDone(a.id), st = stats(a.id, 7*D), n = needs(a.id);
+  const s = state(a.id);
+  let foot;
+  if (live.length){
+    const r = live[live.length-1], el = simNow - r.start;
+    foot = `<div class="na-live"><div class="row"><span>${r.lastTool ? "▸ "+r.lastTool : "starting…"}</span><span class="dim">t${r.turns} · ${fmtDur(el)}</span></div>
+      <div class="bar"><i style="width:${Math.min(100, el/(a.timeout*S)*100).toFixed(1)}%"></i></div>
+      <div class="na-f" style="margin-top:5px"><span>${r.trigger}${live.length > 1 ? ` · +${live.length-1} more` : ""}</span><span>$${r.cost.toFixed(2)}</span></div></div>`;
+  } else {
+    foot = `<div class="na-f"><span>${ls ? `<span style="color:${C[ls.outcome]}">${glyph(ls.outcome)}</span> ${short(simNow - ls.end)} ago · ${short(ls.end - ls.start)}` : "no runs"}</span><span>7d ${pct(st.rate)} · ${st.n}</span></div>
+      ${n.length ? `<div class="na-f" style="color:var(--fail)"><span>${n.length} failed · needs you</span><span class="dim">${nextRunLabel(a)}</span></div>` : `<div class="na-f"><span class="faint">${a.model}</span><span class="faint">${nextRunLabel(a)}</span></div>`}`;
+  }
+  return `<div class="na ${s === "live" ? "live" : ""} ${n.length ? "attn" : ""}" ${n.length ? `style="${ph()}"` : ""}>
+    <div class="na-h"><span class="dot ${s}" style="${ph()}"></span><b>${a.id}</b><span class="chip">${a.trig === "timer" ? "⏱" : "⚡"} ${a.desc}</span></div>
+    ${strip(a.id, D, 240, 30)}<div class="axis"><span>−24h</span><span>−12h</span><span>now</span></div>${foot}</div>`;
+}
+function renderA(){ document.getElementById("A").innerHTML = AGENTS.map(cardA).join(""); }
+
+// ---------- B: dials ----------
+function arcPath(cx, cy, r, t1, t2){
+  const ang = t => -((simNow - t)/D) * 2*Math.PI;
+  const a1 = ang(t1), a2 = ang(t2);
+  const p = a => [cx + r*Math.sin(a), cy - r*Math.cos(a)];
+  const [x1, y1] = p(a1), [x2, y2] = p(a2);
+  const large = Math.abs(a2 - a1) > Math.PI ? 1 : 0;
+  return `M${x1.toFixed(2)} ${y1.toFixed(2)} A${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}
+function dialB(a){
+  const cx = 70, cy = 70, R = 56, live = liveOf(a.id), n = needs(a.id), st = stats(a.id, 7*D);
+  let s = `<svg width="140" height="140" viewBox="0 0 140 140">`;
+  if (n.length) s += `<circle cx="${cx}" cy="${cy}" r="${R+9}" fill="none" stroke="var(--fail)" stroke-width="1.5" class="sp" style="${ph()}" opacity=".8"/>`;
+  s += `<circle cx="${cx}" cy="${cy}" r="${R}" fill="none" stroke="var(--panel2)" stroke-width="11"/>`;
+  for (let h = 0; h < 24; h += 6){ const a0 = -(h/24)*2*Math.PI; s += `<line x1="${cx + (R+7)*Math.sin(a0)}" y1="${cy - (R+7)*Math.cos(a0)}" x2="${cx + (R+3)*Math.sin(a0)}" y2="${cy - (R+3)*Math.cos(a0)}" stroke="var(--faint)" stroke-width="1"/>`; }
+  for (const r of byAgent[a.id]){
+    if (r.start > simNow) continue; const e = r.end ?? simNow; if (e < simNow - D) continue;
+    const st0 = Math.max(r.start, simNow - D + 1);
+    let t2 = e; if ((t2 - st0) < D*0.0035) t2 = st0 + D*0.0035;
+    if (t2 > simNow) t2 = simNow;
+    s += `<path d="${arcPath(cx, cy, R, st0, t2)}" fill="none" stroke="${col(r)}" stroke-width="11" ${r.end ? "" : `class="sp" style="${ph()};filter:drop-shadow(0 0 4px var(--run))"`}/>`;
+  }
+  s += `<line x1="${cx}" y1="${cy-R-8}" x2="${cx}" y2="${cy-R+8}" stroke="var(--text)" stroke-width="1.5"/>`;
+  // 7 day dots
+  const dayStart = (() => { const d = new Date(simNow); d.setHours(0,0,0,0); return d.getTime(); })();
+  for (let i = 0; i < 7; i++){
+    const ds = dayStart - (6-i)*D, de = ds + D;
+    const rs = byAgent[a.id].filter(r => r.start >= ds && r.start < de && r.start <= simNow);
+    let c = "var(--panel2)";
+    if (rs.some(r => !r.end)) c = C.live; else if (rs.some(bad)) c = C.failed; else if (rs.some(r => r.outcome === "interrupted")) c = C.interrupted; else if (rs.length) c = C.success;
+    const ang = (-90 + (i-3)*22) * Math.PI/180, rr = 36;
+    s += `<circle cx="${(cx + rr*Math.cos(ang)).toFixed(1)}" cy="${(cy + 6 - rr*Math.sin(-ang)).toFixed(1)}" r="3" fill="${c}"/>`;
+  }
+  if (live.length){
+    const el = simNow - live[live.length-1].start;
+    s += `<text x="${cx}" y="${cy+2}" text-anchor="middle" fill="var(--run)" font-family="ui-monospace,Menlo,monospace" font-size="17" font-weight="600">${short(el)}</text>`;
+    s += `<text x="${cx}" y="${cy+17}" text-anchor="middle" fill="var(--dim)" font-family="ui-monospace,Menlo,monospace" font-size="9.5">${live.length > 1 ? live.length + " live" : "live"}</text>`;
+  } else {
+    s += `<text x="${cx}" y="${cy+2}" text-anchor="middle" fill="${st.rate < .85 ? "var(--fail)" : "var(--text)"}" font-family="ui-monospace,Menlo,monospace" font-size="18" font-weight="600">${pct(st.rate)}</text>`;
+    s += `<text x="${cx}" y="${cy+17}" text-anchor="middle" fill="var(--dim)" font-family="ui-monospace,Menlo,monospace" font-size="9.5">${st.n} runs · 7d</text>`;
+  }
+  s += "</svg>";
+  const ls = lastDone(a.id);
+  const sub = live.length ? `<span style="color:var(--run)">▸ ${live[live.length-1].lastTool || "starting"}</span>` : n.length ? `<span style="color:var(--fail)">${n.length} failed · needs you</span>` : ls ? `${glyph(ls.outcome)} ${short(simNow - ls.end)} ago · ${nextRunLabel(a)}` : "—";
+  return `<div class="dial">${s}<div class="nm">${a.id}</div><div class="sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${sub}</div></div>`;
+}
+function renderB(){ document.getElementById("B").innerHTML = GROUPS.map(g => `<div class="grp-label">${g}</div>` + AGENTS.filter(a => a.group === g).map(dialB).join("")).join(""); }
+
+// ---------- C: lanes ----------
+let cRange = 24;
+function renderC(){
+  const span = cRange*H, from = simNow - span;
+  const step = cRange === 6 ? H : cRange === 24 ? 3*H : D;
+  const ticks = []; for (let t = Math.ceil(from/step)*step; t < simNow; t += step) ticks.push(t);
+  const gl = `<div class="gridlines">${ticks.map(t => `<i style="left:${((t-from)/span*100).toFixed(2)}%"></i>`).join("")}<div class="nowline"></div></div>`;
+  let html = "";
+  for (const g of GROUPS){
+    html += `<div class="lane-grp">${g}</div>`;
+    for (const a of AGENTS.filter(x => x.group === g)){
+      const st = stats(a.id, span), s = state(a.id);
+      let blks = "";
+      for (const r of byAgent[a.id]){
+        if (r.start > simNow) continue; const e = r.end ?? simNow; if (e < from) continue;
+        const l = Math.max(0, (r.start - from)/span*100), w = (e - Math.max(r.start, from))/span*100;
+        blks += `<div class="blk ${r.end ? "" : "live"} ${bad(r) ? "bad" : ""}" style="left:${l.toFixed(3)}%;width:${w.toFixed(3)}%;background:${col(r)}" title="${a.id} · ${r.trigger} · ${hhmm(r.start)} · ${fmtDur(e - r.start)} · ${r.end ? r.outcome : "running"}"></div>`;
+      }
+      html += `<div class="lane"><div class="ln"><span class="dot ${s}" style="${ph()}"></span>${a.id}</div><div class="tr">${gl}${blks}</div><div class="rt">${st.n ? `${st.ok}/${st.n}` : "—"}</div></div>`;
+    }
+  }
+  const fmt = t => cRange === 168 ? new Date(t).toLocaleDateString([], {weekday:"short"}) : hhmm(t);
+  html += `<div class="ticks"><span></span><div class="tk">${ticks.map(t => `<span style="left:${((t-from)/span*100).toFixed(2)}%">${fmt(t)}</span>`).join("")}<span style="right:0;transform:none;color:var(--run)">now</span></div><span class="faint" style="font:10px var(--mono);text-align:right">ok/runs</span></div>`;
+  document.getElementById("C").innerHTML = html;
+}
+
+// ---------- D: heat tiles ----------
+function fleetKpis(){
+  const live = runs.filter(r => !r.end && r.start <= simNow).length;
+  const day = runs.filter(r => r.end && r.end > simNow - D && r.end <= simNow);
+  const ok = day.filter(r => r.outcome === "success").length;
+  const att = AGENTS.reduce((n, a) => n + needs(a.id).length, 0);
+  const spend = runs.filter(r => r.start > simNow - D && r.start <= simNow).reduce((s, r) => s + r.cost, 0);
+  return {live, n:day.length, rate: day.length ? ok/day.length : 1, att, spend};
+}
+function renderD(){
+  const k = fleetKpis();
+  document.getElementById("Dk").innerHTML = `
+    <div class="kpi"><div class="k">live now</div><div class="v" style="color:var(--run)">${k.live}</div></div>
+    <div class="kpi"><div class="k">runs · 24h</div><div class="v">${k.n}</div></div>
+    <div class="kpi"><div class="k">success · 24h</div><div class="v" style="color:${k.rate < .9 ? "var(--timeout)" : "var(--ok)"}">${pct(k.rate)}</div></div>
+    <div class="kpi"><div class="k">needs you</div><div class="v" style="color:${k.att ? "var(--fail)" : "var(--dim)"}">${k.att}</div></div>
+    <div class="kpi"><div class="k">spend · 24h</div><div class="v">$${k.spend.toFixed(2)}</div></div>`;
+  const dayStart = (() => { const d = new Date(simNow); d.setHours(0,0,0,0); return d.getTime(); })();
+  const rank = {live:4, failed:3, timeout:3, interrupted:2, success:1};
+  document.getElementById("D").innerHTML = AGENTS.map(a => {
+    const cells = {};
+    for (const r of byAgent[a.id]){
+      if (r.start > simNow || r.start < dayStart - 6*D) continue;
+      const dIdx = Math.floor((r.start - (dayStart - 6*D))/D), hIdx = new Date(r.start).getHours();
+      const key = dIdx*24 + hIdx, o = r.end ? r.outcome : "live";
+      const c = cells[key] || (cells[key] = {n:0, worst:"success"}); c.n++; if (rank[o] > rank[c.worst]) c.worst = o;
+    }
+    let g = "";
+    for (let d = 0; d < 7; d++){
+      const ds = dayStart - (6-d)*D;
+      g += `<span class="dl">${new Date(ds).toLocaleDateString([], {weekday:"narrow"})}</span>`;
+      for (let h = 0; h < 24; h++){
+        const bs = ds + h*H, c = cells[d*24 + h];
+        if (bs > simNow) { g += `<i class="c fut"></i>`; continue; }
+        g += c ? `<i class="c ${c.worst === "live" ? "sp" : ""}" style="background:${C[c.worst]};opacity:${(.45 + .55*Math.min(1, c.n/3)).toFixed(2)};${c.worst === "live" ? ph() : ""}" title="${hhmm(bs)} · ${c.n} run(s) · worst ${c.worst}"></i>` : `<i class="c"></i>`;
+      }
+    }
+    const st = stats(a.id, 7*D), n = needs(a.id), s = state(a.id);
+    return `<div class="tile ${n.length ? "attn" : ""}"><div class="th"><span class="dot ${s}" style="${ph()}"></span>${a.id}<span class="r">${pct(st.rate)}</span></div><div class="hm">${g}</div></div>`;
+  }).join("");
+}
+
+// ---------- E: semantic zoom ----------
+const EPOS = {
+  "pr-review-backend":[0,0], "pr-review-database":[1,0], "pr-review-react":[0,1], "pr-review-risk":[1,1], "pr-review-tests":[0,2],
+  "o11y-observer":[2.45,0], "o11y-triage":[2.45,1], "rollout-alert":[2.45,2],
+  "morning-report":[3.9,0],
+};
+const UX = 190, UY = 112;
+const ez = {s:1, px:0, py:0};
+function chipE(a){
+  const s = state(a.id), n = needs(a.id);
+  return `<div class="nchip ${s === "live" ? "live" : ""} ${n.length ? "attn" : ""}"><div class="t"><span class="dot ${s}" style="${ph()}"></span><b>${a.id}</b></div><div style="margin-top:5px">${strip(a.id, D, 130, 16)}</div></div>`;
+}
+function dotE(a){
+  const s = state(a.id), n = needs(a.id);
+  const bg = s === "live" ? "var(--run)" : s === "attn" ? "var(--fail)" : s === "idle" ? "var(--faint)" : C[s];
+  return `<div class="ndot dot ${s === "live" || s === "attn" ? s : ""}" style="background:${bg};${ph()}" title="${a.id}">${n.length ? `<span class="cnt">${n.length}</span>` : ""}</div>`;
+}
+function renderE(){
+  const el = document.getElementById("E"), W = el.clientWidth, Hh = el.clientHeight, s = ez.s;
+  const lvl = s < .7 ? "far · dots" : s < 1.45 ? "mid · chips" : "near · cards";
+  document.getElementById("Elvl").textContent = `${s.toFixed(2)}× · ${lvl}`;
+  const xs = Object.values(EPOS).map(p => p[0]), ys = Object.values(EPOS).map(p => p[1]);
+  const wcx = (Math.min(...xs) + Math.max(...xs))/2*UX, wcy = (Math.min(...ys) + Math.max(...ys))/2*UY;
+  const X = wx => (wx*UX - wcx)*s + W/2 + ez.px, Y = wy => (wy*UY - wcy)*s + Hh/2 + ez.py;
+  let html = "";
+  const half = s < .7 ? [18, 18] : s < 1.45 ? [80, 30] : [135, 68];
+  for (const g of GROUPS){
+    const m = AGENTS.filter(a => a.group === g).map(a => EPOS[a.id]);
+    const x0 = Math.min(...m.map(p => X(p[0]))) - half[0] - 14, x1 = Math.max(...m.map(p => X(p[0]))) + half[0] + 14;
+    const y0 = Math.min(...m.map(p => Y(p[1]))) - half[1] - 18, y1 = Math.max(...m.map(p => Y(p[1]))) + half[1] + 14;
+    const live = AGENTS.filter(a => a.group === g).reduce((n, a) => n + liveOf(a.id).length, 0);
+    const att = AGENTS.filter(a => a.group === g).reduce((n, a) => n + needs(a.id).length, 0);
+    html += `<div class="region" style="left:${x0}px;top:${y0}px;width:${x1-x0}px;height:${y1-y0}px"><span>${g}${live ? ` · <b style="color:var(--run)">${live} live</b>` : ""}${att ? ` · <b style="color:var(--fail)">${att} ✗</b>` : ""}</span></div>`;
+  }
+  for (const a of AGENTS){
+    const [wx, wy] = EPOS[a.id];
+    const inner = s < .7 ? dotE(a) : s < 1.45 ? chipE(a) : `<div class="ncard">${cardA(a)}</div>`;
+    html += `<div class="node" style="left:${X(wx)}px;top:${Y(wy)}px">${inner}</div>`;
+  }
+  document.getElementById("Ew").innerHTML = html;
+}
+(function wireE(){
+  const el = document.getElementById("E"), sl = document.getElementById("Ez");
+  const setS = v => { ez.s = Math.min(2.2, Math.max(.35, v)); sl.value = ez.s; renderE(); };
+  sl.addEventListener("input", () => setS(+sl.value));
+  document.getElementById("Efar").onclick = () => { ez.px = ez.py = 0; setS(.5); };
+  document.getElementById("Emid").onclick = () => { ez.px = ez.py = 0; setS(1); };
+  document.getElementById("Enear").onclick = () => setS(1.7);
+  let drag = null;
+  el.addEventListener("pointerdown", e => { drag = {x:e.clientX, y:e.clientY, px:ez.px, py:ez.py}; el.classList.add("drag"); el.setPointerCapture(e.pointerId); });
+  el.addEventListener("pointermove", e => { if (!drag) return; ez.px = drag.px + e.clientX - drag.x; ez.py = drag.py + e.clientY - drag.y; renderE(); });
+  const end = () => { drag = null; el.classList.remove("drag"); };
+  el.addEventListener("pointerup", end); el.addEventListener("pointercancel", end);
+  el.addEventListener("wheel", e => { if (!e.ctrlKey) return; e.preventDefault(); setS(ez.s * Math.exp(-e.deltaY*0.01)); }, {passive:false});
+})();
+
+// ---------- F: live run ----------
+let fFocus = null, fShown = {id:null, n:0};
+function renderF(){
+  const live = runs.filter(r => !r.end && r.start <= simNow).sort((x, y) => y.start - x.start);
+  if (!fFocus || (!live.includes(fFocus) && fFocus.end && simNow - fFocus.end > 3*M)) fFocus = live[0] || runs.filter(r => r.end && r.end <= simNow).slice(-1)[0];
+  const tabs = live.slice(0, 8);
+  if (fFocus && !tabs.includes(fFocus)) tabs.unshift(fFocus);
+  document.getElementById("Ft").innerHTML = tabs.map(r => `<button data-id="${r.id}" class="${r === fFocus ? "on" : ""}"><span class="dot ${r.end ? (bad(r) ? "failed" : r.outcome) : "live"}" style="${ph()}"></span>${r.agent} <span class="faint">${short((r.end ?? simNow) - r.start)}</span></button>`).join("");
+  const r = fFocus; if (!r) return;
+  const host = document.getElementById("F");
+  if (fShown.id !== r.id){
+    host.innerHTML = `<div class="frun" id="Fbox"><div><h3 id="Fh"></h3><div class="meta" id="Fm"></div><ul class="trace" id="Ftr"></ul></div><div id="Fr"></div></div>`;
+    fShown = {id:r.id, n:0, first:true};
+  }
+  document.getElementById("Fbox").className = `frun ${r.end ? "done" : ""}`;
+  const el = (r.end ?? simNow) - r.start;
+  document.getElementById("Fh").innerHTML = `<span class="dot ${r.end ? (bad(r) ? "failed" : r.outcome) : "live"}" style="${ph()}"></span>${r.agent}<span class="chip">run ${r.id.slice(0,8)}</span>${r.end ? `<span class="chip" style="color:${C[r.outcome]}">${glyph(r.outcome)} ${r.outcome}</span>` : `<span class="chip" style="color:var(--run)">live</span>`}`;
+  document.getElementById("Fm").textContent = `${MACHINE} · ${r.trigger} · started ${hhmm(r.start)} · session ${r.session}`;
+  const tr = document.getElementById("Ftr");
+  const evs = r.events.filter(e => e.t <= simNow);
+  const startIdx = fShown.first ? Math.max(0, evs.length - 16) : fShown.n;
+  for (let i = startIdx; i < evs.length; i++){
+    const e = evs[i], li = document.createElement("li");
+    const cls = e.kind === "turn" ? "turn" : e.kind === "tool" ? "tool" : e.kind === "tool_done" ? (e.ok ? "ok" : "err") : e.kind === "result" ? (r.outcome === "success" ? "res-ok" : "res-bad") : "";
+    li.className = cls;
+    if (fShown.first) li.style.animation = "none";
+    const lab = e.kind === "tool_done" ? `${e.ok ? "✓" : "✗ error"} ${e.label}` : e.kind === "tool" ? `▸ ${e.label}` : e.label;
+    li.innerHTML = `<span class="ts">+${fmtDur(e.t - r.start)}</span><span class="k">${e.kind}</span><span class="l">${lab}</span>`;
+    tr.appendChild(li);
+  }
+  while (tr.children.length > 18) tr.removeChild(tr.firstChild);
+  fShown.n = evs.length; fShown.first = false;
+  const tp = Math.min(100, el/(r.a.timeout*S)*100);
+  const host2 = `ssh ${MACHINE}`;
+  document.getElementById("Fr").innerHTML = `
+    <div class="meters">
+      <div class="meter" style="grid-column:1/-1"><div class="k">elapsed / timeout ${fmtDur(r.a.timeout*S)}</div><div class="v" style="color:${r.end ? "var(--text)" : "var(--run)"}">${fmtDur(el)}</div><div class="bar" style="margin-top:5px"><i style="width:${tp.toFixed(1)}%;background:${tp > 80 ? "var(--timeout)" : "var(--run)"}"></i></div></div>
+      <div class="meter"><div class="k">turns</div><div class="v">${r.turns}</div></div>
+      <div class="meter"><div class="k">tool calls</div><div class="v">${r.tools}</div></div>
+      <div class="meter"><div class="k">tokens in / out</div><div class="v">${(r.tokIn/1000).toFixed(1)}k <span class="dim">/ ${(r.tokOut/1000).toFixed(1)}k</span></div></div>
+      <div class="meter"><div class="k">cost</div><div class="v">$${r.cost.toFixed(3)}</div></div>
+    </div>
+    <div class="acts"><button class="btn primary">Step in ⏎</button><button class="btn">Pin to canvas</button><button class="btn" disabled title="control is off: no write helper yet">Send…</button><button class="btn" disabled title="control is off">Cancel</button></div>
+    <div class="term"><div><span class="p">$</span> bgr action portal:run/${r.id.slice(0,8)} step_in --open</div>
+      <div class="dim">→ ${host2} -- agent-${r.agent}-interactive</div><div class="dim">&nbsp;&nbsp;--resume ${r.session}</div><div><span class="c"></span></div></div>
+    <div class="note">The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in.</div>`;
+}
+document.getElementById("Ft").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; fFocus = runs.find(r => r.id === b.dataset.id) || fFocus; renderF(); });
+
+// ---------- G: HUD ----------
+function renderG(){
+  const k = fleetKpis();
+  let hud = `<div class="hud">`;
+  for (const a of AGENTS){
+    const n = needs(a.id), s = state(a.id);
+    hud += `<div class="seg2 ${n.length ? "attn" : ""}" title="${a.id}"><span class="n"><span class="dot ${s}" style="width:7px;height:7px;${ph()}"></span>${a.id.replace("pr-review-", "pr·").replace("o11y-", "o11y·")}</span>${strip(a.id, 12*H, 80, 12)}</div>`;
+  }
+  hud += `<div class="sum"><span style="color:var(--run)">● ${k.live} live</span><span style="color:${k.att ? "var(--fail)" : "var(--dim)"}">✗ ${k.att} need you <span class="kbd">⌘J</span></span><span class="dim">$${k.spend.toFixed(2)} 24h</span></div></div>`;
+  const fakes = `
+    <div class="fake" style="left:4%;top:86px;width:44%;height:190px"><div class="tb">zsh — ~/Workspace/portal/clan</div><pre>$ just check netc-man-staging-private-app-1
+evaluating… ok (38s)
+$ git log --oneline -3
+ed29173d staging: turn on Shopify App Pricing…
+c35cf68a Update cms-production …
+$ <span style="background:#8b949e">&nbsp;</span></pre></div>
+    <div class="fake" style="left:52%;top:120px;width:40%;height:150px"><div class="tb">claude — battleground</div><pre>● Reading crates/source/src/lib.rs
+● Edit src/canvas/fleet.rs
+  ⎿  Updated with 12 additions
+✻ Thinking…</pre></div>`;
+  let toast = "";
+  if (lastFailure && performance.now() - lastFailure.realT < 9000){
+    const r = lastFailure.run;
+    toast = `<div class="toast" style="animation:none"><div class="t"><span class="dot attn" style="${ph()}"></span>${r.agent} ${r.outcome}</div><div class="s">${r.trigger} · ${fmtDur(r.end - r.start)} · ${r.turns} turns · $${r.cost.toFixed(2)}</div><div class="acts"><button class="btn primary">Step in</button><button class="btn">Open run</button><button class="btn">Dismiss</button></div></div>`;
+  } else {
+    const att = runs.filter(r => r.end && bad(r) && !r.ack && r.end > simNow - D && r.end <= simNow).slice(-1)[0];
+    if (att) toast = `<div class="toast" style="animation:none;opacity:.9"><div class="t"><span class="dot attn" style="${ph()}"></span>${att.agent} ${att.outcome} <span class="faint" style="font-weight:400">${short(simNow - att.end)} ago</span></div><div class="s">${att.trigger} · ${fmtDur(att.end - att.start)} · ${att.turns} turns</div><div class="acts"><button class="btn primary">Step in</button><button class="btn">Open run</button><button class="btn" data-ack="${att.id}">Dismiss</button></div></div>`;
+  }
+  document.getElementById("G").innerHTML = hud + fakes + toast;
+}
+document.getElementById("G").addEventListener("click", e => { const b = e.target.closest("[data-ack]"); if (!b) return; const r = runs.find(x => x.id === b.dataset.ack); if (r) r.ack = true; render(); });
+
+// ---------- loop ----------
+function render(){
+  document.getElementById("clock").textContent = `sim ${new Date(simNow).toLocaleString([], {weekday:"short", hour:"2-digit", minute:"2-digit", second:"2-digit"})}`;
+  renderA(); renderB(); renderC(); renderD(); renderE(); renderF(); renderG();
+}
+function tick(){
+  const p = performance.now(), dt = (p - lastReal)*speed; lastReal = p;
+  const from = simNow; simNow += dt;
+  schedule(from, simNow, 3);
+  for (const r of runs) if (!r.end && r.start <= simNow) advanceRun(r, simNow, true);
+  render();
+}
+document.getElementById("speed").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; speed = +b.dataset.s; document.querySelectorAll("#speed button").forEach(x => x.classList.toggle("on", x === b)); });
+document.getElementById("Crange").addEventListener("click", e => { const b = e.target.closest("button"); if (!b) return; cRange = +b.dataset.r; document.querySelectorAll("#Crange button").forEach(x => x.classList.toggle("on", x === b)); renderC(); });
+window.addEventListener("resize", renderE);
+render(); setInterval(tick, 250);
+</script>
+</body>
+</html>

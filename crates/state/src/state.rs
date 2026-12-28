@@ -1,0 +1,1517 @@
+//! The typed API: [`State`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use battleground_harness::{self as harness, State as HState, Status as HStatus};
+use battleground_hcclient::{self as hc, Addr, Client, Link, Machine, TerminalInfo};
+use serde_json::{Map, Value, json};
+
+use crate::attention::{self, Attention, Facts, Shown, World};
+use crate::canvas::{self, Canvas, CardView, RegionSrc, RegionView, Snapshot};
+use crate::doc::{self, Kind, Rect};
+use crate::engine::{Cached, Inner, Shared, now_ms, within};
+use crate::import::{self, CanvasJson};
+use crate::keys::{self, CardRef, Cores, NodeRef, RegionKey};
+use crate::labels::{self, Decl, Declaration, Hook, Restore};
+use crate::ops::{self, CardChange, Created, RegionChange};
+use crate::{Error, resume};
+
+/// A listing that took this long waited for a machine (hc answers at once
+/// when every machine did, and waits ~3 s for one that doesn't).
+const UNLISTED_AFTER: Duration = Duration::from_millis(2500);
+
+/// A machine whose forwarded call takes this long made a slow listing so.
+const SLOW_PROBE: Duration = Duration::from_secs(2);
+
+/// Every future in `fs`, polled together; their outputs in order.
+async fn join_all<F: std::future::Future + Unpin>(mut fs: Vec<F>) -> Vec<F::Output> {
+    let mut out: Vec<Option<F::Output>> = fs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, o) in fs.iter_mut().zip(out.iter_mut()) {
+            if o.is_none() {
+                match std::pin::Pin::new(f).poll(cx) {
+                    std::task::Poll::Ready(v) => *o = Some(v),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
+/// Timings. Defaults: a 10 s call timeout, a 5 s conflict budget, 30 s
+/// before a write whose outcome stays unknown is given up (`bgr`: 10 s),
+/// 60 s of `grace`.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Every document call, plus a second per 64 KiB written.
+    pub call_timeout: Duration,
+    /// Retrying version conflicts, then [`Error::Busy`].
+    pub conflict_budget: Duration,
+    /// Waiting for the line after a write that may have happened, then
+    /// [`Error::MayNotHaveBeenSaved`] (or [`Change::WriteFailed`]).
+    pub pending_expiry: Duration,
+    /// How long a starting child or a child's end holds its parent.
+    pub grace: Duration,
+    /// Nudges and resizes are written once quiet this long.
+    pub debounce: Duration,
+    /// Test hook: refuse every document write after this many
+    /// ([`Error::Halted`]), as if the process had died there.
+    #[doc(hidden)]
+    pub halt_after_writes: Option<usize>,
+    /// Test hook: treat the replies to this many successful document
+    /// writes as lost (the write went in; the outcome looks unknown).
+    #[doc(hidden)]
+    pub lose_replies: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            call_timeout: Duration::from_secs(10),
+            conflict_budget: Duration::from_secs(5),
+            pending_expiry: Duration::from_secs(30),
+            grace: Duration::from_secs(60),
+            debounce: Duration::from_millis(300),
+            halt_after_writes: None,
+            lose_replies: 0,
+        }
+    }
+}
+
+/// A change a `watch` client tells.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// A machine's index changed (regions made or deleted).
+    Regions { machine: Machine },
+    Region { key: RegionKey },
+    Cards { machine: Machine },
+    /// A new message (not on start or resync).
+    Mail { to: Addr, from: Option<Addr>, n: u64 },
+    Mailbox { terminal: Addr, unread: u32 },
+    /// Only when the computed value changes.
+    Attention { terminal: Addr, attention: Attention },
+    ResumeOffered { terminal: Addr },
+    /// An offer went: claimed (here or by another client), or the terminal
+    /// isn't a bare shell any more, or is gone. The button goes.
+    ResumeWithdrawn { terminal: Addr },
+    Restored { terminal: Addr, result: Result<(), Error> },
+    Terminal { addr: Addr, change: hc::Change },
+    /// `None`: removed.
+    Machine { name: String, link: Option<Link> },
+    /// A queued write (layout, cleanup) refused, out of budget, or expired.
+    WriteFailed { what: String, error: Error },
+    /// Everything was read again: redraw from [`State::canvas`].
+    Resynced,
+    /// The client gave up (see `hcclient::Event::Failed`); nothing follows.
+    Failed { why: String },
+    /// This computer's `bg-view` changed (its value): `bgr open` asks the
+    /// app to show a node there (`"open": {"node", "ms"}`).
+    View { value: serde_json::Value },
+}
+
+/// A `watch` client's changes.
+pub struct Events {
+    pub(crate) rx: async_channel::Receiver<Change>,
+}
+
+impl Events {
+    pub async fn recv(&self) -> Option<Change> {
+        self.rx.recv().await.ok()
+    }
+
+    pub fn try_recv(&self) -> Option<Change> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// A queued layout change; positions absolute.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LayoutChange {
+    Pos { x: f64, y: f64 },
+    Size { cols: u16, rows: u16 },
+    Min(bool),
+    MinWorkers(bool),
+    LockWorkers(bool),
+}
+
+/// A region to make.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NewRegion {
+    pub name: String,
+    /// `#rrggbb`.
+    pub color: Option<String>,
+    pub rect: (f64, f64, f64, f64),
+    pub meta: BTreeMap<String, String>,
+    /// The creating terminal (on the region's machine); `None`: the user.
+    pub by: Option<String>,
+    /// Retried with the same id and token after an unknown outcome
+    /// (`bgr`); `None`: fresh ones.
+    pub id: Option<String>,
+    pub token: Option<String>,
+}
+
+/// A card to add.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NewCard {
+    pub text: String,
+    /// `red`, `yellow`, `green` or `blue`.
+    pub color: String,
+    /// The terminal that wrote it (on the same core).
+    pub author: Option<String>,
+    pub size: Option<(f64, f64)>,
+    /// Pinned to this terminal (on the same core), at this offset.
+    pub pin: Option<(String, f64, f64)>,
+    /// Or placed in a region (absolute point; `None`: automatic).
+    pub region: Option<(RegionKey, Option<(f64, f64)>)>,
+    /// A retry's token; `None`: a fresh one.
+    pub token: Option<String>,
+}
+
+/// Who mail goes to, on the machine it is sent on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Address {
+    /// One terminal (`t7`).
+    Terminal(String),
+    /// By `bg.name`.
+    Name(String),
+    Role(String),
+    Tag(String),
+    /// Everyone but the sender.
+    All,
+}
+
+impl std::str::FromStr for Address {
+    type Err = String;
+    /// `t7`, `worker-3`, `role:orchestrator`, `tag:beads`, `all`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        Ok(match s {
+            "" => return Err("empty address".into()),
+            "all" | "*" => Address::All,
+            s if s.starts_with("role:") => Address::Role(s[5..].into()),
+            s if s.starts_with("tag:") => Address::Tag(s[4..].into()),
+            s if s.len() > 1 && s.starts_with('t') && s[1..].bytes().all(|b| b.is_ascii_digit()) => Address::Terminal(s.into()),
+            s => Address::Name(s.into()),
+        })
+    }
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Address::Terminal(t) | Address::Name(t) => f.write_str(t),
+            Address::Role(r) => write!(f, "role:{r}"),
+            Address::Tag(t) => write!(f, "tag:{t}"),
+            Address::All => f.write_str("all"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Delivery {
+    /// The mailbox, plus a typed nudge unless hooks report it working.
+    #[default]
+    Auto,
+    Inbox,
+    /// Typed in whole (where its harness takes typed mail).
+    Inject,
+}
+
+impl Delivery {
+    fn as_str(self) -> &'static str {
+        match self {
+            Delivery::Auto => "auto",
+            Delivery::Inbox => "inbox",
+            Delivery::Inject => "inject",
+        }
+    }
+}
+
+/// One recipient of a send.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub to: Addr,
+    /// The message's number in that mailbox.
+    pub result: Result<u64, Error>,
+    /// The whole message was typed in (`Delivery::Inject`, taken by hc):
+    /// it is marked read. Otherwise it waits in the inbox for `bgr mail
+    /// read` or the recipient's next hook (not typed into a blocked or
+    /// never-quiet program, nor into a plain one).
+    pub typed: bool,
+    /// A nudge saying to read it was typed (`Delivery::Auto`).
+    pub nudged: bool,
+}
+
+/// One message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mail {
+    pub to: Addr,
+    pub n: u64,
+    pub id: String,
+    pub from: Option<Addr>,
+    pub from_name: String,
+    pub address: String,
+    pub body: String,
+    pub sent_ms: u64,
+    pub delivery: String,
+    pub read: bool,
+}
+
+/// What `read_mail` returns: the messages, also when marking them read
+/// failed (`marked`), so they are handed over at least once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailRead {
+    pub mail: Vec<Mail>,
+    pub marked: Result<(), Error>,
+}
+
+/// What to import from.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ImportSources {
+    pub canvas_json: Option<PathBuf>,
+    pub daemon_db: Option<PathBuf>,
+}
+
+impl ImportSources {
+    /// `$BG_CANVAS_FILE`, else `~/.local/state/battleground/canvas.json`;
+    /// `daemon.db` beside `$BATTLEGROUND_SOCKET`, else in the same folder.
+    pub fn defaults() -> Self {
+        let state = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".local/state/battleground");
+        let canvas = std::env::var_os("BG_CANVAS_FILE").map(PathBuf::from).unwrap_or_else(|| state.join("canvas.json"));
+        let db = std::env::var_os("BATTLEGROUND_SOCKET").map(|s| PathBuf::from(s).with_file_name("daemon.db")).unwrap_or_else(|| state.join("daemon.db"));
+        ImportSources { canvas_json: Some(canvas), daemon_db: Some(db) }
+    }
+}
+
+/// What the importer did.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ImportReport {
+    /// Nothing changed since the last import.
+    pub already: bool,
+    /// Region ids made or found from canvas.json.
+    pub regions: Vec<String>,
+    /// Workspaces whose region the user deleted since an earlier import, or
+    /// whose id another region holds.
+    pub skipped: Vec<String>,
+    pub cards: u64,
+    /// Unread daemon messages left behind (old mail is dropped).
+    pub mail_left: u64,
+    /// Sources that were missing or unreadable, with why.
+    pub problems: Vec<String>,
+}
+
+/// Battleground's state on herdr-core. Cheap to clone.
+#[derive(Clone)]
+pub struct State {
+    pub(crate) inner: Arc<Inner>,
+    _alive: Arc<Alive>,
+}
+
+/// Stops the watch loop when the last handle goes.
+struct Alive(Arc<Inner>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Untrusted text (names, labels, messages) without control characters
+/// and invisible format characters ([`invisible`]), for printing to a
+/// terminal (`bgr`).
+pub fn clean(s: &str) -> String {
+    s.chars().filter(|&c| !c.is_control() && !invisible(c)).collect()
+}
+
+/// Characters that change how text around them shows without showing
+/// themselves: bidirectional overrides and isolates (U+202A-202E,
+/// U+2066-2069, U+061C), zero-width ones and marks (U+200B-200F, U+FEFF),
+/// and the line and paragraph separators (U+2028, U+2029). Untrusted text
+/// can use them to look like something else ("evil" shown as "live").
+pub fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
+}
+
+/// A mail body as typed into a program: without control characters but
+/// newline and tab (escape sequences, `^C`, carriage returns, a paste's
+/// start or end), so it can only arrive as text; nor [`invisible`] ones.
+pub(crate) fn typed(s: &str) -> String {
+    s.chars().filter(|&c| (!c.is_control() || c == '\n' || c == '\t') && !invisible(c)).collect()
+}
+
+/// A terminal's name for labels and mail: `bg.name`, else its program.
+/// The program's own status (OSC 7501) when hc is to be asked to still
+/// see it when it types (`terminal.send`'s `if`): `idle` only. hc itself
+/// refuses a status that says blocked, and types into a `working`
+/// program once it is quiet or hc's wait for that ends (Claude queues it),
+/// as a Claude without our hooks needs: with `if: working`, a turn that
+/// ends in that wait would get nothing, for good. One whose hooks run
+/// isn't typed into while it works ([`attention::hook_live`]).
+pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
+    (t.status.as_ref()?.state == "idle").then_some("idle")
+}
+
+/// Test hook (`BGR_TEST_HOLD=FILE`, for `crates/cli/tests/cli.rs`):
+/// before `send_mail` reads a recipient again to type into it, say so
+/// (`FILE.at`) and wait while FILE exists (at most 60 s), so a test can
+/// change the recipient in between. Only in debug builds: a release build
+/// ignores the variable.
+async fn test_hold() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(f) = std::env::var_os("BGR_TEST_HOLD").map(PathBuf::from) else { return };
+        let _ = std::fs::write(f.with_extension("at"), "");
+        let end = Instant::now() + Duration::from_secs(60);
+        while f.exists() && Instant::now() < end {
+            async_io::Timer::after(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+pub(crate) fn name_of(t: &TerminalInfo) -> String {
+    if let Some(n) = t.labels.get(labels::NAME).filter(|n| !n.is_empty()) {
+        return clean(n);
+    }
+    let p = t.argv.first().map(String::as_str).unwrap_or("terminal");
+    clean(p.rsplit('/').next().unwrap_or(p))
+}
+
+impl State {
+    async fn start(client: Arc<Client>, o: Options, watch: bool) -> Result<(State, Option<async_channel::Receiver<Change>>), Error> {
+        let client = (*client).clone();
+        let core = client.core().ok_or(Error::Client(hc::Error::NotConnected))?;
+        let machines = client.machines().await.map_err(Error::Client)?;
+        let (tx, rx) = if watch {
+            let (tx, rx) = async_channel::unbounded();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let inner = Arc::new(Inner {
+            client,
+            o: o.clone(),
+            watch,
+            st: Mutex::new(Shared { cores: Cores::new(core.id, machines), ..Shared::default() }),
+            tx,
+            writes: AtomicUsize::new(0),
+            lose: AtomicUsize::new(o.lose_replies),
+            conflicts: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        });
+        let state = State { _alive: Arc::new(Alive(inner.clone())), inner };
+        Ok((state, rx))
+    }
+
+    /// For the app: reads everything, keeps it current from hc's events,
+    /// tells [`Change`]s, repairs and cleans up. The loop runs on a thread
+    /// of its own (no runtime) until every handle is dropped.
+    pub async fn watch(client: Arc<Client>, o: Options) -> Result<(State, Events), Error> {
+        let (state, rx) = Self::start(client, o, true).await?;
+        crate::watch::start(state.inner.clone()).await?;
+        Ok((state, Events { rx: rx.expect("watch has events") }))
+    }
+
+    /// For `bgr`: reads on demand, never cleans up or repairs. Terminals
+    /// are read once here ([`State::refresh`] reads them again).
+    pub async fn once(client: Arc<Client>, o: Options) -> Result<State, Error> {
+        let (state, _) = Self::start(client, o, false).await?;
+        state.refresh().await?;
+        Ok(state)
+    }
+
+    /// Like [`State::once`], but reads no terminals at start: for a call
+    /// about one terminal (a hook, `bgr status`), which must not wait on
+    /// other machines (hc's listing waits ~3 s for one that doesn't answer).
+    /// Calls that need the terminals read them themselves (`send_mail`,
+    /// `mark_seen`, `wait`), or call [`State::refresh`] first
+    /// ([`State::terminals`], [`State::attention`] and the canvas show only
+    /// what was read).
+    pub async fn bare(client: Arc<Client>, o: Options) -> Result<State, Error> {
+        let (state, _) = Self::start(client, o, false).await?;
+        Ok(state)
+    }
+
+    /// Read the terminals and machines again (`once`). A connected machine
+    /// a slow listing shows without terminals, and that is slow itself (a
+    /// forwarded call takes 2 s or more), is [`State::unlisted`].
+    pub async fn refresh(&self) -> Result<(), Error> {
+        let started = Instant::now();
+        let l = self.inner.client.list_all().await.map_err(Error::Client)?;
+        // hc answers at once when every machine did; it waits ~3 s for one
+        // that doesn't, then lists it as connected with no terminals.
+        let slow = started.elapsed() >= UNLISTED_AFTER;
+        let candidates: Vec<Machine> = {
+            let mut st = self.inner.lock();
+            crate::watch::set_machines(&self.inner, &mut st, &l.machines);
+            // Kept: the records of a machine that isn't usable, and of one
+            // listed without any terminals (hc lists a machine that doesn't
+            // answer within ~3 s as connected, without its terminals).
+            let listed: BTreeSet<Machine> = l.terminals.iter().map(|t| t.addr.machine.clone()).collect();
+            let cores = st.cores.clone();
+            st.terminals.retain(|a, _| !a.machine.is_local() && (cores.reach(&a.machine) != keys::Reach::Usable || !listed.contains(&a.machine)));
+            for t in l.terminals {
+                st.terminals.insert(t.addr.clone(), t);
+            }
+            if slow {
+                l.machines.iter().map(|m| Machine::Named(m.name.clone())).filter(|m| cores.reach(m) == keys::Reach::Usable && !listed.contains(m)).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        // Which of them made the listing slow: a forwarded `doc.get` (hc
+        // answers `terminal.list` from its own view) that takes 2 s or
+        // more. One that answers sooner has no terminals.
+        let probes = candidates.into_iter().map(|m| {
+            Box::pin(async move {
+                let Machine::Named(n) = &m else { return None };
+                let probe = self.inner.client.call_raw("doc.get", json!({"name": keys::INDEX, "on": n}), &m);
+                within(SLOW_PROBE, probe).await.is_none().then_some(m)
+            })
+        });
+        let slow_ones = join_all(probes.collect()).await;
+        self.inner.lock().unlisted = slow_ones.into_iter().flatten().collect();
+        Ok(())
+    }
+
+    /// The last [`State::refresh`] couldn't list `m`'s terminals: it was
+    /// slow, and `m` (connected) came back with none, as hc lists a machine
+    /// that answered after its ~3 s wait. `m` may also have none: either
+    /// way, its terminals by name, role or "all" can't be told, so nothing
+    /// acts on their absence ([`Error::Unlisted`]). By id they still work.
+    pub fn unlisted(&self, m: &Machine) -> bool {
+        self.inner.lock().unlisted.contains(m)
+    }
+
+    /// Every machine [`State::unlisted`] holds for.
+    pub fn unlisted_machines(&self) -> Vec<Machine> {
+        self.inner.lock().unlisted.iter().cloned().collect()
+    }
+
+    /// `t`'s record read now, when the listing left its machine out (a
+    /// `once` client): so attention and typing see it.
+    async fn read_unlisted(&self, t: &Addr) -> Result<(), Error> {
+        if self.inner.watch || !self.unlisted(&t.machine) || self.inner.lock().terminals.contains_key(t) {
+            return Ok(());
+        }
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
+        self.inner.lock().terminals.insert(t.clone(), info);
+        Ok(())
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.inner.client
+    }
+
+    /// This core's id.
+    pub fn core_id(&self) -> String {
+        self.inner.local_core()
+    }
+
+    /// The node key of a terminal (`t/<core id>/t7`).
+    pub fn node_of(&self, t: &Addr) -> Option<NodeRef> {
+        self.inner.refresh_machine(&t.machine);
+        self.inner.lock().cores.node_of(t)
+    }
+
+    /// The node key of a card.
+    pub fn card_node(&self, c: &CardRef) -> Option<NodeRef> {
+        Some(NodeRef::card(self.inner.lock().cores.core_of(&c.machine)?, c.n))
+    }
+
+    /// The terminals read, by address.
+    pub fn terminals(&self) -> Vec<TerminalInfo> {
+        self.inner.lock().terminals.values().cloned().collect()
+    }
+
+    /// For this crate's tests: version conflicts met so far.
+    #[doc(hidden)]
+    pub fn conflicts(&self) -> u64 {
+        self.inner.conflicts.load(Ordering::SeqCst)
+    }
+
+    // ----- the canvas -----
+
+    /// One entry per node, from the documents read.
+    pub fn canvas(&self) -> Canvas {
+        self.inner.canvas()
+    }
+
+    /// Read every machine's regions and cards (`once` clients, before a
+    /// move or a listing).
+    pub async fn load_all(&self) {
+        let machines = self.inner.usable_machines();
+        for m in machines {
+            let _ = self.inner.load_regions(&m).await;
+            let _ = self.inner.read(&m, keys::CARDS).await;
+        }
+    }
+
+    /// The regions saved on `on` (home included), as the canvas shows them.
+    pub async fn regions(&self, on: &Machine) -> Result<Vec<RegionView>, Error> {
+        self.inner.gate(on, keys::INDEX)?;
+        if self.inner.watch {
+            self.inner.load_regions(on).await?;
+        } else {
+            self.load_all().await;
+            self.inner.load_regions(on).await?;
+        }
+        Ok(self.canvas().regions.into_iter().filter(|r| &r.key.machine == on).collect())
+    }
+
+    /// A region on `on` by id or name.
+    pub async fn find_region(&self, on: &Machine, name_or_id: &str) -> Result<RegionKey, Error> {
+        let all = self.regions(on).await?;
+        if let Some(r) = all.iter().find(|r| r.key.id == name_or_id) {
+            return Ok(r.key.clone());
+        }
+        let named: Vec<&RegionView> = all.iter().filter(|r| !r.home && r.name == name_or_id).collect();
+        match named.as_slice() {
+            [] => Err(Error::NotFound { what: format!("region {name_or_id:?}") }),
+            [one] => Ok(one.key.clone()),
+            many => Err(Error::Ambiguous { ids: many.iter().map(|r| r.key.id.clone()).collect() }),
+        }
+    }
+
+    pub async fn create_region(&self, on: &Machine, new: NewRegion) -> Result<RegionKey, Error> {
+        if new.name.is_empty() {
+            return Err(Error::Invalid("a region needs a name".into()));
+        }
+        if let Some(c) = &new.color
+            && !doc::valid_color(c)
+        {
+            return Err(Error::Invalid(format!("not a #rrggbb color: {c:?}")));
+        }
+        let existing = self.regions(on).await?;
+        let token = new.token.clone().unwrap_or_else(keys::new_token);
+        let (x, y, w, h) = new.rect;
+        let rect = Rect { x: doc::clamp_pos(x), y: doc::clamp_pos(y), w: w.clamp(1.0, doc::MAX_SIZE), h: h.clamp(1.0, doc::MAX_SIZE) };
+        let mut body = Map::new();
+        body.insert("name".into(), new.name.clone().into());
+        if let Some(c) = &new.color {
+            body.insert("color".into(), c.clone().into());
+        }
+        body.insert("rect".into(), rect.to_value());
+        body.insert("meta".into(), serde_json::to_value(&new.meta).unwrap_or(json!({})));
+        let mut created = json!({"ms": now_ms()});
+        if let Some(by) = &new.by {
+            created["by"] = by.clone().into();
+        }
+        body.insert("created".into(), created);
+        let mut id = new.id.clone().unwrap_or_else(keys::new_region_id);
+        if !keys::valid_region_id(&id) || id == keys::HOME {
+            return Err(Error::Invalid(format!("not a region id: {id:?}")));
+        }
+        // A retry of our own create may find its region already there.
+        if existing.iter().any(|r| r.name == new.name && !r.home && r.key.id != id) {
+            return Err(Error::NameTaken);
+        }
+        for _ in 0..8 {
+            let name = keys::region_doc(&id);
+            let got = self.inner.update(on, &name, |c| Ok(ops::region_create(c, &body, &token))).await?;
+            match got {
+                Created::Ours => {
+                    let ms = now_ms();
+                    let dead = self.inner.dead_regions(on);
+                    self.inner.update(on, keys::INDEX, |c| Ok(ops::index_add(c, &id, ms, &dead))).await?;
+                    return Ok(RegionKey::new(on.clone(), id));
+                }
+                Created::Taken if new.id.is_some() => return Err(Error::NotFound { what: format!("region id {id} (taken)") }),
+                Created::Taken => id = keys::new_region_id(),
+            }
+        }
+        Err(Error::Busy)
+    }
+
+    pub async fn update_region(&self, r: &RegionKey, c: RegionChange) -> Result<(), Error> {
+        if let RegionChange::Name(n) = &c {
+            let all = self.regions(&r.machine).await?;
+            if all.iter().any(|g| &g.key != r && !g.home && &g.name == n) {
+                return Err(Error::NameTaken);
+            }
+        }
+        self.inner.update(&r.machine, &r.doc(), |cur| ops::region_set(cur, r.is_home(), &c)).await
+    }
+
+    /// Delete a region (never `home`): every node it shows goes into its
+    /// core's `home` at its absolute position, then the region is `null`ed
+    /// at the version read, then unlisted.
+    pub async fn delete_region(&self, r: &RegionKey) -> Result<(), Error> {
+        if r.is_home() {
+            return Err(Error::Invalid("home can't be deleted".into()));
+        }
+        let home = RegionKey::home(r.machine.clone());
+        self.inner.precheck(&r.machine, &r.doc()).await?;
+        self.inner.precheck(&home.machine, &home.doc()).await?;
+        if !self.inner.watch {
+            self.load_all().await;
+        }
+        let now = now_ms();
+        let started = Instant::now();
+        loop {
+            // 1. One write to home, for the nodes R shows now.
+            let cur = self.inner.read(&r.machine, &r.doc()).await?;
+            if cur.value.is_null() {
+                break;
+            }
+            Inner::check_envelope(Kind::Region, &r.doc(), &cur.value)?;
+            let entries = self.inner.home_entries(r, &cur, now);
+            if !entries.is_empty() {
+                self.inner.update(&home.machine, &home.doc(), |c| Ok(ops::home_put_many(c, &entries))).await?;
+            }
+            // 2. null at the version read.
+            if self.inner.set_at(&r.machine, &r.doc(), &Value::Null, cur.version).await? {
+                break;
+            }
+            if started.elapsed() > self.inner.o.conflict_budget {
+                return Err(Error::Busy);
+            }
+        }
+        // 3.
+        let id = r.id.clone();
+        let dead = self.inner.dead_regions(&r.machine);
+        self.inner.update(&r.machine, keys::INDEX, |c| Ok(ops::index_remove(c, &id, &dead))).await
+    }
+
+    /// Move a node into a region, at an absolute point (`None`: automatic
+    /// placement inside it). Writes the target, then removes the source.
+    pub async fn place(&self, n: &NodeRef, into: &RegionKey, at: Option<(f64, f64)>) -> Result<(), Error> {
+        if !self.inner.watch {
+            self.load_all().await;
+        }
+        let key = n.key();
+        let canvas = self.canvas();
+        let shown = canvas.node(n).filter(|v| v.region.is_some()).cloned();
+        let source = shown.as_ref().and_then(|v| {
+            let r = v.region.clone()?;
+            let raw = self.inner.cached(&r.machine, &r.doc())?.value.get("nodes")?.get(&key).cloned();
+            Some((r, v.placed, raw))
+        });
+        let s = source.as_ref().map_or(0, |x| x.1);
+        let stamp = now_ms().max(s + 1).min(doc::MAX_STAMP);
+        // Both documents are checked before the first write, except an
+        // unreachable source when the target is near.
+        self.inner.precheck(&into.machine, &into.doc()).await?;
+        let (local, t_core) = {
+            let st = self.inner.lock();
+            (st.cores.local.clone(), st.cores.core_of(&into.machine).map(String::from))
+        };
+        let t_near = t_core.as_deref().is_some_and(|c| c == local || Some(c) == n.core());
+        if let Some((sr, ..)) = source.as_ref().filter(|(sr, ..)| sr != into) {
+            match self.inner.precheck(&sr.machine, &sr.doc()).await {
+                Ok(()) => {}
+                // A too-old machine is unreachable too, for a drag out.
+                Err(Error::DidNotHappen { .. } | Error::Client(hc::Error::MachineTooOld { .. })) if t_near => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let rect = self.inner.rect_of(into);
+        let mut entry = source.as_ref().and_then(|s| s.2.as_ref()).and_then(Value::as_object).cloned().unwrap_or_default();
+        entry.remove("placed");
+        match at {
+            Some((x, y)) => {
+                entry.insert("x".into(), doc::clamp_pos(x - rect.x).into());
+                entry.insert("y".into(), doc::clamp_pos(y - rect.y).into());
+            }
+            None => {
+                entry.remove("x");
+                entry.remove("y");
+            }
+        }
+        if let Some(l) = self.inner.label_for(n) {
+            entry.insert("label".into(), l.into());
+        }
+        if n.is_known() {
+            self.inner.update(&into.machine, &into.doc(), |c| ops::node_put(c, into.is_home(), &key, &entry, stamp)).await?;
+        } else {
+            let mut e = entry.clone();
+            e.remove("label");
+            self.inner.update(&into.machine, &into.doc(), |c| ops::node_put(c, into.is_home(), &key, &e, stamp)).await?;
+        }
+        if let Some((sr, s, _)) = source.filter(|(sr, ..)| sr != into) {
+            let r = if n.is_known() {
+                self.inner.update(&sr.machine, &sr.doc(), |c| Ok(ops::node_drop(c, &key, s))).await
+            } else {
+                self.inner.update(&sr.machine, &sr.doc(), |c| Ok(ops::node_remove(c, &key))).await
+            };
+            // Stays pending: repair finishes it.
+            if let Err(Error::Halted) = r {
+                return Err(Error::Halted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a node's entry from one region (`bgr region`, for members it
+    /// can't reach): it shows wherever its other entries say, else unplaced.
+    pub async fn remove_entry(&self, n: &NodeRef, from: &RegionKey) -> Result<(), Error> {
+        let key = n.key();
+        self.inner.update(&from.machine, &from.doc(), |c| Ok(ops::node_remove(c, &key))).await
+    }
+
+    /// Queue a layout change; written once quiet ([`Options::debounce`]),
+    /// coalesced per node, at most one write in flight per document. A
+    /// `watch` client writes it by itself; others on [`State::flush`].
+    pub fn set_layout(&self, n: &NodeRef, c: LayoutChange) {
+        let mut st = self.inner.lock();
+        let q = st.layout.entry(n.clone()).or_default();
+        q.changes.retain(|o| std::mem::discriminant(o) != std::mem::discriminant(&c));
+        q.changes.push(c);
+        q.since = Some(Instant::now());
+    }
+
+    /// Write every queued layout change now (`bgr` before exit; the app on
+    /// quit). The first error, if any.
+    pub async fn flush(&self) -> Result<(), Error> {
+        self.inner.flush_layout(true).await
+    }
+
+    // ----- cards -----
+
+    pub async fn cards(&self, on: &Machine, archived: bool) -> Result<Vec<CardView>, Error> {
+        let c = if self.inner.watch { self.inner.get(on, keys::CARDS).await? } else { self.inner.read(on, keys::CARDS).await? };
+        Ok(doc::cards(&c.value)
+            .into_iter()
+            .filter(|c| archived || !c.archived)
+            .map(|d| CardView { card: CardRef { machine: on.clone(), n: d.n }, pinned_to: d.pin.as_ref().map(|p| Addr::on(on.clone(), p.t.clone())), data: d })
+            .collect())
+    }
+
+    pub async fn add_card(&self, on: &Machine, new: NewCard) -> Result<CardRef, Error> {
+        let token = new.token.clone().unwrap_or_else(keys::new_token);
+        let mut f = Map::new();
+        f.insert("text".into(), new.text.clone().into());
+        f.insert("color".into(), if new.color.is_empty() { "yellow".into() } else { new.color.clone().into() });
+        if let Some(a) = &new.author {
+            f.insert("author".into(), a.clone().into());
+        }
+        if let Some((w, h)) = new.size {
+            f.insert("w".into(), w.clamp(40.0, 4000.0).into());
+            f.insert("h".into(), h.clamp(40.0, 4000.0).into());
+        }
+        f.insert("min".into(), false.into());
+        f.insert("archived".into(), false.into());
+        if let Some((t, dx, dy)) = &new.pin {
+            f.insert("pin".into(), json!({"t": t, "dx": dx, "dy": dy}));
+        }
+        let now = now_ms();
+        let n = self.inner.update(on, keys::CARDS, |c| Ok(ops::card_add(c, &token, &f, now))).await?;
+        let card = CardRef { machine: on.clone(), n };
+        if let Some((r, at)) = &new.region
+            && new.pin.is_none()
+        {
+            let node = self.card_node(&card).ok_or(Error::NotFound { what: format!("{on}'s core id") })?;
+            self.place(&node, r, *at).await?;
+        }
+        Ok(card)
+    }
+
+    pub async fn update_card(&self, c: &CardRef, ch: CardChange) -> Result<(), Error> {
+        let now = now_ms();
+        self.inner.update(&c.machine, keys::CARDS, |cur| ops::card_set(cur, c.n, &ch, now)).await
+    }
+
+    pub async fn remove_card(&self, c: &CardRef) -> Result<(), Error> {
+        self.inner.update(&c.machine, keys::CARDS, |cur| Ok(ops::card_remove(cur, c.n))).await
+    }
+
+    // ----- mail -----
+
+    /// Send to every match on `on`, one mailbox write each (one failing
+    /// reports who got it), then deliver as `d` and the recipient's harness
+    /// ask: a typed nudge, or the mail typed in whole. Reading never types.
+    pub async fn send_mail(&self, on: &Machine, from: Option<&Addr>, to: &Address, body: &str, d: Delivery) -> Result<Vec<Sent>, Error> {
+        if body.len() > ops::MAX_BODY {
+            return Err(Error::Invalid(format!("mail bodies are at most {} KiB", ops::MAX_BODY / 1024)));
+        }
+        if !self.inner.watch {
+            self.refresh().await?;
+        }
+        if let Address::Terminal(id) = to {
+            // Not there: as on a listed machine. Other errors: the mail is
+            // still sent (by id it needs no listing).
+            if let Err(Error::Client(hc::Error::NotFound { .. })) = self.read_unlisted(&Addr::on(on.clone(), id.clone())).await {
+                return Err(Error::NotFound { what: format!("anyone at {to} on {on}") });
+            }
+        }
+        let terms: Vec<TerminalInfo> = self.inner.lock().terminals.values().filter(|t| &t.addr.machine == on && t.is_live()).cloned().collect();
+        let ours = |t: &TerminalInfo| t.labels.get(labels::BG).is_some_and(|v| v == "1");
+        let label = |t: &TerminalInfo, k: &str| t.labels.get(k).cloned().unwrap_or_default();
+        let recipients: Vec<&TerminalInfo> = terms
+            .iter()
+            .filter(|t| matches!(to, Address::Terminal(_)) || Some(&t.addr) != from)
+            .filter(|t| match to {
+                Address::Terminal(id) => &t.addr.id == id,
+                Address::Name(n) => ours(t) && (&label(t, labels::NAME) == n || t.name.as_deref() == Some(n)),
+                Address::Role(r) => ours(t) && &label(t, labels::ROLE) == r,
+                Address::Tag(g) => ours(t) && label(t, labels::TAGS).split(',').any(|x| x == g),
+                Address::All => ours(t),
+            })
+            .collect();
+        if recipients.is_empty() {
+            if self.unlisted(on) {
+                return Err(Error::Unlisted { machine: on.clone() });
+            }
+            return Err(Error::NotFound { what: format!("anyone at {to} on {on}") });
+        }
+        let from_name = match from.and_then(|f| self.inner.lock().terminals.get(f).cloned()) {
+            Some(t) => name_of(&t),
+            None if from.is_some() => from.map(|f| f.id.clone()).unwrap_or_default(),
+            None => "user".into(),
+        };
+        let now = now_ms();
+        let mut sent = Vec::new();
+        for r in &recipients {
+            let mut msg = Map::new();
+            msg.insert("id".into(), keys::new_token().into());
+            if let Some(f) = from {
+                // As the recipient's core names the sender.
+                let fid = if f.machine == *on { f.id.clone() } else { f.to_string() };
+                msg.insert("from".into(), fid.into());
+            }
+            msg.insert("from_name".into(), from_name.clone().into());
+            msg.insert("address".into(), to.to_string().into());
+            msg.insert("body".into(), body.into());
+            msg.insert("sent_ms".into(), now.into());
+            msg.insert("delivery".into(), d.as_str().into());
+            msg.insert("read".into(), false.into());
+            let name = keys::mailbox_doc(&r.addr.id);
+            let rid = r.addr.id.clone();
+            let result = self.inner.update(on, &name, |c| ops::mail_add(c, &msg, &rid)).await;
+            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false });
+        }
+        // Delivery: only inside the sender's send.
+        for s in &mut sent {
+            let Ok(n) = s.result else { continue };
+            let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
+            let policy = harness::for_argv(&t.argv).mail();
+            let att = self.attention(&t.addr, now_ms());
+            // Working, with hooks that run (whichever of the hook and the
+            // program's own status is newer): its next hook (PostToolUse,
+            // Stop) hands the mail over, sooner than typing, and never into
+            // a dialog it opens while hc waits for quiet (hc sees no hook's
+            // status, and the program's own may still say working).
+            let hooked_and_busy = policy.hooks && att.state == Shown::Working && attention::hook_live(t);
+            let h = harness::for_argv(&t.argv);
+            let text = match d {
+                Delivery::Inject if policy.inject && !hooked_and_busy => Some(h.inject_text(&from_name, &typed(body))),
+                Delivery::Auto if policy.nudge && !hooked_and_busy => Some(h.nudge_text(&from_name)),
+                _ => None,
+            };
+            let Some(text) = text else { continue };
+            test_hold().await;
+            // The record can be stale: read the recipient again, and type
+            // only into the same live program, never into a bare shell.
+            let Ok(now) = self.inner.term(&t.addr, self.inner.client.get(&t.addr)).await else { continue };
+            if !now.is_live() || attention::is_bare_shell(&now) || harness::for_argv(&now.argv).name() != h.name() {
+                continue;
+            }
+            // Never into a blocked recipient, whichever signal says so (the
+            // record read before, or now): the Enter would answer its
+            // dialog. The mail waits in the inbox; its hooks hand it over.
+            if att.state == Shown::Blocked || self.typing_held(&now).is_some() {
+                continue;
+            }
+            // Read again: a turn may have begun since the listing (the hold
+            // above looked at the listing's record).
+            if policy.hooks && attention::hook_live(&now) && self.attention_of(&now, now_ms()).state == Shown::Working {
+                continue;
+            }
+            // hc types only once the program is quiet, and then re-checks
+            // only its own status: ask it to type only if that status is
+            // still the one just read. Refused (or any error): not typed.
+            if self.inner.term(&t.addr, self.inner.client.send_text_if(&t.addr, &text, false, typing_if(&now))).await.is_err() {
+                continue;
+            }
+            if d == Delivery::Inject && policy.inject {
+                s.typed = true;
+                let name = keys::mailbox_doc(&t.addr.id);
+                let _ = self.inner.update(on, &name, |c| Ok(ops::mail_mark_read(c, &[n]))).await;
+            } else {
+                s.nudged = true;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// `me`'s unread mail (or all of it), marking exactly those read when
+    /// asked. They are returned also when marking fails.
+    pub async fn read_mail(&self, me: &Addr, all: bool, mark_read: bool) -> Result<MailRead, Error> {
+        let name = keys::mailbox_doc(&me.id);
+        let c = self.inner.read(&me.machine, &name).await?;
+        let mail: Vec<Mail> = doc::mail(&c.value)
+            .into_iter()
+            .filter(|m| all || !m.read)
+            .map(|m| Mail {
+                to: me.clone(),
+                n: m.n,
+                from: m.from.as_deref().and_then(Addr::parse).map(|a| if a.machine == Machine::Local { Addr::on(me.machine.clone(), a.id) } else { a }),
+                id: m.id,
+                from_name: clean(&m.from_name),
+                address: m.address,
+                body: m.body,
+                sent_ms: m.sent_ms,
+                delivery: m.delivery,
+                read: m.read,
+            })
+            .collect();
+        let unread: Vec<u64> = mail.iter().filter(|m| !m.read).map(|m| m.n).collect();
+        let marked = if mark_read && !unread.is_empty() { self.inner.update(&me.machine, &name, |c| Ok(ops::mail_mark_read(c, &unread))).await } else { Ok(()) };
+        Ok(MailRead { mail, marked })
+    }
+
+    /// Mark exactly messages `ns` of `me`'s mailbox read (after they were
+    /// handed over: [`State::read_mail`] without marking, then this).
+    pub async fn mark_read(&self, me: &Addr, ns: &[u64]) -> Result<(), Error> {
+        if ns.is_empty() {
+            return Ok(());
+        }
+        let name = keys::mailbox_doc(&me.id);
+        self.inner.update(&me.machine, &name, |c| Ok(ops::mail_mark_read(c, ns))).await
+    }
+
+    /// Unread messages (`watch`: kept current; `once`: as last read).
+    pub fn unread(&self, t: &Addr) -> u32 {
+        let st = self.inner.lock();
+        if let Some(u) = st.unread.get(t) {
+            return *u;
+        }
+        st.docs.get(&(t.machine.clone(), keys::mailbox_doc(&t.id))).map_or(0, |c| doc::mail(&c.value).iter().filter(|m| !m.read).count() as u32)
+    }
+
+    // ----- status -----
+
+    /// Attention, from the terminals read.
+    pub fn attention(&self, t: &Addr, now_ms: u64) -> Attention {
+        attention::attention(&self.inner.world(), t, now_ms)
+    }
+
+    /// Why nothing may be typed into `t` now (`t` as just read): any signal
+    /// says it is blocked ([`attention::blocked_signal`]), or its attention
+    /// does (a `need-user`, from the terminals read). The typed text, or
+    /// its Enter, would answer the dialog. `None`: typing is allowed.
+    pub fn typing_held(&self, t: &TerminalInfo) -> Option<String> {
+        if let Some(why) = attention::blocked_signal(t) {
+            return Some(why.to_string());
+        }
+        // The record just read is the newest (and a `bare` state may have
+        // none yet).
+        let a = self.attention_of(t, now_ms());
+        (a.state == Shown::Blocked).then(|| match a.kind.as_deref() {
+            Some(k) if !k.is_empty() => format!("it shows blocked ({})", clean(k)),
+            _ => "it shows blocked".to_string(),
+        })
+    }
+
+    /// Record a hook's report on `t` (`None` clears it). Writes nothing
+    /// when (state, kind, msg) and the pid are unchanged, except that a
+    /// turn start (`new_turn`, or `working` after a state other than
+    /// `working` or `blocked`) always writes `bg.turn`.
+    pub async fn report_hook(&self, t: &Addr, s: Option<HStatus>, new_turn: bool) -> Result<(), Error> {
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
+        let pid = info.pid;
+        let prev = info.labels.get(labels::HOOK).and_then(|h| Hook::parse(h)).filter(|h| h.pid == pid && pid.is_some());
+        let now = now_ms();
+        let mut set = BTreeMap::new();
+        match s.filter(|s| s.state != HState::Unknown) {
+            None => {
+                if info.labels.contains_key(labels::HOOK) {
+                    set.insert(labels::HOOK.to_string(), String::new());
+                }
+            }
+            Some(s) => {
+                if !prev.as_ref().is_some_and(|h| h.same_report(&s)) {
+                    set.insert(labels::HOOK.into(), Hook { status: s.clone(), ms: now, pid }.to_label());
+                }
+                let was_busy = prev.as_ref().is_some_and(|h| matches!(h.status.state, HState::Working | HState::Blocked));
+                if new_turn || (s.state == HState::Working && !was_busy) {
+                    set.insert(labels::TURN.into(), now.to_string());
+                }
+            }
+        }
+        self.write_labels(t, set).await
+    }
+
+    async fn write_labels(&self, t: &Addr, set: BTreeMap<String, String>) -> Result<(), Error> {
+        if set.is_empty() {
+            return Ok(());
+        }
+        let labels = self.inner.term(t, self.inner.client.label(t, &set)).await?;
+        if let Some(rec) = self.inner.lock().terminals.get_mut(t) {
+            rec.labels = labels;
+        }
+        Ok(())
+    }
+
+    /// `bgr need-user`, `bgr waiting` (`None`: `--clear`, or the user
+    /// dismissing a `need-user` from the node), on `t`.
+    pub async fn declare(&self, t: &Addr, d: Option<Declaration>) -> Result<(), Error> {
+        let mut set = BTreeMap::new();
+        match d {
+            None => {
+                set.insert(labels::DECL.to_string(), String::new());
+            }
+            Some(d) => {
+                let info = self.inner.term(t, self.inner.client.get(t)).await?;
+                let now = now_ms();
+                let working = info.status.as_ref().is_some_and(|s| s.state == "working");
+                let (want, msg, until_ms) = match d {
+                    Declaration::NeedUser { why } => ("user", why, None),
+                    Declaration::Waiting { what, until_ms } => ("wait", what, Some(until_ms.clamp(now, now + labels::MAX_WAIT_MS))),
+                };
+                let decl = Decl { want: want.into(), msg, ms: now, until_ms, pid: info.pid, turn: info.turn + working as u64 };
+                set.insert(labels::DECL.to_string(), decl.to_label());
+            }
+        }
+        self.write_labels(t, set).await
+    }
+
+    /// The user saw `t`: when it is a counted `done`, write `bg.seen`.
+    pub async fn mark_seen(&self, t: &Addr) -> Result<(), Error> {
+        if !self.inner.watch {
+            self.refresh().await?;
+            self.read_unlisted(t).await?;
+        }
+        let a = self.attention(t, now_ms());
+        if a.state != Shown::Done || !a.needs_user {
+            return Ok(());
+        }
+        self.write_labels(t, BTreeMap::from([(labels::SEEN.to_string(), a.since_ms.to_string())])).await
+    }
+
+    /// The resume fallback's command for `t` (`None` removes it), with the
+    /// terminal's current pid.
+    pub async fn set_restore(&self, t: &Addr, r: Option<(Vec<String>, Option<String>)>) -> Result<(), Error> {
+        let value = match r {
+            None => String::new(),
+            Some((argv, cwd)) => {
+                let info = self.inner.term(t, self.inner.client.get(t)).await?;
+                Restore { argv, cwd, pid: info.pid }.to_label()
+            }
+        };
+        self.write_labels(t, BTreeMap::from([(labels::RESTORE.to_string(), value)])).await
+    }
+
+    /// Whether `t` is offered a resume now.
+    pub fn resume_offered(&self, t: &Addr) -> bool {
+        let st = self.inner.lock();
+        let claims = st.docs.get(&(t.machine.clone(), keys::RESTORE.to_string())).map(|c| doc::claims(&c.value)).unwrap_or_default();
+        st.terminals.get(t).and_then(|i| resume::offered(i, claims.get(&t.id))).is_some()
+    }
+
+    /// A click on the resume button: claim it (one call wins, also of two
+    /// in this app), then type the command (`go`), or type nothing
+    /// (dismiss).
+    pub async fn resume(&self, t: &Addr, go: bool) -> Result<(), Error> {
+        let info = self.inner.term(t, self.inner.client.get(t)).await?;
+        let claims = doc::claims(&self.inner.read(&t.machine, keys::RESTORE).await?.value);
+        let r = resume::offered(&info, claims.get(&t.id)).ok_or_else(|| Error::NotFound { what: format!("a resume for {t}") })?;
+        // Refused before the claim, so the button stays offered.
+        if go && let Some(why) = self.typing_held(&info) {
+            return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
+        }
+        let pid = info.pid.unwrap_or(0);
+        // Fresh per call: the version-checked claim picks exactly one call
+        // (a double click, a click while "resume all" runs), and the same
+        // call's retry still finds it won.
+        let token = keys::new_token();
+        let id = t.id.clone();
+        let won = self.inner.update(&t.machine, keys::RESTORE, |c| Ok(ops::restore_claim(c, &id, pid, &token, now_ms()))).await?;
+        if !won || !go {
+            return Ok(());
+        }
+        let result = self.type_resume(t, pid, &r).await;
+        self.inner.emit(Change::Restored { terminal: t.clone(), result: result.clone() });
+        result
+    }
+
+    async fn type_resume(&self, t: &Addr, pid: u64, r: &Restore) -> Result<(), Error> {
+        // Let output settle, then check it is still the same bare shell.
+        let _ = within(Duration::from_secs(7), self.inner.client.call_raw("terminal.wait", json!({"terminal": t.to_string(), "timeout": 5}), &t.machine)).await;
+        let again = self.inner.term(t, self.inner.client.get(t)).await?;
+        if again.pid != Some(pid) || !attention::is_bare_shell(&again) {
+            return Err(Error::NotFound { what: format!("the same bare shell in {t}") });
+        }
+        if let Some(why) = self.typing_held(&again) {
+            return Err(Error::Invalid(format!("{t} is blocked ({why}); nothing was typed")));
+        }
+        let line = resume::line(&again, r).ok_or_else(|| Error::Invalid("the command can't be typed into this shell".into()))?;
+        // Not `force`: hc's own check stays on for a dialog program started
+        // while it waits for quiet (a blocked shell is refused above).
+        self.inner.term(t, self.inner.client.send_text(t, &line, false)).await
+    }
+
+    /// "Resume all" on one machine.
+    pub async fn resume_all(&self, on: &Machine) -> Result<Vec<(Addr, Result<(), Error>)>, Error> {
+        if !self.inner.watch {
+            self.refresh().await?;
+            if self.unlisted(on) {
+                return Err(Error::Unlisted { machine: on.clone() });
+            }
+        }
+        let claims = doc::claims(&self.inner.read(on, keys::RESTORE).await?.value);
+        let offered: Vec<Addr> = self
+            .inner
+            .lock()
+            .terminals
+            .values()
+            .filter(|t| &t.addr.machine == on && resume::offered(t, claims.get(&t.addr.id)).is_some())
+            .map(|t| t.addr.clone())
+            .collect();
+        let mut out = Vec::new();
+        for t in offered {
+            let r = self.resume(&t, true).await;
+            out.push((t, r));
+        }
+        Ok(out)
+    }
+
+    /// Until `t`'s attention is one of `until` (`bgr wait`; `waiting` isn't
+    /// done), or `timeout`: the attention then. While any machine is
+    /// [`State::unlisted`], `done` and `idle` don't count (`t`'s children
+    /// there can't be seen; [`State::settled`]).
+    pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error> {
+        let end = Instant::now() + timeout;
+        let sub = self.inner.client.subscribe(hc::Filter::all()).await.map_err(Error::Client)?;
+        loop {
+            if !self.inner.watch {
+                self.refresh().await?;
+                self.read_unlisted(t).await?;
+            }
+            let a = self.attention(t, now_ms());
+            if (until.contains(&a.state) && self.settled(t, &a)) || Instant::now() >= end {
+                return Ok(a);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            let tick = a.recheck_ms.map(|r| Duration::from_millis(r.saturating_sub(now_ms()))).unwrap_or(left).min(left).min(Duration::from_secs(2));
+            let _ = within(tick, sub.recv()).await;
+            while sub.try_recv().is_some() {}
+        }
+    }
+
+    /// Whether `t`'s attention `a` can be trusted for a `wait`: not a
+    /// `done` or `idle` while any machine is [`State::unlisted`] (a child
+    /// of `t` there that holds it wouldn't be seen; hc keeps a parent on
+    /// another machine, so a child can be on any of them).
+    pub fn settled(&self, _t: &Addr, a: &Attention) -> bool {
+        !(matches!(a.state, Shown::Done | Shown::Idle) && !self.inner.lock().unlisted.is_empty())
+    }
+
+    /// Attention for `t` as just read (`once`: the record is taken in
+    /// first, so a terminal the listing left out has one).
+    pub fn attention_of(&self, t: &TerminalInfo, now_ms: u64) -> Attention {
+        if !self.inner.watch {
+            self.inner.lock().terminals.insert(t.addr.clone(), t.clone());
+        }
+        self.attention(&t.addr, now_ms)
+    }
+
+    // ----- import -----
+
+    /// Whether the sources differ from what the last import recorded (the
+    /// app offers an import again then).
+    pub async fn import_needed(&self, sources: &ImportSources) -> Result<bool, Error> {
+        let rec = self.inner.read(&Machine::Local, keys::IMPORT).await?.value;
+        if let Some(p) = sources.canvas_json.as_ref().filter(|p| p.exists()) {
+            let sha = std::fs::read(p).map(|b| import::sha256_hex(&b)).unwrap_or_default();
+            if rec.pointer("/canvas_json/sha256").and_then(Value::as_str) != Some(sha.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(sources.daemon_db.as_ref().is_some_and(|p| p.exists()) && rec.get("daemon_db").is_none())
+    }
+
+    /// The one-shot importer, into this core: `canvas.json`'s workspaces
+    /// become regions saved here, its preferences go into `bg-view` if
+    /// absent, and the old daemon's cards are copied, unplaced. Safe to run
+    /// twice; the sources are never changed.
+    pub async fn import(&self, sources: ImportSources) -> Result<ImportReport, Error> {
+        let here = Machine::Local;
+        let mut report = ImportReport::default();
+        if !self.import_needed(&sources).await? {
+            report.already = true;
+            return Ok(report);
+        }
+        let now = now_ms();
+        let mut record = Map::new();
+        if let Some(path) = sources.canvas_json.as_ref().filter(|p| p.exists()) {
+            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| Ok((import::parse_canvas_json(&b)?, import::sha256_hex(&b)))) {
+                Ok((cj, sha)) => {
+                    self.import_canvas(&cj, now, &mut report).await?;
+                    record.insert("canvas_json".into(), json!({"path": path.display().to_string(), "sha256": sha, "ms": now, "regions": report.regions}));
+                }
+                Err(e) => report.problems.push(format!("{}: {e}", path.display())),
+            }
+        }
+        if let Some(path) = sources.daemon_db.as_ref().filter(|p| p.exists()) {
+            match import::read_daemon_db(path) {
+                Ok(db) => {
+                    for c in &db.cards {
+                        let f = import::card_fields(c);
+                        let tok = import::card_token(c);
+                        // Made here: it wasn't there when first looked at.
+                        let mut new: Option<bool> = None;
+                        self.inner
+                            .update(&here, keys::CARDS, |cur| {
+                                let e = ops::card_add(cur, &tok, &f, now);
+                                new.get_or_insert(matches!(e, ops::Edit::Write(..)));
+                                Ok(e)
+                            })
+                            .await?;
+                        report.cards += new.unwrap_or(false) as u64;
+                    }
+                    report.mail_left = db.unread_mail;
+                    record.insert("daemon_db".into(), json!({"path": path.display().to_string(), "ms": now, "cards": report.cards, "mail_left": db.unread_mail}));
+                }
+                Err(e) => report.problems.push(e),
+            }
+        }
+        if !record.is_empty() {
+            self.inner.update(&here, keys::IMPORT, |c| Ok(ops::import_record(c, &record))).await?;
+        }
+        Ok(report)
+    }
+
+    async fn import_canvas(&self, cj: &CanvasJson, now: u64, report: &mut ImportReport) -> Result<(), Error> {
+        let here = Machine::Local;
+        // A workspace that can't be stored (its document refused, or one
+        // that isn't ours in the way) is a problem, and the rest go on. One
+        // that may yet work (unreachable, unknown outcome, busy) fails the
+        // import, so nothing is recorded and the next start tries again.
+        for (i, w) in cj.workspaces.iter().enumerate() {
+            let id = import::region_id(i, w);
+            let body = import::region_body(w, now);
+            let op = format!("import-{id}");
+            let made = match self.inner.update(&here, &keys::region_doc(&id), |c| Ok(ops::region_create(c, &body, &op))).await {
+                Ok(m) => m,
+                Err(e) if import::lasting(&e) => {
+                    report.problems.push(format!("workspace {i} ({}): {e}", clean(&body["name"].as_str().unwrap_or_default().chars().take(40).collect::<String>())));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match made {
+                Created::Ours => {
+                    self.inner.update(&here, keys::INDEX, |c| Ok(ops::index_add(c, &id, now, &[]))).await?;
+                    report.regions.push(id);
+                }
+                Created::Taken => report.skipped.push(id),
+            }
+        }
+        let fields: Map<String, Value> = json!({"minimap": cj.minimap, "sidebar": cj.sidebar}).as_object().cloned().unwrap_or_default();
+        self.inner.update(&here, keys::VIEW, |c| Ok(ops::view_init(c, &fields))).await
+    }
+
+    // ----- view -----
+
+    /// This computer's `bg-view`: minimap, sidebar, camera.
+    pub async fn view(&self) -> Result<Value, Error> {
+        Ok(self.inner.get(&Machine::Local, keys::VIEW).await?.value)
+    }
+
+    /// Set one `bg-view` field (the app: at most once a second, and on quit).
+    pub async fn set_view(&self, key: &str, v: Value) -> Result<(), Error> {
+        self.inner.update(&Machine::Local, keys::VIEW, |c| Ok(ops::view_set(c, key, &v))).await
+    }
+}
+
+impl Inner {
+    /// Listed regions whose document was read as `null` (deleted): dropped
+    /// by the next index write.
+    pub(crate) fn dead_regions(&self, m: &Machine) -> Vec<String> {
+        let st = self.lock();
+        let ix = st.docs.get(&(m.clone(), keys::INDEX.to_string())).map(|c| doc::index_entries(&c.value)).unwrap_or_default();
+        ix.into_iter().map(|(id, _)| id).filter(|id| st.docs.get(&(m.clone(), keys::region_doc(id))).is_some_and(|c| c.value.is_null() && c.version > 0)).collect()
+    }
+
+    /// A terminal call, inside the call timeout.
+    pub(crate) async fn term<T>(&self, t: &Addr, f: impl std::future::Future<Output = Result<T, hc::Error>>) -> Result<T, Error> {
+        match within(self.o.call_timeout, f).await {
+            Some(r) => r.map_err(|e| self.client_error(&t.machine, e)),
+            None => Err(Error::MayNotHaveBeenSaved { what: format!("a call to {t}") }),
+        }
+    }
+
+    pub(crate) fn usable_machines(&self) -> Vec<Machine> {
+        let st = self.lock();
+        let mut out = vec![Machine::Local];
+        out.extend(st.cores.machines().map(|m| Machine::Named(m.name.clone())).filter(|m| st.cores.reach(m) == keys::Reach::Usable));
+        out
+    }
+
+    /// Read a machine's index, its `home` and every listed region.
+    pub(crate) async fn load_regions(&self, m: &Machine) -> Result<(), Error> {
+        let ix = self.read(m, keys::INDEX).await?;
+        let _ = self.read(m, &keys::region_doc(keys::HOME)).await;
+        if doc::envelope(Kind::Regions, &ix.value) == doc::Envelope::Unreadable {
+            return Ok(());
+        }
+        for (id, _) in doc::index_entries(&ix.value) {
+            if id != keys::HOME {
+                let _ = self.read(m, &keys::region_doc(&id)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The canvas from what was read.
+    pub(crate) fn canvas(&self) -> Canvas {
+        let st = self.lock();
+        let mut srcs: Vec<RegionSrc> = Vec::new();
+        let mut machines: Vec<Machine> = vec![Machine::Local];
+        machines.extend(st.cores.machines().map(|m| Machine::Named(m.name.clone())));
+        let mut cards = BTreeMap::new();
+        for m in &machines {
+            let ix = st.docs.get(&(m.clone(), keys::INDEX.to_string()));
+            let listed: Vec<(String, u64)> = ix.map(|c| doc::index_entries(&c.value)).unwrap_or_default();
+            let mut ids: Vec<(String, u64)> = listed.into_iter().filter(|(id, _)| id != keys::HOME).collect();
+            ids.push((keys::HOME.to_string(), 0));
+            for (id, ms) in ids {
+                if let Some(c) = st.docs.get(&(m.clone(), keys::region_doc(&id))) {
+                    srcs.push(RegionSrc { key: RegionKey::new(m.clone(), id), version: c.version, value: c.value.clone(), ms });
+                }
+            }
+            if let Some(c) = st.docs.get(&(m.clone(), keys::CARDS.to_string()))
+                && doc::envelope(Kind::Cards, &c.value) != doc::Envelope::Unreadable
+            {
+                cards.insert(m.clone(), doc::cards(&c.value));
+            }
+        }
+        let snap = Snapshot { cores: st.cores.clone(), regions: srcs.iter().collect(), terminals: st.terminals.values().collect(), cards };
+        canvas::build(&snap)
+    }
+
+    pub(crate) fn rect_of(&self, r: &RegionKey) -> Rect {
+        if r.is_home() {
+            return Rect::HOME;
+        }
+        self.cached(&r.machine, &r.doc()).and_then(|c| c.value.get("rect").and_then(Rect::parse)).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1000.0, h: 640.0 })
+    }
+
+    /// A node entry's `label`: `bg.name` or the program, then the machine.
+    pub(crate) fn label_for(&self, n: &NodeRef) -> Option<String> {
+        let (what, m) = {
+            let st = self.lock();
+            let m = st.cores.machine_of(n.core()?)?;
+            let what = match n {
+                NodeRef::Terminal { id, .. } => name_of(st.terminals.get(&Addr::on(m.clone(), id.clone()))?),
+                NodeRef::Card { .. } => "card".into(),
+                NodeRef::Other(_) => return None,
+            };
+            (what, m)
+        };
+        let l = format!("{what} · {}", clean(&self.host_name(&m)));
+        Some(l.chars().take(doc::MAX_LABEL).collect())
+    }
+
+    /// A delete's step 1: each node `r` shows, at its absolute position,
+    /// with a fresh stamp; unknown kinds whole.
+    pub(crate) fn home_entries(&self, r: &RegionKey, cur: &Cached, now: u64) -> Vec<(String, Map<String, Value>)> {
+        let canvas = self.canvas();
+        let rect = cur.value.get("rect").and_then(Rect::parse).unwrap_or(Rect::HOME);
+        let shown: BTreeSet<String> = canvas.region(r).map(|v| v.nodes.iter().map(|n| n.r.key()).collect()).unwrap_or_default();
+        let mut out = Vec::new();
+        for (key, raw) in cur.value.get("nodes").and_then(Value::as_object).into_iter().flatten() {
+            let Some(e) = raw.as_object() else { continue };
+            let node = NodeRef::parse(key);
+            if node.is_known() && !shown.contains(key) {
+                continue;
+            }
+            let mut e = e.clone();
+            if let (Some(x), Some(y)) = (e.get("x").and_then(Value::as_f64), e.get("y").and_then(Value::as_f64)) {
+                e.insert("x".into(), doc::clamp_pos(rect.x + x).into());
+                e.insert("y".into(), doc::clamp_pos(rect.y + y).into());
+            }
+            if node.is_known() {
+                let s = e.get("placed").and_then(Value::as_u64).unwrap_or(0);
+                e.insert("placed".into(), now.max(s + 1).min(doc::MAX_STAMP).into());
+            }
+            out.push((key.clone(), e));
+        }
+        out
+    }
+
+    /// The world attention is computed over.
+    pub(crate) fn world(&self) -> World {
+        let st = self.lock();
+        let mut w = World { grace_ms: self.o.grace.as_millis() as u64, saw_end: st.saw_end.clone(), ..World::default() };
+        for t in st.terminals.values() {
+            w.insert(Facts::of(t));
+        }
+        for m in st.cores.machines() {
+            if !m.usable() {
+                w.down.insert(Machine::Named(m.name.clone()));
+            }
+        }
+        w
+    }
+
+    /// Write queued layout changes that are due (all, with `force`).
+    pub(crate) async fn flush_layout(&self, force: bool) -> Result<(), Error> {
+        let due: Vec<(NodeRef, Vec<LayoutChange>)> = {
+            let mut st = self.lock();
+            let keys: Vec<NodeRef> =
+                st.layout.iter().filter(|(_, q)| force || q.since.is_some_and(|s| s.elapsed() >= self.o.debounce)).map(|(k, _)| k.clone()).collect();
+            keys.into_iter().filter_map(|k| st.layout.remove(&k).map(|q| (k, q.changes))).collect()
+        };
+        let mut first = Ok(());
+        for (n, changes) in due {
+            if let Err(e) = self.write_layout(&n, &changes).await {
+                self.emit(Change::WriteFailed { what: format!("layout of {n}"), error: e.clone() });
+                if first.is_ok() {
+                    first = Err(e);
+                }
+            }
+        }
+        first
+    }
+
+    async fn write_layout(&self, n: &NodeRef, changes: &[LayoutChange]) -> Result<(), Error> {
+        let canvas = self.canvas();
+        let shown = canvas.node(n).and_then(|v| v.region.clone());
+        let (region, unplaced) = match shown {
+            Some(r) => (r, false),
+            None => {
+                let m = n.core().and_then(|c| self.lock().cores.machine_of(c)).ok_or(Error::NotFound { what: format!("the machine of {n}") })?;
+                (RegionKey::home(m), true)
+            }
+        };
+        let rect = self.rect_of(&region);
+        let mut set = Map::new();
+        for c in changes {
+            match c {
+                LayoutChange::Pos { x, y } => {
+                    set.insert("x".into(), doc::clamp_pos(x - rect.x).into());
+                    set.insert("y".into(), doc::clamp_pos(y - rect.y).into());
+                }
+                LayoutChange::Size { cols, rows } => {
+                    set.insert("cols".into(), (*cols).clamp(2, 1000).into());
+                    set.insert("rows".into(), (*rows).clamp(2, 500).into());
+                }
+                LayoutChange::Min(b) => {
+                    set.insert("min".into(), (*b).into());
+                }
+                LayoutChange::MinWorkers(b) => {
+                    set.insert("min_workers".into(), (*b).into());
+                }
+                LayoutChange::LockWorkers(b) => {
+                    set.insert("lock_workers".into(), (*b).into());
+                }
+            }
+        }
+        let key = n.key();
+        if unplaced {
+            if let Some(l) = self.label_for(n) {
+                set.insert("label".into(), l.into());
+            }
+            self.update(&region.machine, &region.doc(), |c| ops::node_put_if_absent(c, true, &key, &set)).await?;
+        }
+        self.update(&region.machine, &region.doc(), |c| Ok(ops::node_layout(c, &key, &set))).await
+    }
+}

@@ -19,24 +19,55 @@ use gpui::{
     UnderlineStyle, Window, fill, font, point, px, rgb, size,
 };
 use libghostty_vt::{
-    Terminal, TerminalOptions, focus,
-    fmt::Format,
+    Terminal, focus,
+    effect::{
+        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes, OnPtyWrite,
+        OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
+    },
+    fmt::{Format, Formatter},
     key::{self, Key, OptionAsAlt},
+    mode::Mode,
     mouse, paste,
-    render::{CellIterator, CursorVisualStyle, RenderState, RowIterator},
+    point::{Coordinate, Point},
+    render::{CellIterator, RenderState, RowIterator},
     screen::CellWide,
-    selection::{
-        FormatOptions,
-        gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
-    },
-    style::RgbColor,
-    terminal::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, Mode, Point,
-        PointCoordinate, PrimaryDeviceAttributes, ScrollViewport, SecondaryDeviceAttributes,
-    },
+    selection::gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
+    color::Rgb as RgbColor,
+    terminal::{CursorStyle, ScrollViewport},
 };
 
 use crate::pty::{LocalPty, PtyBackend};
+
+/// Answers the VT queries a program sends. The pty write is only registered when the
+/// session answers queries itself (see `TermSession::new`).
+struct QueryReplies {
+    backend: Rc<dyn PtyBackend>,
+}
+
+impl OnPtyWrite for QueryReplies {
+    fn on_pty_write<'t>(&mut self, _t: &'t Terminal<'_>, data: &'t [u8]) {
+        self.backend.write(data);
+    }
+}
+
+impl OnDeviceAttributes for QueryReplies {
+    fn on_device_attributes(&mut self, _t: &Terminal<'_>) -> Option<DeviceAttributes> {
+        Some(DeviceAttributes {
+            primary: PrimaryDeviceAttributes::new(
+                ConformanceLevel::VT220,
+                &[DeviceAttributeFeature::COLUMNS_132, DeviceAttributeFeature::SELECTIVE_ERASE, DeviceAttributeFeature::ANSI_COLOR],
+            ),
+            secondary: SecondaryDeviceAttributes { device_type: DeviceType::VT220, firmware_version: 1, rom_cartridge: 0 },
+            tertiary: Default::default(),
+        })
+    }
+}
+
+impl OnXtversion for QueryReplies {
+    fn on_xtversion<'t>(&mut self, _t: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(b"battleground")
+    }
+}
 
 /// Font size at zoom 1.0. The terminal grid is laid out in these units.
 pub fn base_font_size() -> f32 {
@@ -135,7 +166,7 @@ impl FrameLine {
 }
 
 pub struct TerminalSession {
-    term: Terminal<'static, 'static>,
+    term: Terminal<'static>,
     render_state: RenderState<'static>,
     row_it: RowIterator<'static>,
     cell_it: CellIterator<'static>,
@@ -225,35 +256,20 @@ impl TerminalSession {
         cell_h: f32,
         answer_queries: bool,
     ) -> Result<Self> {
-        let mut term = Terminal::new(TerminalOptions { cols, rows, max_scrollback: crate::settings::get().scrollback })?;
+        crate::kitty::install_png_decoder();
+        let mut term = Terminal::new(cols, rows)?;
+        term.set_scrollback_max_lines(crate::settings::get().scrollback)?;
         let (pw, ph) = reported_cell(cell_w, cell_h);
         term.resize(cols, rows, pw, ph)?;
         crate::kitty::enable(&mut term);
         backend.resize(cols, rows, (cols as u32 * pw) as u16, (rows as u32 * ph) as u16);
-        if answer_queries {
-            let b = backend.clone();
-            term.on_pty_write(move |_t, data| b.write(data))?;
-        }
         {
-            term.on_device_attributes(|_t| {
-                    Some(DeviceAttributes {
-                        primary: PrimaryDeviceAttributes::new(
-                            ConformanceLevel::VT220,
-                            &[
-                                DeviceAttributeFeature::COLUMNS_132,
-                                DeviceAttributeFeature::SELECTIVE_ERASE,
-                                DeviceAttributeFeature::ANSI_COLOR,
-                            ],
-                        ),
-                        secondary: SecondaryDeviceAttributes {
-                            device_type: DeviceType::VT220,
-                            firmware_version: 1,
-                            rom_cartridge: 0,
-                        },
-                        tertiary: Default::default(),
-                    })
-                })?
-                .on_xtversion(|_t| Some("battleground"))?;
+            let effects = term.register_effects(QueryReplies { backend: backend.clone() })?;
+            if answer_queries {
+                effects.with_on_pty_write()?.with_on_device_attributes()?.with_on_xtversion()?;
+            } else {
+                effects.with_on_device_attributes()?.with_on_xtversion()?;
+            }
         }
 
         let mut key_encoder = key::Encoder::new()?;
@@ -313,7 +329,7 @@ impl TerminalSession {
 
     /// Title set by the running program (OSC 0/2), if any.
     pub fn title(&self) -> Option<String> {
-        self.term.title().ok().filter(|t| !t.is_empty()).map(str::to_string)
+        self.term.title().ok().and_then(|t| std::str::from_utf8(t).ok()).filter(|t| !t.is_empty()).map(str::to_string)
     }
 
     /// Resize the grid. libghostty reflows; the PTY gets SIGWINCH.
@@ -346,12 +362,12 @@ impl TerminalSession {
     }
 
     pub fn scroll(&mut self, lines: isize) {
-        self.term.scroll_viewport(ScrollViewport::Delta(lines));
+        let _ = self.term.scroll_viewport(ScrollViewport::Delta(lines));
         self.dirty = true;
     }
 
     fn snap_to_bottom(&mut self) {
-        self.term.scroll_viewport(ScrollViewport::Bottom);
+        let _ = self.term.scroll_viewport(ScrollViewport::Bottom);
         self.dirty = true;
     }
 
@@ -443,14 +459,16 @@ impl TerminalSession {
 
     /// The current selection as plain text, if any.
     pub fn selection_text(&self) -> Option<String> {
-        let opts = FormatOptions::new().with_emit_format(Format::Plain).with_trim(true).with_unwrap(true);
-        let bytes = self.term.format_selection_alloc(None, opts).ok()??;
+        let selection = self.term.selection().ok()??;
+        let mut f = Formatter::new(&self.term).ok()?;
+        f.set_format(Format::Plain).ok()?.set_trim(true).ok()?.set_unwrap(true).ok()?.set_selection(Some(selection)).ok()?;
+        let bytes = f.format_alloc(None).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     pub fn select_all(&mut self) {
         if let Ok(sel) = self.term.select_all() {
-            let _ = self.term.set_selection(sel.as_ref());
+            let _ = self.term.set_selection(sel);
         }
         self.dirty = true;
     }
@@ -474,7 +492,7 @@ impl TerminalSession {
     fn viewport_point(&self, local: (f32, f32)) -> Point {
         let x = (local.0 / self.cell_w).clamp(0., (self.cols - 1) as f32) as u16;
         let y = (local.1 / self.cell_h).clamp(0., (self.rows - 1) as f32) as u32;
-        Point::Viewport(PointCoordinate { x, y })
+        Point::Viewport(Coordinate { x, y })
     }
 
     fn send_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, local: (f32, f32), m: &Modifiers) {
@@ -488,9 +506,12 @@ impl TerminalSession {
             .set_mods(key_mods(m))
             .set_position(mouse::Position { x: vx, y: vy });
         let mut out = Vec::new();
+        self.mouse_encoder
+            .set_options_from_terminal(&self.term)
+            .set_any_button_pressed(self.app_buttons != 0)
+            .set_track_last_cell(true);
         let _ = self
             .mouse_encoder
-            .set_options_from_terminal(&self.term)
             .set_size(mouse::EncoderSize {
                 screen_width: self.cols as u32 * pw,
                 screen_height: self.rows as u32 * ph,
@@ -501,9 +522,7 @@ impl TerminalSession {
                 padding_left: 0,
                 padding_right: 0,
             })
-            .set_any_button_pressed(self.app_buttons != 0)
-            .set_track_last_cell(true)
-            .encode_to_vec(&self.mouse_event, &mut out);
+            .and_then(|e| e.encode_to_vec(&self.mouse_event, &mut out));
         self.write_pty(&out);
     }
 
@@ -527,7 +546,7 @@ impl TerminalSession {
             .and_then(|e| e.set_position(vx as f64, vy as f64))
             .and_then(|e| e.apply(&mut self.gesture, &self.term, grid_ref));
         if let Ok(sel) = sel {
-            let _ = self.term.set_selection(sel.as_ref());
+            let _ = self.term.set_selection(sel);
         }
         self.selecting = true;
         self.dirty = true;
@@ -551,7 +570,7 @@ impl TerminalSession {
                 .and_then(|e| e.set_position(vx as f64, vy as f64))
                 .and_then(|e| e.apply(&mut self.gesture, &self.term, grid_ref, geometry));
             if let Ok(sel) = sel {
-                let _ = self.term.set_selection(sel.as_ref());
+                let _ = self.term.set_selection(sel);
             }
             self.dirty = true;
         } else if self.term.is_mouse_tracking().unwrap_or(false) {
@@ -617,10 +636,10 @@ impl TerminalSession {
             background: hsla(default_bg),
             cursor_color: snapshot.cursor_color()?.map(hsla).unwrap_or(hsla(default_fg)),
             cursor_style: match snapshot.cursor_visual_style()? {
-                CursorVisualStyle::Block => CursorShape::Block,
-                CursorVisualStyle::BlockHollow => CursorShape::BlockHollow,
-                CursorVisualStyle::Bar => CursorShape::Bar,
-                CursorVisualStyle::Underline => CursorShape::Underline,
+                CursorStyle::Block => CursorShape::Block,
+                CursorStyle::BlockHollow => CursorShape::BlockHollow,
+                CursorStyle::Bar => CursorShape::Bar,
+                CursorStyle::Underline => CursorShape::Underline,
                 _ => CursorShape::Block,
             },
             exited: self.exited,

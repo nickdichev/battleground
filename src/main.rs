@@ -1,6 +1,7 @@
 mod camera;
 mod canvas;
 mod kitty;
+mod olddaemon;
 mod pty;
 mod remote;
 mod settings;
@@ -17,23 +18,33 @@ use canvas::CanvasView;
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(CanvasView::new);
-                    window.focus(&view.focus_handle(cx), cx);
-                    view
-                },
-            )
-            .unwrap();
+        // open_window is async in gpui 0.3: the handle arrives when the task resolves.
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // gpui 0.3 caps an inactive window at 30 fps by default. A canvas full of
+                // busy terminals must stay at the display rate while another app has focus.
+                // low_power_frame_interval stays at gpui's default (30 fps in Low Power Mode).
+                inactive_frame_interval: None,
+                // Screenshots: a pop-up window, which tiling window managers
+                // leave at its size (the shots are 1200 × 800).
+                #[cfg(feature = "screenshot")]
+                kind: if std::env::var_os("BG_SHOT_DIR").is_some() { gpui::WindowKind::PopUp } else { gpui::WindowKind::Normal },
+                ..Default::default()
+            },
+            |window, cx| {
+                let view = cx.new(CanvasView::new);
+                window.focus(&view.focus_handle(cx), cx);
+                // The close button waits for the last writes, like ⌘Q.
+                let v = view.downgrade();
+                window.on_window_should_close(cx, move |_, cx| v.update(cx, |v, cx| v.request_quit(cx)).unwrap_or(true));
+                view
+            },
+        );
         cx.activate(true);
 
-        // Cmd-Q quits; closing the window quits too.
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Cmd-Q quits once the last writes are saved (again: at once);
+        // closing the window quits too.
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -42,17 +53,28 @@ fn main() {
         })
         .detach();
 
-        #[cfg(feature = "screenshot")]
-        if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
-            if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
-                screenshot::run_scene(window, dir.into(), scene, cx);
-            } else if std::env::var("BG_STRESS").is_ok() {
-                screenshot::run_stress(window, dir.into(), cx);
-            } else {
-                screenshot::run_demo(window, dir.into(), cx);
-            }
-        }
-        let _ = window;
+        cx.spawn(async move |cx| {
+            let window = opening.await.unwrap();
+            cx.update(|cx| {
+                cx.on_action(move |_: &Quit, cx| {
+                    if window.update(cx, |v, _, cx| v.request_quit(cx)).unwrap_or(true) {
+                        cx.quit();
+                    }
+                });
+                #[cfg(feature = "screenshot")]
+                if let Ok(dir) = std::env::var("BG_SHOT_DIR") {
+                    if let Ok(scene) = std::env::var("BG_SHOT_SCENE") {
+                        screenshot::run_scene(window, dir.into(), scene, cx);
+                    } else if std::env::var("BG_STRESS").is_ok() {
+                        screenshot::run_stress(window, dir.into(), cx);
+                    } else {
+                        screenshot::run_demo(window, dir.into(), cx);
+                    }
+                }
+                let _ = (window, cx);
+            })
+        })
+        .detach();
     });
 }
 
@@ -60,7 +82,7 @@ fn main() {
 mod screenshot {
     use std::{path::PathBuf, time::Duration};
 
-    use gpui::{App, WindowHandle, size};
+    use gpui::{App, AppContext, WindowHandle, size};
 
     use crate::canvas::CanvasView;
 
@@ -108,8 +130,18 @@ mod screenshot {
                         view.scene_step(&scene, step, size(vp.width.into(), vp.height.into()), cx)
                     })
                     .unwrap();
-                let Some((name, wait_ms)) = shot else { break };
+                let Some((name, wait_ms)) = shot else {
+                    // Quit as ⌘Q does: after the last writes.
+                    let _ = window.update(cx, |v, _, cx| {
+                        if v.request_quit(cx) {
+                            cx.quit();
+                        }
+                    });
+                    return;
+                };
                 executor.timer(Duration::from_millis(wait_ms)).await;
+                // Draw now: with the display asleep no frame comes by itself.
+                let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
                 window
                     .update(cx, |view, window, _| {
                         let img = window.render_to_image().expect("render_to_image");
@@ -147,10 +179,21 @@ mod screenshot {
                         cx.notify();
                     })
                     .unwrap();
-                executor.timer(Duration::from_secs(5)).await;
+                if std::env::var_os("BG_FORCE_DRAW").is_some() {
+                    // No frames come by themselves (display asleep or session
+                    // locked): draw every 16 ms, to measure what a frame costs.
+                    let end = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::time::Instant::now() < end {
+                        let _ = cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx));
+                        executor.timer(Duration::from_millis(16)).await;
+                    }
+                } else {
+                    executor.timer(Duration::from_secs(5)).await;
+                }
                 window
                     .update(cx, |view, window, _| {
-                        eprintln!("{name}: {}", view.frame_stats.summary());
+                        let active = window.is_window_active();
+                        eprintln!("{name}: {}", view.frame_stats.summary(5.0, active));
                         let img = window.render_to_image().expect("render_to_image");
                         img.save(dir.join(format!("{name}.png"))).unwrap();
                     })

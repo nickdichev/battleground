@@ -24,6 +24,37 @@ pub struct Config {
     pub browser: Browser,
     /// Daemons to connect to besides this machine's (`BG_HOSTS` adds more).
     pub hosts: Vec<Host>,
+    /// Programs that own nodes (`docs/design/sources.md`).
+    pub sources: Vec<SourceEntry>,
+}
+
+/// `source NAME url=… [token-env=…]` or `source NAME command=…`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SourceEntry {
+    pub name: String,
+    /// A Phoenix Channels websocket (`ws://…/websocket`).
+    pub url: Option<String>,
+    /// The environment variable holding the token (never the token itself).
+    pub token_env: Option<String>,
+    /// A program speaking the frames on stdio, split on whitespace.
+    pub command: Vec<String>,
+}
+
+/// Names that already mean something before a `:` in `bgr` arguments
+/// (`role:worker`, `tag:x`, `card:3`, ...); no source can be called these.
+pub const RESERVED_SOURCE_NAMES: &[&str] = &["role", "tag", "card", "self", "all", "local", "t"];
+
+/// Why a source name can't be used, if it can't: 1-32 of `a-z 0-9 - _`,
+/// starting with a letter, not reserved.
+pub fn check_source_name(name: &str) -> Result<(), String> {
+    let ok_chars = name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if name.is_empty() || name.len() > 32 || !ok_chars || !name.starts_with(|c: char| c.is_ascii_lowercase()) {
+        return Err(format!("source name {name:?} should be 1-32 of a-z 0-9 - _, starting with a letter"));
+    }
+    if RESERVED_SOURCE_NAMES.contains(&name) {
+        return Err(format!("source name {name:?} is reserved (it already means something in bgr addresses)"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,13 +76,45 @@ pub struct Browser {
 pub struct Host {
     pub name: String,
     /// Runs the daemon's `proxy` on that host, speaking the protocol on stdio.
+    /// Empty for `transport=` entries, which only the herdr-core stack reads.
     pub command: Vec<String>,
+    /// How the herdr-core stack (`crates/transport`) reaches this host. Set
+    /// for `transport=` entries, and to plain `ssh` for a bare name or
+    /// `daemon=` (the daemon path means nothing to herdr-core). `None` for
+    /// `command=`: that command is used as it is.
+    pub transport: Option<HostTransport>,
 }
+
+/// `host NAME transport=T key=value...`: a transport and its settings, every
+/// value as text (`port=2222` is `"2222"`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostTransport {
+    pub name: String,
+    pub options: Vec<(String, String)>,
+}
+
+impl HostTransport {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.options.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+}
+
+/// Settings every transport takes: what to run on the far side.
+pub const SERVICE_KEYS: &[&str] = &["service", "session"];
+
+/// The built-in transports and the settings each takes besides
+/// [`SERVICE_KEYS`] and `transport`. Any other name is an external
+/// `battleground-net-NAME`, which may take any settings.
+pub const BUILTIN_TRANSPORTS: &[(&str, &[&str])] = &[("local", &[]), ("ssh", &["target", "port"]), ("iroh", &["id"])];
 
 impl Host {
     /// `ssh <name> <daemon> proxy`.
     pub fn ssh(name: &str, daemon: &str) -> Host {
-        Host { name: name.into(), command: ["ssh", name, daemon, "proxy"].map(String::from).to_vec() }
+        Host {
+            name: name.into(),
+            command: ["ssh", name, daemon, "proxy"].map(String::from).to_vec(),
+            transport: Some(HostTransport { name: "ssh".into(), options: Vec::new() }),
+        }
     }
 }
 
@@ -65,6 +128,7 @@ impl Default for Config {
             agent: vec!["claude".into()],
             browser: Browser { home: "https://example.com".into(), cols: 120, rows: 38 },
             hosts: Vec::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -92,6 +156,16 @@ browser home="https://example.com" size="120x38"
 // host "mini"
 // host "nas" daemon="~/bin/battleground-daemon"
 // host "box" command="ssh -p 2222 box battleground-daemon proxy"
+// For herdr-core (not used by the app yet): a transport and what to run there.
+// host "box" transport="ssh" target="me@box" port=2222 service="hc connect"
+// host "mini" transport="iroh" id="<battleground-link id>"
+// host "lab" transport="tailscale" machine="lab"   // runs battleground-net-tailscale
+
+// Sources: programs that own nodes (docs/design/sources.md). The agent
+// console's Fleet feed, with its token read from an environment variable:
+// source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
+// A program speaking the same frames on stdio:
+// source "fake" command="bg-fake-fleet --stdio --play"
 "#;
 
 /// `$BG_CONFIG`, else `$XDG_CONFIG_HOME/battleground/config.kdl`, else
@@ -188,10 +262,24 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
             "host" => {
                 let Some(host) = p.arg_str(node, 0) else { continue };
                 let host = host.to_string();
-                let entry = match (p.prop_str(node, "command"), p.prop_str(node, "daemon")) {
-                    (Some(cmd), _) => Host { name: host, command: cmd.split_whitespace().map(String::from).collect() },
-                    (None, Some(daemon)) => Host::ssh(&host, daemon),
-                    (None, None) => Host::ssh(&host, "battleground-daemon"),
+                // `transport=5`: reported by prop_str; not an ssh host with its settings unchecked.
+                if node.get("transport").is_some_and(|v| v.as_string().is_none()) {
+                    let _ = p.prop_str(node, "transport");
+                    continue;
+                }
+                let entry = match (p.prop_str(node, "transport"), p.prop_str(node, "command"), p.prop_str(node, "daemon")) {
+                    (Some(t), cmd, daemon) => {
+                        if cmd.is_some() || daemon.is_some() {
+                            p.at(node, "host takes transport= or command=/daemon=, not both".into());
+                        }
+                        let t = t.to_string();
+                        Host { name: host, command: Vec::new(), transport: Some(p.transport(node, t)) }
+                    }
+                    (None, Some(cmd), _) => {
+                        Host { name: host, command: cmd.split_whitespace().map(String::from).collect(), transport: None }
+                    }
+                    (None, None, Some(daemon)) => Host::ssh(&host, daemon),
+                    (None, None, None) => Host::ssh(&host, "battleground-daemon"),
                 };
                 if entry.name == "local" {
                     p.at(node, "\"local\" is this machine; pick another name".into());
@@ -200,7 +288,35 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 } else {
                     c.hosts.push(entry);
                 }
-                p.only(node, &["command", "daemon"], 1);
+                if node.get("transport").is_none() {
+                    p.only(node, &["command", "daemon"], 1);
+                }
+            }
+            "source" => {
+                let Some(name) = p.arg_str(node, 0) else { continue };
+                let name = name.to_string();
+                let url = p.prop_str(node, "url").map(String::from);
+                let token_env = p.prop_str(node, "token-env").map(String::from);
+                let command: Vec<String> = p.prop_str(node, "command").map(|c| c.split_whitespace().map(String::from).collect()).unwrap_or_default();
+                p.only(node, &["url", "token-env", "command"], 1);
+                if let Err(e) = check_source_name(&name) {
+                    p.at(node, e);
+                    continue;
+                }
+                let problem = match (&url, command.is_empty()) {
+                    (Some(_), false) => Some("source takes url= or command=, not both"),
+                    (None, true) => Some("source needs url=\"ws://…\" or command=\"…\""),
+                    (None, false) if token_env.is_some() => Some("token-env= goes with url="),
+                    (Some(u), true) if !u.starts_with("ws://") && !u.starts_with("wss://") => Some("url= should start with ws:// (or wss://)"),
+                    _ => None,
+                };
+                if let Some(msg) = problem {
+                    p.at(node, msg.into());
+                } else if c.sources.iter().any(|s| s.name == name) {
+                    p.at(node, format!("source {name:?} is listed twice"));
+                } else {
+                    c.sources.push(SourceEntry { name, url, token_env, command });
+                }
             }
             other => p.at(node, format!("unknown setting {other:?}")),
         }
@@ -245,6 +361,57 @@ impl Problems<'_> {
             self.at(node, format!("{key} wants text, got {v}"));
         }
         s
+    }
+
+    /// A `transport=` host's settings. Built-in transports get their keys
+    /// checked; an external one gets every key passed on.
+    fn transport(&mut self, node: &KdlNode, name: String) -> HostTransport {
+        let builtin = BUILTIN_TRANSPORTS.iter().find(|(n, _)| *n == name).map(|(_, keys)| *keys);
+        if name.is_empty() || name == "command" || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            self.at(node, format!("transport {name:?} isn't a transport name (for a command, use command=)"));
+        }
+        let mut options = Vec::new();
+        let mut positional = 0;
+        for e in node.entries() {
+            let Some(key) = e.name().map(|k| k.value()) else {
+                positional += 1;
+                continue;
+            };
+            if ["transport", "command", "daemon"].contains(&key) {
+                continue;
+            }
+            if name == "iroh" && SERVICE_KEYS.contains(&key) {
+                self.at(node, format!("transport \"iroh\" can't choose what runs on the far side yet (drop {key}=)"));
+                continue;
+            }
+            if let Some(keys) = builtin
+                && !keys.contains(&key)
+                && !SERVICE_KEYS.contains(&key)
+            {
+                self.at(node, format!("transport {name:?} has no setting {key:?}"));
+                continue;
+            }
+            let v = e.value();
+            let value = match (v.as_string(), v.as_integer()) {
+                (Some(s), _) => s.to_string(),
+                (None, Some(i)) => i.to_string(),
+                _ => {
+                    self.at(node, format!("{key} wants text or a whole number, got {v}"));
+                    continue;
+                }
+            };
+            options.push((key.to_string(), value));
+        }
+        if name == "iroh" && !options.iter().any(|(k, _)| k == "id") {
+            self.at(node, "transport \"iroh\" needs id= (the remote's `battleground-link id`)".into());
+        }
+        if positional > 1 {
+            self.at(node, "host takes 1 value".into());
+        }
+        if node.children().is_some() {
+            self.at(node, "host doesn't take a { } block".into());
+        }
+        HostTransport { name, options }
     }
 
     fn number(&mut self, node: &KdlNode, key: &str, min: f32, max: f32, out: &mut f32) {
@@ -316,6 +483,82 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
         assert_eq!(c.hosts[0].command, ["ssh", "mini", "battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[1].command, ["ssh", "nas", "~/bin/battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[2].command, ["ssh", "-p", "2222", "box", "battleground-daemon", "proxy"]);
+    }
+
+    #[test]
+    fn transport_hosts() {
+        let (c, problems) = parse(
+            r#"
+host "box" transport="ssh" target="me@box" port=2222 service="~/bin/hc connect" session="bg"
+host "mini" transport="iroh" id="abc123"
+host "lab" transport="tailscale" machine="lab" fast=1
+host "scratch" transport="local" session="scratch"
+host "dev" command="fly ssh console -C 'hc connect'"
+"#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let t = |i: usize| c.hosts[i].transport.clone().unwrap();
+        assert!(c.hosts[0].command.is_empty());
+        assert_eq!(t(0).name, "ssh");
+        assert_eq!(t(0).options, [("target", "me@box"), ("port", "2222"), ("service", "~/bin/hc connect"), ("session", "bg")].map(|(k, v)| (k.to_string(), v.to_string())));
+        assert_eq!((t(1).name.as_str(), t(1).get("id")), ("iroh", Some("abc123")));
+        assert_eq!((t(2).name.as_str(), t(2).get("machine"), t(2).get("fast")), ("tailscale", Some("lab"), Some("1")));
+        assert_eq!((t(3).name.as_str(), t(3).get("session")), ("local", Some("scratch")));
+        assert_eq!(c.hosts[4].transport, None);
+        // Split on whitespace, quotes and all, as before (so a quoted argument needs a wrapper script).
+        assert_eq!(c.hosts[4].command, ["fly", "ssh", "console", "-C", "'hc", "connect'"]);
+
+        let (_, problems) = parse(
+            "host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" transport=\"iroh\"\nhost \"c\" transport=\"ssh\" command=\"ssh c\"\nhost \"d\" transport=\"command\"\nhost \"e\" transport=\"iroh\" id=\"x\" session=\"s\"\nhost \"f\" transport=5 bogus=1\n",
+        );
+        assert_eq!(
+            problems,
+            [
+                "line 1: transport \"ssh\" has no setting \"id\"",
+                "line 2: transport \"iroh\" needs id= (the remote's `battleground-link id`)",
+                "line 3: host takes transport= or command=/daemon=, not both",
+                "line 4: transport \"command\" isn't a transport name (for a command, use command=)",
+                "line 5: transport \"iroh\" can't choose what runs on the far side yet (drop session=)",
+                "line 6: transport wants text, got 5",
+            ]
+        );
+    }
+
+    #[test]
+    fn sources() {
+        let (c, problems) = parse(
+            r#"
+source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
+source "fake" command="bg-fake-fleet --stdio --play"
+"#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new() });
+        assert_eq!(c.sources[1].command, ["bg-fake-fleet", "--stdio", "--play"]);
+        let (c, problems) = parse(
+            "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\n",
+        );
+        assert_eq!(c.sources.len(), 1);
+        assert_eq!(
+            problems,
+            [
+                "line 1: source name \"role\" is reserved (it already means something in bgr addresses)",
+                "line 2: source takes url= or command=, not both",
+                "line 3: source needs url=\"ws://…\" or command=\"…\"",
+                "line 4: token-env= goes with url=",
+                "line 5: url= should start with ws:// (or wss://)",
+                "line 6: source has no setting \"bogus\"",
+                "line 7: source \"e\" is listed twice",
+            ]
+        );
+    }
+
+    #[test]
+    fn old_hosts_keep_their_command_and_gain_ssh() {
+        let (c, _) = parse("host \"mini\"\nhost \"nas\" daemon=\"~/bin/battleground-daemon\"\n");
+        let ssh = Some(HostTransport { name: "ssh".into(), options: Vec::new() });
+        assert_eq!(c.hosts[0], Host { name: "mini".into(), command: ["ssh", "mini", "battleground-daemon", "proxy"].map(String::from).to_vec(), transport: ssh.clone() });
+        assert_eq!(c.hosts[1].transport, ssh);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use battleground_proto::{ClientMsg, CreateSpec, DaemonMsg, PROTOCOL_VERSION, read_frame, write_frame};
-use libghostty_vt::{Terminal, TerminalOptions, render::{CellIterator, RenderState, RowIterator}};
+use libghostty_vt::{Terminal, render::{CellIterator, RenderState, RowIterator}};
 
 struct Daemon {
     child: Child,
@@ -68,7 +68,13 @@ impl Client {
     }
 }
 
-fn screen(term: &Terminal<'_, '_>) -> String {
+fn new_term(cols: u16, rows: u16) -> Terminal<'static> {
+    let mut term = Terminal::new(cols, rows).unwrap();
+    term.set_scrollback_max_lines(1000).unwrap();
+    term
+}
+
+fn screen(term: &Terminal<'_>) -> String {
     let mut rs = RenderState::new().unwrap();
     let mut ri = RowIterator::new().unwrap();
     let mut ci = CellIterator::new().unwrap();
@@ -89,7 +95,7 @@ fn screen(term: &Terminal<'_, '_>) -> String {
 }
 
 /// Read Output frames into `term` until `pred(screen)` holds.
-fn pump(c: &mut Client, term: &mut Terminal<'_, '_>, pred: impl Fn(&str) -> bool) -> String {
+fn pump(c: &mut Client, term: &mut Terminal<'_>, pred: impl Fn(&str) -> bool) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let s = screen(term);
@@ -113,7 +119,7 @@ fn create_detach_reattach_snapshot() {
     let id = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
     c.send(ClientMsg::Attach { id });
 
-    let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 1000 }).unwrap();
+    let mut term = new_term(80, 24);
     c.send(ClientMsg::Input { id, data: b"PS1='READY> '; for i in $(seq 1 60); do echo line-$i; done; printf '\\033[1;31mRED\\033[0m\\n'\r".to_vec() });
     pump(&mut c, &mut term, |s| s.contains("RED") && s.trim_end().ends_with("READY>"));
 
@@ -133,7 +139,7 @@ fn create_detach_reattach_snapshot() {
     c.send(ClientMsg::Attach { id });
     let (snap, cols, rows) = match c.recv() { DaemonMsg::Snapshot { data, cols, rows, .. } => (data, cols, rows), m => panic!("{m:?}") };
     assert_eq!((cols, rows), (80, 24));
-    let mut fresh = Terminal::new(TerminalOptions { cols, rows, max_scrollback: 1000 }).unwrap();
+    let mut fresh = new_term(cols, rows);
     fresh.vt_write(&snap);
     let s = screen(&fresh);
     assert!(s.contains("line-60") && s.contains("RED") && s.contains("READY>"), "restored screen:\n{s}");
@@ -151,7 +157,7 @@ fn alt_screen_reattach() {
     c.send(ClientMsg::Create(CreateSpec { program: "/bin/zsh".into(), args: vec!["-f".into()], cols: 80, rows: 24, meta: String::new(), ..Default::default() }));
     let id = match c.recv() { DaemonMsg::Created { id } => id, m => panic!("{m:?}") };
     c.send(ClientMsg::Attach { id });
-    let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 1000 }).unwrap();
+    let mut term = new_term(80, 24);
     // Like vim: switch to the alternate screen and draw, then wait.
     c.send(ClientMsg::Input { id, data: b"printf '\\033]2;my-title\\033\\\\\\033[5 q'\r".to_vec() });
     c.send(ClientMsg::Input { id, data: b"printf '\\033[?1049h\\033[H\\033[2JFULLSCREEN-APP\\033[10;5Hstatus'; sleep 30\r".to_vec() });
@@ -161,20 +167,20 @@ fn alt_screen_reattach() {
     let mut c = Client::connect(&d);
     c.send(ClientMsg::Attach { id });
     let snap = match c.recv() { DaemonMsg::Snapshot { data, .. } => data, m => panic!("{m:?}") };
-    let mut fresh = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 1000 }).unwrap();
+    let mut fresh = new_term(80, 24);
     fresh.vt_write(&snap);
     let s = screen(&fresh);
     assert!(s.starts_with("FULLSCREEN-APP"), "alt screen not restored:\n{s}");
     let line10 = s.lines().nth(9).unwrap_or("");
     assert!(line10.starts_with("    status"), "position lost: {line10:?}");
-    let alt = fresh.mode(libghostty_vt::terminal::Mode::new(1049, libghostty_vt::terminal::ModeKind::Dec)).unwrap_or(false);
+    let alt = fresh.mode(libghostty_vt::mode::Mode::new(1049, libghostty_vt::mode::Kind::Dec)).unwrap_or(false);
     assert!(alt, "alt-screen mode not restored");
     // Cursor ends right after "status" (row 10, col 11 / 0-based 9,10).
     assert_eq!((fresh.cursor_y().unwrap(), fresh.cursor_x().unwrap()), (9, 10), "cursor position");
-    assert_eq!(fresh.title().unwrap(), "my-title");
+    assert_eq!(fresh.title().unwrap(), b"my-title");
     let mut rs = RenderState::new().unwrap();
     let shape = rs.update(&fresh).unwrap().cursor_visual_style().unwrap();
-    assert!(matches!(shape, libghostty_vt::render::CursorVisualStyle::Bar), "cursor shape {shape:?}");
+    assert!(matches!(shape, libghostty_vt::terminal::CursorStyle::Bar), "cursor shape {shape:?}");
 }
 
 #[test]

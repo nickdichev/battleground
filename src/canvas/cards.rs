@@ -1,12 +1,18 @@
 //! Archiving and deleting cards. Archived cards leave the canvas but stay in
-//! the daemon, listed at the bottom of the agents panel, where they can be
-//! restored or deleted for good.
+//! their machine's `bg-cards`, listed at the bottom of the agents panel,
+//! where they can be restored or deleted for good.
 
-use battleground_proto::{CardId, ClientMsg};
+use battleground_state::{CardChange, CardRef, keys, ops};
 use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
 use super::CanvasView;
 use super::hosts::card_color;
+use crate::remote;
+
+/// Items typed in one go: split on newlines or `;`.
+pub fn todo_from_input(input: &str) -> String {
+    input.split(['\n', ';']).map(str::trim).filter(|s| !s.is_empty()).map(|s| format!("[ ] {s}")).collect::<Vec<_>>().join("\n")
+}
 
 impl CanvasView {
     /// Cards to act on: the selected ones, else the focused one.
@@ -19,44 +25,74 @@ impl CanvasView {
         self.focused_node.into_iter().filter(is_card).collect()
     }
 
-    fn card_ids(&self, node_ids: &[usize]) -> Vec<(usize, CardId)> {
-        node_ids.iter().filter_map(|&id| self.nodes[self.node_index(id)?].card).collect()
+    fn card_ids(&self, node_ids: &[usize]) -> Vec<CardRef> {
+        node_ids.iter().filter_map(|&id| self.nodes[self.node_index(id)?].card.clone()).collect()
     }
 
-    /// Hide cards from the canvas (the daemon's new card list removes the nodes).
-    pub(super) fn archive_cards(&mut self, node_ids: Vec<usize>) {
+    /// Change cards; the canvas follows the documents (and is read again
+    /// if a change is refused, so nothing drawn early stays).
+    fn change_cards(&mut self, cards: Vec<(CardRef, Option<CardChange>)>, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = "Not connected to herdr-core yet".into();
+            return;
+        };
+        let lanes: Vec<String> = cards.iter().map(|(c, _)| super::writes::card_lane(c)).collect();
+        let machines: Vec<battleground_hcclient::Machine> = cards.iter().map(|(c, _)| c.machine.clone()).collect();
+        self.run_write(
+            cx,
+            "a card",
+            &lanes,
+            async move {
+                for (c, ch) in cards {
+                    match ch {
+                        Some(ch) => s.update_card(&c, ch).await?,
+                        None => s.remove_card(&c).await?,
+                    }
+                }
+                Ok::<(), battleground_state::Error>(())
+            },
+            move |v, r, cx| {
+                if let Err(e) = r {
+                    v.status = format!("card: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                    v.canvas_dirty = true;
+                    let mut done = Vec::new();
+                    for m in machines {
+                        if !done.contains(&m) {
+                            done.push(m.clone());
+                            v.refresh_cards(m, cx);
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Hide cards from the canvas (the documents' change removes the nodes).
+    pub(super) fn archive_cards(&mut self, node_ids: Vec<usize>, cx: &mut Context<Self>) {
         let cards = self.card_ids(&node_ids);
         if cards.is_empty() {
             self.status = "Focus or select a card first".into();
             return;
-        }
-        for &(host, id) in &cards {
-            self.send(host, ClientMsg::ArchiveCard { id, archived: true });
         }
         self.status = format!("Archived {} — restore from the agents panel (⌘\\)", plural(cards.len()));
+        self.change_cards(cards.into_iter().map(|c| (c, Some(CardChange::Archived(true)))).collect(), cx);
     }
 
-    pub(super) fn delete_cards(&mut self, node_ids: Vec<usize>) {
+    pub(super) fn delete_cards(&mut self, node_ids: Vec<usize>, cx: &mut Context<Self>) {
         let cards = self.card_ids(&node_ids);
         if cards.is_empty() {
             self.status = "Focus or select a card first".into();
             return;
         }
-        for &(host, id) in &cards {
-            self.send(host, ClientMsg::RemoveCard { id });
-        }
         self.status = format!("Deleted {}", plural(cards.len()));
+        self.change_cards(cards.into_iter().map(|c| (c, None)).collect(), cx);
     }
 
     /// The agents panel's ARCHIVED section: each card with restore and delete.
     pub(super) fn render_archived(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let dim: Hsla = rgb(0x6c7086).into();
-        let all: Vec<(usize, CardId, Hsla, String)> = self
-            .hosts
-            .iter()
-            .enumerate()
-            .flat_map(|(h, host)| host.archived.iter().map(move |c| (h, c.id, card_color(c.color), c.text.clone())))
-            .collect();
+        let all: Vec<(CardRef, Hsla, String)> = self.archived_cards().into_iter().map(|c| (c.card.clone(), card_color(&c.data.color), c.data.text.clone())).collect();
         if all.is_empty() {
             return Vec::new();
         }
@@ -80,9 +116,10 @@ impl CanvasView {
                 .child(format!("ARCHIVED CARDS · {}", all.len()))
                 .into_any_element(),
         ];
-        for (host, id, color, text) in all {
+        for (card, color, text) in all {
             // Todo cards: the first item, without its box.
-            let line = battleground_proto::todo_items(&text).first().map(|(_, t)| t.to_string()).unwrap_or_default();
+            let line = remote::clean(ops::items(&text).first().map(|(_, t)| *t).unwrap_or_default());
+            let (restore, delete) = (card.clone(), card);
             out.push(
                 div()
                     .flex()
@@ -96,7 +133,7 @@ impl CanvasView {
                     .child(button("restore", rgb(0xa6adc8).into()).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            v.send(host, ClientMsg::ArchiveCard { id, archived: false });
+                            v.change_cards(vec![(restore.clone(), Some(CardChange::Archived(false)))], cx);
                             v.status = "Card restored".into();
                             cx.stop_propagation();
                             cx.notify();
@@ -105,7 +142,7 @@ impl CanvasView {
                     .child(button("×", rgb(0xf38ba8).into()).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            v.send(host, ClientMsg::RemoveCard { id });
+                            v.change_cards(vec![(delete.clone(), None)], cx);
                             v.status = "Card deleted".into();
                             cx.stop_propagation();
                             cx.notify();
@@ -126,7 +163,7 @@ impl CanvasView {
     /// A todo card's items: a checkbox each (click to tick), done ones struck through.
     pub(super) fn todo_rows(&self, node_id: usize, body: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let z = self.camera.zoom;
-        let items = battleground_proto::todo_items(body);
+        let items = ops::items(body);
         if items.is_empty() {
             return vec![div().text_color(rgb(0x6c7086)).child("No items yet. ⌘K → Add item").into_any_element()];
         }
@@ -152,7 +189,7 @@ impl CanvasView {
                     .cursor_pointer()
                     .hover(|d| d.border_color(accent))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.set_todo_item(node_id, k, !done);
+                        v.set_todo_item(node_id, k, !done, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }));
@@ -171,25 +208,24 @@ impl CanvasView {
             .collect()
     }
 
-    /// Tick or untick item `k` of a todo card. Daemon cards change in the
-    /// daemon (agents see it too); the canvas follows its broadcast.
-    pub(super) fn set_todo_item(&mut self, node_id: usize, k: usize, done: bool) {
+    /// Tick or untick item `k` of a todo card, by its text and which line
+    /// with that text it is, so a re-apply or someone adding an item can't
+    /// hit another line. Agents see it too; the canvas follows the documents.
+    pub(super) fn set_todo_item(&mut self, node_id: usize, k: usize, done: bool, cx: &mut Context<Self>) {
         let Some(ni) = self.node_index(node_id) else { return };
         let super::NodeKind::Card { ref body, .. } = self.nodes[ni].kind else { return };
-        let Some(text) = battleground_proto::set_todo(body, k, done) else { return };
-        match self.nodes[ni].card {
-            Some((host, id)) => self.send(host, ClientMsg::SetCardText { id, text }),
-            None => {
-                let items = battleground_proto::todo_items(&text);
-                self.nodes[ni].title = format!("Todo {}/{}", items.iter().filter(|i| i.0).count(), items.len());
-                self.nodes[ni].kind = super::NodeKind::Card { body: text, todo: true };
-            }
+        let Some((text, nth)) = ops::item_ref(body, k) else { return };
+        let Some(card) = self.nodes[ni].card.clone() else { return };
+        // Shown at once; the documents confirm (or put it back).
+        if let Some(new) = tick_local(body, k, done) {
+            self.nodes[ni].kind = super::NodeKind::Card { body: new, todo: true };
         }
+        self.change_cards(vec![(card, Some(CardChange::Tick { text, k: nth, done }))], cx);
     }
 
     /// Add an item to the focused (or only selected) todo card.
-    pub(super) fn add_todo_item(&mut self, item: String) {
-        let item = item.trim();
+    pub(super) fn add_todo_item(&mut self, item: String, cx: &mut Context<Self>) {
+        let item = item.trim().to_string();
         let target = self.card_targets().into_iter().find_map(|id| {
             let ni = self.node_index(id)?;
             matches!(self.nodes[ni].kind, super::NodeKind::Card { todo: true, .. }).then_some(ni)
@@ -201,13 +237,46 @@ impl CanvasView {
         if item.is_empty() {
             return;
         }
-        let super::NodeKind::Card { ref body, .. } = self.nodes[ni].kind else { return };
-        let mut items = battleground_proto::todo_items(body);
-        items.push((false, item));
-        let text = battleground_proto::todo_text(&items);
-        match self.nodes[ni].card {
-            Some((host, id)) => self.send(host, ClientMsg::SetCardText { id, text }),
-            None => self.nodes[ni].kind = super::NodeKind::Card { body: text, todo: true },
-        }
+        let Some(card) = self.nodes[ni].card.clone() else { return };
+        self.change_cards(vec![(card, Some(CardChange::AddItem { text: item, token: keys::new_token() }))], cx);
+    }
+}
+
+/// `body` with item `k` set, for drawing before the documents answer.
+fn tick_local(body: &str, k: usize, done: bool) -> Option<String> {
+    let mut seen = 0;
+    let mut hit = false;
+    let lines: Vec<String> = body
+        .lines()
+        .map(|line| {
+            if ops::items(line).is_empty() {
+                return line.to_string();
+            }
+            let me = seen;
+            seen += 1;
+            if me != k {
+                return line.to_string();
+            }
+            hit = true;
+            let (_, t) = ops::items(line)[0];
+            format!("[{}] {t}", if done { "x" } else { " " })
+        })
+        .collect();
+    hit.then(|| lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn todo_input_and_local_ticks() {
+        assert_eq!(todo_from_input("a; b ;;c"), "[ ] a\n[ ] b\n[ ] c");
+        let t = "☐ prove canvas\n[x] embed libghostty\n\n- [ ] hotkeys";
+        assert_eq!(tick_local(t, 2, true).as_deref(), Some("☐ prove canvas\n[x] embed libghostty\n\n[x] hotkeys"));
+        assert_eq!(tick_local(t, 1, false).as_deref(), Some("☐ prove canvas\n[ ] embed libghostty\n\n- [ ] hotkeys"));
+        assert_eq!(tick_local(t, 9, true), None);
+        // Item 1 of "x, x" is the second line with that text.
+        assert_eq!(ops::item_ref("[ ] x\n[ ] x", 1), Some(("x".to_string(), 1)));
     }
 }

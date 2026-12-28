@@ -2,13 +2,23 @@
 //!
 //! The terminal model (libghostty-vt) only needs "write these bytes" and
 //! "the grid is now this size". Output arrives on a channel. That keeps the
-//! model the same whether the shell runs locally or behind a daemon.
+//! model the same whether the shell runs locally or behind herdr-core.
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
 
 use anyhow::{Context as _, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// Environment variables that describe the terminal that launched the app.
+/// Programs run inside Battleground, not inside that terminal, so these are
+/// removed (or blanked): otherwise a program like terminal-browser would
+/// think it's in herdr or Ghostty and try to split *their* panes.
+pub fn is_outer_terminal_var(name: &str) -> bool {
+    const PREFIXES: &[&str] = &["HERDR_", "GHOSTTY_", "KITTY_", "WEZTERM_", "CMUX_", "SUPACODE_", "ITERM_", "TMUX", "VSCODE_", "ZELLIJ"];
+    const NAMES: &[&str] = &["TERM_PROGRAM_VERSION", "TERMINFO", "LC_TERMINAL", "LC_TERMINAL_VERSION", "STY", "WINDOWID", "TERM_SESSION_ID"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
 
 pub trait PtyBackend {
     fn write(&self, data: &[u8]);
@@ -41,7 +51,7 @@ impl LocalPty {
             cmd.cwd(home);
         }
         for (k, _) in std::env::vars_os() {
-            if k.to_str().is_some_and(battleground_proto::is_outer_terminal_var) {
+            if k.to_str().is_some_and(is_outer_terminal_var) {
                 cmd.env_remove(k);
             }
         }

@@ -6,26 +6,31 @@ publish = false
 
 [dependencies]
 # Ghostty's terminal core (VT parser + screen state). Built from source with Zig (see devenv.nix).
-libghostty-vt = "0.2.2"
+libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["vendored"] }
 # PTY spawning.
 portable-pty = "0.9"
 anyhow = "1"
 async-channel = "2"
-battleground-proto = { path = "crates/proto" }
 battleground-config = { path = "crates/config" }
-serde = { version = "1", features = ["derive"] }
+# The state layer on herdr-core: one connection to this machine's core, which reaches the others.
+battleground-transport = { path = "crates/transport" }
+battleground-hcclient = { path = "crates/hcclient" }
+battleground-state = { path = "crates/state" }
+battleground-harness = { path = "crates/harness" }
+# Sources: nodes that are data (docs/design/sources.md).
+battleground-source = { path = "crates/source" }
+futures-lite = "2"
+# Local time's UTC offset (the fleet heat grid's hours).
+libc = "0.2"
 serde_json = "1"
+# Counting the old daemon's sessions, from a copy of its database (first run).
+rusqlite = { version = "0.37", features = ["bundled"] }
 # Kitty images become gpui images (BGRA frames); png for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
-# gpui from Zed's repo, pinned to a release tag. crates.io `gpui` is a year stale.
-gpui = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10" }
+gpui = "0.3.0"
 # runtime_shaders: compile Metal shaders at startup, so the build doesn't need Xcode's `metal` tool.
-gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10", features = ["font-kit", "runtime_shaders"] }
-
-[patch.crates-io]
-# Copied from Zed's workspace Cargo.toml; git dependents don't inherit it.
-async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [features]
 # Dev-only: BG_SHOT_DIR=dir cargo run --features screenshot
@@ -33,4 +38,4 @@ async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [workspace]
-members = [".", "crates/proto", "crates/daemon", "crates/cli", "crates/config", "crates/link", "crates/hc"]
+members = [".", "crates/proto", "crates/daemon", "crates/cli", "crates/config", "crates/link", "crates/hc", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source"]

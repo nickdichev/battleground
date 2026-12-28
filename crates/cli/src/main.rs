@@ -1,29 +1,47 @@
 //! `bgr`: the Battleground CLI, for agents and humans.
 //!
-//! Talks to `battleground-daemon` with the same protocol the app uses, so
-//! anything done here shows up on the canvas live. Output is JSON where it's
-//! data (agents parse it) and plain text where it's text (screens).
+//! Talks to the herdr-core it runs on (`hc connect`), through the state
+//! layer (`crates/state`), so anything done here shows up on the canvas
+//! live. Other machines are reached through that core: `--host box` names
+//! a machine it added (`hc machine ls`). Output is JSON where it's data
+//! (agents parse it) and plain text where it's text (screens).
 //!
-//! Inside a Battleground session, `BG_SESSION_ID` and `BATTLEGROUND_SOCKET`
-//! are set, so `bgr` talks to the right daemon and "self" means this session.
+//! Inside a herdr-core terminal, `HC_TERMINAL_ID` is set, and "self" means
+//! that terminal.
+//!
+//! Exit codes: 0 ok, 1 failed, 2 usage, 75 a write whose outcome stayed
+//! unknown (the line went while it was out; run it again).
 
-mod conn;
+mod ctx;
 mod hook;
+mod out;
+mod source;
 
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, bail};
-use battleground_proto::{Address, AgentState, CardColor, ClientMsg, CreateSpec, DaemonMsg, Delivery, Mail, ENV_SESSION_ID, SessionId, SessionInfo};
+use anyhow::{Context as _, Result, anyhow, bail};
+use battleground_harness::{self as harness, LaunchRequest, State as HState, Status as HStatus};
+use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
+use battleground_state::{
+    self as state, Address, CardChange, CardRef, Declaration, Delivery, ImportSources, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean,
+};
 use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
 
-use conn::Conn;
+use ctx::{CallError, Ctx, block, need_me};
+use out::print_json;
+
+/// How long a write whose outcome is unknown waits for the line (then
+/// exit 75).
+const PENDING: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
-#[command(name = "bgr", about = "Control Battleground sessions, cards and mail", version)]
+#[command(name = "bgr", about = "Control Battleground terminals, regions, cards and mail", version, after_help = "Agents: `bgr guide` says how to work with Battleground.")]
 struct Cli {
-    /// Host to talk to: a name from BG_HOSTS, or any name reachable as
-    /// `ssh <name> battleground-daemon proxy`. Default: this machine.
+    /// The machine to act on: one this machine's herdr-core added (`hc
+    /// machine ls`). Default: this machine.
     #[arg(long, global = true, env = "BG_HOST")]
     host: Option<String>,
     #[command(subcommand)]
@@ -32,7 +50,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start a session (an agent, by default `claude`). Prints {"id": N}.
+    /// Start a terminal (an agent, by default the config's `agent`, `claude`).
+    /// Prints {"id": "t7"}.
     Spawn {
         /// Role tag, e.g. orchestrator or worker.
         #[arg(long)]
@@ -43,38 +62,53 @@ enum Cmd {
         /// Extra tags (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
-        /// Initial prompt. Passed as the first argument (claude, codex and most
+        /// Initial prompt. Passed as an argument (claude, codex and most
         /// agent CLIs accept that), or typed in with --type.
         #[arg(long, short)]
         prompt: Option<String>,
         /// Read the initial prompt from a file ("-" = stdin).
         #[arg(long, conflicts_with = "prompt")]
         prompt_file: Option<String>,
-        /// Type the prompt into the terminal once its output settles, instead
-        /// of passing it as an argument.
+        /// Type the prompt in once the program is ready, instead of passing
+        /// it as an argument.
         #[arg(long = "type")]
         type_prompt: bool,
-        /// Working directory (default: the caller's current directory).
+        /// Working directory (default: the caller's, on this machine).
         #[arg(long)]
         cwd: Option<String>,
         /// Terminal size, COLSxROWS.
         #[arg(long, default_value = "100x30")]
         size: String,
-        /// Canvas position, X,Y (default: next to the spawning session).
+        /// Put it in this region (name or id, on the same machine).
+        #[arg(long)]
+        region: Option<String>,
+        /// Canvas position, X,Y (absolute). Without --region: in no region.
         #[arg(long)]
         at: Option<String>,
         /// Extra environment variable, KEY=VALUE (repeatable).
         #[arg(long = "env")]
         env: Vec<String>,
-        /// Don't record the calling session as the parent.
-        #[arg(long)]
+        /// No parent: it isn't this terminal's worker.
+        #[arg(long, conflicts_with_all = ["die_with_parent", "outlive_parent"])]
         no_parent: bool,
-        /// Command to run (default: claude).
+        /// End it when this terminal's program ends (a helper, such as a dev
+        /// server).
+        #[arg(long, conflicts_with = "outlive_parent")]
+        die_with_parent: bool,
+        /// Keep it running when this terminal's program ends (the default).
+        #[arg(long)]
+        outlive_parent: bool,
+        /// Tell the agent to act on Battleground mail its hooks hand over
+        /// (Claude: a line in its system prompt). On by default for an agent
+        /// that another terminal spawns, off otherwise.
+        #[arg(long)]
+        trust_mail: bool,
+        /// Command to run (default: the config's `agent`).
         #[arg(last = true)]
         command: Vec<String>,
     },
     /// Open a web page in a terminal-browser node (a URL, or a port on this
-    /// host). Drive it with `terminal-browser action ...`. Prints {"id": N}.
+    /// host). Drive it with `terminal-browser action ...`. Prints {"id": "t7"}.
     Browse {
         url: String,
         #[arg(long)]
@@ -83,18 +117,23 @@ enum Cmd {
         #[arg(long, default_value = "120x38")]
         size: String,
     },
-    /// List sessions as JSON.
+    /// List terminals as JSON.
     List {
-        /// Only sessions with this role.
+        /// Only terminals with this role.
         #[arg(long)]
         role: Option<String>,
-        /// One line per session instead of JSON.
+        /// Finished terminals too.
+        #[arg(long)]
+        all: bool,
+        /// One line per terminal instead of JSON ("!" marks what needs the
+        /// user).
         #[arg(long, short = 'H')]
         human: bool,
     },
-    /// Print a session's screen as plain text.
+    /// Print a terminal's screen as plain text, or a source node's text view
+    /// (`portal:agent/o11y-triage`, `portal:run/<id>`).
     Read {
-        /// Session id, name, or "self".
+        /// Terminal: id (t7, box/t7), name, or "self"; or a source node.
         target: String,
         /// Include scrollback history.
         #[arg(long, short = 's')]
@@ -102,8 +141,59 @@ enum Cmd {
         /// Only the last N lines.
         #[arg(long, short = 'n')]
         lines: Option<usize>,
+        /// JSON: {"id", "text"} for a terminal, the record for a source node.
+        #[arg(long)]
+        json: bool,
     },
-    /// Type text into a session (raw terminal input).
+    /// Send a message to a node: a terminal gets mail (`bgr mail send`), a
+    /// source's agent gets a job (its `enqueue_job` action).
+    Send {
+        /// A terminal (id, name, role:R, tag:T, all) or <source>:agent/<name>.
+        target: String,
+        /// Message text ("-" = stdin).
+        text: String,
+        /// For a source agent: then wait until the run the job started has
+        /// finished (a run that began after the send). Exit 1 on timeout.
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up after this many seconds.
+        #[arg(long, default_value = "600")]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a source node in the app on this computer: a run opens its run
+    /// node (trace, meters, Step in), an agent's card is flown to.
+    Open {
+        /// <source>:run/<id> or <source>:agent/<name>.
+        target: String,
+    },
+    /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`).
+    /// Prints the reply; exit 1 when refused, 75 when no reply came.
+    Action {
+        /// <source>:<kind>/<id>, e.g. portal:agent/o11y-triage.
+        target: String,
+        action: String,
+        /// KEY=VALUE argument (repeatable).
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// `step_in` only: open the reply's spawn spec as a terminal on its
+        /// host, which must be one of hc's machines. Prints the argv first
+        /// (stderr) and {"id", "argv"}.
+        #[arg(long)]
+        open: bool,
+        /// With --open: when the spec's host isn't one of hc's machines (or
+        /// is empty or `local`), run it on this computer anyway.
+        #[arg(long, requires = "open")]
+        allow_local: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sources: programs that own nodes (config `source` entries).
+    #[command(subcommand)]
+    Source(SourceCmd),
+    /// Type text into a terminal (raw terminal input). Types also into a
+    /// blocked terminal (answering its dialog), and says so.
     Type {
         target: String,
         text: String,
@@ -111,9 +201,9 @@ enum Cmd {
         #[arg(long, short = 'e')]
         enter: bool,
     },
-    /// Change a session's name, role or tags.
+    /// Change a terminal's name, role or tags.
     Set {
-        /// Session id, name, or "self" (default).
+        /// Terminal: id, name, or "self" (default).
         #[arg(default_value = "self")]
         target: String,
         #[arg(long)]
@@ -129,33 +219,59 @@ enum Cmd {
         #[arg(long = "untag")]
         untags: Vec<String>,
     },
+    /// Regions on the canvas.
+    #[command(subcommand)]
+    Region(RegionCmd),
     /// Cards on the canvas.
     #[command(subcommand)]
     Card(CardCmd),
-    /// Messages between sessions.
+    /// Messages between terminals.
     #[command(subcommand)]
     Mail(MailCmd),
-    /// End a session.
+    /// End a terminal and forget it.
     Kill { target: String },
-    /// Report this session's state (for hooks and scripts).
+    /// Report this terminal's state (for hooks and scripts).
     Status {
         /// working, blocked, done, idle, or unknown (clears the report).
-        state: AgentState,
+        state: String,
         /// For blocked: permission, question, ...
         #[arg(long)]
         kind: Option<String>,
         #[arg(long, short)]
         message: Option<String>,
-        /// Session (default: self).
+        /// Terminal (default: self).
         #[arg(long, default_value = "self")]
         on: String,
     },
-    /// After a daemon restart, start this session with this command instead
-    /// of its original one (e.g. a resume command). No command: forget it.
+    /// I need the user, even while my workers run or I keep working. Counted
+    /// at once; ends when my next turn begins.
+    NeedUser {
+        /// What for, in a few words.
+        #[arg(required_unless_present = "clear")]
+        why: Option<String>,
+        /// Take it back.
+        #[arg(long, conflicts_with = "why")]
+        clear: bool,
+    },
+    /// My turn ends, but I'm not done: I wait on something (run it as the
+    /// last thing in a turn). Ends when my next turn begins, or after --for.
+    Waiting {
+        /// What on, in a few words ("CI run 123").
+        #[arg(required_unless_present = "clear")]
+        what: Option<String>,
+        /// How long at most: 90s, 20m, 2h (default and limit: 24h).
+        #[arg(long = "for", conflicts_with = "clear")]
+        duration: Option<String>,
+        /// Take it back.
+        #[arg(long, conflicts_with = "what")]
+        clear: bool,
+    },
+    /// The command a lost terminal can be resumed with (on a click in the
+    /// app, when hc can't resume it by itself). No command: forget it.
     OnRestart {
         #[arg(long)]
         cwd: Option<String>,
-        /// Session (default: self).
+        /// Terminal (default: self).
         #[arg(long, default_value = "self")]
         on: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -175,20 +291,84 @@ enum Cmd {
         #[arg(long)]
         print_settings: bool,
     },
-    /// Wait until a session reaches one of the given states. Prints its info.
+    /// Wait until a terminal reaches one of the given states (prints its
+    /// info), or until a source's run finishes / agent has no live run.
     Wait {
+        /// Terminal, or <source>:run/<id>, <source>:agent/<name>.
         target: String,
-        /// States to wait for (default: blocked, done).
+        /// States to wait for (default: blocked, done). `waiting` isn't done.
         #[arg(long = "until", value_delimiter = ',')]
-        until: Vec<AgentState>,
+        until: Vec<String>,
         /// Give up after this many seconds (exit 1).
         #[arg(long, default_value = "600")]
         timeout: u64,
+        /// For a source node: print the record as JSON (a terminal's info is
+        /// JSON anyway).
+        #[arg(long)]
+        json: bool,
     },
-    /// Mark a session as seen (done becomes idle).
+    /// Mark a terminal as seen (a counted done becomes idle).
     Seen { target: String },
-    /// Print this session's info as JSON.
+    /// Print this terminal's info as JSON.
     Whoami,
+    /// How agents work with Battleground: workers, waiting, mail.
+    Guide,
+    /// Battleground's state on this machine's core.
+    #[command(subcommand)]
+    State(StateCmd),
+}
+
+#[derive(Subcommand)]
+enum RegionCmd {
+    /// Make a region. Prints {"id": ..., "name": ...}.
+    Create {
+        name: String,
+        /// #rrggbb.
+        #[arg(long)]
+        color: Option<String>,
+        /// X,Y,W,H on the canvas.
+        #[arg(long, default_value = "0,0,1400,900")]
+        rect: String,
+        /// KEY=VALUE (repeatable).
+        #[arg(long = "meta")]
+        meta: Vec<String>,
+    },
+    /// List regions and their members as JSON (home included). Members this
+    /// machine can't reach are placeholders with their label.
+    List,
+    /// Change a region.
+    Set {
+        /// Region name or id.
+        region: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        color: Option<String>,
+        /// X,Y,W,H.
+        #[arg(long)]
+        rect: Option<String>,
+        /// KEY=VALUE (repeatable).
+        #[arg(long = "meta")]
+        meta: Vec<String>,
+        /// Remove a meta key (repeatable).
+        #[arg(long = "unmeta")]
+        unmeta: Vec<String>,
+    },
+    /// Move a node into a region ("home": out of every region).
+    Move {
+        /// A terminal (id, name, self), card:N, or a node key from `region list`.
+        node: String,
+        /// Region name or id, or "home".
+        into: String,
+        /// X,Y (absolute; default: automatic placement inside it).
+        #[arg(long)]
+        at: Option<String>,
+    },
+    /// Remove a node's entry from a region (for a member this machine can't
+    /// reach): it shows where its other entries say, else in no region.
+    Remove { node: String, from: String },
+    /// Delete a region; its nodes stay where they are, in no region.
+    Delete { region: String },
 }
 
 #[derive(Subcommand)]
@@ -196,10 +376,10 @@ enum CardCmd {
     /// Drop a card. Prints {"id": N}.
     Add {
         text: String,
-        /// red (blocked), yellow (note), green (done), blue.
+        /// red (blocked), yellow (note), green (done), blue (todo).
         #[arg(long, short, default_value = "yellow")]
-        color: CardColor,
-        /// Pin to this session's node (default: the calling session, if any).
+        color: String,
+        /// Pin to this terminal's node (default: the calling terminal, if any).
         #[arg(long)]
         on: Option<String>,
         /// Free-floating, not pinned to any node.
@@ -228,20 +408,20 @@ enum CardCmd {
     Rm { id: u64 },
 }
 
-
 #[derive(Subcommand)]
 enum MailCmd {
-    /// Send a message. TO: an id, a name, role:ROLE, tag:TAG, or all.
-    /// Prints the delivered messages as JSON.
+    /// Send a message. TO: an id (t7, or box/t7 on machine box), a name, role:ROLE, tag:TAG, or all.
+    /// Prints who got it as JSON.
     Send {
-        to: Address,
+        to: String,
         /// Message text ("-" = stdin).
         body: String,
         /// auto (inbox + a typed nudge when the recipient won't see it otherwise),
         /// inbox (wait for `bgr mail read` or a hook), or inject (type the whole
-        /// message into the terminal). Typing is held while the recipient is blocked.
+        /// message into the terminal). Never typed into a blocked recipient: it
+        /// waits in the inbox, and the agent's hooks hand it over when it goes on.
         #[arg(long, default_value = "auto")]
-        via: Delivery,
+        via: String,
     },
     /// Print your unread messages and mark them read.
     Read {
@@ -259,21 +439,13 @@ enum MailCmd {
     },
 }
 
-/// Mail as text an agent reads well.
-pub fn format_mail(mail: &[Mail]) -> String {
-    let mut out = String::new();
-    for m in mail {
-        let to = if m.address.parse::<u64>().is_ok() { String::new() } else { format!(" (to {})", m.address) };
-        out.push_str(&format!("--- message {} from {}{to}\n{}\n", m.id, m.from_name, m.body.trim_end()));
-    }
-    out
-}
-
-fn main() {
-    if let Err(e) = run(Cli::parse()) {
-        eprintln!("bgr: {e:#}");
-        std::process::exit(1);
-    }
+#[derive(Subcommand)]
+enum SourceCmd {
+    /// Each configured source: connected or why not, and its counts.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -286,6 +458,31 @@ enum ConfigCmd {
     Default,
     /// Write the default config, unless there already is one.
     Init,
+}
+
+#[derive(Subcommand)]
+enum StateCmd {
+    /// Import the old canvas.json and daemon cards into this core, once
+    /// (safe to run again; the sources are never changed).
+    Import {
+        /// canvas.json (default: $BG_CANVAS_FILE, else the usual place).
+        #[arg(long)]
+        canvas: Option<std::path::PathBuf>,
+        /// The old daemon's database (default: daemon.db beside its socket).
+        #[arg(long)]
+        db: Option<std::path::PathBuf>,
+    },
+}
+
+const GUIDE: &str = include_str!("guide.md");
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        let (code, msg) = ctx::failure(&e);
+        eprintln!("bgr: {msg}");
+        std::process::exit(code);
+    }
 }
 
 fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
@@ -320,151 +517,239 @@ fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
     Ok(())
 }
 
-/// This session: `BG_SESSION_ID` from battleground-daemon, else
-/// `HC_TERMINAL_ID` (`t7`) inside a herdr-core terminal.
-pub fn self_id() -> Option<SessionId> {
-    if let Some(id) = std::env::var(ENV_SESSION_ID).ok().and_then(|s| s.parse().ok()) {
-        return Some(id);
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn size_of(s: &str) -> Result<(u16, u16)> {
+    s.split_once('x').and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?))).filter(|&(c, r)| c >= 2 && r >= 2).context("--size must be COLSxROWS")
+}
+
+fn point_of(s: &str) -> Result<(f64, f64)> {
+    s.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))).filter(|(x, y): &(f64, f64)| x.is_finite() && y.is_finite()).context("--at must be X,Y")
+}
+
+fn rect_of(s: &str) -> Result<(f64, f64, f64, f64)> {
+    let v: Vec<f64> = s.split(',').map(|p| p.trim().parse::<f64>()).collect::<Result<_, _>>().ok().filter(|v: &Vec<f64>| v.len() == 4 && v.iter().all(|x| x.is_finite())).context("--rect must be X,Y,W,H")?;
+    Ok((v[0], v[1], v[2], v[3]))
+}
+
+fn key_value(s: &str) -> Result<(String, String)> {
+    s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).filter(|(k, _)| !k.is_empty()).with_context(|| format!("{s:?} isn't KEY=VALUE"))
+}
+
+/// `90s`, `20m`, `2h`, `1h30m`, or plain seconds.
+fn duration_of(s: &str) -> Result<Duration> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(Duration::from_secs(n));
     }
-    conn::hc_terminal()
+    let mut total = 0u64;
+    let mut num = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let n: u64 = num.parse().with_context(|| format!("not a duration: {s:?} (90s, 20m, 2h)"))?;
+        num.clear();
+        total += n * match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            _ => bail!("not a duration: {s:?} (90s, 20m, 2h)"),
+        };
+    }
+    if !num.is_empty() {
+        bail!("not a duration: {s:?} (90s, 20m, 2h)");
+    }
+    Ok(Duration::from_secs(total))
 }
 
-fn print_json(v: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(v)?);
-    Ok(())
+fn hstate_of(s: &str) -> Result<HState> {
+    Ok(match s {
+        "working" => HState::Working,
+        "blocked" => HState::Blocked,
+        "done" => HState::Done,
+        "idle" => HState::Idle,
+        "unknown" => HState::Unknown,
+        _ => bail!("unknown state {s:?} (working, blocked, done, idle, unknown)"),
+    })
 }
 
-/// Resolve "self", an id, or a name to a session id.
+fn shown_of(s: &str) -> Result<Shown> {
+    Ok(match s.trim() {
+        "working" => Shown::Working,
+        "waiting" => Shown::Waiting,
+        "blocked" => Shown::Blocked,
+        "done" => Shown::Done,
+        "idle" => Shown::Idle,
+        "unknown" => Shown::Unknown,
+        _ => bail!("unknown state {s:?} (working, waiting, blocked, done, idle, unknown)"),
+    })
+}
+
+fn color_of(s: &str) -> Result<&'static str> {
+    Ok(match s {
+        "red" | "blocked" => "red",
+        "yellow" | "note" => "yellow",
+        "green" | "done" => "green",
+        "blue" | "todo" => "blue",
+        _ => bail!("unknown card color {s:?} (red, yellow, green, blue or todo)"),
+    })
+}
+
+fn delivery_of(s: &str) -> Result<Delivery> {
+    Ok(match s {
+        "auto" => Delivery::Auto,
+        "inbox" => Delivery::Inbox,
+        "inject" => Delivery::Inject,
+        _ => bail!("unknown delivery {s:?} (auto, inbox, inject)"),
+    })
+}
+
+fn address_of(s: &str) -> Result<Address> {
+    // As before: a bare number is a terminal's number.
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Address::Terminal(format!("t{s}")));
+    }
+    s.parse::<Address>().map_err(|e| anyhow!(e))
+}
+
+/// Where a mail goes: `machine/tN` names its machine (as `read` takes
+/// it), anything else is on the `--host` machine.
+fn mail_target(s: &str, host: &Machine) -> Result<(Machine, Address)> {
+    if s.contains('/')
+        && let Some(a) = Addr::parse(s).filter(|a| ctx::is_terminal_id(&a.id))
+    {
+        return Ok((a.machine, Address::Terminal(a.id)));
+    }
+    Ok((host.clone(), address_of(s)?))
+}
+
+fn read_body(body: String) -> Result<String> {
+    if body == "-" {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        Ok(s)
+    } else {
+        Ok(body)
+    }
+}
+
 /// Keys of the running terminal-browser instances (empty if it isn't installed).
 fn browser_keys() -> Vec<String> {
     let out = std::process::Command::new("terminal-browser").args(["ls", "--all", "--json"]).output();
     let Ok(out) = out else { return Vec::new() };
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
     v["browsers"].as_array().into_iter().flatten().filter_map(|b| b["key"].as_str().map(String::from)).collect()
 }
 
-fn card_by_id(c: &mut Conn, id: u64) -> Result<battleground_proto::Card> {
-    match c.call(ClientMsg::ListCards)? {
-        DaemonMsg::Cards(cards) => cards.into_iter().find(|card| card.id == id).with_context(|| format!("no card {id}")),
-        m => bail!("unexpected reply {m:?}"),
-    }
-}
-
-fn resolve(c: &mut Conn, target: &str) -> Result<SessionId> {
-    if target == "self" {
-        return self_id().context("not inside a Battleground session (BG_SESSION_ID unset)");
-    }
-    let list = c.sessions()?;
-    if let Ok(id) = target.parse::<SessionId>()
-        && list.iter().any(|s| s.id == id)
-    {
-        return Ok(id);
-    }
-    let named: Vec<&SessionInfo> = list.iter().filter(|s| s.name == target).collect();
-    match named.as_slice() {
-        [one] => Ok(one.id),
-        [] => bail!("no session {target:?}"),
-        _ => bail!("{} sessions are named {target:?}; use an id", named.len()),
-    }
-}
-
 fn run(cli: Cli) -> Result<()> {
-    if let Cmd::Config { cmd } = &cli.cmd {
-        return config_cmd(cmd);
+    match &cli.cmd {
+        Cmd::Config { cmd } => return config_cmd(cmd),
+        Cmd::Hook { harness, print_settings } => return hook::run(harness, *print_settings),
+        Cmd::Guide => {
+            print!("{GUIDE}");
+            return Ok(());
+        }
+        Cmd::Source(SourceCmd::List { json }) => return source::list(*json),
+        _ => {}
     }
-    if let Cmd::Hook { harness, print_settings } = &cli.cmd {
-        return hook::run(harness, *print_settings, cli.host.as_deref());
-    }
-    let mut c = Conn::open(cli.host.as_deref())?;
-    match cli.cmd {
-        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, at, env, no_parent, command } => {
-            let prompt = match prompt_file.as_deref() {
-                Some("-") => {
-                    let mut s = String::new();
-                    std::io::stdin().read_to_string(&mut s)?;
-                    Some(s)
+    // Source nodes: no herdr-core needed (but `action --open`).
+    let mut cli = cli;
+    match &cli.cmd {
+        Cmd::Read { target, lines, json, .. } => {
+            if let Some((e, n)) = source::target(target)? {
+                return source::read(&e, &n, *lines, *json);
+            }
+        }
+        Cmd::Wait { target, until, timeout, json } => {
+            if let Some((e, n)) = source::target(target)? {
+                if !until.is_empty() {
+                    bail!("--until is for terminals; a source node is waited on until it finishes");
                 }
+                return source::wait(&e, &n, Duration::from_secs(*timeout), *json);
+            }
+        }
+        Cmd::Send { target, text, wait, timeout, json } => {
+            if let Some((e, n)) = source::target(target)? {
+                return source::send(&e, &n, &read_body(text.clone())?, wait.then(|| Duration::from_secs(*timeout)), *json);
+            }
+            if *wait {
+                bail!("--wait is for source agents; for a terminal, `bgr wait {target}` after the send");
+            }
+            // A terminal: mail, delivered as `bgr mail send` does by default.
+            cli.cmd = Cmd::Mail(MailCmd::Send { to: target.clone(), body: text.clone(), via: "auto".into() });
+        }
+        Cmd::Action { target, action, args, open, allow_local, json } => {
+            let Some((e, n)) = source::target(target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
+            if *open && action != "step_in" {
+                bail!("--open is for step_in: only a step_in reply's spawn spec is opened (got {action:?})");
+            }
+            let r = source::action(&e, &n, action, source::args_of(args)?)?;
+            if !*open || !r.accepted() || r.spawn.is_none() {
+                if *open && r.accepted() && r.spawn.is_none() {
+                    eprintln!("bgr: the reply has no spawn spec; nothing to open");
+                }
+                return source::print_reply(&n, action, &r, *json);
+            }
+            return open_spawn(cli.host.as_deref(), &n, r.spawn.as_ref().expect("checked"), *allow_local);
+        }
+        _ => {}
+    }
+    // Commands about one terminal (by address) don't list every machine.
+    let start = match &cli.cmd {
+        Cmd::Status { .. } | Cmd::NeedUser { .. } | Cmd::Waiting { .. } | Cmd::OnRestart { .. } | Cmd::Mail(MailCmd::Read { .. }) | Cmd::Type { .. } | Cmd::Read { .. } | Cmd::Kill { .. } => {
+            ctx::Start::Bare
+        }
+        _ => ctx::Start::Listed,
+    };
+    let c = Ctx::open(cli.host.as_deref(), PENDING, start)?;
+    match cli.cmd {
+        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, outlive_parent: _, trust_mail, command } => {
+            let prompt = match prompt_file.as_deref() {
+                Some("-") => Some(read_body("-".into())?),
                 Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read {path}"))?),
                 None => prompt,
             };
-            let (cols, rows) = size
-                .split_once('x')
-                .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
-                .context("--size must be COLSxROWS")?;
-            let mut command = if command.is_empty() { vec!["claude".to_string()] } else { command };
-            let is_claude = command[0].rsplit('/').next() == Some("claude");
-            // Claude's own flags (--model, ...), so a resume after a daemon restart keeps them.
-            let claude_flags = is_claude.then(|| serde_json::to_string(&command[1..]).unwrap_or_default());
-            if let Some(p) = &prompt
-                && !type_prompt
-            {
-                // Right after the program name: appended last, a variadic flag like
-                // claude's `--allowedTools a b` would swallow it.
-                command.insert(1, p.clone());
-            }
-            // Claude gets Battleground's hooks (state, mail, resume after a daemon restart).
-            if is_claude && !command.iter().any(|a| a == "--settings") {
-                let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "bgr".into());
-                command.splice(1..1, ["--settings".to_string(), hook::settings(&exe).to_string()]);
-            }
-            // Run through the user's login shell so PATH (nvm, nix, ...) matches a
-            // normal terminal. `exec "$@"` keeps arguments exactly as given.
-            let mut args = vec!["-lc".to_string(), "exec \"$@\"".to_string(), "bg-spawn".to_string()];
-            args.extend(command);
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            // A remote host may not have the caller's directory; an explicit --cwd is kept.
-            let cwd = cwd.or_else(|| cli.host.is_none().then(|| std::env::current_dir().ok()).flatten().map(|d| d.display().to_string()));
-            let spec = CreateSpec {
-                program: shell,
-                args,
-                cols,
-                rows,
-                meta: at.unwrap_or_default(),
-                name: name.unwrap_or_default(),
-                role,
-                tags,
-                parent: if no_parent { None } else { self_id() },
+            let argv = if command.is_empty() { battleground_config::load().config.agent } else { command };
+            let at = at.as_deref().map(point_of).transpose()?;
+            let parent = if no_parent { None } else { ctx::me() };
+            let s = SpawnSpec {
+                argv,
+                prompt,
+                type_prompt,
                 cwd,
-                env: env
-                    .iter()
-                    .filter_map(|kv| kv.split_once('='))
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .chain(claude_flags.map(|f| (battleground_proto::ENV_CLAUDE_FLAGS.to_string(), f)))
-                    .collect(),
+                size: size_of(&size)?,
+                name,
+                role,
+                tags: tags.clone(),
+                env: env.iter().map(|kv| key_value(kv)).collect::<Result<_>>()?,
+                parent,
+                die_with_parent,
+                trust_mail,
             };
-            let id = match c.call(ClientMsg::Create(spec))? {
-                DaemonMsg::Created { id } => id,
-                m => bail!("unexpected reply {m:?}"),
-            };
-            if let (Some(p), true) = (prompt, type_prompt) {
-                wait_for_quiet(&mut c, id)?;
-                type_text(&mut c, id, &p, true)?;
-            }
-            print_json(&serde_json::json!({ "id": id }))
+            let (addr, typed) = spawn(&c, s)?;
+            let placed = place_new(&c, &addr, region.as_deref(), at);
+            let typed = typed.map_or(Ok(()), |p| type_prompt_in(&c, &addr, &p));
+            print_json(&json!({ "id": out::addr(&addr) }));
+            placed.with_context(|| format!("{addr} started, but placing it failed"))?;
+            typed
         }
         Cmd::Browse { url, name, size } => {
-            let (cols, rows) = size
-                .split_once('x')
-                .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
-                .context("--size must be COLSxROWS")?;
             let url = if url.chars().all(|c| c.is_ascii_digit()) { format!("localhost:{url}") } else { url };
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            let args = ["-lc", "exec \"$@\"", "bg-spawn", "terminal-browser", "open", &url].map(String::from).to_vec();
-            let spec = CreateSpec {
-                program: shell,
-                args,
-                cols,
-                rows,
-                name: name.unwrap_or_else(|| "browser".into()),
-                tags: vec!["browser".into()],
-                parent: self_id(),
-                ..Default::default()
-            };
             let before = browser_keys();
-            let id = match c.call(ClientMsg::Create(spec))? {
-                DaemonMsg::Created { id } => id,
-                m => bail!("unexpected reply {m:?}"),
+            let s = SpawnSpec {
+                argv: ["terminal-browser", "open", &url].map(String::from).to_vec(),
+                size: size_of(&size)?,
+                name: Some(name.unwrap_or_else(|| "browser".into())),
+                tags: vec!["browser".into()],
+                parent: ctx::me(),
+                ..SpawnSpec::default()
             };
+            let (addr, _) = spawn(&c, s)?;
             // The new browser's key, for `terminal-browser action --browser KEY -- ...`.
             let deadline = Instant::now() + Duration::from_secs(45);
             let key = loop {
@@ -476,181 +761,698 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(300));
             };
-            print_json(&serde_json::json!({ "id": id, "browser": key }))
+            print_json(&json!({ "id": out::addr(&addr), "browser": key }));
+            Ok(())
         }
-        Cmd::List { role, human } => {
-            let mut list = c.sessions()?;
+        Cmd::List { role, all, human } => {
+            let now = now_ms();
+            let mut list: Vec<_> = c.terminals()?.into_iter().filter(|t| t.addr.machine == c.machine && (all || t.is_live())).collect();
             if let Some(r) = role {
-                list.retain(|s| s.role.as_deref() == Some(r.as_str()));
+                list.retain(|t| t.labels.get("bg.role") == Some(&r));
             }
+            list.sort_by_key(|t| (t.addr.id.trim_start_matches('t').parse::<u64>().unwrap_or(u64::MAX), t.addr.id.clone()));
+            c.warn_unlisted();
             if human {
-                for s in list {
-                    println!(
-                        "{:>4}  {:<12} {:<13} {:<8} {:<20} {}",
-                        s.id,
-                        if s.name.is_empty() { "-" } else { &s.name },
-                        s.role.as_deref().unwrap_or("-"),
-                        format!("{:?}", s.attention.state).to_lowercase(),
-                        s.tags.join(","),
-                        if s.title.is_empty() { &s.command } else { &s.title }
-                    );
+                for t in &list {
+                    println!("{}", out::terminal_line(t, &c.state.attention(&t.addr, now)));
                 }
-                Ok(())
-            } else {
-                print_json(&list)
+                return Ok(());
             }
+            let mut v = Vec::new();
+            for t in &list {
+                let unread = if t.is_live() { block(c.state.read_mail(&t.addr, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0) } else { 0 };
+                v.push(out::terminal_json(t, &c.state.attention(&t.addr, now), unread));
+            }
+            print_json(&Value::Array(v));
+            Ok(())
         }
-        Cmd::Read { target, scrollback, lines } => {
-            let id = resolve(&mut c, &target)?;
-            let text = c.screen(id, scrollback)?;
-            match lines {
-                Some(n) => {
-                    let all: Vec<&str> = text.lines().collect();
-                    for l in &all[all.len().saturating_sub(n)..] {
-                        println!("{l}");
-                    }
-                }
-                None => print!("{text}"),
+        Cmd::Read { target, scrollback, lines, json } => {
+            let a = c.resolve(&target)?;
+            let screen = block(c.client.read(&a, if scrollback { 100_000 } else { 0 })).map_err(CallError::read)?;
+            let text = out::clean_text(&screen.text);
+            let mut all: Vec<&str> = text.lines().collect();
+            while all.last().is_some_and(|l| l.trim().is_empty()) {
+                all.pop();
+            }
+            let from = lines.map_or(0, |n| all.len().saturating_sub(n));
+            if json {
+                let text: Vec<&str> = all[from..].iter().map(|l| l.trim_end()).collect();
+                print_json(&json!({ "id": out::addr(&a), "text": text.join("\n") }));
+                return Ok(());
+            }
+            for l in &all[from..] {
+                println!("{}", l.trim_end());
             }
             Ok(())
         }
         Cmd::Type { target, text, enter } => {
-            let id = resolve(&mut c, &target)?;
-            type_text(&mut c, id, &text, enter)
+            let a = c.resolve(&target)?;
+            type_text(&c, &a, &text, enter)
         }
         Cmd::Set { target, name, role, no_role, tags, untags } => {
-            let id = resolve(&mut c, &target)?;
-            let role = if no_role { Some(None) } else { role.map(Some) };
-            c.exec(ClientMsg::Update { id, name, role, add_tags: tags, remove_tags: untags })?;
-            let info = c.sessions()?.into_iter().find(|s| s.id == id).context("session vanished")?;
-            print_json(&info)
-        }
-        Cmd::Card(CardCmd::Add { text, color, on, free }) => {
-            let session = match (on, free) {
-                (_, true) => None,
-                (Some(t), _) => Some(resolve(&mut c, &t)?),
-                (None, false) => self_id(),
-            };
-            match c.call(ClientMsg::AddCard { text, color, session, author: self_id(), meta: String::new() })? {
-                DaemonMsg::CardCreated { id } => print_json(&serde_json::json!({ "id": id })),
-                m => bail!("unexpected reply {m:?}"),
+            let a = c.resolve(&target)?;
+            let info = c.get(&a)?;
+            let mut set = BTreeMap::new();
+            if let Some(n) = name {
+                set.insert("bg.name".to_string(), n);
             }
+            if no_role {
+                set.insert("bg.role".to_string(), String::new());
+            } else if let Some(r) = role {
+                set.insert("bg.role".to_string(), r);
+            }
+            if !tags.is_empty() || !untags.is_empty() {
+                let mut now = out::tags_of(&info);
+                for t in tags {
+                    if !now.contains(&t) {
+                        now.push(t);
+                    }
+                }
+                now.retain(|t| !untags.contains(t));
+                set.insert("bg.tags".to_string(), now.join(","));
+            }
+            if !set.is_empty() {
+                block(c.client.label(&a, &set)).map_err(CallError::write)?;
+            }
+            print_terminal(&c, &a)
         }
-        Cmd::Card(CardCmd::List { all }) => match c.call(ClientMsg::ListCards)? {
-            DaemonMsg::Cards(cards) => print_json(&cards.into_iter().filter(|c| all || !c.archived).collect::<Vec<_>>()),
-            m => bail!("unexpected reply {m:?}"),
-        },
-        Cmd::Card(CardCmd::Check { id, item, undo }) => {
-            let card = card_by_id(&mut c, id)?;
-            let text = item
-                .checked_sub(1)
-                .and_then(|k| battleground_proto::set_todo(&card.text, k, !undo))
-                .with_context(|| format!("card {id} has no item {item}"))?;
-            c.exec(ClientMsg::SetCardText { id, text })
-        }
-        Cmd::Card(CardCmd::AddItem { id, text }) => {
-            let card = card_by_id(&mut c, id)?;
-            let mut items = battleground_proto::todo_items(&card.text);
-            items.push((false, text.trim()));
-            c.exec(ClientMsg::SetCardText { id, text: battleground_proto::todo_text(&items) })
-        }
-        Cmd::Card(CardCmd::Archive { id }) => c.exec(ClientMsg::ArchiveCard { id, archived: true }),
-        Cmd::Card(CardCmd::Restore { id }) => c.exec(ClientMsg::ArchiveCard { id, archived: false }),
-        Cmd::Card(CardCmd::Rm { id }) => c.exec(ClientMsg::RemoveCard { id }),
+        Cmd::Region(cmd) => region_cmd(&c, cmd),
+        Cmd::Card(cmd) => card_cmd(&c, cmd),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
-            let body = if body == "-" {
-                let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s)?;
-                s
-            } else {
-                body
-            };
-            match c.call(ClientMsg::SendMail { from: self_id(), to, body, delivery: via })? {
-                DaemonMsg::MailSent(sent) => print_json(&sent),
-                m => bail!("unexpected reply {m:?}"),
+            let (on, to) = mail_target(&to, &c.machine)?;
+            let body = read_body(body)?;
+            let me = ctx::me();
+            let sent = block(c.state.send_mail(&on, me.as_ref(), &to, &body, delivery_of(&via)?))?;
+            let from_name = me.as_ref().and_then(|m| c.get(m).ok()).map(|t| {
+                let n = out::name_of(&t);
+                if n.is_empty() { t.addr.id.clone() } else { n }
+            });
+            let mut v = Vec::new();
+            let mut failed = None;
+            for s in &sent {
+                match &s.result {
+                    Ok(n) => v.push(json!({
+                        "id": n, "to": out::addr(&s.to), "from": me.as_ref().map(out::addr),
+                        "from_name": from_name.clone().unwrap_or_else(|| "user".into()), "address": clean(&to.to_string()),
+                        // typed: in whole, and marked read; inbox: for `bgr mail read` or its next hook.
+                        "delivery": if s.typed { "typed" } else { "inbox" }, "nudged": s.nudged,
+                    })),
+                    Err(e) => {
+                        v.push(json!({"to": out::addr(&s.to), "error": ctx::one_line(&e.to_string())}));
+                        failed.get_or_insert_with(|| (s.to.clone(), e.clone()));
+                    }
+                }
+            }
+            print_json(&Value::Array(v));
+            match failed {
+                Some((t, e)) => Err(anyhow::Error::from(e).context(format!("not delivered to {t}"))),
+                None => Ok(()),
             }
         }
         Cmd::Mail(MailCmd::Read { on, all, peek, json }) => {
-            let id = resolve(&mut c, &on)?;
-            match c.call(ClientMsg::ReadMail { id, all, mark_read: !peek })? {
-                DaemonMsg::Mail(mail) if json => print_json(&mail),
-                DaemonMsg::Mail(mail) if mail.is_empty() => {
-                    println!("No new messages.");
-                    Ok(())
-                }
-                DaemonMsg::Mail(mail) => {
-                    print!("{}", format_mail(&mail));
-                    Ok(())
-                }
-                m => bail!("unexpected reply {m:?}"),
+            let a = c.resolve(&on)?;
+            let read = block(c.state.read_mail(&a, all, !peek))?;
+            if json {
+                print_json(&Value::Array(read.mail.iter().map(out::mail_json).collect()));
+            } else if read.mail.is_empty() {
+                println!("No new messages.");
+            } else {
+                print!("{}", out::format_mail(&read.mail));
             }
+            read.marked.map_err(|e| anyhow::Error::from(e).context("the messages above weren't marked read"))
         }
         Cmd::Kill { target } => {
-            let id = resolve(&mut c, &target)?;
-            c.exec(ClientMsg::Kill { id })
-        }
-        Cmd::Status { state, kind, message, on } => {
-            let id = resolve(&mut c, &on)?;
-            c.exec(ClientMsg::SetStatus { id, state, kind, message })
-        }
-        Cmd::OnRestart { cwd, on, argv } => {
-            let id = resolve(&mut c, &on)?;
-            c.exec(ClientMsg::SetRestore { id, argv, cwd })
-        }
-        Cmd::Hook { .. } | Cmd::Config { .. } => unreachable!("handled before connecting"),
-        Cmd::Wait { target, until, timeout } => {
-            let id = resolve(&mut c, &target)?;
-            let until = if until.is_empty() { vec![AgentState::Blocked, AgentState::Done] } else { until };
-            let deadline = Instant::now() + Duration::from_secs(timeout);
-            loop {
-                let info = c.sessions()?.into_iter().find(|s| s.id == id).context("session ended")?;
-                if until.contains(&info.attention.state) {
-                    return print_json(&info);
-                }
-                if Instant::now() > deadline {
-                    bail!("timed out; state is {:?}", info.attention.state);
-                }
-                std::thread::sleep(Duration::from_millis(250));
+            let a = c.resolve(&target)?;
+            ctx::test_hold();
+            match block(c.client.kill(&a)) {
+                Ok(_) | Err(battleground_hcclient::Error::NotFound { .. }) => {}
+                Err(e) => return Err(CallError::write(e)),
+            }
+            match block(c.client.remove(&a)) {
+                Ok(()) => Ok(()),
+                Err(battleground_hcclient::Error::NotFound { .. }) => bail!("no terminal {a}"),
+                Err(e) => Err(CallError::write(e)),
             }
         }
+        Cmd::Status { state, kind, message, on } => {
+            let a = c.resolve(&on)?;
+            let s = HStatus { state: hstate_of(&state)?, kind, message };
+            Ok(block(c.state.report_hook(&a, Some(s), false))?)
+        }
+        Cmd::NeedUser { why, clear } => {
+            let me = need_me()?;
+            let d = if clear { None } else { Some(Declaration::NeedUser { why: why.unwrap_or_default() }) };
+            Ok(block(c.state.declare(&me, d))?)
+        }
+        Cmd::Waiting { what, duration, clear } => {
+            let me = need_me()?;
+            let d = if clear {
+                None
+            } else {
+                let dur = duration.as_deref().map(duration_of).transpose()?.unwrap_or(Duration::from_millis(state::labels::MAX_WAIT_MS));
+                Some(Declaration::Waiting { what: what.unwrap_or_default(), until_ms: now_ms().saturating_add(dur.as_millis() as u64) })
+            };
+            Ok(block(c.state.declare(&me, d))?)
+        }
+        Cmd::OnRestart { cwd, on, argv } => {
+            let a = c.resolve(&on)?;
+            let r = (!argv.is_empty()).then_some((argv, cwd));
+            Ok(block(c.state.set_restore(&a, r))?)
+        }
+        Cmd::Wait { target, until, timeout, json: _ } => {
+            let a = c.resolve(&target)?;
+            let until: Vec<Shown> = if until.is_empty() { vec![Shown::Blocked, Shown::Done] } else { until.iter().map(|s| shown_of(s)).collect::<Result<_>>()? };
+            let end = Instant::now() + Duration::from_secs(timeout);
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                let att = block(c.state.wait(&a, &until, left.min(Duration::from_secs(2))))?;
+                if until.contains(&att.state) && c.state.settled(&a, &att) {
+                    return print_terminal(&c, &a);
+                }
+                let info = c.get(&a)?;
+                if !info.is_live() {
+                    bail!("{a} has ended");
+                }
+                if Instant::now() >= end {
+                    // Whether it is done can't be told while a machine its
+                    // children may be on wasn't listed.
+                    let slow = if c.state.unlisted(&a.machine) {
+                        vec![a.machine.clone()]
+                    } else if until.contains(&att.state) {
+                        c.state.unlisted_machines()
+                    } else {
+                        vec![]
+                    };
+                    if !slow.is_empty() {
+                        let m = slow.iter().map(|m| ctx::one_line(&m.to_string())).collect::<Vec<_>>().join(", ");
+                        bail!("{m} answered too slowly to be listed, so a child of {a} there can't be seen; {a} itself is {}", out::attention_words(&att));
+                    }
+                    bail!("timed out; {a} is {}", out::attention_words(&att));
+                }
+            }
+        }
+        Cmd::Open { target } => {
+            let Some((_, n)) = source::target(&target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
+            if !matches!(n.kind(), "run" | "agent") {
+                bail!("bgr open shows a run or an agent (got {n})");
+            }
+            if !c.machine.is_local() {
+                bail!("bgr open asks the app on this computer; drop --host");
+            }
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            block(c.state.set_view("open", serde_json::json!({"node": n.to_string(), "ms": ms})))?;
+            println!("{n}: asked the app to show it");
+            Ok(())
+        }
         Cmd::Seen { target } => {
-            let id = resolve(&mut c, &target)?;
-            c.exec(ClientMsg::MarkSeen { id })
+            let a = c.resolve(&target)?;
+            Ok(block(c.state.mark_seen(&a))?)
         }
         Cmd::Whoami => {
-            let id = self_id().context("not inside a Battleground session (BG_SESSION_ID unset)")?;
-            let info = c.sessions()?.into_iter().find(|s| s.id == id).context("this session isn't in the daemon")?;
-            print_json(&info)
+            let me = need_me()?;
+            print_terminal(&c, &me)
         }
+        Cmd::State(StateCmd::Import { canvas, db }) => {
+            if !c.machine.is_local() {
+                bail!("`bgr state import` imports into this machine's core; run it on {}", c.machine);
+            }
+            let mut src = ImportSources::defaults();
+            if canvas.is_some() {
+                src.canvas_json = canvas;
+            }
+            if db.is_some() {
+                src.daemon_db = db;
+            }
+            let r = block(c.state.import(src))?;
+            print_json(&json!({
+                "already": r.already, "regions": r.regions, "skipped": r.skipped, "cards": r.cards, "mail_left": r.mail_left,
+                "problems": r.problems.iter().map(|p| ctx::one_line(p)).collect::<Vec<_>>(),
+            }));
+            Ok(())
+        }
+        Cmd::Hook { .. } | Cmd::Config { .. } | Cmd::Guide | Cmd::Source(_) | Cmd::Send { .. } | Cmd::Action { .. } => unreachable!("handled before connecting"),
     }
 }
 
-/// Type `text`, then Enter as a separate write. Agent TUIs treat a burst
-/// that ends in "\r" as a paste with a newline in it, not a submit.
-fn type_text(c: &mut Conn, id: SessionId, text: &str, enter: bool) -> Result<()> {
-    c.exec(ClientMsg::Input { id, data: text.as_bytes().to_vec() })?;
+/// Where a spawn spec runs: its host when it is one of hc's machines;
+/// anything else (empty, `local`, unknown) only with `allow_local`, since a
+/// source must not be able to start programs on this computer by naming no
+/// host.
+fn spawn_machine(spawn_host: &str, machines: &[&str], allow_local: bool, argv: &str) -> Result<Machine> {
+    if !spawn_host.is_empty() && spawn_host != "local" && machines.contains(&spawn_host) {
+        return Ok(Machine::named(spawn_host));
+    }
+    let why = if spawn_host.is_empty() || spawn_host == "local" { "names no host".to_string() } else { format!("names host {:?}, which isn't one of hc's machines (`hc machine ls`)", clean(spawn_host)) };
+    if !allow_local {
+        bail!("not opened: the spawn spec {why}, so it would run on this computer: {argv}\n  (--allow-local runs it here)");
+    }
+    eprintln!("bgr: the spawn spec {why}; running it on this computer (--allow-local)");
+    Ok(Machine::Local)
+}
+
+/// `bgr action ... step_in --open`: the reply's spawn spec as a terminal, on
+/// its host (one of this core's machines), or here with `--allow-local`.
+fn open_spawn(host: Option<&str>, node: &battleground_source::NodeAddr, s: &battleground_source::Spawn, allow_local: bool) -> Result<()> {
+    if s.argv.is_empty() {
+        bail!("the spawn spec from {node} has no argv");
+    }
+    let argv = clean(&battleground_source::text::command(&s.argv));
+    // No core needed to refuse a spec that names no host.
+    if !allow_local && (s.host.is_empty() || s.host == "local") {
+        spawn_machine(&s.host, &[], false, &argv)?;
+    }
+    let c = Ctx::open(host, PENDING, ctx::Start::Bare)?;
+    let machines = block(c.client.machines()).unwrap_or_default();
+    let names: Vec<&str> = machines.iter().map(|m| m.name.as_str()).collect();
+    let machine = spawn_machine(&s.host, &names, allow_local, &argv)?;
+    eprintln!("bgr: opening on {}: {argv}", if machine.is_local() { "this computer".to_string() } else { clean(&s.host) });
+    // A directory on the agent's host means nothing here.
+    let cwd = s.cwd.clone().filter(|d| !machine.is_local() || std::path::Path::new(d).is_dir());
+    let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string()), ("bg.source".to_string(), node.to_string()), ("bg.role".to_string(), "step-in".to_string())]);
+    if !s.title.is_empty() {
+        labels.insert("bg.name".into(), s.title.chars().take(64).collect());
+    }
+    let spec = Spec {
+        machine,
+        argv: s.argv.clone(),
+        cwd,
+        labels,
+        name: Some(source::terminal_name(s)),
+        size: Some((120, 36)),
+        parent: match ctx::me() {
+            Some(p) => Parent::Caller(p),
+            None => Parent::None,
+        },
+        outlive_parent: true,
+        ..Spec::default()
+    };
+    let info = block(c.client.create(&spec)).map_err(CallError::write)?;
+    print_json(&json!({ "id": out::addr(&info.addr), "node": node.to_string(), "argv": s.argv }));
+    Ok(())
+}
+
+fn print_terminal(c: &Ctx, a: &Addr) -> Result<()> {
+    block(c.state.refresh())?;
+    let t = c.get(a)?;
+    let unread = block(c.state.read_mail(a, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0);
+    c.warn_unlisted();
+    // The record just read: also when the listing left its machine out.
+    print_json(&out::terminal_json(&t, &c.state.attention_of(&t, now_ms()), unread));
+    Ok(())
+}
+
+#[derive(Default)]
+struct SpawnSpec {
+    argv: Vec<String>,
+    prompt: Option<String>,
+    type_prompt: bool,
+    cwd: Option<String>,
+    size: (u16, u16),
+    name: Option<String>,
+    role: Option<String>,
+    tags: Vec<String>,
+    env: Vec<(String, String)>,
+    parent: Option<Addr>,
+    die_with_parent: bool,
+    trust_mail: bool,
+}
+
+/// Start a terminal through its harness: hooks and the prompt where the
+/// harness wants them, labels for Battleground, `parent` = the caller, and
+/// `--outlive-parent` unless asked not to. Returns the prompt to type, for
+/// `--type` ([`type_prompt_in`]).
+fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
+    let h = harness::for_argv(&s.argv);
+    if s.argv.is_empty() {
+        bail!("no command to run (the config's `agent` is empty)");
+    }
+    let mut argv = s.argv.clone();
+    let own_prompt = argv.iter().any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="));
+    let mut trust = trusts_mail(s.trust_mail, s.parent.as_ref(), own_prompt);
+    if trust && h.name() == "claude" && own_prompt {
+        bail!("--trust-mail can't be combined with your own --append-system-prompt; add this line to yours instead: {}", battleground_harness::TRUST_LINE);
+    }
+    // A worker's note (Claude): who its parent is and how to tell it it's
+    // done, on one line (a multi-line system prompt can't be resumed by OSC
+    // 7577). Not when the user gave a system prompt of their own.
+    if let Some(p) = s.parent.as_ref().filter(|_| c.machine.is_local() && h.name() == "claude")
+        && !own_prompt
+    {
+        let mut note = worker_note(p);
+        if trust {
+            note.push(' ');
+            note.push_str(battleground_harness::TRUST_LINE);
+            trust = false;
+        }
+        argv.splice(1..1, ["--append-system-prompt".to_string(), note]);
+    }
+    // The hook runs on the machine the program runs on.
+    let hook_command = match &c.machine {
+        Machine::Local => hook::hook_command(h.name()),
+        Machine::Named(_) => format!("bgr hook {}", h.name()),
+    };
+    let launch = h.launch(&LaunchRequest { argv, prompt: s.prompt, hook_command: Some(hook_command), trust_mail: trust, type_prompt: s.type_prompt });
+    let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string())]);
+    if let Some(n) = s.name.filter(|n| !n.is_empty()) {
+        labels.insert("bg.name".into(), n);
+    }
+    if let Some(r) = s.role.filter(|r| !r.is_empty()) {
+        labels.insert("bg.role".into(), r);
+    }
+    if !s.tags.is_empty() {
+        labels.insert("bg.tags".into(), s.tags.join(","));
+    }
+    // A remote machine may not have the caller's directory; an explicit --cwd is kept.
+    let cwd = s.cwd.or_else(|| c.machine.is_local().then(|| std::env::current_dir().ok()).flatten().map(|d| d.display().to_string()));
+    let spec = Spec {
+        machine: c.machine.clone(),
+        argv: launch.argv,
+        cwd,
+        env: launch.env.into_iter().chain(s.env).collect(),
+        labels,
+        size: Some(s.size),
+        // Agents come back after a loss (OSC 7577, else a shell); plain
+        // programs end.
+        keep: h.name() != "generic",
+        parent: match s.parent {
+            Some(p) => Parent::Caller(p),
+            None => Parent::None,
+        },
+        outlive_parent: !s.die_with_parent,
+        ..Spec::default()
+    };
+    let info = block(c.client.create(&spec)).map_err(CallError::write)?;
+    Ok((info.addr, launch.type_prompt))
+}
+
+/// `spawn --type`: the prompt, typed once the program is ready, and never
+/// into a dialog (a folder-trust prompt, a login): the typed Enter would
+/// answer it.
+fn type_prompt_in(c: &Ctx, a: &Addr, prompt: &str) -> Result<()> {
+    wait_ready(c, a);
+    let now = c.get(a)?;
+    if let Some(why) = c.state.typing_held(&now) {
+        bail!("{a} started, but it is blocked ({why}), so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
+    }
+    // Working, with hooks that run: a dialog it opens while hc waits for
+    // quiet may show only in its hook, so hc's check wouldn't see it.
+    if c.state.attention_of(&now, now_ms()).state == Shown::Working && state::attention::hook_live(&now) {
+        bail!("{a} started, but it is working, so the prompt wasn't typed; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it");
+    }
+    // hc types after its wait for quiet; `if idle`: only if the program's
+    // own status still says idle then (hc refuses a blocked one itself).
+    match block(c.client.send_text_if(a, prompt, false, state::typing_if(&now))) {
+        Err(e) if e.is_status_mismatch() => {
+            bail!("{a} started, but its status changed before the prompt could be typed, so it wasn't; `bgr read {a}` shows it, `bgr type {a} TEXT -e` types it")
+        }
+        r => r.map_err(|e| CallError::write(e).context(format!("{a} started, but typing the prompt failed"))),
+    }
+}
+
+/// Until `a`'s screen shows something and has stayed the same for 1.5 s,
+/// at most 30 s. hc's `terminal.send` waits only for quiet, and a program
+/// that hasn't drawn yet is quiet too: what is typed before it reads can be
+/// lost (a TUI going raw flushes it).
+fn wait_ready(c: &Ctx, a: &Addr) {
+    let end = Instant::now() + Duration::from_secs(30);
+    let (mut last, mut since) = (String::new(), Instant::now());
+    while Instant::now() < end {
+        let Ok(screen) = block(c.client.read(a, 0)) else { return };
+        if screen.text != last {
+            (last, since) = (screen.text, Instant::now());
+        } else if !last.trim().is_empty() && since.elapsed() >= Duration::from_millis(1500) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Whether a spawned agent is told to act on the mail its hooks hand over
+/// (the trust line; `--trust-mail`). **The one place its default is
+/// decided**: on for workers (spawned by another terminal), off otherwise
+/// (Nick, 2026-12-24; harness.md, "Open questions" 1). A worker given a
+/// system prompt of its own doesn't get the line: only an explicit
+/// `--trust-mail` may fail over that.
+fn trusts_mail(asked: bool, parent: Option<&Addr>, own_prompt: bool) -> bool {
+    asked || (parent.is_some() && !own_prompt)
+}
+
+/// One line for a worker's system prompt.
+fn worker_note(parent: &Addr) -> String {
+    format!(
+        "You run in a Battleground terminal, started by terminal {parent} (your parent). When your task is done, or you are stuck, tell your parent in one line with `hc send {parent} \"<what happened>\"` before you end your turn; if that says your parent is blocked, use `bgr mail send {parent} \"<what happened>\"` instead (its hooks hand it over)."
+    )
+}
+
+/// `--region R [--at X,Y]`: a real entry in R; `--at` alone: in no region,
+/// at that point (the machine's `home`). Neither: the app places it.
+fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) -> Result<()> {
+    if region.is_none() && at.is_none() {
+        return Ok(());
+    }
+    block(c.state.refresh())?;
+    let n = c.state.node_of(a).with_context(|| format!("{}'s core id", a.machine))?;
+    let into = match region {
+        Some(r) => block(c.state.find_region(&c.machine, r))?,
+        None => RegionKey::home(a.machine.clone()),
+    };
+    Ok(block(c.state.place(&n, &into, at))?)
+}
+
+/// Type `text`, then Enter as a separate write: agent TUIs treat a burst
+/// that ends in "\r" as a paste with a newline in it, not a submit. Attached
+/// at the terminal's own size, so typing doesn't resize it.
+fn type_text(c: &Ctx, a: &Addr, text: &str, enter: bool) -> Result<()> {
+    let info = c.get(a)?;
+    // An explicit act of the caller: typed anyway, but never silently.
+    if let Some(why) = c.state.typing_held(&info) {
+        eprintln!("bgr: {a} is blocked ({why}); typed into it anyway, which may answer its dialog");
+    }
+    let opts = AttachOptions::default();
+    let t = block(c.client.attach_with(a, info.cols.max(2), info.rows.max(2), opts)).map_err(CallError::read)?;
+    t.input(text.as_bytes()).map_err(CallError::write)?;
     if enter {
         std::thread::sleep(Duration::from_millis(150));
-        c.exec(ClientMsg::Input { id, data: b"\r".to_vec() })?;
+        t.input(b"\r").map_err(CallError::write)?;
     }
+    // A round trip after the input, so it has reached the core before we go.
+    let _ = block(c.client.get(a));
+    std::thread::sleep(Duration::from_millis(50));
+    drop(t);
     Ok(())
 }
 
-/// Wait until a new session has drawn something and then stopped changing
-/// for a moment (an agent's input box is up). Gives up after 30 s.
-fn wait_for_quiet(c: &mut Conn, id: SessionId) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut last = String::new();
-    let mut stable_since = Instant::now();
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
-        let s = c.screen(id, false)?;
-        if s != last {
-            last = s;
-            stable_since = Instant::now();
-        } else if !last.trim().is_empty() && stable_since.elapsed() > Duration::from_millis(1500) {
-            return Ok(());
+/// A node by terminal (id, name, self), `card:N`, or node key (`t/<core>/t7`).
+fn node_arg(c: &Ctx, s: &str) -> Result<NodeRef> {
+    if let Some(n) = s.strip_prefix("card:") {
+        let n: u64 = n.parse().with_context(|| format!("not a card number: {s:?}"))?;
+        return c.state.card_node(&CardRef { machine: c.machine.clone(), n }).with_context(|| format!("{}'s core id", c.machine));
+    }
+    if (s.starts_with("t/") || s.starts_with("c/")) && s.matches('/').count() == 2 {
+        return Ok(NodeRef::parse(s));
+    }
+    let a = c.resolve(s)?;
+    c.state.node_of(&a).with_context(|| format!("{}'s core id", a.machine))
+}
+
+/// The machine whose core id a node key names.
+fn machine_of_node(c: &Ctx, n: &NodeRef) -> Result<Machine> {
+    let core = n.core().context("not a node of a known kind")?;
+    if core == c.state.core_id() {
+        return Ok(Machine::Local);
+    }
+    let machines = block(c.client.machines()).map_err(CallError::read)?;
+    machines.into_iter().find(|m| m.id == core).map(|m| Machine::Named(m.name)).with_context(|| format!("no machine here has core {}", clean(core)))
+}
+
+fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
+    match cmd {
+        RegionCmd::Create { name, color, rect, meta } => {
+            let by = ctx::me().filter(|_| c.machine.is_local()).map(|m| m.id);
+            let new = NewRegion { name: name.clone(), color, rect: rect_of(&rect)?, meta: meta.iter().map(|kv| key_value(kv)).collect::<Result<_>>()?, by, ..NewRegion::default() };
+            let k = block(c.state.create_region(&c.machine, new))?;
+            print_json(&json!({"id": k.id, "name": clean(&name)}));
+            Ok(())
+        }
+        RegionCmd::List => {
+            let rs = block(c.state.regions(&c.machine))?;
+            print_json(&Value::Array(rs.iter().map(out::region_json).collect()));
+            Ok(())
+        }
+        RegionCmd::Set { region, name, color, rect, meta, unmeta } => {
+            let r = block(c.state.find_region(&c.machine, &region))?;
+            let mut changes = Vec::new();
+            if let Some(n) = name {
+                changes.push(RegionChange::Name(n));
+            }
+            if let Some(col) = color {
+                changes.push(RegionChange::Color(col));
+            }
+            if let Some(rc) = rect {
+                let (x, y, w, h) = rect_of(&rc)?;
+                changes.push(RegionChange::Rect { x, y, w, h });
+            }
+            for kv in meta {
+                let (k, v) = key_value(&kv)?;
+                changes.push(RegionChange::Meta(k, Some(v)));
+            }
+            for k in unmeta {
+                changes.push(RegionChange::Meta(k, None));
+            }
+            if changes.is_empty() {
+                bail!("nothing to change (--name, --color, --rect, --meta, --unmeta)");
+            }
+            for ch in changes {
+                block(c.state.update_region(&r, ch))?;
+            }
+            Ok(())
+        }
+        RegionCmd::Move { node, into, at } => {
+            let n = node_arg(c, &node)?;
+            let at = at.as_deref().map(point_of).transpose()?;
+            let into = if into == "home" { RegionKey::home(machine_of_node(c, &n)?) } else { block(c.state.find_region(&c.machine, &into))? };
+            Ok(block(c.state.place(&n, &into, at))?)
+        }
+        RegionCmd::Remove { node, from } => {
+            let n = node_arg(c, &node)?;
+            let r = block(c.state.find_region(&c.machine, &from))?;
+            Ok(block(c.state.remove_entry(&n, &r))?)
+        }
+        RegionCmd::Delete { region } => {
+            let r = block(c.state.find_region(&c.machine, &region))?;
+            Ok(block(c.state.delete_region(&r))?)
         }
     }
-    Ok(())
+}
+
+fn card_cmd(c: &Ctx, cmd: CardCmd) -> Result<()> {
+    let card = |n: u64| CardRef { machine: c.machine.clone(), n };
+    match cmd {
+        CardCmd::Add { text, color, on, free } => {
+            let me = ctx::me();
+            let (machine, pin) = match (on, free) {
+                (_, true) => (c.machine.clone(), None),
+                (Some(t), _) => {
+                    let a = c.resolve(&t)?;
+                    (a.machine.clone(), Some(a))
+                }
+                (None, false) => match me.clone().filter(|_| c.machine.is_local()) {
+                    Some(m) => (Machine::Local, Some(m)),
+                    None => (c.machine.clone(), None),
+                },
+            };
+            let author = me.filter(|_| machine.is_local()).map(|m| m.id);
+            let new = NewCard { text, color: color_of(&color)?.into(), author, pin: pin.map(|p| (p.id, 0.0, -180.0)), ..NewCard::default() };
+            let r = block(c.state.add_card(&machine, new))?;
+            print_json(&json!({"id": r.n}));
+            Ok(())
+        }
+        CardCmd::List { all } => {
+            let cards = block(c.state.cards(&c.machine, all))?;
+            print_json(&Value::Array(cards.iter().map(out::card_json).collect()));
+            Ok(())
+        }
+        CardCmd::Check { id, item, undo } => {
+            let cards = block(c.state.cards(&c.machine, true))?;
+            let cv = cards.iter().find(|x| x.data.n == id).with_context(|| format!("no card {id}"))?;
+            let (text, k) = item.checked_sub(1).and_then(|i| state::ops::item_ref(&cv.data.text, i)).with_context(|| format!("card {id} has no item {item}"))?;
+            Ok(block(c.state.update_card(&card(id), CardChange::Tick { text, k, done: !undo }))?)
+        }
+        CardCmd::AddItem { id, text } => {
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                bail!("an item needs text");
+            }
+            Ok(block(c.state.update_card(&card(id), CardChange::AddItem { text, token: state::keys::new_token() }))?)
+        }
+        CardCmd::Archive { id } => Ok(block(c.state.update_card(&card(id), CardChange::Archived(true)))?),
+        CardCmd::Restore { id } => Ok(block(c.state.update_card(&card(id), CardChange::Archived(false)))?),
+        CardCmd::Rm { id } => {
+            let cards = block(c.state.cards(&c.machine, true))?;
+            if !cards.iter().any(|x| x.data.n == id) {
+                bail!("no card {id}");
+            }
+            Ok(block(c.state.remove_card(&card(id)))?)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_specs_open_only_on_hc_machines() {
+        let ms = ["netc-man-agents-1"];
+        assert_eq!(spawn_machine("netc-man-agents-1", &ms, false, "x").unwrap(), Machine::named("netc-man-agents-1"));
+        for host in ["", "local", "elsewhere"] {
+            let e = spawn_machine(host, &ms, false, "rm -rf ~").unwrap_err().to_string();
+            assert!(e.contains("not opened") && e.contains("rm -rf ~") && e.contains("--allow-local"), "{e}");
+            assert!(spawn_machine(host, &ms, true, "x").unwrap().is_local());
+        }
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration_of("90").unwrap(), Duration::from_secs(90));
+        assert_eq!(duration_of("20m").unwrap(), Duration::from_secs(1200));
+        assert_eq!(duration_of("1h30m").unwrap(), Duration::from_secs(5400));
+        for bad in ["", "m", "20x", "5m3"] {
+            assert!(duration_of(bad).is_err() || bad.is_empty(), "{bad}");
+        }
+        assert!(duration_of("20x").is_err());
+        assert!(duration_of("5m3").is_err());
+    }
+
+    #[test]
+    fn addresses_and_words() {
+        assert_eq!(address_of("7").unwrap(), Address::Terminal("t7".into()));
+        assert_eq!(address_of("t7").unwrap(), Address::Terminal("t7".into()));
+        assert_eq!(address_of("role:worker").unwrap(), Address::Role("worker".into()));
+        assert_eq!(address_of("w1").unwrap(), Address::Name("w1".into()));
+        // `machine/tN` is that machine's terminal, whatever --host says.
+        assert_eq!(mail_target("b/t1", &Machine::Local).unwrap(), (Machine::named("b"), Address::Terminal("t1".into())));
+        assert_eq!(mail_target("t1", &Machine::named("c")).unwrap(), (Machine::named("c"), Address::Terminal("t1".into())));
+        assert_eq!(mail_target("role:worker", &Machine::Local).unwrap(), (Machine::Local, Address::Role("worker".into())));
+        assert_eq!(color_of("todo").unwrap(), "blue");
+        assert!(color_of("pink").is_err());
+        assert_eq!(shown_of("waiting").unwrap(), Shown::Waiting);
+        assert!(hstate_of("waiting").is_err(), "a hook can't say waiting");
+        assert_eq!(rect_of("1, 2,3,4").unwrap(), (1.0, 2.0, 3.0, 4.0));
+        assert!(rect_of("1,2,3").is_err());
+        assert!(point_of("1,nan").is_err());
+    }
+
+    #[test]
+    fn addresses_and_invisible_characters_are_cleaned() {
+        let evil = Addr::local("t1\u{1b}]0;x\u{7}\u{202E}\u{2066}\u{200B}");
+        assert_eq!(out::addr(&evil), "t1]0;x");
+        let a = state::Attention { state: Shown::Done, reports_to: Some(evil.clone()), waiting_on: Some(state::WaitingOn::Children(vec![evil])), ..Default::default() };
+        let words = out::attention_words(&a);
+        assert!(!words.chars().any(|c| c.is_control() || state::invisible(c)), "{words:?}");
+        assert_eq!(clean("li\u{202E}ve\u{FEFF}"), "live");
+        assert_eq!(out::clean_text("a\u{2028}b\nc\u{202D}"), "ab\nc");
+    }
+
+    #[test]
+    fn mail_trust_is_on_for_workers_only_unless_asked() {
+        let parent = Addr::local("t3");
+        assert!(!trusts_mail(false, None, false), "off for an agent the user starts");
+        assert!(trusts_mail(false, Some(&parent), false), "on for a worker");
+        assert!(!trusts_mail(false, Some(&parent), true), "a worker's own system prompt still starts");
+        assert!(trusts_mail(true, None, false));
+    }
+
+    #[test]
+    fn the_worker_note_is_one_line() {
+        let n = worker_note(&Addr::local("t3"));
+        assert!(!n.contains('\n') && n.contains("hc send t3") && n.contains("bgr mail send t3"));
+        assert!(battleground_harness::osc7577::encode(
+            &battleground_harness::Resume::Set { argv: vec!["claude".into(), "--append-system-prompt".into(), n], cwd: None },
+            1,
+            "x",
+            1
+        )
+        .is_ok());
+    }
 }

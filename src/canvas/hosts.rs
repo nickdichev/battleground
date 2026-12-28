@@ -1,79 +1,67 @@
-//! Terminal nodes backed by battleground-daemon sessions, on this machine
-//! and on remote hosts. Sessions outlive the app: on launch we list what
-//! each daemon has and reattach, restoring screens from VT snapshots.
+//! Terminals in herdr-core, on this machine and on the machines it reaches.
+//! They outlive the app: on launch it attaches to what hc has, and the
+//! first paint of each restores its screen.
 //!
-//! The app also subscribes to each daemon's change events, so sessions and
-//! cards created by agents through `bgr` appear on the canvas live.
+//! One connection, to this machine's core. Its terminals are listed and
+//! attached at once; `State::watch` (which reads every machine's documents
+//! and can take a while when one is slow) comes after, and its changes
+//! keep the canvas current: terminals, cards and regions made by agents
+//! through `bgr` appear live.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use battleground_proto::{AgentState, Card, CardColor, CardId, ClientMsg, CreateSpec, DaemonMsg, SessionId, SessionInfo};
-use gpui::{Context, Hsla, Keystroke, Point, point, rgb, size};
+use battleground_hcclient::{self as hc, Addr, Client, Machine, MachineInfo, Output, Parent, Spec, TerminalInfo};
+use battleground_state::{self as st, Address, Attention, Change, Delivery, ImportSources, NewCard, Shown, State};
+use battleground_transport::Transports;
+use gpui::{Context, Hsla, Keystroke, Point, point, rgb};
+use serde_json::{Value, json};
 
-use super::{CanvasView, Node, NodeKind, Pin, Region};
-use crate::remote::{Connection, HostEvent, HostSpec, Layout, RemotePty};
+use super::{CanvasView, Key, NodeKind, writes};
+use crate::remote::{self, HcPty, HostPlan};
 use crate::terminal::TerminalSession;
 
-const DEFAULT_GRID: (u16, u16) = (90, 26);
-const RECONNECT_AFTER: Duration = Duration::from_secs(2);
+pub const DEFAULT_GRID: (u16, u16) = (90, 26);
+const RETRY: Duration = Duration::from_secs(3);
+const ADD_RETRY: Duration = Duration::from_secs(60);
 pub const CARD_SIZE: (f32, f32) = (200., 84.);
 
 /// Run the host user's own login shell, whatever it is.
 const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"];
 
-/// A JSON array of strings (the app has no JSON library).
+/// A JSON array of strings.
 fn json_strings(items: &[String]) -> String {
-    let quoted: Vec<String> = items
-        .iter()
-        .map(|s| {
-            let mut q = String::from('"');
-            for ch in s.chars() {
-                match ch {
-                    '"' => q.push_str("\\\""),
-                    '\\' => q.push_str("\\\\"),
-                    c if (c as u32) < 0x20 => q.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => q.push(c),
-                }
-            }
-            q.push('"');
-            q
-        })
-        .collect();
-    format!("[{}]", quoted.join(","))
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
 }
 
-fn host_color(i: usize) -> Hsla {
-    const COLORS: [u32; 5] = [0x89b4fa, 0xcba6f7, 0xfab387, 0x94e2d5, 0xf5c2e7];
-    rgb(COLORS[i % COLORS.len()]).into()
-}
-
-pub fn card_color(c: CardColor) -> Hsla {
+pub fn card_color(c: &str) -> Hsla {
     rgb(match c {
-        CardColor::Red => 0xf38ba8,
-        CardColor::Yellow => 0xf9e2af,
-        CardColor::Green => 0xa6e3a1,
-        CardColor::Blue => 0x89b4fa,
+        "red" => 0xf38ba8,
+        "green" => 0xa6e3a1,
+        "blue" => 0x89b4fa,
+        _ => 0xf9e2af,
     })
     .into()
 }
 
-fn card_title(c: CardColor) -> &'static str {
+fn card_title(c: &str) -> &'static str {
     match c {
-        CardColor::Red => "Blocked",
-        CardColor::Yellow => "Note",
-        CardColor::Green => "Done",
-        CardColor::Blue => "Todo",
+        "red" => "Blocked",
+        "green" => "Done",
+        "blue" => "Todo",
+        _ => "Note",
     }
 }
 
 /// A card's header text; todo cards show how many items are done.
-fn card_heading(c: CardColor, text: &str) -> String {
-    if c != CardColor::Blue {
+pub fn card_heading(c: &str, text: &str) -> String {
+    if c != "blue" {
         return card_title(c).into();
     }
-    let items = battleground_proto::todo_items(text);
+    let items = st::ops::items(text);
     let done = items.iter().filter(|i| i.0).count();
     format!("Todo {done}/{}", items.len())
 }
@@ -92,430 +80,961 @@ pub fn role_color(role: &str) -> Hsla {
     rgb(c).into()
 }
 
-pub struct Host {
-    pub spec: HostSpec,
-    conn: Option<Connection>,
-    /// Bumped on every (re)connect so events from a dead connection are ignored.
-    generation: u64,
-    pub(super) region: usize,
-    /// Daemon session id → node id.
-    nodes: HashMap<SessionId, usize>,
-    /// Latest info for every session the daemon has told us about.
-    infos: HashMap<SessionId, SessionInfo>,
-    /// Sessions we sent `Attach` for and haven't got a snapshot from yet.
-    attaching: HashSet<SessionId>,
-    /// Positions for sessions we asked to create (`Created` replies arrive in order).
-    pending_creates: VecDeque<Option<Point<f32>>>,
-    /// Positions for sessions not yet attached (from saved meta or creation).
-    pending_pos: HashMap<SessionId, Layout>,
-    /// Daemon card id → (node id, session it's pinned to).
-    cards: HashMap<CardId, (usize, Option<SessionId>)>,
-    /// Archived cards (not on the canvas), newest first.
-    pub(super) archived: Vec<Card>,
-    /// Nodes waiting for their parent's node before they can be placed.
-    unplaced: HashSet<SessionId>,
-    created_default: bool,
+/// One machine, as the sidebar lists it.
+#[derive(Default)]
+pub struct MachineRow {
+    /// As hc reports it (`None`: not added, or removed).
+    pub info: Option<MachineInfo>,
+    /// One line with what to do, when it can't be used.
+    pub problem: Option<String>,
+    /// From the user's config.
+    pub configured: bool,
+    /// Its ssh destination and port, from the config (the browser's `--ssh`).
+    pub ssh: Option<(String, Option<String>)>,
+}
+
+/// An attached terminal: its input side, and the generation its reader
+/// task checks (a reattach starts a new one).
+pub struct TermLink {
+    pub pty: Rc<HcPty>,
+    pub epoch: u64,
+    /// Dropping it stops the reader, which detaches the terminal.
+    _stop: async_channel::Sender<()>,
+}
+
+impl Drop for TermLink {
+    fn drop(&mut self) {
+        self.pty.detach();
+    }
 }
 
 impl CanvasView {
-    pub(super) fn init_hosts(&mut self, cx: &mut Context<Self>) {
-        let specs: Vec<HostSpec> = std::iter::once(HostSpec::local()).chain(HostSpec::configured()).collect();
-        for (i, spec) in specs.into_iter().enumerate() {
-            let region = if i == 0 {
-                0
-            } else {
-                self.regions.push(Region {
-                    label: spec.name.clone(),
-                    pos: point(40. + i as f32 * 1300., 30.),
-                    size: size(1200., 700.),
-                    color: host_color(i),
-                    user: None,
-                });
-                self.regions.len() - 1
-            };
-            self.hosts.push(Host {
-                spec,
-                conn: None,
-                generation: 0,
-                region,
-                nodes: HashMap::new(),
-                infos: HashMap::new(),
-                attaching: HashSet::new(),
-                pending_creates: VecDeque::new(),
-                pending_pos: HashMap::new(),
-                cards: HashMap::new(),
-                archived: Vec::new(),
-                unplaced: HashSet::new(),
-                created_default: false,
-            });
-            self.connect_host(i, cx);
-        }
-    }
-
-    fn connect_host(&mut self, i: usize, cx: &mut Context<Self>) {
-        let h = &mut self.hosts[i];
-        h.generation += 1;
-        let generation = h.generation;
-        match Connection::open(&h.spec) {
-            Ok((conn, rx)) => {
-                conn.send(ClientMsg::Subscribe);
-                h.conn = Some(conn);
-                h.attaching.clear();
-                self.regions[h.region].label = format!("{} · connecting…", h.spec.name);
-                cx.spawn(async move |this, cx| {
-                    while let Ok(ev) = rx.recv().await {
-                        let closed = matches!(ev, HostEvent::Closed(_));
-                        let ok = this.update(cx, |v, cx| v.on_host_event(i, generation, ev, cx));
-                        if ok.is_err() || closed {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-            }
-            Err(e) => {
-                self.regions[h.region].label = format!("{} · {e:#}", h.spec.name);
-                self.schedule_reconnect(i, cx);
-            }
-        }
-        cx.notify();
-    }
-
-    fn schedule_reconnect(&mut self, i: usize, cx: &mut Context<Self>) {
+    /// Run `fut` on a background thread, then `done` with its result here.
+    pub(super) fn run<R: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        fut: impl Future<Output = R> + Send + 'static,
+        done: impl FnOnce(&mut Self, R, &mut Context<Self>) + 'static,
+    ) {
+        let ex = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
-            let timer = cx.background_executor().clone();
-            timer.timer(RECONNECT_AFTER).await;
-            let _ = this.update(cx, |v, cx| v.connect_host(i, cx));
+            let r = ex.spawn(fut).await;
+            let _ = this.update(cx, |v, cx| {
+                done(v, r, cx);
+                v.sync_if_dirty(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    pub(super) fn send(&self, host: usize, msg: ClientMsg) {
-        if let Some(c) = &self.hosts[host].conn {
-            c.send(msg);
+    /// Like [`Self::run`], after a pause.
+    fn later(&self, cx: &mut Context<Self>, wait: Duration, then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |v, cx| {
+                then(v, cx);
+                v.sync_if_dirty(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn init_hosts(&mut self, cx: &mut Context<Self>) {
+        if self.config_note.is_none() {
+            self.status = "Connecting to herdr-core…".into();
         }
+        cx.on_app_quit(|v: &mut Self, cx| v.on_quit(cx)).detach();
+        self.connect(cx);
     }
 
-    fn remote_terminal(&mut self, host: usize, id: SessionId) -> Option<&mut TerminalSession> {
-        let node_id = *self.hosts[host].nodes.get(&id)?;
-        let ni = self.node_index(node_id)?;
-        let ti = self.session_of(ni)?;
-        self.terminals.get_mut(ti)
+    fn connect(&mut self, cx: &mut Context<Self>) {
+        self.run(cx, Client::connect(hc::Options::local(Transports::new())), |v, r, cx| match r {
+            Ok(c) => v.connected(Arc::new(c), cx),
+            Err(e) => {
+                v.status = format!("herdr-core: {} (is `hc` on PATH?); trying again", remote::clean(&e.to_string()));
+                v.later(cx, RETRY, |v, cx| v.connect(cx));
+            }
+        });
     }
 
-    fn attach(&mut self, i: usize, id: SessionId) {
-        if self.hosts[i].attaching.insert(id) {
-            self.send(i, ClientMsg::Attach { id });
+    fn connected(&mut self, c: Arc<Client>, cx: &mut Context<Self>) {
+        self.hc = Some(c.clone());
+        if self.config_note.is_none() || self.status.starts_with("herdr-core:") {
+            self.status = "Connected to herdr-core · reading the canvas…".into();
         }
+        // This machine's terminals at once: they work while the state is read.
+        let c2 = c.clone();
+        self.run(cx, async move { c2.list().await }, |v, r, cx| {
+            if let Ok(l) = r {
+                v.early_terminals(l.terminals, cx);
+            }
+        });
+        self.ensure_hosts(cx);
+        self.start_watch(c, cx);
     }
 
-    /// Node id of a session's terminal node, if it's on the canvas.
-    pub(super) fn session_node(&self, host: usize, id: SessionId) -> Option<usize> {
-        self.hosts.get(host)?.nodes.get(&id).copied()
-    }
-
-    fn on_host_event(&mut self, i: usize, generation: u64, ev: HostEvent, cx: &mut Context<Self>) {
-        if self.hosts[i].generation != generation {
+    /// Before the state is read: show and attach this machine's
+    /// terminals, unplaced; start a shell on the first run.
+    fn early_terminals(&mut self, list: Vec<TerminalInfo>, cx: &mut Context<Self>) {
+        if self.state.is_some() {
             return;
         }
-        let name = self.hosts[i].spec.name.clone();
-        match ev {
-            HostEvent::Closed(reason) => {
-                self.hosts[i].conn = None;
-                let region = self.hosts[i].region;
-                self.regions[region].label = format!("{name} · disconnected, retrying");
-                self.status = format!("{name}: connection lost ({reason})");
-                let ids: Vec<usize> = self.hosts[i].nodes.values().copied().collect();
-                for nid in ids {
-                    if let Some(ni) = self.node_index(nid) {
-                        self.nodes[ni].badge = Some(format!("{name} · offline"));
-                    }
-                }
-                self.schedule_reconnect(i, cx);
-            }
-            HostEvent::Msg(DaemonMsg::Hello { hostname, .. }) => {
-                let region = self.hosts[i].region;
-                self.regions[region].label = format!("{name} · {hostname}");
-            }
-            HostEvent::Msg(DaemonMsg::Sessions(list)) => {
-                let live: Vec<SessionId> = list.iter().map(|s| s.id).collect();
-                for info in &list {
-                    if !self.hosts[i].nodes.contains_key(&info.id)
-                        && let Some(layout) = Layout::decode(&info.meta)
-                    {
-                        self.hosts[i].pending_pos.insert(info.id, layout);
-                    }
-                    self.hosts[i].infos.insert(info.id, info.clone());
-                    self.attach(i, info.id);
-                }
-                // Sessions that ended while we were disconnected.
-                let gone: Vec<SessionId> =
-                    self.hosts[i].nodes.keys().filter(|id| !live.contains(id)).copied().collect();
-                for id in gone {
-                    self.forget_session(i, id);
-                }
-                // First run on this machine: start a shell.
-                if list.is_empty() && i == 0 && !self.hosts[i].created_default {
-                    self.hosts[i].created_default = true;
-                    let region = &self.regions[self.hosts[i].region];
-                    let pos = point(region.pos.x + 40., region.pos.y + 230.);
-                    self.create_session(i, pos);
-                }
-            }
-            HostEvent::Msg(DaemonMsg::Created { id }) => {
-                if let Some(Some(pos)) = self.hosts[i].pending_creates.pop_front() {
-                    self.hosts[i].pending_pos.insert(id, Layout { from_app: true, ..Layout::at(pos.x, pos.y) });
-                }
-                self.attach(i, id);
-            }
-            HostEvent::Msg(DaemonMsg::SessionChanged(info)) => {
-                let id = info.id;
-                if let Some(ni) = self.hosts[i].nodes.get(&id).and_then(|nid| self.node_index(*nid)) {
-                    self.nodes[ni].info = Some(info.clone());
-                    // Finished while the user is looking at it: already seen.
-                    if info.attention.state == AgentState::Done && self.user_focused && self.focused_node == Some(self.nodes[ni].id) {
-                        self.send(i, ClientMsg::MarkSeen { id });
-                    }
-                } else if !self.hosts[i].pending_pos.contains_key(&id)
-                    && let Some(layout) = Layout::decode(&info.meta)
-                {
-                    self.hosts[i].pending_pos.insert(id, layout);
-                }
-                self.hosts[i].infos.insert(id, info);
-                // A session someone else (an agent, via `bg spawn`) created.
-                if !self.hosts[i].nodes.contains_key(&id) {
-                    self.attach(i, id);
-                }
-            }
-            HostEvent::Msg(DaemonMsg::SessionRemoved { id }) => self.forget_session(i, id),
-            HostEvent::Msg(DaemonMsg::Snapshot { id, cols, rows, data }) => {
-                self.hosts[i].attaching.remove(&id);
-                self.install_snapshot(i, id, cols, rows, &data);
-            }
-            HostEvent::Msg(DaemonMsg::Output { id, data }) => {
-                if let Some(t) = self.remote_terminal(i, id) {
-                    t.feed(&data);
-                }
-            }
-            HostEvent::Msg(DaemonMsg::Exited { id }) => {
-                if let Some(t) = self.remote_terminal(i, id) {
-                    t.feed(&[]);
-                }
-            }
-            HostEvent::Msg(DaemonMsg::Cards(cards)) => self.sync_cards(i, cards),
-            HostEvent::Msg(DaemonMsg::MailSent(sent)) => {
-                for m in sent {
-                    let from = m.from.and_then(|f| self.session_node(i, f));
-                    if let Some(to) = self.session_node(i, m.to) {
-                        self.envelopes.push(super::Envelope { from, to, start: std::time::Instant::now() });
-                    }
-                }
-            }
-            HostEvent::Msg(DaemonMsg::Error { message }) => {
-                self.status = format!("{name}: {message}");
-            }
-            HostEvent::Msg(
-                DaemonMsg::Pong { .. } | DaemonMsg::Screen { .. } | DaemonMsg::CardCreated { .. } | DaemonMsg::Mail(_),
-            ) => {}
+        let local: Vec<TerminalInfo> = list.into_iter().filter(|t| t.addr.machine.is_local()).collect();
+        let ours = local.iter().filter(|t| t.labels.get("bg").is_some_and(|v| v == "1")).map(|t| t.addr.clone()).collect();
+        let shown = shown_terminals(local.iter(), ours);
+        if !local.iter().any(|t| t.is_live() && shown.contains(&t.addr)) && !self.created_default && self.last_canvas.is_none() {
+            self.created_default = true;
+            self.create_session(Machine::Local, None, cx);
         }
+        for t in local {
+            self.records.insert(t.addr.clone(), t);
+        }
+        self.canvas_dirty = true;
+    }
+
+    fn start_watch(&mut self, c: Arc<Client>, cx: &mut Context<Self>) {
+        let c2 = c.clone();
+        // Layout is flushed by the app (`flush_layout_soon`), so quitting knows of every write.
+        let o = st::Options { debounce: writes::NEVER, ..Default::default() };
+        self.run(cx, async move { State::watch(c2, o).await }, move |v, r, cx| match r {
+            Ok((state, events)) => v.watching(state, events, cx),
+            Err(e) => {
+                v.status = format!("reading the canvas: {}; trying again", remote::clean(&e.to_string()));
+                v.later(cx, RETRY, move |v, cx| v.start_watch(c, cx));
+            }
+        });
+    }
+
+    fn watching(&mut self, state: State, events: st::Events, cx: &mut Context<Self>) {
+        let now = st_now();
+        self.records = state.terminals().into_iter().map(|t| (t.addr.clone(), t)).collect();
+        // The first values; `Change::Attention` and the rest keep them current.
+        for a in self.records.keys() {
+            self.attn.insert(a.clone(), state.attention(a, now));
+            self.unread.insert(a.clone(), state.unread(a));
+            if state.resume_offered(a) {
+                self.offered.insert(a.clone());
+            }
+        }
+        self.state = Some(state.clone());
+        self.canvas_dirty = true;
+        // Terminals made here before the documents were read.
+        for (a, p) in std::mem::take(&mut self.place_later) {
+            self.place_new(a, p, cx);
+        }
+        if self.status.starts_with("Connected to herdr-core") {
+            self.status = "Click a terminal to type · scroll or drag to pan · pinch to zoom · ⌘/ for all keys".into();
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Some(c) = events.try_recv() {
+                    batch.push(c);
+                }
+                if this.update(cx, |v, cx| v.on_changes(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.refresh_machines(cx);
+        let s = state.clone();
+        self.run(cx, async move { s.view().await }, |v, r, cx| {
+            if let Ok(view) = r {
+                v.apply_view(&view);
+                // Left by a quit that outran its writes (any app on this
+                // core: only a starting app reads or clears it, so a
+                // running one never shows or loses another's).
+                if let Some(line) = unsaved_note(&view) {
+                    v.add_note(line);
+                    if let Some(s) = v.state.clone() {
+                        v.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view(UNSAVED_KEY, Value::Null).await }, |_, _, _| {});
+                    }
+                }
+            }
+        });
+        self.refresh_cards(Machine::Local, cx);
+        // canvas.json and the old daemon's cards, once.
+        let s = state.clone();
+        self.run(
+            cx,
+            async move {
+                let src = ImportSources::defaults();
+                let db = src.daemon_db.clone();
+                match s.import_needed(&src).await {
+                    // The old daemon's sessions aren't carried over: count
+                    // the ones still running there, from a copy.
+                    Ok(true) => s.import(src).await.map(|rep| Some((rep, db.and_then(|p| crate::olddaemon::running_sessions(&p))))),
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            },
+            |v, r, _| match r {
+                Ok(Some((rep, old))) if !rep.already => v.add_note(import_summary(&rep, old)),
+                Ok(_) => {}
+                Err(e) => v.status = format!("import: {}", remote::clean(&e.to_string())),
+            },
+        );
+    }
+
+    /// The camera and panels from `bg-view`.
+    fn apply_view(&mut self, view: &Value) {
+        if let Some(b) = view.get("minimap").and_then(Value::as_bool) {
+            self.show_minimap = b;
+        }
+        if let Some(b) = view.get("sidebar").and_then(Value::as_bool) {
+            self.show_sidebar = b;
+        }
+        let c = &view["camera"];
+        if let (Some(x), Some(y), Some(z)) = (c["x"].as_f64(), c["y"].as_f64(), c["zoom"].as_f64())
+            && x.is_finite()
+            && y.is_finite()
+            && z.is_finite()
+            && z > 0.
+        {
+            self.camera.pos = point(x as f32, y as f32);
+            self.camera.zoom = (z as f32).clamp(0.05, 8.0);
+            self.view_saved = (self.camera, Instant::now());
+        }
+    }
+
+    /// The camera into `bg-view`, at most once a second.
+    pub(super) fn save_camera_soon(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_none() || self.camera_pending || self.maximized.is_some() || self.view_saved.0 == self.camera {
+            return;
+        }
+        self.camera_pending = true;
+        let wait = Duration::from_secs(1).saturating_sub(self.view_saved.1.elapsed());
+        self.later(cx, wait, |v, cx| {
+            v.camera_pending = false;
+            let Some(s) = v.state.clone() else { return };
+            if v.maximized.is_some() || v.view_saved.0 == v.camera {
+                return;
+            }
+            v.view_saved = (v.camera, Instant::now());
+            let cam = v.camera;
+            v.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
+            });
+        });
+    }
+
+    /// minimap and sidebar into `bg-view`.
+    pub(super) fn save_prefs(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = super::sync::STILL_READING.into();
+            return;
+        };
+        let (m, b) = (self.show_minimap, self.show_sidebar);
+        self.run_write(
+            cx,
+            "the view",
+            &[writes::VIEW_LANE.to_string()],
+            async move {
+                s.set_view("minimap", m.into()).await?;
+                s.set_view("sidebar", b.into()).await
+            },
+            |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
+            },
+        );
+    }
+
+    /// A line for the dismissable box (under any already there).
+    fn add_note(&mut self, line: String) {
+        self.note = Some(match self.note.take() {
+            Some(n) => format!("{n}\n{line}"),
+            None => line,
+        });
+    }
+
+    /// On quit: what is still being written is noted first (the app may
+    /// be cut off), then the queued layout and the camera, within gpui's
+    /// quit timeout. The Dock's Quit and a logout come only here.
+    fn on_quit(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        let s = self.state.clone();
+        let what = self.writes.describe();
+        let cam = (self.camera != self.view_saved.0 && self.maximized.is_none()).then_some(self.camera);
+        cx.background_executor().spawn(async move {
+            if let Some(s) = s {
+                if !what.is_empty() {
+                    // Joined with another app's note, if it left one unread.
+                    let mut all = s.view().await.ok().map(|v| unsaved_list(&v)).unwrap_or_default();
+                    all.extend(what);
+                    all.dedup();
+                    #[cfg(feature = "screenshot")]
+                    eprintln!("quit: unsaved noted: {all:?}");
+                    let _ = s.set_view(UNSAVED_KEY, json!({"ms": st_now(), "what": all})).await;
+                }
+                let _ = s.flush().await;
+                if let Some(cam) = cam {
+                    let _ = s.set_view("camera", camera_json(cam)).await;
+                }
+            }
+        })
+    }
+
+    // ----- machines -----
+
+    /// Configured hosts become hc machines, added when missing. Nothing is
+    /// ever installed on a host.
+    fn ensure_hosts(&mut self, cx: &mut Context<Self>) {
+        for plan in HostPlan::configured() {
+            let row = self.machines.entry(plan.name.clone()).or_default();
+            row.configured = true;
+            row.ssh = plan.ssh.clone();
+            // One attempt (or retry chain) per host, across reconnects.
+            if self.adding.insert(plan.name.clone()) {
+                self.ensure_host(plan, cx);
+            }
+        }
+    }
+
+    fn ensure_host(&mut self, plan: HostPlan, cx: &mut Context<Self>) {
+        let Some(c) = self.hc.clone() else {
+            // Not connected: `connected` starts it again.
+            self.adding.remove(&plan.name);
+            return;
+        };
+        let name = plan.name.clone();
+        let reach = plan.reach.clone();
+        self.run(
+            cx,
+            async move {
+                match reach {
+                    Ok((reach, session)) => c.ensure_machine(&name, &reach, session.as_deref()).await.map_err(Ok),
+                    // Can't be added by the app; fine if hc has it already.
+                    Err(why) => match c.machines().await {
+                        Ok(ms) => ms.into_iter().find(|m| m.name == name).map(hc::Ensured::Existing).ok_or(Err(why)),
+                        Err(e) => Err(Ok(e)),
+                    },
+                }
+            },
+            move |v, r, cx| {
+                let row = v.machines.entry(plan.name.clone()).or_default();
+                let with_note = |line: String| match &plan.note {
+                    Some(n) => format!("{line} {n}"),
+                    None => line,
+                };
+                let mut retry = false;
+                match r {
+                    Ok(e) => {
+                        let info = e.machine().clone();
+                        row.problem = remote::machine_problem(&info).map(with_note);
+                        if let hc::Ensured::Added(_) = e {
+                            v.status = format!("Added {} to herdr-core", plan.name);
+                        }
+                        row.info = Some(info);
+                    }
+                    Err(Err(why)) => row.problem = Some(format!("{}: {why}", plan.name)),
+                    Err(Ok(e)) => {
+                        let line = with_note(remote::add_problem(&plan.name, &e));
+                        row.problem = Some(line.clone());
+                        v.status = line;
+                        retry = remote::add_retries(&e);
+                    }
+                }
+                if retry {
+                    v.later(cx, ADD_RETRY, move |v, cx| v.ensure_host(plan, cx));
+                } else {
+                    v.adding.remove(&plan.name);
+                }
+                v.canvas_dirty = true;
+            },
+        );
+    }
+
+    fn refresh_machines(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.hc.clone() else { return };
+        self.run(cx, async move { c.machines().await }, |v, r, cx| {
+            let Ok(ms) = r else { return };
+            for m in ms {
+                let name = m.name.clone();
+                v.set_machine(&name, Some(m));
+                v.refresh_cards(Machine::Named(name), cx);
+            }
+        });
+    }
+
+    fn set_machine(&mut self, name: &str, info: Option<MachineInfo>) {
+        let row = self.machines.entry(name.to_string()).or_default();
+        if let Some(m) = &info {
+            row.problem = remote::machine_problem(m).or_else(|| row.problem.take().filter(|_| !m.usable() && row.info.is_none()));
+        }
+        row.info = info;
+        if !row.configured && row.info.is_none() {
+            self.machines.remove(name);
+            // A pick of a machine that is gone goes with it.
+            if self.target_machine.as_ref().and_then(|m| m.on()) == Some(name) {
+                self.target_machine = None;
+            }
+        }
+        self.canvas_dirty = true;
+    }
+
+    /// How a terminal's machine reads when it can't take input: `None`
+    /// when it can.
+    pub(super) fn down_word(&self, a: &Addr) -> Option<&'static str> {
+        if self.hc.is_none() {
+            return Some("reconnecting…");
+        }
+        let name = a.machine.on()?;
+        let info = self.hc.as_ref().and_then(|c| c.machine(name)).or_else(|| self.machines.get(name).and_then(|r| r.info.clone()));
+        match remote::link_word(info.as_ref()) {
+            None if self.down_terms.contains(a) => Some("reconnecting…"),
+            w => w,
+        }
+    }
+
+    /// The name to show for a machine.
+    pub(super) fn machine_label(&self, m: &Machine) -> String {
+        match m {
+            Machine::Local => "local".into(),
+            Machine::Named(n) => remote::clean(n),
+        }
+    }
+
+    // ----- changes from the documents -----
+
+    pub(super) fn on_changes(&mut self, batch: Vec<Change>, cx: &mut Context<Self>) {
+        for c in batch {
+            match c {
+                Change::Regions { .. } | Change::Region { .. } => self.canvas_dirty = true,
+                Change::Cards { machine } => self.refresh_cards(machine, cx),
+                Change::Mail { to, from, .. } => {
+                    let from = from.and_then(|f| self.terminal_node(&f));
+                    if let Some(to) = self.terminal_node(&to) {
+                        self.envelopes.push(super::Envelope { from, to, start: Instant::now() });
+                    }
+                }
+                Change::Mailbox { terminal, unread } => {
+                    self.unread.insert(terminal, unread);
+                }
+                Change::Attention { terminal, attention } => self.on_attention(terminal, attention, cx),
+                Change::ResumeOffered { terminal } => {
+                    self.offered.insert(terminal);
+                }
+                Change::ResumeWithdrawn { terminal } => {
+                    self.offered.remove(&terminal);
+                }
+                Change::Restored { terminal, result } => {
+                    self.status = match result {
+                        Ok(()) => format!("Resumed in {terminal}"),
+                        Err(e) => format!("Resume in {terminal}: {}; it is a shell in the last folder", remote::clean(&e.to_string())),
+                    }
+                }
+                Change::Terminal { addr, change } => self.on_terminal(addr, change),
+                Change::Machine { name, link } => {
+                    let info = self.hc.as_ref().and_then(|c| c.machine(&name));
+                    let usable = info.as_ref().is_some_and(|m| m.usable());
+                    let gone = link.is_none();
+                    self.set_machine(&name, if gone { None } else { info });
+                    if usable {
+                        // Its terminals can be attached again, its cards read.
+                        self.attach_failed.retain(|a, _| a.machine.on() != Some(name.as_str()));
+                        self.refresh_cards(Machine::Named(name), cx);
+                    }
+                }
+                Change::WriteFailed { what, error } => {
+                    // "layout of <node key>": named as the canvas names it.
+                    let what = match what.strip_prefix("layout of ").map(|k| Key::Node(st::NodeRef::parse(k))).and_then(|k| self.node_by_key(&k)).and_then(|id| self.node_index(id)) {
+                        Some(i) => format!("the layout of {}", self.nodes[i].addr.as_ref().map(|a| self.addr_name(a)).unwrap_or_else(|| self.nodes[i].title.clone())),
+                        None => remote::clean(&what),
+                    };
+                    self.status = format!("Not saved: {what}: {}", remote::clean(&error.to_string()));
+                    #[cfg(feature = "screenshot")]
+                    eprintln!("write refused: {}", self.status);
+                    self.release_holds();
+                    self.stop_quitting();
+                }
+                Change::Resynced => {
+                    if let Some(s) = &self.state {
+                        self.records = s.terminals().into_iter().map(|t| (t.addr.clone(), t)).collect();
+                    }
+                    self.refresh_cards(Machine::Local, cx);
+                    let named: Vec<String> = self.machines.iter().filter(|(_, r)| r.info.as_ref().is_some_and(|m| m.usable())).map(|(n, _)| n.clone()).collect();
+                    for n in named {
+                        self.refresh_cards(Machine::Named(n), cx);
+                    }
+                    self.canvas_dirty = true;
+                }
+                Change::View { value } => self.on_view_open(&value, cx),
+                Change::Failed { why } => {
+                    self.status = format!("herdr-core: {}; connecting again", remote::clean(&why));
+                    self.state = None;
+                    self.hc = None;
+                    self.links.clear();
+                    // Drawn from the last read, dimmed, until it is read again.
+                    self.canvas_dirty = true;
+                    self.later(cx, RETRY, |v, cx| v.connect(cx));
+                }
+            }
+        }
+        self.sync_if_dirty(cx);
         cx.notify();
     }
 
-    fn forget_session(&mut self, i: usize, id: SessionId) {
-        self.hosts[i].unplaced.remove(&id);
-        self.hosts[i].infos.remove(&id);
-        self.hosts[i].attaching.remove(&id);
-        if let Some(nid) = self.hosts[i].nodes.remove(&id) {
-            self.remove_node(nid);
+    fn on_attention(&mut self, a: Addr, att: Attention, cx: &mut Context<Self>) {
+        // Finished while the user is looking at it: already seen.
+        let looking = self.user_focused && self.focused_node.is_some_and(|id| self.node_index(id).is_some_and(|i| self.nodes[i].addr.as_ref() == Some(&a)));
+        let seen = looking && att.needs_user && att.state == Shown::Done;
+        self.attn.insert(a.clone(), att);
+        if seen && let Some(s) = self.state.clone() {
+            let lanes = [writes::terminal_lane(&a)];
+            self.run_write(cx, "what you have seen", &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
         }
     }
 
-    /// Where a new session's node goes when it has no saved position: to the
-    /// right of the session that spawned it, below its siblings. `None` while
-    /// the parent's node hasn't arrived yet (snapshots come in any order).
-    fn default_pos(&self, i: usize, id: SessionId) -> Option<Point<f32>> {
-        let info = self.hosts[i].infos.get(&id);
-        if let Some(parent) = info.and_then(|s| s.parent)
-            && self.hosts[i].infos.contains_key(&parent)
-        {
-            let pi = self.session_node(i, parent).and_then(|nid| self.node_index(nid))?;
-            let p = &self.nodes[pi];
-            let y = self
-                .nodes
-                .iter()
-                .filter(|n| {
-                    n.remote.is_some_and(|(h, s)| h == i && s != id)
-                        && n.info.as_ref().and_then(|s| s.parent) == Some(parent)
-                        && !self.hosts[i].unplaced.contains(&n.remote.unwrap().1)
-                })
-                .map(|n| n.pos.y + n.shown_size().height + 40.)
-                .fold(p.pos.y, f32::max);
-            return Some(point(p.pos.x + p.size.width + 80., y));
-        }
-        let region = &self.regions[self.hosts[i].region];
-        let k = self.hosts[i].nodes.len() as f32;
-        Some(point(region.pos.x + 40. + 30. * k, region.pos.y + 60. + 30. * k))
-    }
-
-    /// Place nodes that were waiting for their parent's node.
-    fn place_unplaced(&mut self, i: usize) {
-        loop {
-            let ready = self.hosts[i].unplaced.iter().copied().find_map(|id| Some((id, self.default_pos(i, id)?)));
-            let Some((id, pos)) = ready else { break };
-            self.hosts[i].unplaced.remove(&id);
-            if let Some(ni) = self.session_node(i, id).and_then(|nid| self.node_index(nid)) {
-                self.nodes[ni].pos = pos;
-                self.apply_worker_default(ni);
-                self.save_layout(ni);
+    fn on_terminal(&mut self, addr: Addr, change: hc::Change) {
+        match change {
+            hc::Change::Created(t) => {
+                self.records.insert(addr, *t);
+                self.canvas_dirty = true;
             }
+            hc::Change::Restarted(t) => {
+                // A kept terminal came back (a new program): attach again.
+                self.records.insert(addr.clone(), *t);
+                self.links.remove(&addr);
+                self.down_terms.remove(&addr);
+                self.attach_failed.remove(&addr);
+                self.canvas_dirty = true;
+            }
+            hc::Change::Removed => {
+                // The record goes once the state agrees it is gone (it may
+                // ask hc first: a machine taken off says `removed` too).
+                self.links.remove(&addr);
+                if self.state.as_ref().is_none_or(|s| !s.terminals().iter().any(|t| t.addr == addr)) {
+                    self.records.remove(&addr);
+                }
+                self.canvas_dirty = true;
+            }
+            hc::Change::Labels(l) => {
+                if let Some(t) = self.records.get_mut(&addr) {
+                    t.labels = l;
+                }
+            }
+            hc::Change::Title(s) => {
+                if let Some(t) = self.records.get_mut(&addr) {
+                    t.title = s;
+                }
+            }
+            hc::Change::Size { cols, rows } => {
+                if let Some(t) = self.records.get_mut(&addr) {
+                    (t.cols, t.rows) = (cols, rows);
+                }
+            }
+            hc::Change::Status(s) => {
+                if let Some(t) = self.records.get_mut(&addr) {
+                    t.status = s;
+                }
+            }
+            hc::Change::Foreground(f) => {
+                if let Some(t) = self.records.get_mut(&addr) {
+                    t.foreground = f;
+                }
+            }
+            hc::Change::Finished(_) => {
+                if let Some(t) = self.records.get_mut(&addr) {
+                    t.state = "finished".into();
+                }
+                self.canvas_dirty = true;
+            }
+            hc::Change::Lost(_) | hc::Change::Other { .. } => {}
         }
     }
 
-    /// (Re)build a node's terminal from a daemon snapshot. A fresh libghostty
-    /// terminal replays the snapshot bytes, then live output continues.
-    fn install_snapshot(&mut self, i: usize, id: SessionId, cols: u16, rows: u16, data: &[u8]) {
-        let Some(conn) = &self.hosts[i].conn else { return };
-        let backend = Rc::new(RemotePty { tx: conn.sender(), id });
+    /// Read a machine's cards (archived ones too) for drawing.
+    pub(super) fn refresh_cards(&mut self, m: Machine, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        let m2 = m.clone();
+        self.run(cx, async move { s.cards(&m2, true).await }, move |v, r, _| {
+            if let Ok(cards) = r {
+                v.card_data.insert(m, cards);
+                v.canvas_dirty = true;
+            }
+        });
+    }
+
+    // ----- attached terminals -----
+
+    /// Attach a terminal (its first paint is the screen as it is).
+    pub(super) fn attach(&mut self, addr: Addr, cx: &mut Context<Self>) {
+        let Some(c) = self.hc.clone() else { return };
+        if !self.attaching.insert(addr.clone()) {
+            return;
+        }
+        let (cols, rows) = self.wanted_grid(&addr);
+        let a = addr.clone();
+        self.run(cx, async move { c.attach(&a, cols, rows).await }, move |v, r, cx| v.attached(addr, (cols, rows), r, cx));
+    }
+
+    fn attached(&mut self, addr: Addr, (cols, rows): (u16, u16), r: Result<hc::Terminal, hc::Error>, cx: &mut Context<Self>) {
+        self.attaching.remove(&addr);
+        let term = match r {
+            Ok(t) => Arc::new(t),
+            Err(e) => {
+                self.attach_failed.insert(addr.clone(), Instant::now());
+                if !matches!(e, hc::Error::NotFound { .. }) && !e.is_unreachable() {
+                    self.status = format!("attach {addr}: {}", remote::clean(&e.to_string()));
+                }
+                self.canvas_dirty = true;
+                // Tried again after the pause, even if nothing else happens.
+                self.later(cx, Duration::from_secs(5) + Duration::from_millis(100), |v, _| v.canvas_dirty = true);
+                return;
+            }
+        };
+        // It is attached: an earlier failure's line is stale.
+        if self.status.starts_with(&format!("attach {addr}:")) {
+            self.status.clear();
+        }
+        let Some(ni) = self.terminal_node(&addr).and_then(|id| self.node_index(id)) else { return };
+        if self.killed.contains(&addr) {
+            return;
+        }
+        let pty = Rc::new(HcPty::new(term.clone()));
         let (cw, ch) = self.cell;
-        let mut session = match TerminalSession::new(backend, cols, rows, cw, ch, false) {
+        let session = match TerminalSession::new(pty.clone(), cols, rows, cw, ch, false) {
             Ok(s) => s,
             Err(e) => {
                 self.status = format!("terminal: {e:#}");
                 return;
             }
         };
-        session.feed(data);
-        let name = self.hosts[i].spec.name.clone();
-        let info = self.hosts[i].infos.get(&id).cloned();
-        let existing = self.hosts[i].nodes.get(&id).and_then(|nid| self.node_index(*nid));
-        let node_size = self.terminal_node_size(cols, rows);
-        match existing {
-            Some(ni) => {
-                if let Some(ti) = self.session_of(ni) {
-                    self.terminals[ti] = session;
-                }
-                self.nodes[ni].size = node_size;
-                self.nodes[ni].badge = Some(name);
-                self.nodes[ni].info = info;
-            }
-            None => {
-                let ti = self.terminals.len();
+        match self.nodes[ni].kind {
+            NodeKind::Terminal { session: s } => self.terminals[s] = session,
+            _ => {
+                self.nodes[ni].kind = NodeKind::Terminal { session: self.terminals.len() };
                 self.terminals.push(session);
-                let saved = self.hosts[i].pending_pos.remove(&id);
-                let placed = saved.map(|l| point(l.x, l.y)).or_else(|| self.default_pos(i, id));
-                if placed.is_none() {
-                    self.hosts[i].unplaced.insert(id);
+            }
+        }
+        if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
+            self.nodes[ni].size = self.terminal_node_size(cols, rows);
+        }
+        if self.focused_node.is_none() {
+            let id = self.nodes[ni].id;
+            self.set_focused_node(Some(id));
+        }
+        self.link_gen += 1;
+        let epoch = self.link_gen;
+        let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+        self.links.insert(addr.clone(), TermLink { pty, epoch, _stop: stop_tx });
+        self.down_terms.remove(&addr);
+        // Output on the main thread, batching what has queued up so a
+        // burst becomes one redraw.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let first = futures_lite::future::or(async { term.recv().await }, async {
+                    let _ = stop_rx.recv().await;
+                    None
+                })
+                .await;
+                let Some(first) = first else { break };
+                let mut batch = vec![first];
+                while batch.len() < 256
+                    && let Some(o) = term.try_recv()
+                {
+                    batch.push(o);
                 }
-                let pos = placed.unwrap_or_else(|| point(self.regions[self.hosts[i].region].pos.x + 40., self.regions[self.hosts[i].region].pos.y + 60.));
-                let nid = self.next_id;
-                self.next_id += 1;
-                let mut node =
-                    Node::new(nid, format!("session {id}"), NodeKind::Terminal { session: ti }, pos, node_size, rgb(0xa6e3a1).into());
-                node.badge = Some(name);
-                node.remote = Some((i, id));
-                node.info = info;
-                let laid_out = saved.filter(|l| l.from_app);
-                if let Some(l) = laid_out {
-                    node.minimized = l.minimized;
-                    node.minimize_workers = l.minimize_workers;
-                    node.lock_workers = l.lock_workers;
+                let ended = batch.iter().any(|o| matches!(o, Output::Ended(_)));
+                if this.update(cx, |v, cx| v.on_output(&addr, epoch, batch, cx)).is_err() || ended {
+                    break;
                 }
-                self.nodes.push(node);
-                self.hosts[i].nodes.insert(id, nid);
-                let ni = self.nodes.len() - 1;
-                if laid_out.is_none() {
-                    self.apply_worker_default(ni);
+            }
+        })
+        .detach();
+    }
+
+    fn on_output(&mut self, addr: &Addr, epoch: u64, batch: Vec<Output>, cx: &mut Context<Self>) {
+        let Some(link) = self.links.get(addr).filter(|l| l.epoch == epoch) else { return };
+        let pty = link.pty.clone();
+        let Some(ni) = self.terminal_node(addr).and_then(|id| self.node_index(id)) else { return };
+        let NodeKind::Terminal { session: s } = self.nodes[ni].kind else { return };
+        let mut data: Vec<u8> = Vec::new();
+        for o in batch {
+            if let Output::Data(b) = o {
+                data.extend_from_slice(&b);
+                continue;
+            }
+            if !data.is_empty() {
+                self.terminals[s].feed(&std::mem::take(&mut data));
+            }
+            match o {
+                Output::Data(_) => {}
+                // Attached again after a reconnect: a fresh first paint follows.
+                Output::Restored => {
+                    let (cols, rows) = self.terminals[s].grid_size();
+                    let (cw, ch) = self.cell;
+                    if let Ok(t) = TerminalSession::new(pty.clone(), cols, rows, cw, ch, false) {
+                        self.terminals[s] = t;
+                    }
                 }
-                if laid_out.is_none() && placed.is_some() {
-                    self.save_layout(ni);
+                Output::LinkLost { maybe_lost } => {
+                    self.down_terms.insert(addr.clone());
+                    if maybe_lost > 0 {
+                        let had = self.lost_keys.get(addr).map_or(0, |l| l.0);
+                        self.lost_keys.insert(addr.clone(), (had.max(maybe_lost), None));
+                        self.status = format!("{}: line lost; the last {maybe_lost} typed bytes may not have arrived", self.machine_label(&addr.machine));
+                    }
                 }
-                self.place_unplaced(i);
-                if self.focused_node.is_none() {
-                    self.set_focused_node(Some(nid));
+                Output::LinkBack => {
+                    self.down_terms.remove(addr);
+                    if let Some(l) = self.lost_keys.get_mut(addr) {
+                        l.1 = Some(Instant::now());
+                    }
                 }
-                self.repin_cards(i);
+                // Another viewer resized it: follow, without resizing it back.
+                Output::Resize { cols, rows } => {
+                    let t = &mut self.terminals[s];
+                    pty.quietly(|| t.resize(cols, rows));
+                    let (c, r) = self.terminals[s].grid_size();
+                    if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
+                        self.nodes[ni].size = self.terminal_node_size(c, r);
+                    }
+                }
+                Output::Ended(_) => {
+                    self.terminals[s].feed(&[]);
+                    self.links.remove(addr);
+                    if let Some(t) = self.records.get_mut(addr) {
+                        t.state = "finished".into();
+                    }
+                }
+            }
+        }
+        if !data.is_empty() {
+            self.terminals[s].feed(&data);
+        }
+        cx.notify();
+    }
+
+    /// After typing into the focused terminal: say why keys weren't sent,
+    /// or clear a lost-keys note once typing goes through again.
+    pub(super) fn after_input(&mut self) {
+        let Some(a) = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.nodes[i].addr.clone()) else { return };
+        let Some(l) = self.links.get(&a) else {
+            match self.records.get(&a) {
+                Some(t) if !t.is_live() => self.status = "The program has ended (⌘W removes it)".into(),
+                _ => {
+                    self.status = format!("{} isn't attached yet (reconnecting): keys not sent", self.addr_name(&a));
+                    self.refused_shown = true;
+                }
+            }
+            return;
+        };
+        if let Some(e) = l.pty.take_refused() {
+            self.status = remote::refused_line(&e);
+            self.refused_shown = true;
+        } else if l.pty.take_sent() > 0 && self.down_word(&a).is_none() {
+            if self.refused_shown {
+                self.refused_shown = false;
+                self.status = format!("{} is back: typing goes through again", self.machine_label(&a.machine));
+            }
+            // The note stays a moment after the line is back, so it is seen;
+            // typing after that means the user has moved on.
+            if self.lost_keys.get(&a).is_some_and(|l| l.1.is_some_and(|t| t.elapsed() > Duration::from_secs(5))) {
+                self.lost_keys.remove(&a);
             }
         }
     }
 
-    /// A login shell at `pos`.
-    pub(super) fn create_session(&mut self, host: usize, pos: Point<f32>) {
-        let spec = match &crate::settings::get().shell {
-            // The configured shell is this machine's; other hosts use their .
-            Some(shell) if host == 0 => CreateSpec { program: shell.clone(), args: vec!["-l".into()], ..Default::default() },
-            _ => CreateSpec {
-                program: LOGIN_SHELL[0].into(),
-                args: LOGIN_SHELL[1..].iter().map(|s| s.to_string()).collect(),
-                ..Default::default()
-            },
-        };
-        self.create(host, Some(pos), spec);
+    /// The grid to attach a terminal at: as it was laid out, else as hc
+    /// runs it (unless that is hc's unwatched default), else the default.
+    fn wanted_grid(&self, a: &Addr) -> (u16, u16) {
+        let node = self.terminal_node(a).and_then(|id| self.node_index(id)).map(|i| &self.nodes[i]);
+        if let Some(n) = node
+            && let NodeKind::Terminal { session } = n.kind
+        {
+            return self.terminals[session].grid_size();
+        }
+        if let Some(g) = node.and_then(|n| n.saved.grid) {
+            return g;
+        }
+        match self.records.get(a).map(|t| (t.cols, t.rows)) {
+            Some((c, r)) if c >= 10 && r >= 3 && (c, r) != (200, 120) => (c, r),
+            _ => DEFAULT_GRID,
+        }
     }
 
-    /// Ask the daemon for a session. `pos` None: place it like an agent's
-    /// spawn (next to its parent, if it has one).
-    fn create(&mut self, host: usize, pos: Option<Point<f32>>, mut spec: CreateSpec) {
-        if self.hosts[host].conn.is_none() {
-            self.status = format!("{} is offline", self.hosts[host].spec.name);
+    /// Node id of a terminal's node, if it's on the canvas.
+    pub(super) fn terminal_node(&self, a: &Addr) -> Option<usize> {
+        self.nodes.iter().find(|n| n.addr.as_ref() == Some(a)).map(|n| n.id)
+    }
+
+    // ----- what a terminal says about itself -----
+
+    pub(super) fn record_of(&self, n: &super::Node) -> Option<&TerminalInfo> {
+        self.records.get(n.addr.as_ref()?)
+    }
+
+    /// `bg.name`, if set.
+    pub(super) fn term_name(&self, n: &super::Node) -> Option<String> {
+        self.record_of(n)?.labels.get("bg.name").filter(|s| !s.is_empty()).map(|s| remote::clean(s))
+    }
+
+    pub(super) fn role_of(&self, n: &super::Node) -> Option<String> {
+        self.record_of(n)?.labels.get("bg.role").filter(|s| !s.is_empty()).map(|s| remote::clean(s))
+    }
+
+    pub(super) fn tags_of(&self, n: &super::Node) -> Vec<String> {
+        self.record_of(n)
+            .and_then(|t| t.labels.get("bg.tags"))
+            .map(|t| t.split(',').filter(|s| !s.is_empty()).map(remote::clean).collect())
+            .unwrap_or_default()
+    }
+
+    /// The terminal that started this one (hc's `parent`, as this machine reads it).
+    pub(super) fn parent_of(&self, n: &super::Node) -> Option<Addr> {
+        Addr::parse(self.record_of(n)?.parent.as_deref()?)
+    }
+
+    pub(super) fn attention_of(&self, n: &super::Node) -> Option<&Attention> {
+        self.attn.get(n.addr.as_ref()?)
+    }
+
+    /// A terminal's name for messages: `bg.name`, else its address.
+    pub(super) fn addr_name(&self, a: &Addr) -> String {
+        self.records.get(a).and_then(|t| t.labels.get("bg.name")).filter(|s| !s.is_empty()).map(|s| remote::clean(s)).unwrap_or_else(|| a.to_string())
+    }
+
+    // ----- making things -----
+
+    /// A login shell on `m`, at `pos` (`None`: placed automatically).
+    pub(super) fn create_session(&mut self, m: Machine, pos: Option<Point<f32>>, cx: &mut Context<Self>) {
+        let argv: Vec<String> = match &crate::settings::get().shell {
+            // The configured shell is this machine's; other machines use their own.
+            Some(shell) if m.is_local() => vec![shell.clone(), "-l".into()],
+            _ => LOGIN_SHELL.iter().map(|s| s.to_string()).collect(),
+        };
+        let spec = Spec { machine: m, argv, ..Default::default() };
+        self.create(pos, spec, cx);
+    }
+
+    /// Start a terminal. `pos` None: place it like an agent's spawn (next
+    /// to its parent, if it has one).
+    pub(super) fn create(&mut self, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
+        let Some(c) = self.hc.clone() else {
+            self.status = "Not connected to herdr-core yet".into();
+            return;
+        };
+        if let Some(w) = spec.machine.on().and_then(|m| remote::link_word(self.hc.as_ref().and_then(|c| c.machine(m)).as_ref())) {
+            self.status = format!("{} is {w}", self.machine_label(&spec.machine));
             return;
         }
-        if spec.cols == 0 || spec.rows == 0 {
-            (spec.cols, spec.rows) = DEFAULT_GRID;
+        // Marks terminals Battleground made, so it lists and cleans up only these.
+        spec.labels.insert("bg".into(), "1".into());
+        // A shell comes back in the same folder if the program is lost (crash, reboot).
+        spec.keep = true;
+        // Agents talk with mail, not hc's notes; workers outlive their orchestrator.
+        spec.no_notify = true;
+        spec.outlive_parent = true;
+        spec.size.get_or_insert(DEFAULT_GRID);
+        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "battleground")] {
+            spec.env.entry(k.into()).or_insert_with(|| v.into());
         }
-        if let Some(p) = pos {
-            spec.meta = Layout { from_app: true, ..Layout::at(p.x, p.y) }.encode();
+        if spec.machine.is_local() {
+            spec.cwd = spec.cwd.or_else(|| std::env::var("HOME").ok());
+            // `bgr` is built next to the app.
+            if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+                let path = std::env::var("PATH").unwrap_or_default();
+                spec.env.entry("PATH".into()).or_insert_with(|| format!("{}:{path}", dir.display()));
+            }
         }
-        self.hosts[host].pending_creates.push_back(pos);
-        self.send(host, ClientMsg::Create(spec));
+        self.run(cx, async move { c.create(&spec).await }, move |v, r, cx| match r {
+            Ok(t) => {
+                let a = t.addr.clone();
+                v.records.insert(a.clone(), t);
+                if let Some(p) = pos {
+                    v.pending_pos.insert(a.clone(), p);
+                    v.place_new(a, p, cx);
+                }
+                v.canvas_dirty = true;
+            }
+            Err(e) => v.status = format!("start: {}", remote::clean(&e.to_string())),
+        });
+    }
+
+    /// Give a terminal made here a real entry where it was put.
+    fn place_new(&mut self, a: Addr, p: Point<f32>, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            // Placed once the documents are read (`watching`).
+            self.place_later.insert(a, p);
+            return;
+        };
+        let Some(r) = s.node_of(&a) else { return };
+        let (w, h) = (DEFAULT_GRID.0 as f32 * self.cell.0, DEFAULT_GRID.1 as f32 * self.cell.1);
+        let center = (p.x as f64 + w as f64 / 2., p.y as f64 + h as f64 / 2.);
+        let lanes = [writes::node_lane(&r), writes::FLUSH_LANE.to_string()];
+        self.run_write(
+            cx,
+            format!("the place of {a}"),
+            &lanes,
+            async move {
+                let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
+                s.place(&r, &target, Some((p.x as f64, p.y as f64))).await
+            },
+            |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("Not placed: {}", remote::clean(&e.to_string()));
+                }
+            },
+        );
     }
 
     /// Start Claude Code in a login shell. With an orchestrator focused, the
     /// new agent is its worker and goes next to it; otherwise it goes in the
     /// middle of the view.
-    pub(super) fn start_agent(&mut self, orchestrator: bool, prompt: String) {
-        if self.hosts.is_empty() {
-            self.status = "No daemon (BG_NO_DAEMON is set)".into();
+    pub(super) fn start_agent(&mut self, orchestrator: bool, prompt: String, cx: &mut Context<Self>) {
+        if self.hc.is_none() {
+            self.status = "No herdr-core (BG_NO_DAEMON is set, or not connected yet)".into();
             return;
         }
-        let host = self.current_host();
+        let m = self.current_machine();
         let focused = self.focused_node.and_then(|id| self.node_index(id)).map(|ni| &self.nodes[ni]);
-        let focused_info = focused.filter(|n| n.remote.is_some_and(|(h, _)| h == host)).and_then(|n| n.info.clone());
-        let parent = focused_info
+        let focused_rec = focused.filter(|n| n.addr.as_ref().is_some_and(|a| a.machine == m)).and_then(|n| self.record_of(n)).cloned();
+        let parent = focused_rec
             .as_ref()
-            .filter(|s| !orchestrator && s.role.as_deref() == Some("orchestrator"))
-            .map(|s| s.id);
+            .filter(|t| !orchestrator && t.labels.get("bg.role").map(String::as_str) == Some("orchestrator"))
+            .map(|t| t.addr.clone());
         let role = if orchestrator { "orchestrator" } else if parent.is_some() { "worker" } else { "agent" };
-        let count = self.hosts[host].infos.values().filter(|s| s.role.as_deref() == Some(role)).count();
+        let count = self.records.values().filter(|t| t.addr.machine == m && t.labels.get("bg.role").map(String::as_str) == Some(role)).count();
         let short = match role {
             "orchestrator" => "orch",
             r => r,
         };
-        // With Battleground's hooks (state, mail, resume after a daemon restart)
-        // when `bgr` is on PATH; the daemon puts it there.
         // The inner script runs in the user's login shell (their PATH). It adds
-        // the hooks for Claude when `bgr` is on PATH (the daemon puts it there).
+        // Battleground's hooks for Claude when `bgr` is on PATH.
         const OUTER: &str = r#"s=$1; shift; exec "${SHELL:-/bin/sh}" -lc "$s" bg-agent "$@""#;
         const INNER: &str = r#"c=$1; shift; if [ "${c##*/}" = claude ] && s=$(bgr hook claude --print-settings 2>/dev/null); then exec "$c" --settings "$s" "$@"; else exec "$c" "$@"; fi"#;
         let agent = &crate::settings::get().agent;
-        let mut args = vec!["-c".to_string(), OUTER.into(), "sh".into(), INNER.into()];
-        args.extend(agent.iter().cloned());
-        // Claude's flags, so its resume command after a daemon restart keeps them.
-        let env = match agent[0].rsplit('/').next() {
-            Some("claude") => vec![(battleground_proto::ENV_CLAUDE_FLAGS.to_string(), json_strings(&agent[1..]))],
-            _ => Vec::new(),
-        };
+        let mut argv = vec!["/bin/sh".to_string(), "-c".into(), OUTER.into(), "sh".into(), INNER.into()];
+        argv.extend(agent.iter().cloned());
+        // The agent's flags and program, so its resume command keeps them.
+        let mut env = BTreeMap::new();
+        env.insert(battleground_harness::ENV_LAUNCH_FLAGS.to_string(), json_strings(&agent[1..]));
+        env.insert(battleground_harness::ENV_LAUNCH_PROGRAM.to_string(), agent[0].clone());
         if !prompt.trim().is_empty() {
-            args.push(prompt.trim().to_string());
+            argv.push(prompt.trim().to_string());
         }
-        let spec = CreateSpec {
-            program: "/bin/sh".into(),
-            args,
-            name: format!("{short}-{}", count + 1),
-            role: Some(role.into()),
-            parent,
+        let name = format!("{short}-{}", count + 1);
+        let mut labels = BTreeMap::new();
+        labels.insert("bg.name".to_string(), name.clone());
+        labels.insert("bg.role".to_string(), role.to_string());
+        // Work where the focused agent works.
+        let cwd = focused_rec.and_then(|t| t.foreground.map(|f| f.cwd).filter(|p| !p.is_empty()).or(Some(t.cwd)).filter(|p| !p.is_empty()));
+        let spec = Spec {
+            machine: m,
+            argv,
             env,
-            // Work where the focused agent works.
-            cwd: focused_info.map(|s| s.pwd).filter(|p| !p.is_empty()),
+            labels,
+            cwd,
+            parent: parent.clone().map(Parent::Of).unwrap_or_default(),
             ..Default::default()
         };
         let pos = if parent.is_some() {
@@ -525,17 +1044,17 @@ impl CanvasView {
             let c = self.camera.screen_to_world(point(w / 2., h / 2.));
             Some(point(c.x - 300., c.y - 200.))
         };
-        self.status = format!("Starting {role} {}…", spec.name);
-        self.create(host, pos, spec);
+        self.status = format!("Starting {role} {name}…");
+        self.create(pos, spec, cx);
     }
 
     /// Open terminal-browser in a new node. It always runs on this machine:
-    /// it needs a local, headed session (over ssh it lags). When a node on a
-    /// remote host is focused, its network requests go through that host
-    /// (`--ssh`), so `localhost:3000` is the remote agent's dev server.
-    pub(super) fn start_browser(&mut self, url: String) {
-        if self.hosts.is_empty() {
-            self.status = "No daemon (BG_NO_DAEMON is set)".into();
+    /// it needs a local, headed session (over ssh it lags). When a node on
+    /// another machine is focused, its network requests go through that
+    /// machine (`--ssh`), so `localhost:3000` is the remote agent's dev server.
+    pub(super) fn start_browser(&mut self, url: String, cx: &mut Context<Self>) {
+        if self.hc.is_none() {
+            self.status = "No herdr-core (BG_NO_DAEMON is set, or not connected yet)".into();
             return;
         }
         let url = match url.trim() {
@@ -543,181 +1062,88 @@ impl CanvasView {
             u if u.chars().all(|c| c.is_ascii_digit()) => format!("localhost:{u}"),
             u => u.to_string(),
         };
-        let remote = self
-            .focused_node
-            .and_then(|id| self.node_index(id))
-            .and_then(|ni| self.nodes[ni].remote)
-            .map(|(h, _)| h)
-            .filter(|&h| h != 0)
-            .map(|h| &self.hosts[h].spec);
-        let link = remote.and_then(|s| s.link_id()).map(str::to_string);
-        let via = match &link {
-            Some(_) => remote.map(|s| s.name.clone()),
-            None => remote.and_then(|s| s.ssh_target()).map(str::to_string),
+        let remote = self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].addr.clone()).and_then(|a| a.machine.on().map(String::from));
+        // The ssh destination: from the config, else the one hc dials.
+        let dest = remote.and_then(|m| {
+            self.machines.get(&m).and_then(|r| r.ssh.clone()).or_else(|| self.hc.as_ref().and_then(|c| c.machine(&m)).filter(|i| !i.via && !i.target.is_empty()).map(|i| (i.target, None)))
+        });
+        let (via, port) = match dest {
+            Some((d, p)) => (Some(d), p),
+            None => (None, None),
         };
-        let args = match &link {
-            // iroh host: this session runs its own SOCKS proxy whose connections
-            // are made on that host, and the browser goes through it. Needs a
-            // terminal-browser that takes --socks-port.
-            Some(id) => vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc '
-                id=$1; shift
-                f=$(mktemp); battleground-link socks "$id" > "$f" & socks=$!
-                trap "kill $socks 2>/dev/null; rm -f $f" EXIT
-                while [ ! -s "$f" ]; do kill -0 $socks 2>/dev/null || { echo "battleground-link socks failed"; sleep 5; exit 1; }; sleep 0.1; done
-                terminal-browser open "$@" --socks-port="$(head -1 "$f")"' terminal-browser "$@""#.to_string(), "sh".into(), id.clone(), url.clone()],
-            None => {
-                let mut args = vec!["-c".to_string(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.to_string(), "sh".into(), url.clone()];
-                if let Some(target) = &via {
-                    args.extend(["--ssh".to_string(), target.clone()]);
-                }
-                args
-            }
-        };
-        let count = self.hosts[0].infos.values().filter(|s| s.tags.iter().any(|t| t == "browser")).count();
-        let spec = CreateSpec {
-            program: "/bin/sh".into(),
-            args,
-            cols: crate::settings::get().browser.cols,
-            rows: crate::settings::get().browser.rows,
-            name: format!("browser-{}", count + 1),
-            tags: vec!["browser".into()],
-            ..Default::default()
-        };
+        let mut argv = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.into(),
+            "sh".into(),
+            url.clone(),
+        ];
+        if let Some(target) = &via {
+            argv.extend(["--ssh".to_string(), target.clone()]);
+        }
+        let count = self.records.values().filter(|t| t.labels.get("bg.tags").is_some_and(|g| g.split(',').any(|x| x == "browser"))).count();
+        let b = &crate::settings::get().browser;
+        let mut labels = BTreeMap::new();
+        labels.insert("bg.name".to_string(), format!("browser-{}", count + 1));
+        labels.insert("bg.tags".to_string(), "browser".to_string());
+        let spec = Spec { machine: Machine::Local, argv, labels, size: Some((b.cols, b.rows)), ..Default::default() };
         let (w, h) = self.last_viewport;
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
-        self.status = match via {
-            Some(t) => format!("Opening {url} (through {t})…"),
-            None => format!("Opening {url}…"),
+        self.status = match (via, port) {
+            // terminal-browser's --ssh takes user@host only.
+            (Some(t), Some(p)) => format!("Opening {url} (through {}; its port {} isn't passed: terminal-browser takes no port, so set it in ~/.ssh/config)…", remote::clean(&t), remote::clean(&p)),
+            (Some(t), None) => format!("Opening {url} (through {})…", remote::clean(&t)),
+            (None, _) => format!("Opening {url}…"),
         };
-        self.create(0, Some(point(c.x - 480., c.y - 300.)), spec);
+        self.create(Some(point(c.x - 480., c.y - 300.)), spec, cx);
     }
 
     /// A card: pinned to the focused terminal when `pin` (and one is focused),
     /// else in the middle of the view.
-    pub(super) fn add_card(&mut self, color: CardColor, text: String, pin: bool) {
-        if self.hosts.is_empty() {
-            self.status = "No daemon (BG_NO_DAEMON is set)".into();
+    pub(super) fn add_card(&mut self, color: &str, text: String, pin: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = "Not connected to herdr-core yet".into();
             return;
-        }
-        let target = if pin { self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].remote) } else { None };
-        let host = target.map(|(h, _)| h).unwrap_or_else(|| self.current_host());
-        self.send(host, ClientMsg::AddCard { text, color, session: target.map(|(_, id)| id), author: None, meta: String::new() });
+        };
+        let target = if pin { self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].addr.clone()) } else { None };
+        let mut new = NewCard { text, color: color.into(), size: Some((CARD_SIZE.0 as f64, CARD_SIZE.1 as f64)), ..Default::default() };
+        let on = match &target {
+            Some(a) => {
+                // New pins fan out above the node's top-right corner.
+                let anchor = self.terminal_node(a).and_then(|id| self.node_index(id));
+                let (aw, k) = anchor.map(|ai| (self.nodes[ai].size.width, self.nodes.iter().filter(|n| n.pin.is_some_and(|p| p.anchor == self.nodes[ai].id)).count())).unwrap_or((600., 0));
+                let dx = aw - CARD_SIZE.0 - 12. - k as f32 * (CARD_SIZE.0 + 10.);
+                new.pin = Some((a.id.clone(), dx as f64, (-CARD_SIZE.1 + 8.) as f64));
+                a.machine.clone()
+            }
+            None => {
+                let (vw, vh) = self.last_viewport;
+                let p = self.camera.screen_to_world(point(vw / 2. - CARD_SIZE.0 / 2., vh / 2. - CARD_SIZE.1 / 2.));
+                let center = (p.x as f64 + CARD_SIZE.0 as f64 / 2., p.y as f64 + CARD_SIZE.1 as f64 / 2.);
+                let r = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(Machine::Local));
+                let m = r.machine.clone();
+                new.region = Some((r, Some((p.x as f64, p.y as f64))));
+                m
+            }
+        };
+        self.run_write(cx, "a card", &[], async move { s.add_card(&on, new).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("card: {}", remote::clean(&e.to_string()));
+                v.stop_quitting();
+            }
+        });
     }
 
-
-    /// Persist a node's position in the daemon so it comes back on reattach.
-    /// Pinned cards store their offset from the node they follow.
-    pub(super) fn save_layout(&mut self, node_index: usize) {
-        let n = &self.nodes[node_index];
-        let minimized = n.minimized;
-        let card_size = Some((n.size.width, n.size.height));
-        if let Some((host, id)) = n.remote {
-            let layout = Layout {
-                x: n.pos.x,
-                y: n.pos.y,
-                minimized: n.minimized,
-                minimize_workers: n.minimize_workers,
-                lock_workers: n.lock_workers,
-                from_app: true,
-                size: None,
-            };
-            self.send(host, ClientMsg::SetMeta { id, meta: layout.encode() });
-        }
-        if let Some((host, id)) = n.card {
-            let anchor = n.pin.and_then(|p| self.node_index(p.anchor).map(|ai| (ai, p)));
-            let meta = match anchor {
-                Some((ai, mut pin)) => {
-                    let a = self.nodes[ai].pos;
-                    pin.offset = point(n.pos.x - a.x, n.pos.y - a.y);
-                    self.nodes[node_index].pin = Some(pin);
-                    Layout { minimized, from_app: true, size: card_size, ..Layout::at(pin.offset.x, pin.offset.y) }.encode()
-                }
-                None => Layout { minimized: n.minimized, from_app: true, size: card_size, ..Layout::at(n.pos.x, n.pos.y) }.encode(),
-            };
-            self.send(host, ClientMsg::SetCardMeta { id, meta });
-        }
-    }
-
-    /// Make the canvas's cards for host `i` match the daemon's list.
-    fn sync_cards(&mut self, i: usize, cards: Vec<Card>) {
-        let (mut archived, cards): (Vec<Card>, Vec<Card>) = cards.into_iter().partition(|c| c.archived);
-        archived.reverse();
-        self.hosts[i].archived = archived;
-        let live: HashSet<CardId> = cards.iter().map(|c| c.id).collect();
-        let gone: Vec<CardId> = self.hosts[i].cards.keys().filter(|id| !live.contains(id)).copied().collect();
-        for id in gone {
-            if let Some((nid, _)) = self.hosts[i].cards.remove(&id) {
-                self.remove_node(nid);
+    /// The orchestrator (or the user) mails someone; the envelope flies when
+    /// the mailbox changes.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    pub(super) fn send_mail(&mut self, from: Addr, to: Address, body: String, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        self.run_write(cx, "a message", &[], async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("mail: {}", remote::clean(&e.to_string()));
             }
-        }
-        for card in cards {
-            let author = card
-                .author
-                .and_then(|a| self.hosts[i].infos.get(&a))
-                .map(|s| if s.name.is_empty() { format!("session {}", s.id) } else { s.name.clone() });
-            if let Some(ni) = self.hosts[i].cards.get(&card.id).and_then(|(nid, _)| self.node_index(*nid)) {
-                let n = &mut self.nodes[ni];
-                n.title = card_heading(card.color, &card.text);
-                n.kind = NodeKind::Card { todo: card.color == CardColor::Blue, body: card.text };
-                n.accent = card_color(card.color);
-                n.badge = author;
-                continue;
-            }
-            let nid = self.next_id;
-            self.next_id += 1;
-            let layout = Layout::decode(&card.meta);
-            let saved = layout.map(|l| point(l.x, l.y));
-            let (w, h) = layout.and_then(|l| l.size).unwrap_or(CARD_SIZE);
-            let pos = match (card.session, saved) {
-                (None, Some(p)) => p,
-                (None, None) => {
-                    let (vw, vh) = self.last_viewport;
-                    self.camera.screen_to_world(point(vw / 2. - w / 2., vh / 2. - h / 2.))
-                }
-                // Pinned: placed by `repin_cards`.
-                (Some(_), _) => point(0., 0.),
-            };
-            let mut node = Node::new(
-                nid,
-                card_heading(card.color, &card.text),
-                NodeKind::Card { todo: card.color == CardColor::Blue, body: card.text },
-                pos,
-                size(w, h),
-                card_color(card.color),
-            );
-            node.badge = author;
-            node.card = Some((i, card.id));
-            node.minimized = layout.is_some_and(|l| l.minimized);
-            if let (Some(_), Some(offset)) = (card.session, saved) {
-                node.pin = Some(Pin { anchor: usize::MAX, offset });
-            }
-            self.nodes.push(node);
-            self.hosts[i].cards.insert(card.id, (nid, card.session));
-        }
-        self.repin_cards(i);
-    }
-
-    /// Attach pinned cards to their session's node once it exists. New pins
-    /// fan out above the node's top-right corner.
-    fn repin_cards(&mut self, i: usize) {
-        let cards: Vec<(usize, SessionId)> =
-            self.hosts[i].cards.values().filter_map(|(nid, s)| Some((*nid, (*s)?))).collect();
-        let mut fanned: HashMap<usize, usize> = HashMap::new();
-        for (nid, sid) in cards {
-            let (Some(ci), Some(anchor)) = (self.node_index(nid), self.session_node(i, sid)) else { continue };
-            let Some(ai) = self.node_index(anchor) else { continue };
-            let k = fanned.entry(anchor).or_default();
-            match &mut self.nodes[ci].pin {
-                Some(p) if p.anchor == anchor => {}
-                Some(p) if p.anchor == usize::MAX => p.anchor = anchor,
-                _ => {
-                    let aw = self.nodes[ai].size.width;
-                    let offset = point(aw - CARD_SIZE.0 - 12. - *k as f32 * (CARD_SIZE.0 + 10.), -CARD_SIZE.1 + 8.);
-                    self.nodes[ci].pin = Some(Pin { anchor, offset });
-                    *k += 1;
-                }
-            }
-        }
+        });
     }
 
     pub(super) fn remove_node(&mut self, node_id: usize) {
@@ -730,29 +1156,99 @@ impl CanvasView {
             }
             self.selected.retain(|&id| id != node_id);
             self.drag = None;
-            self.nodes.remove(ni);
+            let n = self.nodes.remove(ni);
+            if let Some(k) = &n.key {
+                self.node_keys.remove(k);
+            }
+            if let Some(a) = &n.addr {
+                self.links.remove(a);
+            }
         }
     }
 
-    /// The host a new thing should go on: the focused node's, else the one
-    /// whose region is under the view center, else this machine.
-    pub(super) fn current_host(&self) -> usize {
+    /// The machine a new thing should go on: the one picked in the
+    /// sidebar (until a node is clicked), else the focused node's, else the
+    /// one whose region is under the view center, else this machine.
+    pub(super) fn current_machine(&self) -> Machine {
+        if let Some(m) = &self.target_machine {
+            return m.clone();
+        }
         let focused = self.focused_node.and_then(|id| self.node_index(id));
         let (w, h) = self.last_viewport;
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
         focused
-            .and_then(|ni| self.nodes[ni].remote.or(self.nodes[ni].card).map(|(h, _)| h))
-            .or_else(|| {
-                self.hosts.iter().position(|host| {
-                    let r = &self.regions[host.region];
-                    c.x >= r.pos.x && c.x <= r.pos.x + r.size.width && c.y >= r.pos.y && c.y <= r.pos.y + r.size.height
-                })
-            })
-            .unwrap_or(0)
+            .and_then(|ni| self.nodes[ni].addr.as_ref().map(|a| a.machine.clone()).or_else(|| self.nodes[ni].card.as_ref().map(|c| c.machine.clone())))
+            .or_else(|| self.regions.iter().rev().find(|r| super::workspaces::contains(r, c)).map(|r| r.key.machine.clone()))
+            .unwrap_or(Machine::Local)
     }
 
-    /// ⌘T: new terminal on the focused node's host (or this machine).
-    /// ⌘W: close the focused terminal (kills its session) or card.
+    /// A MACHINES row clicked: new terminals and agents go there.
+    pub(super) fn pick_machine(&mut self, m: Machine) {
+        self.status = format!("⌘T and new agents go to {} until you focus a node", self.machine_label(&m));
+        self.target_machine = Some(m);
+    }
+
+    /// "+ terminal" on a MACHINES row: a shell there, in the middle of the view.
+    pub(super) fn new_terminal_on(&mut self, m: Machine, cx: &mut Context<Self>) {
+        let (w, h) = self.last_viewport;
+        let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+        self.target_machine = Some(m.clone());
+        self.create_session(m, Some(point(c.x - 300., c.y - 200.)), cx);
+    }
+
+    /// The user saw this node: a counted `done` becomes idle.
+    pub(super) fn mark_seen(&mut self, node_id: usize, cx: &mut Context<Self>) {
+        self.source_seen(node_id);
+        let Some(a) = self.node_index(node_id).and_then(|i| self.nodes[i].addr.clone()) else { return };
+        let counted = self.attn.get(&a).is_some_and(|x| x.needs_user && x.state == Shown::Done);
+        let Some(s) = self.state.clone().filter(|_| counted) else { return };
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, "what you have seen", &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
+    }
+
+    /// Dismiss an agent's `bgr need-user`.
+    pub(super) fn dismiss_need_user(&mut self, a: &Addr, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        let a = a.clone();
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, "a dismissed request", &lanes, async move { s.declare(&a, None).await }, |v, r, _| {
+            v.status = match r {
+                Ok(()) => "Dismissed".into(),
+                Err(e) => format!("dismiss: {}", remote::clean(&e.to_string())),
+            }
+        });
+    }
+
+    /// A click on a resume button: type the saved command (`go`), or dismiss it.
+    pub(super) fn resume(&mut self, a: &Addr, go: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        let a = a.clone();
+        self.status = if go { format!("Resuming in {a}…") } else { "Resume dismissed".into() };
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, "a resume", &lanes, async move { s.resume(&a, go).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("resume: {}", remote::clean(&e.to_string()));
+            }
+        });
+    }
+
+    /// "Resume all" on one machine.
+    pub(super) fn resume_all(&mut self, m: Machine, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        self.status = format!("Resuming every offered terminal on {}…", self.machine_label(&m));
+        self.run_write(cx, "a resume", &[], async move { s.resume_all(&m).await }, |v, r, _| {
+            v.status = match r {
+                Ok(done) => {
+                    let failed = done.iter().filter(|(_, r)| r.is_err()).count();
+                    format!("Resumed {} terminal(s){}", done.len() - failed, if failed > 0 { format!(", {failed} failed") } else { String::new() })
+                }
+                Err(e) => format!("resume all: {}", remote::clean(&e.to_string())),
+            }
+        });
+    }
+
+    /// ⌘T: new terminal on the focused node's machine (or this one).
+    /// ⌘W: close the focused terminal (ends its program) or archive the card.
     /// ⌘B: drop a red "blocked" card on the focused terminal.
     /// ⌘J: jump to the next node that needs you.
     /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
@@ -768,7 +1264,7 @@ impl CanvasView {
             ("k", false) => self.toggle_palette(),
             ("\\", false) => {
                 self.show_sidebar = !self.show_sidebar;
-                self.save_prefs();
+                self.save_prefs(cx);
             }
             ("l", false) => {
                 self.layout_keys = true;
@@ -789,15 +1285,24 @@ impl CanvasView {
                     self.toggle_maximize(id);
                 }
             }
+            ("f", true) => {
+                self.fleet.hud = !self.fleet.hud;
+                self.status = format!("Fleet HUD {}", if self.fleet.hud { "on" } else { "off (⌘⇧F)" });
+            }
+            ("w", false) if fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
+                if let Some(id) = fid {
+                    self.close_run_node(id);
+                }
+            }
             (_, true) => return false,
-            _ if self.hosts.is_empty() => return false,
+            _ if self.hc.is_none() => return false,
             _ => return self.handle_host_key(ks, cx),
         }
         cx.notify();
         true
     }
 
-    /// ⌘T, ⌘W, ⌘J, ⌘B: keys that need a daemon connection.
+    /// ⌘T, ⌘W, ⌘J, ⌘B: keys that need herdr-core.
     fn handle_host_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         if self.maximized.is_some() {
             // Leave the full-window view before acting on the canvas.
@@ -808,42 +1313,167 @@ impl CanvasView {
             "t" => {
                 let (w, h) = self.last_viewport;
                 let c = self.camera.screen_to_world(point(w / 2., h / 2.));
-                let host = self.current_host();
-                self.create_session(host, point(c.x - 300., c.y - 200.));
+                let m = self.current_machine();
+                self.create_session(m, Some(point(c.x - 300., c.y - 200.)), cx);
             }
             "w" => {
                 let Some(ni) = focused else { return true };
                 let nid = self.nodes[ni].id;
                 if self.nodes[ni].card.is_some() {
                     // Cards are archived, not deleted (restore them from the agents panel).
-                    self.archive_cards(vec![nid]);
+                    self.archive_cards(vec![nid], cx);
                     cx.notify();
                     return true;
                 }
-                if let Some((host, id)) = self.nodes[ni].remote {
-                    self.send(host, ClientMsg::Kill { id });
-                    self.hosts[host].nodes.remove(&id);
+                match self.nodes[ni].addr.clone() {
+                    Some(a) => self.close_terminal(a, cx),
+                    None if self.nodes[ni].key.is_none() => self.remove_node(nid),
+                    None => self.status = "Nothing to close here (a member this computer can't reach)".into(),
                 }
-                self.remove_node(nid);
             }
             "j" => self.jump_to_next_attention(cx),
             "b" => {
-                let target = focused.and_then(|ni| self.nodes[ni].remote);
-                let host = target.map(|(h, _)| h).unwrap_or_else(|| self.current_host());
-                self.send(
-                    host,
-                    ClientMsg::AddCard {
-                        text: "Blocked: don't touch".into(),
-                        color: CardColor::Red,
-                        session: target.map(|(_, id)| id),
-                        author: None,
-                        meta: String::new(),
-                    },
-                );
+                let pin = focused.is_some_and(|ni| self.nodes[ni].addr.is_some());
+                self.add_card("red", "Blocked: don't touch".into(), pin, cx);
             }
             _ => return false,
         }
         cx.notify();
         true
+    }
+
+    /// End a terminal's program and remove it from hc.
+    pub(super) fn close_terminal(&mut self, a: Addr, cx: &mut Context<Self>) {
+        let Some(c) = self.hc.clone() else { return };
+        let a2 = a.clone();
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(
+            cx,
+            format!("closing {a}"),
+            &lanes,
+            async move {
+                match c.kill(&a2).await {
+                    Ok(_) | Err(hc::Error::NotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+                match c.remove(&a2).await {
+                    Ok(()) | Err(hc::Error::NotFound { .. }) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            },
+            move |v, r, _| match r {
+                Ok(()) => {
+                    v.killed.insert(a.clone());
+                    if let Some(id) = v.terminal_node(&a) {
+                        v.remove_node(id);
+                    }
+                }
+                Err(e) => v.status = format!("close {a}: {}", remote::clean(&e.to_string())),
+            },
+        );
+    }
+
+    /// Every terminal whose program has ended: closed like ⌘W.
+    pub(super) fn remove_exited(&mut self, cx: &mut Context<Self>) {
+        let ended: Vec<Addr> = self.nodes.iter().filter_map(|n| n.addr.clone()).filter(|a| self.records.get(a).is_some_and(|t| !t.is_live())).collect();
+        self.status = match ended.len() {
+            0 => "No exited terminals".into(),
+            n => format!("Removing {n} exited terminal(s)…"),
+        };
+        for a in ended {
+            self.close_terminal(a, cx);
+        }
+    }
+
+    /// The archived cards, newest first, with their machine.
+    pub(super) fn archived_cards(&self) -> Vec<&st::CardView> {
+        let mut all: Vec<&st::CardView> = self.card_data.values().flatten().filter(|c| c.data.archived).collect();
+        all.sort_by_key(|c| std::cmp::Reverse(c.data.ms));
+        all
+    }
+
+    /// A key a node has (for lookups by key).
+    pub(super) fn node_by_key(&self, k: &Key) -> Option<usize> {
+        self.node_keys.get(k).copied().filter(|id| self.node_index(*id).is_some())
+    }
+}
+
+/// The terminals Battleground shows from a listing: the ones it shows
+/// already, and any terminal started by one of them, at any depth (an
+/// orchestrator's plain `hc run`).
+/// `shown` starts as the ones shown already.
+pub(super) fn shown_terminals<'a>(all: impl Iterator<Item = &'a TerminalInfo> + Clone, mut shown: std::collections::HashSet<Addr>) -> std::collections::HashSet<Addr> {
+    loop {
+        let more: Vec<Addr> = all
+            .clone()
+            .filter(|t| !shown.contains(&t.addr) && t.parent.as_deref().and_then(Addr::parse).is_some_and(|p| shown.contains(&p)))
+            .map(|t| t.addr.clone())
+            .collect();
+        if more.is_empty() {
+            return shown;
+        }
+        shown.extend(more);
+    }
+}
+
+/// What the first-run import did, in words.
+fn import_summary(rep: &st::ImportReport, old_sessions: Option<u64>) -> String {
+    let mut line = format!("Imported {} workspace(s) and {} card(s) from the old Battleground", rep.regions.len(), rep.cards);
+    if rep.mail_left > 0 {
+        line.push_str(&format!("; {} unread old message(s) were left behind", rep.mail_left));
+    }
+    match old_sessions {
+        Some(0) | None => {}
+        Some(n) => line.push_str(&format!(
+            ". {n} old session{} {} running in battleground-daemon when it last saved, and {} shown here: finish or stop {} there",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "was" } else { "were" },
+            if n == 1 { "isn't" } else { "aren't" },
+            if n == 1 { "it" } else { "them" }
+        )),
+    }
+    if let Some(p) = rep.problems.first() {
+        line.push_str(&format!("; {}", remote::clean(p)));
+    }
+    line
+}
+
+pub(super) fn camera_json(c: crate::camera::Camera) -> Value {
+    json!({"x": c.pos.x as f64, "y": c.pos.y as f64, "zoom": c.zoom as f64})
+}
+
+/// `bg-view` field: what was still being saved when the app was closed.
+const UNSAVED_KEY: &str = "unsaved_at_quit";
+
+fn unsaved_list(view: &Value) -> Vec<String> {
+    view[UNSAVED_KEY]["what"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+/// The note for the next start, if the last quit left one.
+fn unsaved_note(view: &Value) -> Option<String> {
+    let what = unsaved_list(view);
+    if what.is_empty() {
+        return view.get(UNSAVED_KEY).filter(|v| !v.is_null()).map(|_| "Battleground was closed while it was still saving. Check your last changes; they may not have been saved.".into());
+    }
+    Some(format!("Battleground was closed while it was still saving: {}. Check them; they may not have been saved.", what.join(", ")))
+}
+
+fn st_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The note for the next start: what was open, or nothing once cleared.
+    #[test]
+    fn unsaved_note_reads_back() {
+        assert_eq!(unsaved_note(&json!({"camera": {}})), None);
+        assert_eq!(unsaved_note(&json!({"unsaved_at_quit": null})), None);
+        let v = json!({"unsaved_at_quit": {"ms": 1, "what": ["the move of b/t1", "a card"]}});
+        let n = unsaved_note(&v).unwrap();
+        assert!(n.contains("the move of b/t1, a card") && n.contains("may not have been saved"), "{n}");
+        assert_eq!(unsaved_list(&v).len(), 2);
     }
 }
