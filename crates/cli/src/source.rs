@@ -310,7 +310,7 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
     } else if r.accepted() {
         println!("{}", battleground_state::clean(if r.message.is_empty() { "accepted" } else { &r.message }));
         if let Some(s) = &r.spawn {
-            println!("spawn on {}: {}", battleground_state::clean(&s.host), battleground_state::clean(&s.argv.join(" ")));
+            println!("spawn on {}: {}", battleground_state::clean(&s.host), battleground_state::clean(&source::text::command(&s.argv)));
         }
     }
     if !r.accepted() {

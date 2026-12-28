@@ -559,7 +559,7 @@ impl CanvasView {
         let tokens = div().flex().gap(u(6.)).child(big(viz::kilo(tin), c(pal::TEXT))).child(big(format!("/ {}", viz::kilo(tout)), c(pal::DIM)));
         let has_step_in = agent.is_some_and(|a| a.actions.iter().any(|x| x == "step_in"));
         let pinned = self.fleet.open_runs.iter().any(|o| o.node == id && o.pinned);
-        let held = self.fleet.pending_spawn.as_ref().filter(|(nid, ..)| *nid == id).map(|(_, _, s)| s.argv.join(" "));
+        let held = self.fleet.pending_spawn.as_ref().filter(|(nid, ..)| *nid == id).map(|(_, _, s)| battleground_source::text::command(&s.argv));
         let btn = move |label: &str, primary: bool, enabled: bool| {
             div()
                 .flex_none()
@@ -580,7 +580,7 @@ impl CanvasView {
         let mut acts: Vec<AnyElement> = Vec::new();
         if has_step_in {
             acts.push(
-                btn("Step in ⏎", true, true)
+                btn("Step in", true, true)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
@@ -625,29 +625,34 @@ impl CanvasView {
                 );
             }
         }
-        let cmd = format!("bgr action {}:run/{} step_in --open", addr.source, fleet::short_run(&r.id));
+        let cmd = format!("bgr action {}:run/{} step_in --open", addr.source, r.id.trim_start_matches("run/"));
         let spawn = self.fleet.last_spawn.get(&id).cloned();
-        let mut term_lines: Vec<AnyElement> = vec![div().flex().gap(u(7.)).child(mono(11.5, pal::OK).child("$")).child(mono(11.5, 0xc9d1d9).truncate().child(cmd)).into_any_element()];
+        let mut term_lines: Vec<AnyElement> = vec![div().flex().gap(u(7.)).child(mono(11.5, pal::OK).child("$")).child(mono(11.5, 0xc9d1d9).whitespace_normal().flex_1().min_w_0().child(cmd)).into_any_element()];
         match (&held, &spawn) {
-            (Some(argv), _) => term_lines.push(mono(11.5, pal::TIMEOUT).truncate().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element()),
-            (None, Some(s)) => term_lines.push(mono(11.5, pal::DIM).truncate().child(crate::remote::clean(&format!("→ {} -- {}", if s.host.is_empty() { "local" } else { &s.host }, s.argv.join(" ")))).into_any_element()),
+            // In full, wrapped: it is what "Run here" runs.
+            (Some(argv), _) => term_lines.push(mono(11.5, pal::TIMEOUT).whitespace_normal().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element()),
+            (None, Some(s)) => term_lines.push(mono(11.5, pal::DIM).whitespace_normal().child(crate::remote::clean(&format!("→ {} -- {}", if s.host.is_empty() { "local" } else { &s.host }, battleground_source::text::command(&s.argv)))).into_any_element()),
             (None, None) => {
                 term_lines.push(mono(11.5, pal::DIM).truncate().child(crate::remote::clean(&format!("→ {host} -- agent-{}-interactive", r.agent))).into_any_element());
                 term_lines.push(mono(11.5, pal::DIM).truncate().child(crate::remote::clean(&format!("    --resume {session}   (the reply names the exact argv)"))).into_any_element());
             }
         }
+        let is_held = held.is_some();
         let right = div()
             .w(u(440.))
             .flex_none()
             .flex()
             .flex_col()
             .gap(u(8.))
-            .child(elapsed_meter)
-            .child(div().flex().gap(u(8.)).child(meter("turns", big(turns.to_string(), c(pal::TEXT)).into_any_element())).child(meter("tool calls", big(tools, c(pal::TEXT)).into_any_element())))
-            .child(div().flex().gap(u(8.)).child(meter("tokens in / out", tokens.into_any_element())).child(meter("cost", big(cost.map(|c| format!("${c:.3}")).unwrap_or_else(|| "—".into()), c(pal::TEXT)).into_any_element())))
+            // A held command needs the room: it must be readable in full.
+            .when(!is_held, |d| {
+                d.child(elapsed_meter)
+                .child(div().flex().gap(u(8.)).child(meter("turns", big(turns.to_string(), c(pal::TEXT)).into_any_element())).child(meter("tool calls", big(tools, c(pal::TEXT)).into_any_element())))
+                .child(div().flex().gap(u(8.)).child(meter("tokens in / out", tokens.into_any_element())).child(meter("cost", big(cost.map(|c| format!("${c:.3}")).unwrap_or_else(|| "—".into()), c(pal::TEXT)).into_any_element())))
+            })
             .child(div().mt(u(2.)).flex().gap(u(8.)).children(acts))
             .when(!held_acts.is_empty(), |d| d.child(div().flex().items_center().gap(u(8.)).child(mono(11., pal::TIMEOUT).child("not on an hc machine:")).children(held_acts)))
-            .child(div().bg(c(pal::TERM)).border_1().border_color(c(pal::LINE)).rounded(u(8.)).px(u(11.)).py(u(8.)).flex().flex_col().gap(u(3.)).overflow_hidden().children(term_lines))
+            .child(div().flex_none().bg(c(pal::TERM)).border_1().border_color(c(pal::LINE)).rounded(u(8.)).px(u(11.)).py(u(8.)).flex().flex_col().gap(u(3.)).overflow_hidden().children(term_lines))
             .child(div().font_family(MONO).text_size(px(10.5 * z)).text_color(c(pal::FAINT)).child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."));
         div()
             .flex_1()

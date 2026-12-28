@@ -52,7 +52,6 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("⌘⇧F", "fleet HUD: a strip of every source agent at the top; click one to go there"),
             ("double-click an agent · its card footer", "open its run node (live, else the one that needs you, else the latest)"),
             ("⌘W · × on a run node", "close it (Pin keeps it when another run of the agent opens)"),
-            ("⏎ on a focused run node", "Step in"),
             ("⌘\\", "agents panel: machines, workspaces, blocked, done, waiting, working"),
             ("⟲ resume · resume all", "type an agent's saved resume command (only on a click)"),
         ],

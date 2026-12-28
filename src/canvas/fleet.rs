@@ -815,7 +815,7 @@ impl CanvasView {
             self.status = format!("the spawn spec from {addr} has no argv");
             return;
         };
-        let argv = crate::remote::clean(&s.argv.join(" "));
+        let argv = crate::remote::clean(&battleground_source::text::command(&s.argv));
         let resolved = self.spawn_machine(s);
         if resolved.is_none() && !here_ok {
             let why = if s.host.is_empty() || s.host == "local" { "names no host".to_string() } else { format!("names {}, which isn't one of hc's machines", crate::remote::clean(&s.host)) };
@@ -877,6 +877,5 @@ pub fn scene_tick(src: &dyn Source, k: u64) -> Option<battleground_source::Updat
 
 /// The first 8 characters of a run id.
 pub fn short_run(path: &str) -> String {
-    let id = path.trim_start_matches("run/");
-    id[..id.len().min(8)].to_string()
+    battleground_source::text::short_id(path, 8)
 }

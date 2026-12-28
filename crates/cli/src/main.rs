@@ -1016,7 +1016,7 @@ fn open_spawn(host: Option<&str>, node: &battleground_source::NodeAddr, s: &batt
     if s.argv.is_empty() {
         bail!("the spawn spec from {node} has no argv");
     }
-    let argv = clean(&s.argv.join(" "));
+    let argv = clean(&battleground_source::text::command(&s.argv));
     // No core needed to refuse a spec that names no host.
     if !allow_local && (s.host.is_empty() || s.host == "local") {
         spawn_machine(&s.host, &[], false, &argv)?;

@@ -52,14 +52,23 @@ pub fn cost(c: f64) -> String {
     format!("${c:.2}")
 }
 
-fn short_id(id: &str) -> &str {
-    let id = id.trim_start_matches("run/");
-    &id[..id.len().min(12)]
+/// The first `n` characters of a run's id or `run/<id>` path. By character:
+/// an id is whatever the source sends, and a cut inside one would panic.
+pub fn short_id(id: &str, n: usize) -> String {
+    id.trim_start_matches("run/").chars().take(n).collect()
+}
+
+/// An argv on one line, to read before running it: an argument that is empty
+/// or holds spaces, quotes or control characters is quoted and escaped, so
+/// the line shows where each one starts and ends.
+pub fn command(argv: &[String]) -> String {
+    let plain = |a: &str| !a.is_empty() && !a.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'));
+    argv.iter().map(|a| if plain(a) { a.clone() } else { format!("{a:?}") }).collect::<Vec<_>>().join(" ")
 }
 
 /// The run's short label: `run/8c1fd0e2a7b9`.
 pub fn run_label(r: &Run) -> String {
-    format!("run/{}", short_id(&r.id))
+    format!("run/{}", short_id(&r.id, 12))
 }
 
 /// `turn 3 · Bash · $0.12` for a live run, else `failed · 3m05s · $0.40`.
@@ -201,6 +210,20 @@ pub fn node_text(m: &Model, source: &str, path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_id_is_cut_by_character() {
+        assert_eq!(short_id("run/8c1fd0e2a7b9ff", 12), "8c1fd0e2a7b9");
+        assert_eq!(short_id("run/1234567é9", 8), "1234567é");
+        assert_eq!(short_id("é", 8), "é");
+    }
+
+    #[test]
+    fn a_command_shows_where_its_arguments_end() {
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(command(&argv(&["/bin/agent", "--resume", "5a1e"])), "/bin/agent --resume 5a1e");
+        assert_eq!(command(&argv(&["sh", "-c", "a\nb c", ""])), r#"sh -c "a\nb c" """#);
+    }
 
     #[test]
     fn times_and_durations() {

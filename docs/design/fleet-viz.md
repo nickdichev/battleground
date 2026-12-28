@@ -127,7 +127,6 @@ while the run has no node: the jump opens the run node and focuses it
 | ⌘J | next thing that needs you; a failed fleet run opens its run node |
 | double-click an agent · click a card's footer | open its run node (live, else the one needing you, else the latest) |
 | ⌘W · × | close the focused run node |
-| ⏎ (a run node focused) | Step in |
 
 ## Screenshots (`BG_SHOT_SCENE=fleetviz`)
 
