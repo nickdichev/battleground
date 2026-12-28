@@ -25,6 +25,8 @@
     # (libghostty-rs main has moved to Zig 0.16; bump together.)
     pkgs.zig_0_15
     pkgs.python3
+    # Issue tracker; `/herdr-orchestrator` reads its epics. Local embedded database in .beads/.
+    pkgs.beads
   ]
   ++ lib.optionals pkgs.stdenv.isDarwin [
     # Metal, AppKit, CoreText, etc. for gpui.

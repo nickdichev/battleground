@@ -1078,3 +1078,44 @@ host "box" command="battleground-hc --via ssh box hc connect"
     `battleground-link`);
   - moving the screen heuristics into the translator, or dropping them;
   - deciding whether `battleground-daemon` goes away.
+
+## 19. Round 11: a real second machine
+
+2026-12-22. Laptop side: this Mac Mini (`buckwheat`). Remote: a NixOS x86_64
+dev server on the same tailnet, 7 ms away by `tailscale ping` (direct). The
+remote ran an isolated herdr-core 0.1.23 (own session, socket and state under
+`~/.cache/bg-remote-test`), so the live `herdr server` there was not touched.
+
+Measured with `crates/hc/examples/remote_probe.rs`, which takes any host
+command: connect, create a `cat` session, attach, 300 single-byte keystrokes
+timed to their echo, drop the connection, reconnect and reattach.
+
+| Path | Connect + hello | Keystroke echo p50 / p95 / p99 | Reattach | Result |
+|---|---|---|---|---|
+| Local core (baseline) | 133 ms | 0.45 / 0.65 / 0.90 ms | 35 ms, screen restored | ok |
+| `battleground-hc --via ssh box …/herdr-core connect` | 139–164 ms | 6.8 / 11.4 / 23.5 ms | 134 ms + 15 ms snapshot, screen restored | ok |
+| `battleground-hc --via battleground-link proxy <id>` (iroh) | 380–950 ms | 5–6 ms while it works | – | **stalls about 5.4 s into every connection** |
+
+- **ssh works.** Keystroke latency is the network round trip and nothing
+  more. The translator test also passes on herdr-core 0.1.23.
+- **The iroh link does not work between real machines yet.** Three probe runs
+  out of three stopped echoing between 5.4 and 5.9 s after connecting. The
+  bare link shows the same thing with herdr-core out of the picture (remote
+  end replaced by `cat`, 20 lines a second): one run stopped at 5.4 s and
+  never recovered in 20 s; another delivered everything, but 5 to 15 s late.
+  The same echo over ssh lost nothing (p50 7.0 ms).
+  - The remote link logged `authentication failed` on some incoming
+    connections.
+  - Not diagnosed. The timing fits iroh moving from the relay to a direct
+    path a few seconds in. Next: turn on iroh's tracing in the link, try iroh
+    1.7 (the link is on 1.4), and compare relay-only against direct-only.
+- **First terminal on a cold core took 7.1 s to create** (the holder
+  starting). Later creates took 20–30 ms.
+- **Translator bug:** through `--via`, `Hello` reports this machine's
+  hostname, not the remote core's name. Goes away with a native client.
+- **The link's `daemon` stream is hard-wired** to `battleground-daemon proxy`
+  beside the binary. The test put a wrapper script there to reach herdr-core.
+  The transport abstraction should name the service to run instead.
+- **A killed client leaves its `battleground-link proxy` process running.**
+- Not tested: a remote without Tailscale (real NAT), the browser SOCKS
+  tunnel, a real Claude session on the remote.

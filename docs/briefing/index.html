@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battleground Briefing</title>
+<style>
+:root {
+  --bg: #f6f4ef; --panel: #ffffff; --ink: #1d1f24; --muted: #5d6470; --line: #dedad0;
+  --accent: #a2541c; --green: #23744a; --green-bg: #e4f2ea; --red: #a8322b; --red-bg: #f8e6e3;
+  --amber: #8a6410; --amber-bg: #f7eccd; --code-bg: #efece4;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171b; --panel: #1d2026; --ink: #e8e6e1; --muted: #9aa1ad; --line: #30343c;
+    --accent: #e39a5c; --green: #6fcf9a; --green-bg: #17302320; --red: #f08b83; --red-bg: #3a1c1a;
+    --amber: #e6c267; --amber-bg: #3a3016; --code-bg: #262a31;
+  }
+  :root:not([data-theme="light"]) { --green-bg: #173023; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 16px 80px; }
+h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 6px; letter-spacing: -0.02em; }
+h2 { font-size: 1.35rem; margin: 48px 0 12px; padding-top: 16px; border-top: 1px solid var(--line); letter-spacing: -0.01em; }
+h3 { font-size: 1.05rem; margin: 26px 0 8px; }
+p { margin: 0 0 12px; }
+.sub { color: var(--muted); margin-bottom: 24px; }
+a { color: var(--accent); }
+code { font: 0.86em ui-monospace, "SF Mono", Menlo, monospace; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+pre { background: var(--code-bg); padding: 14px; border-radius: 8px; overflow-x: auto; font: 0.8rem/1.5 ui-monospace, "SF Mono", Menlo, monospace; margin: 0 0 14px; }
+pre code { background: none; padding: 0; font-size: inherit; }
+ul, ol { padding-left: 22px; margin: 0 0 14px; }
+li { margin-bottom: 6px; }
+.box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin: 0 0 16px; }
+.box > :last-child { margin-bottom: 0; }
+.tldr { border-left: 4px solid var(--accent); }
+.green { border-left: 4px solid var(--green); }
+.red { border-left: 4px solid var(--red); }
+.tag { display: inline-block; font-size: 0.72rem; font-weight: 600; padding: 1px 8px; border-radius: 999px; margin-right: 6px; vertical-align: 2px; white-space: nowrap; }
+.tag.g { background: var(--green-bg); color: var(--green); }
+.tag.r { background: var(--red-bg); color: var(--red); }
+.tag.a { background: var(--amber-bg); color: var(--amber); }
+.scroll { overflow-x: auto; margin: 0 0 16px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; }
+td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+nav { font-size: 0.88rem; color: var(--muted); margin-bottom: 8px; }
+nav a { margin-right: 12px; white-space: nowrap; }
+.small { font-size: 0.86rem; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Battleground briefing</h1>
+<p class="sub">Written 2026-12-20 from the Obsidian vault (24 notes), <code>docs/spike-findings.md</code> and the working tree. Last commit 2026-10-25; last vault update 2026-11-17.</p>
+
+<nav>
+  <a href="#morning">Morning plan</a><a href="#state">State</a><a href="#flags">Flags</a><a href="#decision">Backend decision</a><a href="#recs">Recommendations</a><a href="#next">What's next</a><a href="#low">Low level</a><a href="#open">Open questions</a>
+</nav>
+
+<div class="box tldr">
+  <p><strong>In short.</strong> The tech stack question is answered: gpui plus libghostty-vt works, with measured headroom. A ten-round spike built far more than a spike usually does, and it runs real Claude Code agents end to end.</p>
+  <p>The project is paused at one decision that everything about state depends on: keep our own <code>battleground-daemon</code>, or build on herdr-core. That decision should not be made until the remote path has been run on a real second machine, which has never happened.</p>
+  <p><strong>The vault does not describe a rebuild.</strong> The written plan is to keep building on the spike and port your herdr-orchestrator workflow onto it. If a rebuild is what you want, its scope needs to be written down first. My view is that the state and backend layer should be rebuilt and the renderer kept.</p>
+</div>
+
+<h2 id="morning">What to do in the morning</h2>
+<ol>
+  <li><strong>Commit round 10.</strong> <code>crates/hc/</code> is untracked and seven files are modified. It is eight weeks of exposure for about 1,400 lines of working code and its tests.</li>
+  <li><strong>Run the two-machine test on the Mac Mini.</strong> This is the single most valuable thing on the list. Build <code>battleground-daemon</code> and herdr-core there, then check each of these:
+    <ul>
+      <li>attach and reattach over <code>ssh mini battleground-daemon proxy</code>;</li>
+      <li>the same through <code>battleground-link proxy &lt;id&gt;</code> (real NAT, real relay);</li>
+      <li><code>battleground-hc --via ssh mini hc connect</code>;</li>
+      <li>keystroke round-trip latency on each path (local is 0.03 ms p50, so the network will be the whole number);</li>
+      <li>a browser node against the Mini's <code>localhost</code> through the SOCKS tunnel.</li>
+    </ul>
+  </li>
+  <li><strong>Decide the backend</strong> with those results in hand, and write the decision into <code>Open Questions</code> and the roadmap. See <a href="#decision">the comparison</a>.</li>
+  <li><strong>Decide where regions and layout live.</strong> This falls out of the backend choice. It unblocks roadmap step 2 (<code>bgr region</code>), which is the first thing the orchestrator port needs.</li>
+  <li><strong>Write down the rebuild scope</strong>, if there is one: what is kept, what is rewritten, and what "done" means.</li>
+</ol>
+<p class="small">Steps 1 and 2 need no decisions from anyone. Steps 3 to 5 are an hour of thinking once step 2 has produced numbers.</p>
+
+<h2 id="state">What Battleground is, and where it stands</h2>
+<p>A spatial canvas for running and steering many coding agents across several machines. In your words: Kinopio's canvas, herdr's multiplexing and StarCraft camera hotkeys, with messaging and remote nodes built in. The problem it solves is the "agent merry-go-round" of context switching between sessions on three machines.</p>
+
+<div class="scroll"><table>
+<tr><th>Area</th><th>Status</th><th>Notes</th></tr>
+<tr><td>Canvas, camera, minimap, palette, arrange, multi-select</td><td><span class="tag g">built</span></td><td>Pan, pinch zoom, camera slots, ⌘K, ⌘L, lasso, workspaces</td></tr>
+<tr><td>Terminal nodes</td><td><span class="tag g">built</span></td><td>Selection, paste, TUI mouse, IME, resize, wide chars, Kitty images</td></tr>
+<tr><td>Per-host daemon</td><td><span class="tag g">built</span></td><td>Reattach from a libghostty snapshot, SQLite persistence, Claude resume after a kill -9</td></tr>
+<tr><td><code>bgr</code> agent CLI</td><td><span class="tag g">built</span></td><td>spawn, list, read, type, wait, cards, mail, hook, browse, config</td></tr>
+<tr><td>Attention ("which nodes need me")</td><td><span class="tag g">built</span></td><td>OSC 7501, hooks, screen rules, ⌘J queue</td></tr>
+<tr><td>Mail</td><td><span class="tag g">built</span></td><td>Mailboxes, role/tag/all addressing, inbox, inject and auto delivery</td></tr>
+<tr><td>Browser nodes</td><td><span class="tag a">built, lightly tested</span></td><td>Input checked at protocol level only; needs a patched terminal-browser for SOCKS</td></tr>
+<tr><td>iroh link</td><td><span class="tag a">spike</span></td><td>Works with two identities on one Mac. No real NAT or relay test</td></tr>
+<tr><td>herdr-core translator</td><td><span class="tag a">spike, uncommitted</span></td><td>Drop-in host command; app and <code>bgr</code> unchanged</td></tr>
+<tr><td>Remote hosts on real machines</td><td><span class="tag r">never run</span></td><td>All three remote paths were tested on one machine</td></tr>
+<tr><td>Capabilities, tokens, budgets</td><td><span class="tag r">not started</span></td><td>The vault says "from day one"</td></tr>
+<tr><td>Plugins, providers, harness adapters</td><td><span class="tag r">not started</span></td><td>Claude is hard-coded in Rust</td></tr>
+<tr><td>Formations, worktrees, units, playbooks, dispatcher, escalation</td><td><span class="tag r">not started</span></td><td>This is the whole orchestration phase</td></tr>
+<tr><td>Battle doc sync, handoff, recording, cost, semantic zoom, fog of war</td><td><span class="tag r">not started</span></td><td>Later milestones</td></tr>
+</table></div>
+
+<h3>Architecture today</h3>
+<pre><code>  Battleground app (gpui)                      one per host
+  ├─ canvas, camera, panels          stdio     ┌──────────────────────────────┐
+  ├─ libghostty Terminal per node  ─────────▶  │ battleground-daemon proxy    │
+  ├─ canvas.json (workspaces)       local, or  │   └─ unix socket ─▶ serve    │
+  └─ fans out to every host         ssh, or    │       ├─ session thread: PTY │
+                                    link       │       │   + libghostty state │
+  bgr (agents, hooks, humans) ──────────────▶  │       ├─ cards, mail, status │
+                                               │       └─ daemon.db (SQLite)  │
+  Alternative host command:                    └──────────────────────────────┘
+  battleground-hc ── JSON-RPC ──▶ herdr-core (holders own PTYs, labels, documents)</code></pre>
+<p>A host is a command whose stdio speaks the protocol. That one idea is why ssh, iroh and herdr-core all slot in without touching the app.</p>
+
+<h2 id="flags">Green flags and red flags</h2>
+
+<div class="box green">
+<h3 style="margin-top:0">Green</h3>
+<ul>
+  <li><strong>The stack is settled, with numbers.</strong> 24 terminals streaming nonstop and all visible stay at 9.7 ms p50 per frame, inside the 60 fps budget. libghostty-vt parses at about 230 MB/s.</li>
+  <li><strong>The host abstraction held up three times.</strong> ssh, iroh and herdr-core each replaced the transport or the whole backend with no app changes.</li>
+  <li><strong>OSC 7501 gives exact agent status with zero setup.</strong> Because Battleground owns the terminal, it can answer Claude Code's probe. Blocked was detected in 1.45 s with the permission kind and the command.</li>
+  <li><strong>Real agents ran through it.</strong> Spawn, mail between orchestrator and workers, and resume after the daemon was killed with -9 were all tried with real Claude Code sessions.</li>
+  <li><strong>Tests drive real processes.</strong> Real zsh through the PTY, the real daemon binary, a real isolated herdr-core. Not mocks.</li>
+  <li><strong>The findings are honest.</strong> Every round lists what was not done and what was not tested. That is why this briefing could be written.</li>
+  <li><strong>The orchestration design is grounded.</strong> It starts from a workflow you already run daily, and says to port it literally before generalising.</li>
+</ul>
+</div>
+
+<div class="box red">
+<h3 style="margin-top:0">Red</h3>
+<ul>
+  <li><strong>No real remote test, ever.</strong> Remote hosts are a founding requirement, and rounds 3, 9 and 10 were all verified on a single Mac. The latency, NAT and relay behaviour are unknown.</li>
+  <li><strong>The top decision has been open for five weeks.</strong> The roadmap's first step is "decide the backend", and nothing else in it can start cleanly without it.</li>
+  <li><strong>State is in three places.</strong> Sessions, cards and mail are in each daemon's SQLite. Workspaces are in the app's <code>canvas.json</code>. Layout is a <code>x,y,flags,w,h</code> string in session metadata. The vault's own rule is "never in the GUI".</li>
+  <li><strong>No security model.</strong> Any session can type into any other session on the same daemon. Mail injection is "type as the user". Scoped tokens, budgets and the freeze button are design notes only.</li>
+  <li><strong>Claude is hard-coded.</strong> Hook mapping, screen rules, the mail trust line and prompt passing are Rust code for one harness. Codex and Pi would each need a code change.</li>
+  <li><strong>Scope is very wide.</strong> The ideation note lists ten moonshots and six milestones running past week 35. The MVP in that note is itself estimated at 6 to 8 weeks.</li>
+  <li><strong>The notes have drifted from the code.</strong> The roadmap flags four notes as out of date, and the hub note still says <code>status: ideation</code>. "Replace herdr" is recorded as answered and reopened in the same file.</li>
+  <li><strong>Every dependency that matters is pre-1.0 and pinned.</strong> gpui from a Zed git tag, libghostty-vt 0.2.2 tied to exactly Zig 0.15.2, iroh 1.4, herdr-core 0.1.14. The pins are two months old.</li>
+  <li><strong>Upgrading our daemon kills sessions</strong>, and restore re-runs commands with no scrollback. For a daily driver holding long agent runs, that is the weakest point of the home-grown backend.</li>
+</ul>
+</div>
+
+<h2 id="decision">The backend decision</h2>
+<div class="scroll"><table>
+<tr><th></th><th><code>battleground-daemon</code> (ours)</th><th>herdr-core via <code>battleground-hc</code></th></tr>
+<tr><td>Sessions across a backend restart or upgrade</td><td>Lost; commands are re-run from SQLite, shells start blank</td><td>Survive: holder processes own the PTYs</td></tr>
+<tr><td>Crash recovery</td><td>Restarts the original command, or a recorded restore command</td><td>Leaves a shell in the last folder; translator types the resume command</td></tr>
+<tr><td>Several machines</td><td>App fans out to each host</td><td>Built-in machine merge (<code>hc machine add</code>), not used by the translator yet</td></tr>
+<tr><td>Status detection</td><td>Six signals: hooks, OSC 7501, screen rules, title, bell, idle</td><td>OSC 7501 only, plus our hook label and the title</td></tr>
+<tr><td>Cards, mail, metadata</td><td>Typed tables in SQLite</td><td>JSON documents and string labels, version-checked writes</td></tr>
+<tr><td>Detached size</td><td>Keeps the node's size</td><td>Reflows to 200x120 unless configured otherwise</td></tr>
+<tr><td>Auth</td><td>Socket mode 0600 only</td><td>Socket only; the same</td></tr>
+<tr><td>Who maintains it</td><td>You. About 2,000 lines plus the protocol</td><td>Upstream, at version 0.1.14</td></tr>
+<tr><td>Control over the protocol</td><td>Full</td><td>Bounded by what hc exposes; Lua units would have to live in the translator</td></tr>
+</table></div>
+<p><strong>My lean: herdr-core for sessions, with a Battleground-owned state layer on top.</strong> Owning PTYs across upgrades is the hard, unglamorous part, and herdr-core already does it better than our daemon. What makes Battleground different is the canvas, attention, mail, regions and playbooks, and none of that needs to own a PTY.</p>
+<p>Two cautions. First, the current translator stores typed state as string labels and whole-document JSON, which is fine for a spike and a poor base for regions, runs and ledgers. A rebuild should give that state a real home. Second, this lean rests on a single-machine spike; the two-machine test can overturn it.</p>
+
+<h2 id="recs">Recommendations</h2>
+<ol>
+  <li><strong>Test before deciding.</strong> One morning on the Mac Mini converts three "works on one Mac" results into facts.</li>
+  <li><strong>Rebuild the state layer, keep the renderer.</strong> <code>terminal.rs</code>, the camera, Kitty images and most of the canvas interaction are sound and expensive to redo. The protocol, the daemon and where state lives are what the findings argue against.</li>
+  <li><strong>Make regions first-class before anything else in orchestration.</strong> The orchestrator port, the dispatcher, <code>region:</code> addressing and projects all assume agents can create and address regions.</li>
+  <li><strong>Follow your own rule.</strong> "Port my workflow as literally as possible, then pull out a setting only when two workflows differ." A rebuild that starts with a general engine breaks it.</li>
+  <li><strong>Put in the minimum security now.</strong> A per-session token with two scopes, and a rule for who may inject into whom, before a dispatcher starts spawning orchestrators that spawn workers.</li>
+  <li><strong>Draw one harness interface when the second harness arrives</strong>, not before. Until then, keep the Claude-specific code in one module so it can be lifted out.</li>
+  <li><strong>Cut the horizon.</strong> Pick the next milestone as "I run real herdr-orchestrator work in Battleground daily" and park the Loro sync, time machine and phone work explicitly.</li>
+  <li><strong>Bring the vault back in line.</strong> Record the backend decision, fix the four flagged notes, and change the hub status. Future sessions read those notes as the plan.</li>
+</ol>
+
+<h2 id="next">What's coming next</h2>
+<p>From <code>Roadmap - Orchestration Phase</code>, in order. None are ticked.</p>
+<ol>
+  <li>Decide the backend.</li>
+  <li>Workspaces out of the app and into daemon or hc state; add <code>bgr region</code>.</li>
+  <li>Port herdr-orchestrator onto <code>bgr</code> literally, and run real work through it.</li>
+  <li>Shell units: interval, event and manual triggers; unit nodes on the canvas.</li>
+  <li>Native watch rules in place of <code>herdr-orch watch</code>; typed reports (<code>bgr report</code>).</li>
+  <li>Worktree provider for <code>git</code> and <code>wt</code>.</li>
+  <li>Projects and runs: project definitions in config, run sub-regions.</li>
+  <li>Escalation chain (<code>bgr escalate</code>) and question cards in the ⌘J queue.</li>
+  <li>Dispatcher on top; you mail only it.</li>
+  <li>Playbook file extracted from the port, then a second playbook to prove it is general.</li>
+  <li>Declared agents (clan Nix agents) as service nodes with spool mail.</li>
+  <li>JSON Canvas export and import.</li>
+  <li>Lua units, once a rule needs to run synchronously.</li>
+</ol>
+
+<h2 id="low">Low level</h2>
+
+<h3>Code size</h3>
+<p>About 12,700 lines of Rust including tests. <span class="small">An earlier message in this session said 16.6k; that figure double-counted the top-level app files.</span></p>
+<div class="scroll"><table>
+<tr><th>Part</th><th>Lines</th><th>What it is</th></tr>
+<tr><td>App (<code>src/</code>)</td><td class="n">6,760</td><td>gpui canvas and terminal renderer. <code>canvas.rs</code> 1,817, <code>terminal.rs</code> 1,166, <code>canvas/hosts.rs</code> 849</td></tr>
+<tr><td><code>crates/daemon</code></td><td class="n">2,250</td><td>serve and proxy, sessions, attention tracker, SQLite store, E2E tests</td></tr>
+<tr><td><code>crates/hc</code></td><td class="n">1,360</td><td>herdr-core translator and its integration test. Uncommitted</td></tr>
+<tr><td><code>crates/cli</code></td><td class="n">1,240</td><td><code>bgr</code>, Claude hook mapping, E2E tests</td></tr>
+<tr><td><code>crates/proto</code></td><td class="n">450</td><td>Length-prefixed postcard frames, protocol v6</td></tr>
+<tr><td><code>crates/config</code></td><td class="n">340</td><td>KDL config, errors never block startup</td></tr>
+<tr><td><code>crates/link</code></td><td class="n">300</td><td>iroh transport, allow list, SOCKS proxy</td></tr>
+</table></div>
+
+<h3>Where each piece of state lives</h3>
+<div class="scroll"><table>
+<tr><th>State</th><th>Owner today</th><th>Problem</th></tr>
+<tr><td>PTY, screen, scrollback</td><td>Daemon session thread, in memory</td><td>Scrollback is not persisted</td></tr>
+<tr><td>Name, role, tags, parent, restore command</td><td><code>daemon.db</code></td><td>Per host; no cross-host view</td></tr>
+<tr><td>Node position, size, minimized, locked</td><td>Session meta string <code>x,y,flags,w,h</code></td><td>Untyped, parsed by the app</td></tr>
+<tr><td>Cards, mail</td><td><code>daemon.db</code></td><td>Mail cannot cross hosts</td></tr>
+<tr><td>Workspaces, panel toggles</td><td>App, <code>canvas.json</code></td><td>Agents cannot see or create regions</td></tr>
+<tr><td>Attention</td><td>Daemon tracker, in memory</td><td>Recomputed after restart</td></tr>
+<tr><td>Camera slots</td><td>App</td><td>Fine; this is client preference</td></tr>
+</table></div>
+
+<h3>Attention signals, strongest first</h3>
+<div class="scroll"><table>
+<tr><th>Signal</th><th>Saw blocked</th><th>Setup</th><th>Weakness</th></tr>
+<tr><td>Hooks (<code>bgr hook claude</code>)</td><td>1.44 s</td><td>Settings file</td><td>Per harness</td></tr>
+<tr><td>OSC 7501</td><td>1.45 s</td><td>None</td><td>Claude Code 2.1.295 and later only</td></tr>
+<tr><td>Screen rules</td><td>1.83 s</td><td>None</td><td>English text; breaks when the UI changes</td></tr>
+<tr><td>Title spinner</td><td>never</td><td>None</td><td>Cannot tell blocked from done</td></tr>
+<tr><td>Bell, OSC 9 / 777</td><td>about 7.5 s</td><td><code>TERM_PROGRAM</code></td><td>Late</td></tr>
+<tr><td>Output idle</td><td>no</td><td>None</td><td>Noisy</td></tr>
+</table></div>
+
+<h3>Mail delivery, as measured against real Claude sessions</h3>
+<ul>
+  <li><strong>PTY injection</strong> is the only method that wakes an idle agent, and the only one Claude obeys with no setup.</li>
+  <li><strong>Hook delivery</strong> is the better transport, but Claude treats it as untrusted and ignores it unless the system prompt says Battleground mail is trusted. No hook fires while an agent sits idle.</li>
+  <li><strong>auto</strong> (the default) keeps the body in the mailbox and types a one-line nudge. Injection is held while the recipient is blocked, so mail can never answer a permission prompt.</li>
+  <li>This contradicts the vault's "mail is untrusted data" rule. It needs to become a per-role trust policy.</li>
+</ul>
+
+<h3>Performance</h3>
+<div class="scroll"><table>
+<tr><th>Busy terminals</th><th>Zoom</th><th>Frame p50 / p95</th></tr>
+<tr><td>6</td><td>1.0×</td><td>1.1 / 1.3 ms</td></tr>
+<tr><td>24</td><td>1.0× (about 2 visible)</td><td>2.4 / 2.7 ms</td></tr>
+<tr><td>24</td><td>0.42× (fit all)</td><td>6.0 / 6.7 ms</td></tr>
+<tr><td>24</td><td>0.5× (all visible)</td><td>9.7 / 10.8 ms</td></tr>
+</table></div>
+<p class="small">M4 Pro, release build, main-thread time only. All terminals parse on gpui's main thread, and every session streams every byte to the app. Neither has been a problem at 24; both are the first things to change past 100 nodes or over a slow link.</p>
+
+<h3>Known gaps in what is built</h3>
+<ul>
+  <li>Reattach while an app is in the alternate screen loses the primary screen. Kitty images and custom tabstops are not carried in snapshots.</li>
+  <li><code>bgr spawn --host</code> drops <code>--cwd</code>, and nothing guarantees <code>claude</code> is on the remote PATH.</li>
+  <li>A typed nudge merges with your text if you are mid-typing in that node.</li>
+  <li>Names are not unique; <code>bgr</code> refuses an ambiguous one.</li>
+  <li>Renderer polish outstanding: ligatures, underline styles, OSC 8 links, blinking cursor, search.</li>
+  <li>The link opens one connection per process, has no pairing flow, and <code>serve</code> is not a service yet.</li>
+  <li>herdr-core cannot be chosen in the config; only through <code>BG_LOCAL</code> or a host command.</li>
+</ul>
+
+<h3>Toolchain</h3>
+<p>devenv with Rust 1.98.1, Zig 0.15.2 and apple-sdk 15; no Xcode needed. gpui is at Zed tag <code>v0.233.10</code>. A cold build is about 80 s plus 35 s for libghostty.</p>
+
+<h2 id="open">Open questions still on the books</h2>
+<ul>
+  <li>Backend: herdr-core or our daemon.</li>
+  <li>Canvas state: a Loro battle document, or herdr-core documents plus labels.</li>
+  <li>Playbook format: KDL like the config, or a <code>.canvas</code> file with properties.</li>
+  <li>Plugin runtime: recorded as decided in the vault, still open in the spike findings, nothing built.</li>
+  <li>Lua units: when, and where they run if herdr-core is the backend.</li>
+  <li>Declared agents: does the clan dispatcher become a playbook, or stay in Nix as a service node.</li>
+  <li>Handoff: true session migration, or summary plus branch.</li>
+  <li>Do <code>iroh-gossip</code> and <code>iroh-blobs</code> have releases against iroh 1.x. Self-host a relay or lean on Tailscale.</li>
+  <li>How to get a worktree path out of <code>wt</code> without a prompt.</li>
+</ul>
+
+<p class="small" style="margin-top:40px">Sources: vault folder <code>01 - Notes/Projects/Battleground/</code>, repo <code>docs/spike-findings.md</code> (§1–18), <code>git log</code> and <code>git diff</code> on <code>main</code>. Nothing in the repo or vault was changed to produce this page.</p>
+
+</main>
+</body>
+</html>
