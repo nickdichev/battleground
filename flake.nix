@@ -29,7 +29,8 @@
           toolchain = pkgs.rust-bin.stable."1.100.1".minimal;
           rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
           common = {
-            version = "0.0.1-${self.shortRev or self.dirtyShortRev or "dirty"}";
+            # No commit in it: only a change to the code rebuilds the app.
+            version = "0.0.1";
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./crates ];
@@ -51,6 +52,8 @@
               CFBundleShortVersionString = "0.0.1";
               CFBundleVersion = "1";
               LSMinimumSystemVersion = "14.0";
+              LSArchitecturePriority = [ "arm64" ];
+              LSRequiresNativeExecution = true;
               NSHighResolutionCapable = true;
             }
           );
@@ -65,16 +68,15 @@
               meta.mainProgram = "bgr";
             }
           );
-          battleground = rustPlatform.buildRustPackage (
+          app = rustPlatform.buildRustPackage (
             common
             // {
-              pname = "battleground";
+              pname = "battleground-unwrapped";
               # bgr too: the app looks for it beside itself.
               cargoBuildFlags = [ "-p" "battleground" "-p" "battleground-cli" ];
               nativeBuildInputs = [
                 pkgs.pkg-config
                 pkgs.zig_0_17
-                pkgs.makeWrapper
                 # The zig build runs `libtool` and `xcrun nmedit` (xcrun falls
                 # back to PATH). Just those two, not cctools' ar and ld.
                 (pkgs.runCommand "ghostty-cctools" { } ''
@@ -101,21 +103,20 @@
                 ln -s gpui-0.3.0 $NIX_BUILD_TOP/cargo-vendor-dir/gpui
               '';
               env.GHOSTTY_ZIG_SYSTEM_DIR = pkgs.callPackage "${ghostty}/deps/packages.nix" { };
-              # An app for Finder and Spotlight. Opened from there, PATH is only the
-              # system's, so add where Nix puts hc and the user's own programs.
-              postInstall = ''
-                app=$out/Applications/Battleground.app/Contents
-                mkdir -p $app/MacOS
-                cp ${infoPlist} $app/Info.plist
-                makeWrapper $out/bin/battleground $app/MacOS/Battleground \
-                  --run 'export PATH="$PATH:/etc/profiles/per-user/$(id -un)/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin"'
-              '';
               meta = {
                 mainProgram = "battleground";
                 platforms = [ "aarch64-darwin" ];
               };
             }
           );
+          # The app for Finder and Spotlight, apart so it builds in seconds.
+          battleground = pkgs.runCommandCC "battleground-0.0.1" { meta = app.meta; } ''
+            contents=$out/Applications/Battleground.app/Contents
+            mkdir -p $contents/MacOS $out/bin
+            ln -s ${app}/bin/{battleground,bgr} $out/bin/
+            cp ${infoPlist} $contents/Info.plist
+            $CC -O2 -Wall -Werror '-DAPP="${app}/bin/battleground"' ${./nix/launcher.c} -o $contents/MacOS/Battleground
+          '';
         in
         { inherit bgr; default = bgr; }
         // lib.optionalAttrs pkgs.stdenv.isDarwin {
