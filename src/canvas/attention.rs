@@ -147,6 +147,12 @@ impl CanvasView {
     pub(super) fn fly_to_node(&mut self, nid: usize, cx: &mut Context<Self>) {
         self.restore_maximized();
         let Some(ni) = self.node_index(nid) else { return };
+        // On another project's canvas: go there first.
+        let project = self.nodes[ni].project.clone();
+        if project != self.project {
+            self.switch_project(project, cx);
+        }
+        let Some(ni) = self.node_index(nid) else { return };
         if self.nodes[ni].minimized {
             self.nodes[ni].minimized = false;
             self.save_layout(ni);

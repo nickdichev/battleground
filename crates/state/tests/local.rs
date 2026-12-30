@@ -369,6 +369,47 @@ fn a_new_child_goes_into_its_parents_region() {
     assert_eq!(shown_in(&w, &kn).as_deref(), Some("home"));
 }
 
+/// A project is a frameless region with `meta.kind = project`; a workspace
+/// joins it by `meta.project`. Nodes move in and out with plain moves, and
+/// a deleted project's nodes go back to the Inbox (`home`).
+#[test]
+fn projects_are_regions() {
+    let hc = need_hc!();
+    let root = Root::new("projects");
+    let a = Core::new(&root, &hc, "a");
+    let (s, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let new = NewRegion { name: "alpha".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() };
+    let p = within(T, s.create_region(&Machine::Local, new)).unwrap();
+    let mut ws = new_region("api", 100.0);
+    ws.meta.insert(META_PROJECT.into(), p.id.clone());
+    let w = within(T, s.create_region(&Machine::Local, ws)).unwrap();
+    let inbox_ws = within(T, s.create_region(&Machine::Local, new_region("loose", 3000.0))).unwrap();
+    let c = s.canvas();
+    assert!(c.region(&p).unwrap().is_project());
+    assert_eq!(c.projects().map(|g| g.key.clone()).collect::<Vec<_>>(), vec![p.clone()]);
+    assert_eq!((c.project_of(&w), c.project_of(&inbox_ws)), (Some(p.clone()), None));
+
+    let t = cat(s.client(), Machine::Local, "t");
+    until(T, "watched", || s.node_of(&t).is_some());
+    let n = s.node_of(&t).unwrap();
+    within(T, s.place(&n, &home(), Some((40.0, 40.0)))).unwrap();
+    assert_eq!(s.canvas().project_of_node(&n), None);
+    // Into the project: absolute positions kept.
+    within(T, s.place(&n, &p, Some((40.0, 40.0)))).unwrap();
+    let c = s.canvas();
+    assert_eq!((c.project_of_node(&n), c.node(&n).unwrap().pos), (Some(p.clone()), Some((40.0, 40.0))));
+    // A workspace moved out of the project by its meta.
+    within(T, s.update_region(&w, RegionChange::Meta(META_PROJECT.into(), None))).unwrap();
+    until(T, "workspace in the Inbox", || s.canvas().project_of(&w).is_none());
+    // Renamed like any region; a name taken by a workspace is refused.
+    within(T, s.update_region(&p, RegionChange::Name("alpha 2".into()))).unwrap();
+    assert_eq!(within(T, s.update_region(&p, RegionChange::Name("api".into()))), Err(Error::NameTaken));
+    // Deleting the project sends its nodes to the Inbox.
+    within(T, s.delete_region(&p)).unwrap();
+    until(T, "back home", || shown_in(&s, &n).as_deref() == Some("home"));
+    assert_eq!(s.canvas().node(&n).unwrap().pos, Some((40.0, 40.0)));
+}
+
 #[test]
 fn labels_status_and_attention() {
     let hc = need_hc!();

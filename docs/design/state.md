@@ -238,7 +238,11 @@ Names live only in the region documents, so the two can't drift.
 ```
 
 `bg-view` holds `canvas.json`'s two preferences plus the camera, written at
-most once a second and on quit; F1–F4 slots stay in memory.
+most once a second and on quit; F1–F4 slots stay in memory. With
+[projects](#projects), also `"project"` (the one on screen: its id, or
+`machine/id`; absent or `null`: the Inbox) and `"cameras"` (each canvas's
+last camera, keyed the same way, the Inbox as `"inbox"`); `camera` is
+always the camera of the project on screen.
 
 ### Labels on terminals
 
@@ -458,6 +462,40 @@ the node's machine's `home`.
 - **Names** are unique per core for `bgr region` addressing: a taken name is
   refused (`NameTaken`). Two racing creates can both win; `bgr` then lists
   both ids (`Ambiguous`).
+
+### Projects
+
+A project is a canvas of its own: its nodes and workspaces, its camera.
+**No new documents and no new operations:** a project is a region.
+
+- **A project** is a region with `meta.kind = "project"`, made on this
+  computer (`region.create`, `rect` `(0, 0, 1, 1)` like `home`, so its
+  entries' `x`, `y` are absolute). It is never drawn as a box and never a
+  drop target: it is its canvas's `home`. Its `name` is the project's name
+  (unique per core, like any region's).
+- **A workspace in a project** carries `meta.project` = the project's id
+  (looked up on the workspace's own core, then this computer's, then
+  anywhere), else its name if only one project has it, so `bgr region set
+  project=alpha` moves an agent's region there. A value naming no project
+  leaves the workspace in the Inbox.
+- **The Inbox** is everything else: every machine's `home`, every workspace
+  in no project, unplaced nodes, and the fleet's nodes. A layout from
+  before projects shows there unchanged.
+- **A node is in the project of the region whose entry shows it**
+  ([which entry](#which-entry-shows-a-node)); an unplaced node takes its
+  parent's, a pinned card its terminal's.
+- **Moving a node to a project** is a [move](#moving-a-node-between-regions)
+  into the project (or one of its workspaces); to the Inbox, into its
+  machine's `home`. A drop off every workspace lands in the project on
+  screen, not in `home`; a terminal made while a project is on screen is
+  placed there, and a child goes into its parent's region as before.
+- **Deleting a workspace** in a project first moves its nodes into the
+  project, then deletes it. **Deleting a project** (`region.delete`) sends
+  its nodes to this computer's `home` (the Inbox), and its workspaces,
+  whose `meta.project` now names nothing, to the Inbox with them.
+- Which project is on screen, and each one's camera, are `bg-view`
+  preferences (above). Older clients draw a project as a 1×1 region at the
+  origin.
 
 ## Status and attention
 

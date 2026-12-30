@@ -29,6 +29,7 @@ pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
                 (&["⌘ scroll"], "Zoom · or pinch"),
                 (&["F1–F4"], "Go to saved view"),
                 (&["⌃F1–F4"], "Save view"),
+                (&["⌘1–⌘9"], "Switch project (⌘1 Inbox)"),
                 (&["Esc"], "Clear selection"),
             ],
         ),

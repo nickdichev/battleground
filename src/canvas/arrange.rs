@@ -168,7 +168,7 @@ impl CanvasView {
         self.selected = self
             .nodes
             .iter()
-            .filter(|n| n.pin.is_none())
+            .filter(|n| n.pin.is_none() && self.shown(n))
             .filter(|n| {
                 let s = n.shown_size();
                 let center = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);

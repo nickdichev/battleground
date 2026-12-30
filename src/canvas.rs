@@ -29,6 +29,7 @@ mod hosts;
 mod nodemenu;
 mod palette;
 mod panels;
+mod projects;
 mod sync;
 mod windows;
 mod workspaces;
@@ -98,6 +99,8 @@ pub struct Node {
     pub card: Option<CardRef>,
     /// The region whose entry shows it (`None`: unplaced).
     pub region: Option<RegionKey>,
+    /// The project whose canvas shows it (`None`: the Inbox).
+    pub project: Option<RegionKey>,
     /// Placed automatically (nothing saved yet), at `auto_at`.
     pub auto: bool,
     pub auto_at: Point<f32>,
@@ -129,6 +132,7 @@ impl Node {
             addr: None,
             card: None,
             region: None,
+            project: None,
             auto: false,
             auto_at: pos,
             hold_until: None,
@@ -327,6 +331,17 @@ pub struct CanvasView {
     pub frame_stats: FrameStats,
     /// Sources and their nodes.
     fleet: fleet::Fleet,
+    /// The project on screen (`None`: the Inbox), and when it was picked.
+    project: Option<RegionKey>,
+    project_set_at: Instant,
+    /// Every project, in sidebar order: (key, name).
+    projects: Vec<(RegionKey, String)>,
+    /// Each canvas's last camera, by `projects::camera_key`.
+    cameras: HashMap<String, Camera>,
+    /// "+ New project" was clicked: the name being typed.
+    naming_project: Option<String>,
+    /// Terminals made here for a project, until their entry says where they are.
+    pending_project: HashMap<Addr, Option<RegionKey>>,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -496,6 +511,12 @@ impl CanvasView {
             minimap_xf: None,
             frame_stats: FrameStats::default(),
             fleet: fleet::Fleet::default(),
+            project: None,
+            project_set_at: Instant::now(),
+            projects: Vec::new(),
+            cameras: HashMap::new(),
+            naming_project: None,
+            pending_project: HashMap::new(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
@@ -640,7 +661,8 @@ impl CanvasView {
         }
         self.nodes.iter().rposition(|n| {
             let s = n.shown_size();
-            world.x >= n.pos.x
+            self.shown(n)
+                && world.x >= n.pos.x
                 && world.x <= n.pos.x + s.width
                 && world.y >= n.pos.y
                 && world.y <= n.pos.y + s.height
@@ -1051,6 +1073,12 @@ impl CanvasView {
         let plain = !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
         if self.palette.is_some() {
             self.handle_palette_key(ks, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.naming_project.is_some() {
+            self.handle_naming_key(ks, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1565,6 +1593,9 @@ impl CanvasView {
             let Some(parent) = self.parent_of(n) else { continue };
             let Some(pi) = self.terminal_node(&parent).and_then(|nid| self.node_index(nid)) else { continue };
             let p = &self.nodes[pi];
+            if !self.shown(n) || !self.shown(p) {
+                continue;
+            }
             let color = self.role_of(n).as_deref().map(hosts::role_color).unwrap_or(n.accent);
             out.push((
                 point(p.pos.x + p.size.width, p.pos.y + HEADER_H / 2.),
@@ -1670,7 +1701,7 @@ impl Render for CanvasView {
         for i in order {
             // Cull nodes that are entirely off screen.
             let n = &self.nodes[i];
-            if maximized.is_some_and(|m| m != n.id) {
+            if maximized.is_some_and(|m| m != n.id) || !self.shown(n) {
                 continue;
             }
             let p = cam.world_to_screen(n.pos);
@@ -1685,7 +1716,7 @@ impl Render for CanvasView {
             }
             node_elements.push(self.render_node(i, cx));
         }
-        let fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
+        let fleet_regions = if maximized.is_some() || self.project.is_some() { Vec::new() } else { self.render_fleet_regions() };
         let hud = self.render_hud(cx);
         let toasts = self.render_toasts(cx);
         self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
@@ -1849,7 +1880,7 @@ impl CanvasView {
     /// Point the camera so every node fits in the viewport.
     pub fn demo_fit_all(&mut self, viewport: Size<f32>) {
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        for n in &self.nodes {
+        for n in self.nodes.iter().filter(|n| self.shown(n)) {
             x0 = x0.min(n.pos.x);
             y0 = y0.min(n.pos.y);
             x1 = x1.max(n.pos.x + n.shown_size().width);
@@ -2304,6 +2335,78 @@ impl CanvasView {
                 Some(("after", 400))
             }
             // The state layer, first run: type, make things, move and resize them.
+            // Projects: the Inbox with its shell; a project "alpha" with a
+            // terminal and a workspace; back and forth (each canvas keeps its
+            // camera); the Inbox's shell moved to alpha.
+            ("projects", 0) => {
+                eprintln!("projects: {}", self.projects_report());
+                Some(("inbox", 1500))
+            }
+            ("projects", 1) => {
+                self.create_project("alpha".into(), cx);
+                Some(("alpha-empty", 1500))
+            }
+            ("projects", 2) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y - 150.)), cx);
+                self.camera.pos = point(-1300., -400.);
+                self.create_workspace("api".into(), cx);
+                self.camera.pos = point(0., 0.);
+                Some(("alpha-made", 2500))
+            }
+            ("projects", 3) => {
+                eprintln!("projects: {}", self.projects_report());
+                // A camera to come back to.
+                self.camera = Camera { pos: point(-700., -300.), zoom: 0.6 };
+                self.switch_project(None, cx);
+                Some(("inbox-again", 1200))
+            }
+            ("projects", 4) => {
+                eprintln!("projects: {}", self.projects_report());
+                let alpha = self.find_project("alpha").ok()??;
+                self.switch_project(Some(alpha), cx);
+                Some(("alpha-camera", 1200))
+            }
+            ("projects", 5) => {
+                eprintln!("projects: {}", self.projects_report());
+                self.switch_project(None, cx);
+                let id = self.nodes.iter().find(|n| self.shown(n) && n.addr.is_some())?.id;
+                let alpha = self.find_project("alpha").ok()?;
+                self.move_node_to_project(id, alpha, cx);
+                Some(("inbox-after-move", 2000))
+            }
+            ("projects", 6) => {
+                eprintln!("projects: {}", self.projects_report());
+                let alpha = self.find_project("alpha").ok()??;
+                self.switch_project(Some(alpha), cx);
+                self.fly_to_fit_all();
+                Some(("alpha-with-moved", 1500))
+            }
+            ("projects", 7) => {
+                eprintln!("projects: {}", self.projects_report());
+                // The node menu's "Move to project ▸" on alpha's newest terminal.
+                let id = self.nodes.iter().rev().find(|n| self.shown(n) && n.addr.is_some())?.id;
+                let i = self.node_index(id)?;
+                self.camera = Camera { pos: point(self.nodes[i].pos.x - 500., self.nodes[i].pos.y - 120.), zoom: 0.8 };
+                self.open_project_menu(id);
+                Some(("node-menu", 600))
+            }
+            ("projects", 8) => {
+                self.node_menu = None;
+                None
+            }
+            // The next start against the same core: what came back.
+            ("projects2", 0) => Some(("restored", 3000)),
+            ("projects2", 1) => {
+                eprintln!("projects: {}", self.projects_report());
+                self.switch_project(None, cx);
+                Some(("restored-inbox", 1200))
+            }
+            ("projects2", 2) => {
+                eprintln!("projects: {}", self.projects_report());
+                None
+            }
             ("state", 0) => {
                 self.demo_fit_all(viewport);
                 eprintln!("scene: {}", self.scene_report());
@@ -2810,6 +2913,20 @@ impl CanvasView {
     }
 
     /// What the canvas holds, in one line (for scripted runs).
+    fn projects_report(&self) -> String {
+        let shown: Vec<String> = self.nodes.iter().filter(|n| self.shown(n)).map(|n| n.addr.as_ref().map(|a| a.to_string()).unwrap_or_else(|| n.title.clone())).collect();
+        let hidden = self.nodes.iter().filter(|n| !self.shown(n)).count();
+        format!(
+            "on {:?} · projects {:?} · workspaces {:?} · shown {shown:?} · hidden {hidden} · cam ({:.0}, {:.0}) zoom {:.2}",
+            self.project_name(self.project.as_ref()),
+            self.projects.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+            self.regions.iter().map(|r| r.label.clone()).collect::<Vec<_>>(),
+            self.camera.pos.x,
+            self.camera.pos.y,
+            self.camera.zoom
+        )
+    }
+
     fn scene_report(&self) -> String {
         let nodes: Vec<String> = self
             .nodes
@@ -2857,7 +2974,7 @@ impl CanvasView {
         let in_port = |n: &Node| point(n.pos.x, n.pos.y + HEADER_H / 2.);
         let mut out = Vec::new();
         for e in &self.envelopes {
-            let Some(to) = self.node_index(e.to).map(|i| in_port(&self.nodes[i])) else { continue };
+            let Some(to) = self.node_index(e.to).filter(|&i| self.shown(&self.nodes[i])).map(|i| in_port(&self.nodes[i])) else { continue };
             let from = e
                 .from
                 .and_then(|f| self.node_index(f))
