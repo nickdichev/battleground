@@ -764,7 +764,7 @@ pub const STILL_READING: &str = "Still reading the canvas: that change isn't sav
 /// Move a node into `target` at `at`, unless it is shown there already
 /// (then only its spot changes). Decided when the write runs, after the
 /// writes before it on the node's lane.
-async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
+pub(super) async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
     let shown = s.canvas().node(r).map(|v| v.region.clone());
     let same = match &shown {
         Some(Some(g)) => g == target,
