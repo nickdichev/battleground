@@ -6,6 +6,7 @@ use battleground_state::{CardChange, CardRef, keys, ops};
 use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
 use super::CanvasView;
+use super::cardedit::Editing;
 use super::hosts::card_color;
 use crate::{remote, theme};
 
@@ -31,7 +32,7 @@ impl CanvasView {
 
     /// Change cards; the canvas follows the documents (and is read again
     /// if a change is refused, so nothing drawn early stays).
-    fn change_cards(&mut self, cards: Vec<(CardRef, Option<CardChange>)>, cx: &mut Context<Self>) {
+    pub(super) fn change_cards(&mut self, cards: Vec<(CardRef, Option<CardChange>)>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
@@ -157,15 +158,14 @@ fn plural(n: usize) -> String {
 }
 
 impl CanvasView {
-    /// A todo card's items: a checkbox each (click to tick), done ones struck through.
+    /// A todo card's items: a checkbox each (click to tick), done ones
+    /// struck through; click an item's words to change them, its × (under
+    /// the pointer) to take it out; "+ Add item" under them.
     pub(super) fn todo_rows(&self, node_id: usize, body: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let z = self.camera.zoom;
         let items = ops::items(body);
-        if items.is_empty() {
-            return vec![div().text_color(rgb(theme::t().text_faint)).child("No items yet. ⌘K → Add item").into_any_element()];
-        }
         let accent = theme::c(theme::t().accent);
-        items
+        let mut out: Vec<AnyElement> = items
             .into_iter()
             .enumerate()
             .map(|(k, (done, text))| {
@@ -190,19 +190,69 @@ impl CanvasView {
                         cx.stop_propagation();
                         cx.notify();
                     }));
-                div()
-                    .flex()
-                    .gap(px(6. * z))
-                    .child(check)
-                    .child(
-                        div()
-                            .flex_1()
-                            .when(done, |d| d.line_through().text_color(rgb(theme::t().text_faint)))
-                            .child(text.to_string()),
-                    )
-                    .into_any_element()
+                let group: gpui::SharedString = format!("todo-{node_id}-{k}").into();
+                let words = match self.edit_field(node_id, Editing::Item(k), "Empty takes it out · Enter saves") {
+                    Some(field) => field,
+                    None => div()
+                        .flex_1()
+                        .cursor_text()
+                        .when(done, |d| d.line_through().text_color(rgb(theme::t().text_faint)))
+                        .child(text.to_string())
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.edit_card(node_id, Editing::Item(k), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                };
+                let remove = div()
+                    .flex_none()
+                    .px(px(4. * z))
+                    .rounded(px(3. * z))
+                    .text_color(rgb(theme::t().text_faint))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(rgb(theme::t().err)).bg(rgb(theme::t().surface_hi)))
+                    .child("×")
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.remove_todo_item(node_id, k, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }));
+                div().group(group).flex().gap(px(6. * z)).child(check).child(words).child(remove).into_any_element()
             })
-            .collect()
+            .collect();
+        out.push(self.add_item_row(node_id, cx));
+        out
+    }
+
+    /// Take item `k` out of a todo card (by its words, as a tick finds it).
+    pub(super) fn remove_todo_item(&mut self, node_id: usize, k: usize, cx: &mut Context<Self>) {
+        let Some(ni) = self.node_index(node_id) else { return };
+        let super::NodeKind::Card { ref body, .. } = self.nodes[ni].kind else { return };
+        let Some((text, nth)) = ops::item_ref(body, k) else { return };
+        let Some(card) = self.nodes[ni].card.clone() else { return };
+        if self.card_edit.as_ref().is_some_and(|e| e.node == node_id) {
+            self.card_edit = None;
+        }
+        // Gone at once; the documents confirm (or put it back).
+        let kept: Vec<&str> = {
+            let mut seen = 0;
+            body.lines()
+                .filter(|line| {
+                    if ops::items(line).is_empty() {
+                        return true;
+                    }
+                    seen += 1;
+                    seen - 1 != k
+                })
+                .collect()
+        };
+        let new = kept.join("\n");
+        self.nodes[ni].kind = super::NodeKind::Card { body: new, todo: true };
+        self.status = format!("Took out {:?}", remote::clean(&text));
+        self.change_cards(vec![(card, Some(CardChange::EditItem { text, k: nth, new: None }))], cx);
     }
 
     /// Tick or untick item `k` of a todo card, by its text and which line
@@ -232,6 +282,9 @@ impl CanvasView {
             return;
         };
         if item.is_empty() {
+            // Type it into the card.
+            let id = self.nodes[ni].id;
+            self.edit_card(id, Editing::NewItem, cx);
             return;
         }
         let Some(card) = self.nodes[ni].card.clone() else { return };

@@ -1,5 +1,5 @@
-//! Arranging groups of nodes: multi-select (⇧-click a header, ⇧-drag a box),
-//! moving a selection together, and snapping it to a column, a row, or a
+//! Arranging groups of nodes: multi-select (drag the empty canvas with the
+//! magic wand, ⌥-drag a lasso, ⇧-click a header), moving a selection together, and snapping it to a column, a row, or a
 //! grid with N columns. With nothing selected, layouts apply to the focused
 //! node's workers.
 
@@ -151,31 +151,29 @@ impl CanvasView {
         out
     }
 
-    /// Select the nodes (and loose cards) the lasso goes around: a node is in
-    /// when its center or the middle of its header is inside. A workspace is
-    /// in when the middle of its label strip is.
+    /// Select the nodes (and loose cards) the lasso touches: its line passes
+    /// over them, or its loop takes in any part of them. A workspace is in
+    /// when the lasso touches its label strip (not its body: a loop inside
+    /// a workspace selects what is in it, not the workspace).
     pub(super) fn select_in_lasso(&mut self, lasso: &[Point<f32>]) {
-        if lasso.len() < 3 {
+        if lasso.is_empty() {
             return;
         }
+        // A few screen points of slack, so brushing an edge counts.
+        let slack = 4. / self.camera.zoom;
         self.selected_regions = self
             .regions
             .iter()
             .enumerate()
             .filter(|(_, r)| r.editable())
-            .filter(|(_, r)| inside(lasso, point(r.pos.x + r.size.width / 2., r.pos.y + super::workspaces::LABEL_H / 2.)))
+            .filter(|(_, r)| lasso_touches(lasso, r.pos, Size { width: r.size.width, height: super::workspaces::LABEL_H }, slack))
             .map(|(k, _)| k)
             .collect();
         self.selected = self
             .nodes
             .iter()
             .filter(|n| n.pin.is_none() && self.shown(n))
-            .filter(|n| {
-                let s = n.shown_size();
-                let center = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
-                let header = point(n.pos.x + s.width / 2., n.pos.y + super::HEADER_H / 2.);
-                inside(lasso, center) || inside(lasso, header)
-            })
+            .filter(|n| lasso_touches(lasso, n.pos, n.shown_size(), slack))
             .map(|n| n.id)
             .collect();
     }
@@ -247,7 +245,7 @@ impl CanvasView {
 
     pub(super) fn apply_arrangement(&mut self, a: Arrangement) {
         let Some((items, anchor)) = self.layout_targets() else {
-            self.status = "Select things first (⇧-click headers or workspace labels, or ⇧-drag a lasso), or focus an orchestrator".into();
+            self.status = "Select things first (drag the empty canvas over them, or ⇧-click headers), or focus an orchestrator".into();
             return;
         };
         if self.maximized.is_some() {
@@ -306,11 +304,12 @@ impl CanvasView {
             // Members move with their workspace: nothing of theirs to write.
             riders.extend(g.riders.iter().map(|r| r.0));
         }
-        for id in landed {
+        for &id in &landed {
             if let Some(i) = self.node_index(id) {
                 self.save_layout(i);
             }
         }
+        self.fit_after_drop(&landed);
         for k in regions {
             self.save_region(k);
         }
@@ -335,10 +334,69 @@ impl CanvasView {
         true
     }
 
-    /// Screen-space box around the selection, if 2+ things are selected.
-    fn selection_bounds(&self) -> Option<(Point<f32>, Point<f32>)> {
+    /// The magic wand moved from `a` to `b` (world units): select every
+    /// node it touches on the way, and every workspace whose label strip
+    /// it touches. Adds to the selection; nothing is taken out.
+    pub(super) fn wand_touch(&mut self, a: Point<f32>, b: Point<f32>) {
+        let r = WAND_R / self.camera.zoom;
+        // Points along the stroke, close enough that the brush leaves no gaps.
+        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        let steps = (len / (r * 0.5)).ceil().max(1.) as usize;
+        let pts: Vec<Point<f32>> = (0..=steps).map(|k| k as f32 / steps as f32).map(|t| point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)).collect();
+        let touches = |p: Point<f32>, s: Size<f32>| pts.iter().any(|q| circle_hits(*q, r, p, s));
+        let nodes: Vec<usize> = self
+            .nodes
+            .iter()
+            .filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id))
+            .filter(|n| touches(n.pos, n.shown_size()))
+            .map(|n| n.id)
+            .collect();
+        self.selected.extend(nodes);
+        let regions: Vec<usize> = self
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|(k, g)| g.editable() && !self.selected_regions.contains(k))
+            .filter(|(_, g)| touches(g.pos, Size { width: g.size.width, height: super::workspaces::LABEL_H }))
+            .map(|(k, _)| k)
+            .collect();
+        self.selected_regions.extend(regions);
+    }
+
+    /// The wand's trail: a soft accent stroke as wide as the brush, and
+    /// the brush itself at its tip.
+    pub(super) fn render_wand(&self, trail: &[Point<f32>]) -> AnyElement {
+        let cam = self.camera;
+        let pts: Vec<Point<f32>> = trail.iter().map(|&p| cam.world_to_screen(p)).collect();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let Some(&tip) = pts.last() else { return };
+                let c = theme::c(theme::t().accent);
+                let to = |p: Point<f32>| point(px(p.x), px(p.y));
+                if pts.len() >= 2 {
+                    let mut line = gpui::PathBuilder::stroke(px(WAND_R * 2.));
+                    line.move_to(to(pts[0]));
+                    for &p in &pts[1..] {
+                        line.line_to(to(p));
+                    }
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, c.opacity(0.10));
+                    }
+                }
+                let ring = gpui::Bounds::new(point(px(tip.x - WAND_R), px(tip.y - WAND_R)), gpui::size(px(WAND_R * 2.), px(WAND_R * 2.)));
+                window.paint_quad(gpui::quad(ring, px(WAND_R), c.opacity(0.18), px(1.5), c.opacity(0.8), gpui::BorderStyle::Solid));
+            },
+        )
+        .absolute()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// Screen-space box around the selection, if anything is selected.
+    pub(super) fn selection_bounds(&self) -> Option<(Point<f32>, Point<f32>)> {
         let items = self.selected_items();
-        if items.len() < 2 {
+        if items.is_empty() {
             return None;
         }
         let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
@@ -349,34 +407,79 @@ impl CanvasView {
         Some((self.camera.world_to_screen(a), self.camera.world_to_screen(b)))
     }
 
-    /// The layout bar floating above a selection.
+    /// The bar floating above a selection: how many, arranging them (2+),
+    /// grouping them in a new workspace, moving them to a workspace or a
+    /// project, closing them.
     pub(super) fn render_selection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (a, b) = self.selection_bounds()?;
         let count = self.selection_count();
-        let button = |label: &'static str, arr: Arrangement| {
-            div()
-                .px_2()
-                .py(px(2.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(theme::t().surface_hi)))
-                .child(label)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.apply_arrangement(arr);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-        };
-        let x = ((a.x + b.x) / 2. - 190.).max(8.);
-        // Above the selection; below it when that is off screen; else just above the status bar.
-        let vh = self.last_viewport.1;
-        let y = if a.y - 40. >= 8. {
-            a.y - 40.
-        } else if b.y + 40. <= vh - super::STATUS_H {
+        let nodes = self.selected_nodes().len();
+        let t = theme::t();
+        let arrangeable = self.selected_items().len() >= 2;
+        // Bar's spot: above the selection; below it when that is off screen; else just above the status bar.
+        let (vw, vh) = self.last_viewport;
+        let width = if arrangeable { 470. } else { 260. };
+        let x = ((a.x + b.x) / 2. - width / 2.).clamp(8. + self.sidebar_width(), (vw - width - 8.).max(8.));
+        let y = if a.y - 44. >= 8. {
+            a.y - 44.
+        } else if b.y + 44. <= vh - super::STATUS_H {
             b.y + 8.
         } else {
-            vh - super::STATUS_H - 40.
+            vh - super::STATUS_H - 44.
         };
+        let menu_y = y + 34.;
+        let tool_in = |label: &'static str, tip: &'static str, hover: u32| {
+            div()
+                .flex_none()
+                .h(px(24.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(5.))
+                .text_color(rgb(t.text_dim))
+                .cursor_pointer()
+                .hover(move |d| d.bg(rgb(t.surface_hi)).text_color(rgb(hover)))
+                .child(label)
+                .when(!tip.is_empty(), |d| d.child(div().text_color(rgb(t.text_faint)).child(tip)))
+        };
+        let tool = |label: &'static str, tip: &'static str| tool_in(label, tip, t.text);
+        let arrange = |label: &'static str, tip: &'static str, arr: Arrangement| {
+            tool(label, tip).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                v.apply_arrangement(arr);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+        };
+        let sep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(t.border));
+        let cols = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(24.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(t.border))
+            .child(div().px(px(6.)).text_color(rgb(t.text_faint)).child("cols"))
+            .children([2usize, 3, 4].map(|c| {
+                div()
+                    .h_full()
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .border_l_1()
+                    .border_color(rgb(t.border))
+                    .text_color(rgb(t.text_dim))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
+                    .child(c.to_string())
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.apply_arrangement(Arrangement::Columns(c));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+            }));
+        let menu_open = self.node_menu.as_ref().is_some_and(|m| !m.extra.is_empty() || (m.at.is_some() && self.selected.contains(&m.node)));
         Some(
             div()
                 .absolute()
@@ -384,27 +487,81 @@ impl CanvasView {
                 .top(px(y))
                 .flex()
                 .items_center()
-                .gap_1()
-                .px_2()
-                .py_1()
+                .gap(px(2.))
+                .p(px(3.))
                 .rounded(px(8.))
-                .bg(rgb(theme::t().panel))
+                .bg(rgb(t.panel))
                 .border_1()
-                .border_color(rgb(theme::t().border))
+                .border_color(rgb(t.border))
                 .text_size(px(12.))
-                .text_color(rgb(theme::t().text_dim))
-                .child(div().px_1().text_color(rgb(theme::t().accent)).child(format!("{count} selected")))
-                .child(button("↓ Column", Arrangement::Column))
-                .child(button("→ Row", Arrangement::Row))
-                .child(button("▦ Tidy", Arrangement::Tidy))
-                .child(button("2 cols", Arrangement::Columns(2)))
-                .child(button("3 cols", Arrangement::Columns(3)))
-                .child(button("4 cols", Arrangement::Columns(4)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .text_color(rgb(t.text))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(t.accent)))
+                        .child(format!("{count} selected"))
+                        .child(
+                            div()
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .text_color(rgb(t.text_faint))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
+                                .child("×")
+                                .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                    v.clear_selection();
+                                    v.node_menu = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(arrangeable, |d| {
+                    d.child(sep())
+                        .child(arrange("↓", "Column", Arrangement::Column))
+                        .child(arrange("→", "Row", Arrangement::Row))
+                        .child(arrange("▦", "Grid", Arrangement::Tidy))
+                        .child(cols)
+                })
+                .when(nodes > 0 && self.state.is_some(), |d| {
+                    d.child(sep())
+                        .child(tool("▢", "Group").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.group_selection(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        })))
+                        .child(
+                            tool("Move", "▸")
+                                .when(menu_open, |d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                    v.toggle_selection_menu(point(f32::from(ev.position.x) - 20., menu_y));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        )
+                })
+                .when(nodes > 0, |d| {
+                    d.child(
+                        tool_in("Close", "", t.err)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                v.close_selection(point(f32::from(ev.position.x) - 20., menu_y), cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                })
                 .into_any_element(),
         )
     }
 
-    /// The lasso being drawn with ⇧-drag.
+    /// The lasso being drawn with ⌥-drag.
     pub(super) fn render_lasso(&self, lasso: &[Point<f32>]) -> AnyElement {
         let cam = self.camera;
         let pts: Vec<Point<f32>> = lasso.iter().map(|&p| cam.world_to_screen(p)).collect();
@@ -511,4 +668,78 @@ mod lasso_tests {
 
 fn plural(n: usize) -> String {
     if n == 1 { "1 thing".into() } else { format!("{n} things") }
+}
+
+/// The magic wand's radius, in screen points.
+const WAND_R: f32 = 14.0;
+
+/// Whether a circle (center `c`, radius `r`) touches the box at `p` of size `s`.
+fn circle_hits(c: Point<f32>, r: f32, p: Point<f32>, s: Size<f32>) -> bool {
+    let (nx, ny) = (c.x.clamp(p.x, p.x + s.width), c.y.clamp(p.y, p.y + s.height));
+    (c.x - nx).powi(2) + (c.y - ny).powi(2) <= r * r
+}
+
+#[cfg(test)]
+mod wand_tests {
+    use gpui::size;
+
+    use super::*;
+
+    #[test]
+    fn brush_touches_boxes_it_overlaps() {
+        let (p, s) = (point(0., 0.), size(100., 50.));
+        assert!(circle_hits(point(50., 25.), 1., p, s), "inside");
+        assert!(circle_hits(point(-10., 25.), 10., p, s), "touching the left edge");
+        assert!(!circle_hits(point(-10.1, 25.), 10., p, s));
+        // Near a corner: the distance to the corner counts, not to the edges' lines.
+        assert!(!circle_hits(point(-8., -8.), 10., p, s));
+        assert!(circle_hits(point(-7., -7.), 10., p, s));
+    }
+}
+
+/// Whether a lasso (a closed freehand loop, world units) touches the box at
+/// `p` of size `s`: its line comes within `slack` of the box, or the loop
+/// takes in any of nine points spread over the box.
+pub fn lasso_touches(lasso: &[Point<f32>], p: Point<f32>, s: Size<f32>, slack: f32) -> bool {
+    let near = |q: Point<f32>| q.x >= p.x - slack && q.x <= p.x + s.width + slack && q.y >= p.y - slack && q.y <= p.y + s.height + slack;
+    // The line as drawn (not the closing edge back to its start, which would
+    // sweep over things while it is drawn), in steps no longer than the slack.
+    let step = slack.max(0.5);
+    let n = lasso.len();
+    let on_line = (0..n).any(|i| {
+        let (a, b) = (lasso[i], lasso[(i + 1).min(n - 1)]);
+        let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        let k = (len / step).ceil().max(1.) as usize;
+        (0..=k).any(|j| {
+            let t = j as f32 / k as f32;
+            near(point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+        })
+    });
+    on_line
+        || (n >= 3
+            && [0., 0.5, 1.].iter().any(|&fx| [0., 0.5, 1.].iter().any(|&fy| inside(lasso, point(p.x + s.width * fx, p.y + s.height * fy)))))
+}
+
+#[cfg(test)]
+mod lasso_touch_tests {
+    use gpui::size;
+
+    use super::*;
+
+    #[test]
+    fn lasso_takes_what_it_touches() {
+        let (p, s) = (point(100., 100.), size(400., 300.));
+        // A small loop around the box's top-left corner only (its center is outside).
+        let corner = [point(80., 80.), point(150., 80.), point(150., 150.), point(80., 150.)];
+        assert!(lasso_touches(&corner, p, s, 2.));
+        // A stroke straight across the box, never closing around anything.
+        let across = [point(0., 250.), point(300., 250.), point(600., 250.)];
+        assert!(lasso_touches(&across, p, s, 2.));
+        // A fast stroke: two points far apart either side of the box.
+        assert!(lasso_touches(&[point(0., 200.), point(700., 200.)], p, s, 2.));
+        // Nowhere near.
+        assert!(!lasso_touches(&[point(0., 0.), point(50., 0.), point(50., 50.)], p, s, 2.));
+        // A loop wholly inside the box still touches it.
+        assert!(lasso_touches(&[point(200., 200.), point(250., 200.), point(250., 250.)], p, s, 2.));
+    }
 }

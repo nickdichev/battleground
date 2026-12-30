@@ -6,6 +6,7 @@ use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, pre
 
 use super::CanvasView;
 use super::arrange::Arrangement;
+use super::cardedit::Editing;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -311,9 +312,12 @@ impl CanvasView {
                     self.create_session(m, Some(gpui::point(c.x - 300., c.y - 200.)), cx);
                 }
             }
-            Cmd::TodoCard => self.add_card("blue", super::cards::todo_from_input(&or(text, "first item")), false, cx),
-            Cmd::NoteCard => self.add_card("yellow", or(text, "note"), false, cx),
-            Cmd::BlockedCard => self.add_card("red", or(text, "Blocked: don't touch"), true, cx),
+            // Typed into once made: more items, or the text when none was given.
+            Cmd::TodoCard => self.add_card_then("blue", super::cards::todo_from_input(&text), false, Some(Editing::NewItem), cx),
+            Cmd::NoteCard if text.trim().is_empty() => self.add_card_then("yellow", "note".into(), false, Some(Editing::Body), cx),
+            Cmd::NoteCard => self.add_card("yellow", text, false, cx),
+            Cmd::BlockedCard if text.trim().is_empty() => self.add_card_then("red", super::hosts::BLOCKED_STAND_IN.into(), true, Some(Editing::Body), cx),
+            Cmd::BlockedCard => self.add_card("red", text, true, cx),
             Cmd::NewWorkspace => self.create_workspace(text, cx),
             Cmd::DeleteWorkspace => self.delete_workspace_at_center(cx),
             Cmd::RemoveExited => self.remove_exited(cx),
@@ -465,10 +469,6 @@ impl CanvasView {
                 .into_any_element(),
         )
     }
-}
-
-fn or(text: String, default: &str) -> String {
-    if text.trim().is_empty() { default.to_string() } else { text.trim().to_string() }
 }
 
 #[cfg(test)]

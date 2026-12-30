@@ -17,6 +17,8 @@ pub const LABEL_H: f32 = 34.0;
 /// World-unit size of a workspace's resize corner.
 pub const CORNER: f32 = 22.0;
 const NEW_SIZE: (f32, f32) = (1000., 640.);
+/// Room kept between a workspace's edge and what is in it, in world units.
+const FIT_PAD: f32 = 24.0;
 
 /// Where a world point falls on a workspace.
 #[derive(Clone, Copy, PartialEq)]
@@ -26,32 +28,14 @@ pub enum RegionZone {
 }
 
 impl CanvasView {
-    /// A new workspace centered in the view, saved on this computer.
+    /// A new workspace centered in the view, saved on this computer. What
+    /// lies inside it and is in no workspace yet goes in, where it is.
     pub(super) fn create_workspace(&mut self, label: String, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else {
-            self.status = "Not connected to herdr-core yet".into();
-            return;
-        };
         let (vw, vh) = self.last_viewport;
         let c = self.camera.screen_to_world(point(vw / 2., vh / 2.));
-        // The scheme's workspace colors in turn (saved as hex; shown as the
-        // same slot of whichever scheme is on screen, `theme::workspace_color`).
-        let colors = &crate::theme::t().workspaces;
-        let n = self.regions.iter().filter(|r| r.key.machine.is_local()).count();
-        let color = colors.get(n % colors.len().max(1)).copied().unwrap_or(crate::theme::t().info);
-        let label = if label.trim().is_empty() { "workspace".to_string() } else { label.trim().to_string() };
-        let new = NewRegion {
-            name: label.clone(),
-            color: Some(format!("#{color:06x}")),
-            rect: ((c.x - NEW_SIZE.0 / 2.) as f64, (c.y - NEW_SIZE.1 / 2.) as f64, NEW_SIZE.0 as f64, NEW_SIZE.1 as f64),
-            // In the project on screen.
-            meta: self.project.iter().map(|p| (st::META_PROJECT.to_string(), p.id.clone())).collect(),
-            ..Default::default()
-        };
-        self.status = format!("Created workspace {label:?} (drag its label to move it, its corner to resize)");
-        // What lies inside it and is in no workspace yet goes in, where it is.
-        let rect = (point(c.x - NEW_SIZE.0 / 2., c.y - NEW_SIZE.1 / 2.), (NEW_SIZE.0, NEW_SIZE.1));
-        let inside: Vec<(st::NodeRef, (f64, f64))> = self
+        let origin = point(c.x - NEW_SIZE.0 / 2., c.y - NEW_SIZE.1 / 2.);
+        let rect = (origin, NEW_SIZE);
+        let inside: Vec<usize> = self
             .nodes
             .iter()
             .filter(|n| n.pin.is_none() && self.shown(n) && n.region.as_ref().is_none_or(|r| r.is_home() || Some(r) == self.project.as_ref()))
@@ -60,11 +44,67 @@ impl CanvasView {
                 let m = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
                 m.x >= rect.0.x && m.x <= rect.0.x + rect.1.0 && m.y >= rect.0.y && m.y <= rect.0.y + rect.1.1
             })
+            .map(|n| n.id)
+            .collect();
+        let label = if label.trim().is_empty() { "workspace".to_string() } else { label.trim().to_string() };
+        self.status = format!("Created workspace {label:?} (drag its label to move it, its corner to resize)");
+        self.new_workspace(label, origin, NEW_SIZE, &inside, cx);
+    }
+
+    /// The selection bar's Group: a new workspace around the selected
+    /// nodes, with them in it (out of any workspace they were in).
+    pub(super) fn group_selection(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_nodes();
+        let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
+        for i in ids.iter().filter_map(|&id| self.node_index(id)) {
+            let n = &self.nodes[i];
+            let s = n.shown_size();
+            a = point(a.x.min(n.pos.x), a.y.min(n.pos.y));
+            b = point(b.x.max(n.pos.x + s.width), b.y.max(n.pos.y + s.height));
+        }
+        if ids.is_empty() || a.x > b.x {
+            self.status = "Select terminals or cards to group".into();
+            return;
+        }
+        let origin = point(a.x - FIT_PAD, a.y - LABEL_H - FIT_PAD / 2.);
+        let sz = (b.x - a.x + 2. * FIT_PAD, b.y - origin.y + FIT_PAD);
+        let taken: Vec<&str> = self.regions.iter().map(|r| r.label.as_str()).collect();
+        let label = (1..).map(|k| format!("group {k}")).find(|l| !taken.contains(&l.as_str())).unwrap_or_default();
+        self.status = format!("Grouped {} in {label:?} (rename it from ⌘K)", ids.len());
+        self.new_workspace(label, origin, sz, &ids, cx);
+        self.clear_selection();
+    }
+
+    /// Make a workspace on this computer at `origin` (world units), in the
+    /// project on screen, and put the nodes `members` in it where they are.
+    fn new_workspace(&mut self, label: String, origin: Point<f32>, sz: (f32, f32), members: &[usize], cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = "Not connected to herdr-core yet".into();
+            return;
+        };
+        // The scheme's workspace colors in turn (saved as hex; shown as the
+        // same slot of whichever scheme is on screen, `theme::workspace_color`).
+        let colors = &crate::theme::t().workspaces;
+        let n = self.regions.iter().filter(|r| r.key.machine.is_local()).count();
+        let color = colors.get(n % colors.len().max(1)).copied().unwrap_or(crate::theme::t().info);
+        let new = NewRegion {
+            name: label,
+            color: Some(format!("#{color:06x}")),
+            rect: (origin.x as f64, origin.y as f64, sz.0 as f64, sz.1 as f64),
+            // In the project on screen.
+            meta: self.project.iter().map(|p| (st::META_PROJECT.to_string(), p.id.clone())).collect(),
+            ..Default::default()
+        };
+        let inside: Vec<(st::NodeRef, (f64, f64))> = members
+            .iter()
+            .filter_map(|&id| self.node_index(id))
+            .map(|i| &self.nodes[i])
             .filter_map(|n| match &n.key {
                 Some(Key::Node(r)) if n.addr.is_some() || n.card.is_some() => Some((r.clone(), (n.pos.x as f64, n.pos.y as f64))),
                 _ => None,
             })
             .collect();
+        self.hold_nodes(members);
         let mut lanes: Vec<String> = inside.iter().map(|(r, _)| super::writes::node_lane(r)).collect();
         if !lanes.is_empty() {
             // Moves: not while a layout flush is out.
@@ -170,6 +210,98 @@ impl CanvasView {
     pub(super) fn nodes_in_region(&self, k: usize) -> Vec<usize> {
         let Some(r) = self.regions.get(k) else { return Vec::new() };
         self.nodes.iter().filter(|n| n.pin.is_none() && n.region.as_ref() == Some(&r.key)).map(|n| n.id).collect()
+    }
+
+
+    /// Grow workspace `k` (never shrink it) so everything in it fits, with
+    /// room for its label strip. `with`: nodes going into it now (just
+    /// dropped there, so not members yet). Other members with a change of
+    /// theirs on its way are left out (they may be leaving). `save`: write
+    /// the new frame; members keep their spots on the canvas. Returns true
+    /// when it grew.
+    pub(super) fn fit_region(&mut self, k: usize, with: &[usize], save: bool) -> bool {
+        let Some(r) = self.regions.get(k) else { return false };
+        if !r.editable() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut ids = self.nodes_in_region(k);
+        ids.retain(|id| !with.contains(id) && self.node_index(*id).is_some_and(|i| !self.nodes[i].held(now)));
+        ids.extend_from_slice(with);
+        let (mut a, mut b) = (r.pos, point(r.pos.x + r.size.width, r.pos.y + r.size.height));
+        for i in ids.into_iter().filter_map(|id| self.node_index(id)) {
+            let n = &self.nodes[i];
+            if n.pin.is_some() || !self.shown(n) {
+                continue;
+            }
+            let s = n.shown_size();
+            a = point(a.x.min(n.pos.x - FIT_PAD), a.y.min(n.pos.y - LABEL_H - FIT_PAD / 2.));
+            b = point(b.x.max(n.pos.x + s.width + FIT_PAD), b.y.max(n.pos.y + s.height + FIT_PAD));
+        }
+        let (pos, sz) = (a, gpui::size(b.x - a.x, b.y - a.y));
+        if (pos.x - r.pos.x).abs() < 0.5 && (pos.y - r.pos.y).abs() < 0.5 && (sz.width - r.size.width).abs() < 0.5 && (sz.height - r.size.height).abs() < 0.5 {
+            return false;
+        }
+        let r = &mut self.regions[k];
+        r.pos = pos;
+        r.size = sz;
+        if save {
+            self.save_region_frame(k);
+        }
+        true
+    }
+
+    /// A member being resized: its workspace grows with it as it goes
+    /// (saved when it is let go).
+    pub(super) fn fit_while_resizing(&mut self, index: usize) {
+        let n = &self.nodes[index];
+        let id = n.id;
+        if let Some(k) = n.region.as_ref().and_then(|key| self.regions.iter().position(|r| &r.key == key)) {
+            self.fit_region(k, &[id], false);
+        }
+    }
+
+    /// A member let go after a resize: save its workspace if it grew.
+    pub(super) fn save_grown(&mut self, index: usize) {
+        let Some(key) = self.nodes.get(index).and_then(|n| n.region.clone()) else { return };
+        let Some(k) = self.regions.iter().position(|r| r.key == key) else { return };
+        let r = &self.regions[k];
+        let saved = self.last_canvas.as_ref().and_then(|c| c.regions.iter().find(|g| g.key == key)).map(|g| g.rect);
+        let same = saved.is_some_and(|s| {
+            (s.x as f32 - r.pos.x).abs() < 0.5 && (s.y as f32 - r.pos.y).abs() < 0.5 && (s.w as f32 - r.size.width).abs() < 0.5 && (s.h as f32 - r.size.height).abs() < 0.5
+        });
+        if !same {
+            self.save_region_frame(k);
+        }
+    }
+
+    /// Nodes just put down (dragged, arranged): the workspace each one
+    /// lands in grows to hold it.
+    pub(super) fn fit_after_drop(&mut self, ids: &[usize]) {
+        for &id in ids {
+            let Some(i) = self.node_index(id) else { continue };
+            let n = &self.nodes[i];
+            if n.pin.is_some() {
+                continue;
+            }
+            let s = n.shown_size();
+            let c = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
+            if let Some(k) = self.regions.iter().rposition(|r| contains(r, c)) {
+                self.fit_region(k, &[id], true);
+            }
+        }
+    }
+
+    /// Every workspace on screen holds what is in it (after the documents
+    /// changed: a spawn into it, a terminal that grew). Not while something
+    /// is being moved: that is settled when it is put down.
+    pub(super) fn fit_regions(&mut self) {
+        if self.drag.is_some() || !self.glides.is_empty() {
+            return;
+        }
+        for k in 0..self.regions.len() {
+            self.fit_region(k, &[], true);
+        }
     }
 
     /// Fly the camera to show a whole workspace.

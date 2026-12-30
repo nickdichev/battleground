@@ -138,6 +138,10 @@ impl CanvasView {
                     None => Group::Unknown,
                 };
                 let elsewhere = (n.project != self.project).then(|| self.project_name(n.project.as_ref()));
+                // Other projects' terminals only when they need you (tagged with their project).
+                if elsewhere.is_some() && !matches!(group, Group::Blocked | Group::Done) {
+                    return None;
+                }
                 Some(Row { node: n.id, name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color), elsewhere })
             })
             .collect()
@@ -280,12 +284,37 @@ impl CanvasView {
                 let node = row.node;
                 let focused = self.focused_node == Some(node);
                 let dot = row.color.unwrap_or(dim);
+                let group: gpui::SharedString = format!("side-row-{node}").into();
+                let menu_open = self.node_menu.as_ref().is_some_and(|m| m.node == node && m.at.is_some() && m.extra.is_empty());
+                // ⋯ and ×: shown under the pointer (and while its menu is open).
+                let row_button = |label: &'static str, hover: u32| {
+                    div()
+                        .flex_none()
+                        .w(px(18.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(3.))
+                        .text_size(px(12.))
+                        .text_color(dim)
+                        .cursor_pointer()
+                        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::t().border)))
+                        .child(label)
+                };
+                let menu_at = |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - 12.);
                 agent_els.push(
                     side_row()
+                        .group(group.clone())
                         .flex_col()
-                        .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
+                        .when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                             v.fly_to_node(node, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            v.toggle_node_menu_at(node, menu_at(ev));
                             cx.stop_propagation();
                             cx.notify();
                         }))
@@ -299,7 +328,30 @@ impl CanvasView {
                                 .children(row.elsewhere.clone().map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
                                 .children(row.role.clone().map(|r| {
                                     div().flex_none().text_size(px(10.5)).text_color(hosts::role_color(&r).opacity(0.85)).child(r)
-                                })),
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .gap(px(2.))
+                                        .when(!menu_open, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                                        .child(row_button("⋯", theme::t().text).on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                                v.toggle_node_menu_at(node, menu_at(ev));
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(row_button("×", theme::t().err).on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                                v.close_button_at(node, menu_at(ev), cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
                         )
                         .when(!row.detail.is_empty(), |d| {
                             d.child(
@@ -317,7 +369,7 @@ impl CanvasView {
             }
         }
         if rows.is_empty() {
-            agent_els.push(div().px(px(16.)).py_2().text_color(dim).child("No terminals yet. ⌘K → Start agent").into_any_element());
+            agent_els.push(div().px(px(16.)).py_2().text_color(dim).child(if self.project.is_some() { "No terminals in this project yet · ⌘T" } else { "No terminals yet · ⌘T, or ⌘K → Start agent" }).into_any_element());
         }
 
         Some(

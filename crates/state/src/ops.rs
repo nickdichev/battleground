@@ -123,6 +123,10 @@ pub enum RegionChange {
     /// `#rrggbb`.
     Color(String),
     Rect { x: f64, y: f64, w: f64, h: f64 },
+    /// A new rect whose members stay where they are on the canvas: every
+    /// placed entry's spot shifts by how far the corner moved (a workspace
+    /// growing to the left or up around what is in it).
+    Frame { x: f64, y: f64, w: f64, h: f64 },
     /// One `meta` key; `None` removes it.
     Meta(String, Option<String>),
 }
@@ -138,7 +142,7 @@ pub fn region_set(cur: Cur, home: bool, c: &RegionChange) -> Result<Edit<()>, Er
     }
     let mut m = doc::begin(Kind::Region, cur.value);
     match c {
-        RegionChange::Name(_) | RegionChange::Rect { .. } if home => return Err(Error::Invalid("home has no name or frame".into())),
+        RegionChange::Name(_) | RegionChange::Rect { .. } | RegionChange::Frame { .. } if home => return Err(Error::Invalid("home has no name or frame".into())),
         RegionChange::Name(n) => {
             m.insert("name".into(), n.clone().into());
         }
@@ -152,6 +156,24 @@ pub fn region_set(cur: Cur, home: bool, c: &RegionChange) -> Result<Edit<()>, Er
                 return Err(Error::Invalid("not a finite rect".into()));
             }
             m.insert("rect".into(), r.to_value());
+        }
+        RegionChange::Frame { x, y, w, h } => {
+            if ![x, y, w, h].iter().all(|v| v.is_finite()) {
+                return Err(Error::Invalid("not a finite rect".into()));
+            }
+            let old = m.get("rect").and_then(Rect::parse).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1000.0, h: 640.0 });
+            let r = Rect { x: doc::clamp_pos(*x), y: doc::clamp_pos(*y), w: w.clamp(1.0, doc::MAX_SIZE), h: h.clamp(1.0, doc::MAX_SIZE) };
+            let (dx, dy) = (old.x - r.x, old.y - r.y);
+            m.insert("rect".into(), r.to_value());
+            if dx != 0.0 || dy != 0.0 {
+                for e in doc::obj(&mut m, "nodes").values_mut().filter_map(Value::as_object_mut) {
+                    // Only well-formed placed spots move; the rest is kept as it is.
+                    if let (Some(ex), Some(ey)) = (e.get("x").and_then(Value::as_f64), e.get("y").and_then(Value::as_f64)) {
+                        e.insert("x".into(), json!(doc::clamp_pos(ex + dx)));
+                        e.insert("y".into(), json!(doc::clamp_pos(ey + dy)));
+                    }
+                }
+            }
         }
         RegionChange::Meta(k, v) => {
             let meta = doc::obj(&mut m, "meta");
@@ -333,6 +355,9 @@ pub enum CardChange {
     Tick { text: String, k: usize, done: bool },
     /// Append `[ ] text`.
     AddItem { text: String, token: String },
+    /// The `k`-th line (0-based) whose item text is `text`: new words for
+    /// it (its box kept), or with `None` taken out.
+    EditItem { text: String, k: usize, new: Option<String> },
 }
 
 fn card_mut(m: &mut Map<String, Value>, n: u64) -> Result<&mut Map<String, Value>, Error> {
@@ -376,6 +401,14 @@ pub fn card_set(cur: Cur, n: u64, ch: &CardChange, now: u64) -> Result<Edit<()>,
             let body = c.get("text").and_then(Value::as_str).unwrap_or("");
             let new = tick(body, text, *k, *done).ok_or(Error::ItemGone)?;
             c.insert("text".into(), new.into());
+        }
+        CardChange::EditItem { text, k, new } => {
+            if new.as_deref().is_some_and(|w| w.trim().is_empty()) {
+                return Err(Error::Invalid("an item needs words".into()));
+            }
+            let body = c.get("text").and_then(Value::as_str).unwrap_or("");
+            let changed = edit_item(body, text, *k, new.as_deref()).ok_or(Error::ItemGone)?;
+            c.insert("text".into(), changed.into());
         }
         CardChange::AddItem { text, token } => {
             let ops = c.get("ops").and_then(Value::as_object);
@@ -457,6 +490,31 @@ fn tick(text: &str, want: &str, k: usize, done: bool) -> Option<String> {
             _ => line.to_string(),
         })
         .collect();
+    hit.then(|| lines.join("\n"))
+}
+
+/// `text` with the `k`-th line whose item is `want` given new words
+/// (its box kept as it is) or, with `None`, taken out.
+fn edit_item(text: &str, want: &str, k: usize, new: Option<&str>) -> Option<String> {
+    let mut seen = 0;
+    let mut hit = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        match item(line) {
+            Some((done, t)) if t == want && !hit => {
+                if seen == k {
+                    hit = true;
+                    if let Some(words) = new {
+                        lines.push(format!("[{}] {}", if done { "x" } else { " " }, words.trim()));
+                    }
+                    continue;
+                }
+                seen += 1;
+                lines.push(line.to_string());
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
     hit.then(|| lines.join("\n"))
 }
 
@@ -573,6 +631,22 @@ mod tests {
         v.as_object().unwrap().clone()
     }
 
+    #[test]
+    fn edit_and_remove_items() {
+        let t = "plan\n[x] a\n- [ ] b\n[ ] a";
+        // The second "a": new words, box kept; the first "a" (checked) keeps its box too.
+        assert_eq!(edit_item(t, "a", 1, Some(" c ")).as_deref(), Some("plan\n[x] a\n- [ ] b\n[ ] c"));
+        assert_eq!(edit_item(t, "a", 0, Some("z")).as_deref(), Some("plan\n[x] z\n- [ ] b\n[ ] a"));
+        assert_eq!(edit_item(t, "b", 0, None).as_deref(), Some("plan\n[x] a\n[ ] a"));
+        assert_eq!(edit_item(t, "b", 1, None), None);
+        assert_eq!(edit_item(t, "nope", 0, None), None);
+        let cards = json!({"bg": "cards", "v": 1, "cards": {"3": {"text": t, "color": "blue"}}});
+        let v = val(card_set(Cur::new(1, &cards), 3, &CardChange::EditItem { text: "b".into(), k: 0, new: None }, 9).unwrap());
+        assert_eq!(v["cards"]["3"]["text"], "plan\n[x] a\n[ ] a");
+        assert!(matches!(card_set(Cur::new(1, &v), 3, &CardChange::EditItem { text: "b".into(), k: 0, new: None }, 9), Err(Error::ItemGone)));
+        assert!(card_set(Cur::new(1, &cards), 3, &CardChange::EditItem { text: "b".into(), k: 0, new: Some("  ".into()) }, 9).is_err());
+    }
+
     /// Re-applying an operation to its own result writes nothing new.
     fn again<R: PartialEq + std::fmt::Debug>(v: &Value, f: impl Fn(Cur) -> Edit<R>) {
         match f(Cur::new(5, v)) {
@@ -593,6 +667,20 @@ mod tests {
         assert_eq!(v["future"], json!({"a": 1}), "{v}");
         assert_eq!(v["nodes"]["t/a/t2"], json!({"x": "bad", "y": 2, "placed": 5}));
         assert_eq!(v["nodes"]["unit/7"], json!({"x": 3, "y": 3, "shape": "hex"}));
+    }
+
+    #[test]
+    fn frame_keeps_members_in_place() {
+        // Grow 5 left and 8 up: spots shift by (5, 8), so they stay put on the canvas.
+        let c = RegionChange::Frame { x: 5.0, y: 12.0, w: 120.0, h: 130.0 };
+        let v = val(region_set(Cur::new(3, &region()), false, &c).unwrap());
+        assert_eq!(v["rect"], json!({"x": 5.0, "y": 12.0, "w": 120.0, "h": 130.0}));
+        assert_eq!(v["nodes"]["t/a/t1"], json!({"x": 6.0, "y": 10.0, "placed": 5, "glow": true}));
+        assert_eq!(v["nodes"]["unit/7"], json!({"x": 8.0, "y": 11.0, "shape": "hex"}));
+        // Not a usable spot: left as it is.
+        assert_eq!(v["nodes"]["t/a/t2"], json!({"x": "bad", "y": 2, "placed": 5}));
+        assert_eq!(v["future"], json!({"a": 1}));
+        assert!(region_set(Cur::new(3, &region()), true, &c).is_err());
     }
 
     #[test]

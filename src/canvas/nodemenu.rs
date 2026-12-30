@@ -23,6 +23,22 @@ pub struct NodeMenu {
     view: View,
     /// Close was picked once: the next pick ends the program.
     confirm_close: bool,
+    /// More nodes a move or close applies to (a selection; `node` is its first).
+    pub extra: Vec<usize>,
+    /// Where it opens, in screen points (the sidebar, the selection bar);
+    /// `None`: under its node's header.
+    pub at: Option<Point<f32>>,
+}
+
+impl NodeMenu {
+    fn new(node: usize, view: View) -> NodeMenu {
+        NodeMenu { node, cursor: 0, view, confirm_close: false, extra: Vec::new(), at: None }
+    }
+
+    /// Every node it applies to.
+    fn targets(&self) -> Vec<usize> {
+        std::iter::once(self.node).chain(self.extra.iter().copied()).collect()
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -38,6 +54,8 @@ enum View {
 #[derive(Clone)]
 enum Item {
     Rename,
+    /// Type into a card: its text, or a new item on a todo card.
+    EditCard,
     Move,
     MoveProject,
     Close,
@@ -64,13 +82,13 @@ impl CanvasView {
         if self.node_menu.as_ref().is_some_and(|m| m.node == node_id) {
             self.node_menu = None;
         } else {
-            self.node_menu = Some(NodeMenu { node: node_id, cursor: 0, view: View::Main, confirm_close: false });
+            self.node_menu = Some(NodeMenu::new(node_id, View::Main));
         }
     }
 
     /// The node's menu, open on its workspace list.
     pub(super) fn open_move_menu(&mut self, node_id: usize) {
-        let mut m = NodeMenu { node: node_id, cursor: 0, view: View::Move, confirm_close: false };
+        let mut m = NodeMenu::new(node_id, View::Move);
         m.cursor = self.menu_rows(&m).iter().position(|r| r.right == "✓").unwrap_or(0);
         self.node_menu = Some(m);
     }
@@ -78,9 +96,81 @@ impl CanvasView {
     /// The node's menu, open on the projects (palette, scenes).
     #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(super) fn open_project_menu(&mut self, node_id: usize) {
-        let mut m = NodeMenu { node: node_id, cursor: 0, view: View::Project, confirm_close: false };
+        let mut m = NodeMenu::new(node_id, View::Project);
         m.cursor = self.menu_rows(&m).iter().position(|r| r.right == "✓").unwrap_or(0);
         self.node_menu = Some(m);
+    }
+
+    /// A node's menu opened somewhere other than its header (a sidebar row),
+    /// at `at` in screen points; again on the same node closes it.
+    pub(super) fn toggle_node_menu_at(&mut self, node_id: usize, at: Point<f32>) {
+        if self.node_menu.as_ref().is_some_and(|m| m.node == node_id && m.extra.is_empty() && m.at.is_some()) {
+            self.node_menu = None;
+        } else {
+            self.node_menu = Some(NodeMenu { at: Some(at), ..NodeMenu::new(node_id, View::Main) });
+        }
+    }
+
+    /// A sidebar row's ×: as the header's, with its menu (if it asks
+    /// first) at `at`.
+    pub(super) fn close_button_at(&mut self, node_id: usize, at: Point<f32>, cx: &mut Context<Self>) {
+        self.close_button(node_id, cx);
+        if let Some(m) = &mut self.node_menu {
+            m.at = Some(at);
+        }
+    }
+
+    /// The menu for a selection of nodes (move them all, close them all),
+    /// at `at`; `close`: with Close armed (none of them asks: nothing opens).
+    fn open_selection_menu(&mut self, ids: Vec<usize>, at: Point<f32>, close: bool) {
+        let Some((&first, rest)) = ids.split_first() else { return };
+        let mut m = NodeMenu { at: Some(at), extra: rest.to_vec(), ..NodeMenu::new(first, View::Main) };
+        if close {
+            if !ids.iter().any(|&id| self.close_needs_confirm(id)) {
+                self.node_menu = None;
+                return;
+            }
+            m.confirm_close = true;
+            self.status = format!("Closing ends the programs running in {} terminals · click Close again, or Esc", ids.iter().filter(|&&id| self.close_needs_confirm(id)).count());
+        }
+        m.cursor = if close { self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::Close)).unwrap_or(0) } else { 0 };
+        self.node_menu = Some(m);
+    }
+
+    /// The selection bar's Move: a menu of workspaces and projects for the
+    /// selected nodes (again: closes it).
+    pub(super) fn toggle_selection_menu(&mut self, at: Point<f32>) {
+        if self.node_menu.as_ref().is_some_and(|m| !m.extra.is_empty() || (m.at.is_some() && self.selected.len() == 1 && self.selected[0] == m.node)) {
+            self.node_menu = None;
+            return;
+        }
+        let ids = self.selected_nodes();
+        self.open_selection_menu(ids, at, false);
+    }
+
+    /// The selection bar's Close: closes the selected nodes, asking first
+    /// when that ends running programs (a second click closes them).
+    pub(super) fn close_selection(&mut self, at: Point<f32>, cx: &mut Context<Self>) {
+        let ids = self.selected_nodes();
+        let armed = self.node_menu.as_ref().is_some_and(|m| m.confirm_close && m.targets() == ids);
+        if armed || !ids.iter().any(|&id| self.close_needs_confirm(id)) {
+            self.node_menu = None;
+            let n = ids.len();
+            for id in ids {
+                self.close_node(id, cx);
+            }
+            self.clear_selection();
+            if n > 1 {
+                self.status = format!("Closed {n} things");
+            }
+            return;
+        }
+        self.open_selection_menu(ids, at, true);
+    }
+
+    /// Selected nodes that can be moved or closed (not pinned cards).
+    pub(super) fn selected_nodes(&self) -> Vec<usize> {
+        self.selected.iter().copied().filter(|&id| self.node_index(id).is_some_and(|i| self.nodes[i].pin.is_none())).collect()
     }
 
     /// The header's ×: closes an exited terminal at once; a running one
@@ -97,7 +187,7 @@ impl CanvasView {
             return;
         }
         self.status = CONFIRM_LINE.into();
-        let mut m = NodeMenu { node: node_id, cursor: 0, view: View::Main, confirm_close: true };
+        let mut m = NodeMenu { confirm_close: true, ..NodeMenu::new(node_id, View::Main) };
         m.cursor = self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::Close)).unwrap_or(0);
         self.node_menu = Some(m);
     }
@@ -251,11 +341,31 @@ impl CanvasView {
         let Some(ni) = self.node_index(m.node) else { return Vec::new() };
         let n = &self.nodes[ni];
         let row = |item, label: &str, right: &str| Row { item, label: label.into(), right: right.into(), danger: false };
+        let many = !m.extra.is_empty();
+        let targets: Vec<&super::Node> = m.targets().into_iter().filter_map(|id| self.node_index(id)).map(|i| &self.nodes[i]).collect();
         match &m.view {
+            View::Main if many => {
+                let mut out = Vec::new();
+                if self.state.is_some() && targets.iter().any(|t| matches!(t.key, Some(Key::Node(_)))) {
+                    out.push(row(Item::Move, "Move to workspace", "▸"));
+                    out.push(row(Item::MoveProject, "Move to project", "▸"));
+                }
+                let mut r = row(Item::Close, &format!("Close {}", targets.len()), "");
+                if m.confirm_close {
+                    r.label = format!("Click again to close {}", targets.len());
+                    r.right = "Esc".into();
+                    r.danger = true;
+                }
+                out.push(r);
+                out
+            }
             View::Main => {
                 let mut out = Vec::new();
                 if n.addr.is_some() && n.card.is_none() {
                     out.push(row(Item::Rename, "Rename…", ""));
+                }
+                if let (Some(_), NodeKind::Card { todo, .. }) = (&n.card, &n.kind) {
+                    out.push(row(Item::EditCard, if *todo { "Add item" } else { "Edit text" }, ""));
                 }
                 if matches!(n.key, Some(Key::Node(_))) && self.state.is_some() {
                     out.push(row(Item::Move, "Move to workspace", "▸"));
@@ -277,30 +387,50 @@ impl CanvasView {
                 out
             }
             View::Move => {
-                let current = n.region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
+                // ✓ where they all are.
+                let loose = |t: &super::Node| t.region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
+                let current = loose(n);
+                let same = targets.iter().all(|t| loose(t) == current);
+                let mark = |here: bool| if here && same { "✓" } else { "" };
                 let mut out: Vec<Row> = self
                     .regions
                     .iter()
                     .filter(|g| g.editable())
-                    .map(|g| row(Item::Region(Some(g.key.clone())), &remote::clean(&g.label), if current.as_ref() == Some(&g.key) { "✓" } else { "" }))
+                    .map(|g| row(Item::Region(Some(g.key.clone())), &remote::clean(&g.label), mark(current.as_ref() == Some(&g.key))))
                     .collect();
-                out.push(row(Item::Region(None), "No workspace", if current.is_none() { "✓" } else { "" }));
+                out.push(row(Item::Region(None), "No workspace", mark(current.is_none())));
                 out
             }
-            View::Project => std::iter::once((None, super::projects::INBOX.to_string()))
-                .chain(self.projects.iter().map(|(k, name)| (Some(k.clone()), name.clone())))
-                .map(|(k, name)| {
-                    let here = if n.project == k { "✓" } else { "" };
-                    row(Item::Project(k), &name, here)
-                })
-                .collect(),
+            View::Project => {
+                let same = targets.iter().all(|t| t.project == n.project);
+                std::iter::once((None, super::projects::INBOX.to_string()))
+                    .chain(self.projects.iter().map(|(k, name)| (Some(k.clone()), name.clone())))
+                    .map(|(k, name)| {
+                        let here = if same && n.project == k { "✓" } else { "" };
+                        row(Item::Project(k), &name, here)
+                    })
+                    .collect()
+            }
             View::Rename(_) => Vec::new(),
+        }
+    }
+
+    /// Open a sub-list (workspaces, projects) in place, on its ✓ row.
+    fn menu_view(&mut self, view: View) {
+        if let Some(m) = &mut self.node_menu {
+            m.view = view;
+        }
+        let rows = self.node_menu.as_ref().map(|m| self.menu_rows(m)).unwrap_or_default();
+        if let Some(m) = &mut self.node_menu {
+            m.cursor = rows.iter().position(|r| r.right == "✓").unwrap_or(0);
         }
     }
 
     fn menu_pick(&mut self, k: usize, cx: &mut Context<Self>) {
         let Some(m) = &self.node_menu else { return };
         let node = m.node;
+        let targets = m.targets();
+        let many = targets.len() > 1;
         let Some(row) = self.menu_rows(m).into_iter().nth(k) else { return };
         match row.item {
             Item::Rename => {
@@ -310,21 +440,23 @@ impl CanvasView {
                     m.view = View::Rename(now);
                 }
             }
-            Item::Move => self.open_move_menu(node),
-            Item::MoveProject => {
-                if let Some(m) = &mut self.node_menu {
-                    m.view = View::Project;
-                }
-                let rows = self.node_menu.as_ref().map(|m| self.menu_rows(m)).unwrap_or_default();
-                if let Some(m) = &mut self.node_menu {
-                    m.cursor = rows.iter().position(|r| r.right == "✓").unwrap_or(0);
-                }
+            Item::EditCard => {
+                let todo = self.node_index(node).is_some_and(|ni| matches!(self.nodes[ni].kind, NodeKind::Card { todo: true, .. }));
+                self.edit_card(node, if todo { super::cardedit::Editing::NewItem } else { super::cardedit::Editing::Body }, cx);
             }
+            Item::Move => self.menu_view(View::Move),
+            Item::MoveProject => self.menu_view(View::Project),
             Item::Project(p) => {
                 self.node_menu = None;
-                self.move_node_to_project(node, p, cx);
+                let count = targets.len();
+                for id in targets {
+                    self.move_node_to_project(id, p.clone(), cx);
+                }
+                if many {
+                    self.status = format!("Moved {count} things to {}", self.project_name(p.as_ref()));
+                }
             }
-            Item::Close if !self.node_menu.as_ref().is_some_and(|m| m.confirm_close) && self.close_needs_confirm(node) => {
+            Item::Close if !self.node_menu.as_ref().is_some_and(|m| m.confirm_close) && targets.iter().any(|&id| self.close_needs_confirm(id)) => {
                 self.status = CONFIRM_LINE.into();
                 if let Some(m) = &mut self.node_menu {
                     m.confirm_close = true;
@@ -333,7 +465,13 @@ impl CanvasView {
             }
             Item::Close => {
                 self.node_menu = None;
-                self.close_node(node, cx);
+                for &id in &targets {
+                    self.close_node(id, cx);
+                }
+                if many {
+                    self.clear_selection();
+                    self.status = format!("Closed {} things", targets.len());
+                }
             }
             Item::DeleteCard => {
                 self.node_menu = None;
@@ -341,17 +479,19 @@ impl CanvasView {
             }
             Item::Region(key) => {
                 self.node_menu = None;
-                let target = match key.or_else(|| self.project.clone()) {
-                    Some(k) => k,
-                    None => {
-                        let machine = self.node_index(node).and_then(|ni| {
-                            let n = &self.nodes[ni];
-                            n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone()))
-                        });
-                        RegionKey::home(machine.unwrap_or(Machine::Local))
-                    }
-                };
-                self.move_node_to_region(node, target, cx);
+                for id in targets {
+                    let target = match key.clone().or_else(|| self.project.clone()) {
+                        Some(k) => k,
+                        None => {
+                            let machine = self.node_index(id).and_then(|ni| {
+                                let n = &self.nodes[ni];
+                                n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone()))
+                            });
+                            RegionKey::home(machine.unwrap_or(Machine::Local))
+                        }
+                    };
+                    self.move_node_to_region(id, target, cx);
+                }
             }
         }
     }
@@ -423,12 +563,21 @@ impl CanvasView {
         let z = self.camera.zoom;
         let p = self.camera.world_to_screen(n.pos);
         let (vw, vh) = self.last_viewport;
-        let x = (p.x + n.shown_size().width * z - MENU_W - 4.).clamp(8., (vw - MENU_W - 8.).max(8.));
-        let y = (p.y + HEADER_H * z + 2.).clamp(8., (vh - STATUS_H - 60.).max(8.));
+        let (x, y) = match m.at {
+            Some(at) => (at.x, at.y),
+            None => (p.x + n.shown_size().width * z - MENU_W - 4., p.y + HEADER_H * z + 2.),
+        };
+        let x = x.clamp(8., (vw - MENU_W - 8.).max(8.));
+        // Room for its rows below it, else it opens upward from there.
+        let room = 30. + 24. * self.menu_rows(m).len() as f32;
+        let y = if y + room > vh - STATUS_H { (y - room).max(8.) } else { y }.clamp(8., (vh - STATUS_H - 60.).max(8.));
         let text = theme::c(theme::t().text);
         let dim = theme::c(theme::t().text_faint);
         let line = theme::c(theme::t().border);
         let head = match &m.view {
+            // Away from its header: say what it is for.
+            View::Main if !m.extra.is_empty() => Some(format!("{} selected", m.extra.len() + 1)),
+            View::Main if m.at.is_some() => Some(self.node_label(ni)),
             View::Main => None,
             View::Move => Some("Move to workspace".to_string()),
             View::Project => Some("Move to project".to_string()),
@@ -448,7 +597,7 @@ impl CanvasView {
                     .text_size(px(11.))
                     .text_color(dim)
                     .child(h)
-                    .child(if matches!(m.view, View::Move | View::Project) { "← Esc" } else { "Enter · Esc" })
+                    .child(match m.view { View::Move | View::Project => "← Esc", View::Main => "Esc", View::Rename(_) => "Enter · Esc" })
                     .into_any_element(),
             );
         }

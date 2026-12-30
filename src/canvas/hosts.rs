@@ -909,8 +909,18 @@ impl CanvasView {
             Some(shell) if m.is_local() => vec![shell.clone(), "-l".into()],
             _ => LOGIN_SHELL.iter().map(|s| s.to_string()).collect(),
         };
-        let spec = Spec { machine: m, argv, ..Default::default() };
-        self.create(pos, spec, cx);
+        // In the folder the focused terminal is in now, when it is on that
+        // machine. Asked fresh: a `cd` in its shell sends no event.
+        let focused = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.record_of(&self.nodes[i])).filter(|t| t.addr.machine == m);
+        let (Some(t), Some(c)) = (focused, self.hc.clone()) else {
+            self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx);
+            return;
+        };
+        let (addr, known) = (t.addr.clone(), cwd_of(t));
+        self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
+            let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
+            v.create(pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+        });
     }
 
     /// Start a terminal. `pos` None: place it like an agent's spawn (next
@@ -1101,6 +1111,11 @@ impl CanvasView {
     /// A card: pinned to the focused terminal when `pin` (and one is focused),
     /// else in the middle of the view.
     pub(super) fn add_card(&mut self, color: &str, text: String, pin: bool, cx: &mut Context<Self>) {
+        self.add_card_then(color, text, pin, None, cx);
+    }
+
+    /// A new card; `then`: start typing into it once it is on the canvas.
+    pub(super) fn add_card_then(&mut self, color: &str, text: String, pin: bool, then: Option<super::cardedit::Editing>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
@@ -1126,8 +1141,14 @@ impl CanvasView {
                 m
             }
         };
-        self.run_write(cx, "a card", &[], async move { s.add_card(&on, new).await }, |v, r, _| {
-            if let Err(e) = r {
+        self.run_write(cx, "a card", &[], async move { s.add_card(&on, new).await }, move |v, r, cx| match r {
+            Ok(card) => {
+                if let Some(what) = then {
+                    v.edit_when_made(card, what);
+                    v.start_pending_edit(cx);
+                }
+            }
+            Err(e) => {
                 v.status = format!("card: {}", remote::clean(&e.to_string()));
                 v.stop_quitting();
             }
@@ -1329,7 +1350,8 @@ impl CanvasView {
             "j" => self.jump_to_next_attention(cx),
             "b" => {
                 let pin = focused.is_some_and(|ni| self.nodes[ni].addr.is_some());
-                self.add_card("red", "Blocked: don't touch".into(), pin, cx);
+                // Typed into at once: the reason.
+                self.add_card_then("red", BLOCKED_STAND_IN.into(), pin, Some(super::cardedit::Editing::Body), cx);
             }
             _ => return false,
         }
@@ -1472,3 +1494,12 @@ mod tests {
         assert_eq!(unsaved_list(&v).len(), 2);
     }
 }
+
+/// Where a terminal is now: its foreground program's folder, else the one it
+/// started in.
+fn cwd_of(t: &TerminalInfo) -> Option<String> {
+    t.foreground.as_ref().map(|f| f.cwd.clone()).filter(|p| !p.is_empty()).or_else(|| Some(t.cwd.clone())).filter(|p| !p.is_empty())
+}
+
+/// A blocked card's text until a reason is typed (Esc keeps it).
+pub const BLOCKED_STAND_IN: &str = "Don't touch";

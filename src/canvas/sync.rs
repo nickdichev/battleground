@@ -177,6 +177,8 @@ impl CanvasView {
         self.attach_missing(cx);
         self.fleet_placed_from(canvas);
         self.sync_fleet();
+        self.start_pending_edit(cx);
+        self.fit_regions();
         cx.notify();
     }
 
@@ -744,6 +746,16 @@ impl CanvasView {
 
     /// Save a region's rect (moved or resized): its members move with it.
     pub(super) fn save_region(&mut self, k: usize) {
+        self.write_region_rect(k, false);
+    }
+
+    /// Save a region's rect, its members staying where they are on the
+    /// canvas (it grew around them, `fit_region`).
+    pub(super) fn save_region_frame(&mut self, k: usize) {
+        self.write_region_rect(k, true);
+    }
+
+    fn write_region_rect(&mut self, k: usize, keep_members: bool) {
         let Some(s) = self.state.clone() else {
             self.status = STILL_READING.into();
             return;
@@ -754,7 +766,8 @@ impl CanvasView {
         }
         r.hold_until = Some(Instant::now() + HOLD);
         let key = r.key.clone();
-        let ch = RegionChange::Rect { x: r.pos.x as f64, y: r.pos.y as f64, w: r.size.width as f64, h: r.size.height as f64 };
+        let (x, y, w, h) = (r.pos.x as f64, r.pos.y as f64, r.size.width as f64, r.size.height as f64);
+        let ch = if keep_members { RegionChange::Frame { x, y, w, h } } else { RegionChange::Rect { x, y, w, h } };
         let tx = self.write_errors.clone();
         self.write_thread("bg-region-write", "a workspace's place".into(), &[writes::region_lane(&key)], async move {
             if let Err(e) = s.update_region(&key, ch).await {

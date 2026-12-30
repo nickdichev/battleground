@@ -23,6 +23,7 @@ use crate::theme;
 
 mod appearance;
 mod arrange;
+mod cardedit;
 mod cards;
 mod fleet;
 mod fleetviz;
@@ -209,8 +210,11 @@ enum Drag {
     Resize { index: usize },
     /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
     Group { last: Point<f32>, nodes: Vec<usize> },
-    /// ⇧-dragging a freehand lasso (world units).
+    /// ⌥-dragging a freehand lasso (world units).
     Lasso { points: Vec<Point<f32>> },
+    /// Dragging the magic wand over empty canvas: what it touches is
+    /// selected. Its trail, in world units.
+    Wand { trail: Vec<Point<f32>> },
     /// Moving a workspace and the nodes in it.
     Region { index: usize, last: Point<f32>, nodes: Vec<usize> },
     /// Resizing a workspace by its corner.
@@ -329,6 +333,10 @@ pub struct CanvasView {
     palette: Option<palette::Palette>,
     /// A node's ⋯ menu, when open.
     node_menu: Option<nodemenu::NodeMenu>,
+    /// A card being typed into.
+    card_edit: Option<cardedit::CardEdit>,
+    /// A card made to be typed into, until it is on the canvas.
+    card_edit_pending: Option<(battleground_state::CardRef, cardedit::Editing)>,
     show_sidebar: bool,
     show_minimap: bool,
     /// Where the minimap was drawn last frame (for clicks on it).
@@ -511,6 +519,8 @@ impl CanvasView {
             layout_keys: false,
             palette: None,
             node_menu: None,
+            card_edit: None,
+            card_edit_pending: None,
             show_sidebar: true,
             show_minimap: true,
             minimap_xf: None,
@@ -698,6 +708,8 @@ impl CanvasView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // A click away from a card being typed into saves it.
+        self.commit_card_edit(cx);
         if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.fleet.settings_open {
             // A click outside an overlay closes it.
             self.show_help = false;
@@ -734,17 +746,32 @@ impl CanvasView {
                     }
                     workspaces::RegionZone::Corner => Some(Drag::RegionResize { index }),
                 };
-            } else if ev.button == MouseButton::Left && ev.modifiers.shift && self.maximized.is_none() {
+            } else if ev.button == MouseButton::Left && ev.modifiers.alt && self.maximized.is_none() {
                 self.drag = Some(Drag::Lasso { points: vec![world] });
-            } else if ev.button != MouseButton::Right && self.maximized.is_none() {
+            } else if ev.button == MouseButton::Left && self.maximized.is_none() {
+                // The magic wand: select what it is dragged over (⇧: add to the selection).
                 self.set_focused_node(None);
-                self.clear_selection();
+                if !ev.modifiers.shift {
+                    self.clear_selection();
+                }
+                self.wand_touch(world, world);
+                self.drag = Some(Drag::Wand { trail: vec![world] });
+            } else if self.maximized.is_none() {
+                // Right or middle drag pans (as do two fingers on a trackpad).
                 self.drag = Some(Drag::Pan { last: screen });
             }
             cx.notify();
             return;
         };
         let in_header = self.zone(i, world) == Zone::Header;
+        // ⌥-drag a lasso from a header or a card too (big panes leave little
+        // empty canvas); inside a terminal's text ⌥-click is the terminal's.
+        if ev.button == MouseButton::Left && ev.modifiers.alt && self.maximized.is_none() && (in_header || self.nodes[i].card.is_some()) {
+            self.commit_card_edit(cx);
+            self.drag = Some(Drag::Lasso { points: vec![world] });
+            cx.notify();
+            return;
+        }
         // ⇧-click a header: add it to (or drop it from) the selection.
         if ev.button == MouseButton::Left && ev.modifiers.shift && in_header && self.maximized.is_none() {
             let id = self.nodes[i].id;
@@ -794,6 +821,7 @@ impl CanvasView {
                 self.drag = Some(Drag::Node { index: i, grab, followers });
             }
             (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
+            (Zone::Header, MouseButton::Right) => self.toggle_node_menu(id),
             (Zone::Body, button) => {
                 if let Some(s) = self.session_of(i) {
                     let local = self.grid_local(i, world);
@@ -826,6 +854,12 @@ impl CanvasView {
                 self.select_in_lasso(&points);
                 cx.notify();
             }
+            Some(Drag::Wand { ref mut trail }) => {
+                let from = trail.last().copied().unwrap_or(world);
+                trail.push(world);
+                self.wand_touch(from, world);
+                cx.notify();
+            }
             Some(Drag::Region { index, ref mut last, ref nodes }) => {
                 let (dx, dy) = (world.x - last.x, world.y - last.y);
                 *last = world;
@@ -839,6 +873,8 @@ impl CanvasView {
             Some(Drag::RegionResize { index }) => {
                 let r = &mut self.regions[index];
                 r.size = size((world.x - r.pos.x).max(240.), (world.y - r.pos.y).max(160.));
+                // Never smaller than what is in it.
+                self.fit_region(index, &[], false);
                 cx.notify();
             }
             Some(Drag::Minimap) => {
@@ -876,6 +912,7 @@ impl CanvasView {
                     // A card: any size, down to something still readable.
                     let n = &mut self.nodes[index];
                     n.size = size((world.x - n.pos.x).max(140.), (world.y - n.pos.y).max(HEADER_H + 50.));
+                    self.fit_while_resizing(index);
                     cx.notify();
                     return;
                 };
@@ -886,6 +923,7 @@ impl CanvasView {
                 self.terminals[s].resize(cols, rows);
                 let (cols, rows) = self.terminals[s].grid_size();
                 self.nodes[index].size = self.terminal_node_size(cols, rows);
+                self.fit_while_resizing(index);
                 self.status = format!("{cols}×{rows}");
                 cx.notify();
             }
@@ -916,16 +954,22 @@ impl CanvasView {
             }
             Some(Drag::Terminal { .. }) => return,
             Some(Drag::Node { index, ref followers, .. }) => {
+                let mut dropped: Vec<usize> = followers.iter().map(|f| f.0).collect();
+                dropped.push(self.nodes[index].id);
                 let moved: Vec<usize> = followers.iter().filter_map(|&(id, _)| self.node_index(id)).collect();
                 self.drag = None;
                 self.save_layout(index);
                 for k in moved {
                     self.save_layout(k);
                 }
+                // The workspace it lands in grows to hold it.
+                self.fit_after_drop(&dropped);
             }
             Some(Drag::Resize { index }) => {
                 self.drag = None;
                 self.save_layout(index);
+                self.save_grown(index);
+                self.fit_after_drop(&[self.nodes[index].id]);
             }
             Some(Drag::Region { index, ref nodes, .. }) => {
                 // Its members' positions are relative to it: one write moves them all.
@@ -936,7 +980,7 @@ impl CanvasView {
             }
             Some(Drag::RegionResize { index }) => {
                 self.drag = None;
-                self.save_region(index);
+                self.save_region_frame(index);
             }
             Some(Drag::Group { ref nodes, .. }) => {
                 let nodes = nodes.clone();
@@ -947,11 +991,13 @@ impl CanvasView {
                     self.save_region(k);
                 }
                 self.hold_nodes(&carried);
-                for id in nodes.into_iter().filter(|id| !carried.contains(id)) {
+                let loose: Vec<usize> = nodes.into_iter().filter(|id| !carried.contains(id)).collect();
+                for &id in &loose {
                     if let Some(i) = self.node_index(id) {
                         self.save_layout(i);
                     }
                 }
+                self.fit_after_drop(&loose);
             }
             Some(_) => self.drag = None,
             None => return,
@@ -1085,6 +1131,11 @@ impl CanvasView {
         }
         if self.naming_project.is_some() {
             self.handle_naming_key(ks, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.card_edit.is_some() && self.handle_card_edit_key(ks, cx) {
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1231,7 +1282,7 @@ impl CanvasView {
                 let lines = if todo {
                     self.todo_rows(self.nodes[i].id, body, cx)
                 } else {
-                    body.lines().map(|l| div().child(l.to_string()).into_any_element()).collect()
+                    self.card_text(self.nodes[i].id, body, self.nodes[i].title == "Blocked", cx)
                 };
                 div()
                     .flex_1()
@@ -1259,7 +1310,7 @@ impl CanvasView {
                 let paint_acc = self.frame_stats.paint_acc.clone();
                 let preedit = if focused { self.marked_text.clone() } else { None };
                 // Text goes to the palette, not the terminal, while an overlay is open.
-                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
+                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && self.card_edit.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
                     .flex_1()
@@ -1678,6 +1729,7 @@ impl Render for CanvasView {
         if self.canvas_dirty {
             self.sync_from_state(cx);
         }
+        self.fit_cards();
         if let Some(flight) = &self.flight {
             let (cam, done) = flight.sample();
             self.camera = cam;
@@ -1788,6 +1840,7 @@ impl Render for CanvasView {
             )
             .children(match &self.drag {
                 Some(Drag::Lasso { points }) => Some(self.render_lasso(points)),
+                Some(Drag::Wand { trail }) => Some(self.render_wand(trail)),
                 _ => None,
             })
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
@@ -3119,6 +3172,186 @@ impl CanvasView {
                 eprintln!("nodemenu closed: status={:?} {}", self.status, self.scene_report());
                 None
             }
+            // The magic wand, the selection bar, Group, a workspace growing
+            // around what is put in it, a sidebar row's menu, ⌘T in the
+            // focused terminal's folder.
+            ("wand", 0) => {
+                self.show_minimap = false;
+                self.demo_fit_all(viewport);
+                Some(("start", 2500))
+            }
+            ("wand", 1) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                for (dx, dy) in [(-700., -300.), (-50., -260.), (-380., 200.)] {
+                    self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x + dx, c.y + dy)), cx);
+                }
+                Some(("made", 3000))
+            }
+            ("wand", 2) => {
+                self.demo_fit_all(viewport);
+                // Paint across the first two terminals' headers.
+                // From left of the leftmost terminal to the top one's header, curving.
+                let terms: Vec<&Node> = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Terminal { .. })).collect();
+                let a = terms.iter().min_by(|p, q| p.pos.x.total_cmp(&q.pos.x))?;
+                let b = terms.iter().max_by(|p, q| p.pos.x.total_cmp(&q.pos.x))?;
+                let (from, to) = (point(a.pos.x - 60., a.pos.y + HEADER_H / 2. + 20.), point(b.pos.x + 120., b.pos.y + HEADER_H / 2.));
+                self.set_focused_node(None);
+                self.clear_selection();
+                let trail: Vec<Point<f32>> = (0..=24).map(|k| k as f32 / 24.).map(|t| point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t + (t * std::f32::consts::PI).sin() * 60.)).collect();
+                for w in trail.windows(2) {
+                    self.wand_touch(w[0], w[1]);
+                }
+                self.drag = Some(Drag::Wand { trail });
+                eprintln!("wand: selected {} {}", self.selection_count(), self.scene_report());
+                Some(("drag", 300))
+            }
+            ("wand", 3) => {
+                self.drag = None;
+                Some(("bar", 300))
+            }
+            ("wand", 4) => {
+                let (a, _) = self.selection_bounds()?;
+                self.toggle_selection_menu(point(a.x + 200., a.y - 10.));
+                Some(("move-menu", 300))
+            }
+            ("wand", 5) => {
+                self.node_menu = None;
+                self.group_selection(cx);
+                Some(("grouped", 3000))
+            }
+            ("wand", 6) => {
+                let k = self.regions.iter().position(|r| r.label == "group 1")?;
+                let before = (self.regions[k].pos, self.regions[k].size);
+                // Drag a member past the right and bottom edges, as a mouse-up does.
+                let id = *self.nodes_in_region(k).first()?;
+                let i = self.node_index(id)?;
+                self.nodes[i].pos = point(self.nodes[i].pos.x + 260., self.nodes[i].pos.y + 220.);
+                self.save_layout(i);
+                self.fit_after_drop(&[id]);
+                eprintln!("wand grow: before {before:?} after {:?}", (self.regions[k].pos, self.regions[k].size));
+                self.demo_fit_all(viewport);
+                Some(("grown", 3000))
+            }
+            ("wand", 7) => {
+                if let (Some(s), Some(r)) = (self.state.clone(), self.regions.iter().find(|r| r.label == "group 1").map(|r| r.key.clone())) {
+                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| (d.value["rect"].clone(), d.value["nodes"].clone())) }, |_, r, _| eprintln!("wand group 1 document: {r:?}"));
+                }
+                // A sidebar row's menu.
+                let id = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?.id;
+                self.toggle_node_menu_at(id, point(panels::SIDEBAR_W + 4., 330.));
+                Some(("sidebar-menu", 400))
+            }
+            ("wand", 8) => {
+                self.node_menu = None;
+                // cd somewhere in a terminal, focus it, then ⌘T.
+                let i = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let (id, a) = (self.nodes[i].id, self.nodes[i].addr.clone()?);
+                self.set_focused_node(Some(id));
+                let c = self.hc.clone()?;
+                self.run(cx, async move { c.send_text(&a, "cd /usr/share", true).await }, |_, r, _| eprintln!("wand cd: {r:?}"));
+                Some(("cd", 1500))
+            }
+            ("wand", 9) => {
+                self.run_command(palette::Cmd::NewTerminal, String::new(), cx);
+                Some(("new-terminal", 3000))
+            }
+            ("wand", 10) => {
+                let newest = self.records.values().max_by_key(|t| t.created_ms)?.clone();
+                eprintln!("wand ⌘T: newest {} started in {:?}", newest.addr, newest.cwd);
+                self.demo_fit_all(viewport);
+                Some(("end", 500))
+            }
+            ("wand", 11) => None,
+            // Cards typed into where they are; a lasso that only brushes panes.
+            ("cards2", 0) => {
+                self.show_minimap = false;
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 650., c.y - 150.)), cx);
+                self.demo_fit_all(viewport);
+                Some(("start", 3000))
+            }
+            ("cards2", 1) => {
+                self.run_command(palette::Cmd::TodoCard, String::new(), cx);
+                Some(("todo-made", 1500))
+            }
+            ("cards2", 2) => {
+                let typed = |v: &mut Self, s: &str, cx: &mut Context<Self>| {
+                    for ch in s.chars() {
+                        let c = ch.to_string();
+                        v.handle_card_edit_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                    }
+                };
+                eprintln!("cards2 editing: {:?}", self.card_edit.as_ref().map(|e| e.what));
+                for item in ["write the handler", "tests", "docs"] {
+                    typed(self, item, cx);
+                    self.handle_card_edit_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                }
+                typed(self, "ship i", cx);
+                Some(("typing-items", 1500))
+            }
+            ("cards2", 3) => {
+                self.handle_card_edit_key(&Self::synth_key("escape", None, false).keystroke, cx);
+                // Change item 1's words, take item 2 out.
+                let id = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Card { todo: true, .. }))?.id;
+                self.edit_card(id, cardedit::Editing::Item(1), cx);
+                for _ in 0..5 {
+                    self.handle_card_edit_key(&Self::synth_key("backspace", None, false).keystroke, cx);
+                }
+                for ch in "unit tests".chars() {
+                    let c = ch.to_string();
+                    self.handle_card_edit_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                }
+                Some(("editing-item", 400))
+            }
+            ("cards2", 4) => {
+                self.handle_card_edit_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                let id = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Card { todo: true, .. }))?.id;
+                self.remove_todo_item(id, 2, cx);
+                Some(("edited-removed", 2000))
+            }
+            ("cards2", 5) => {
+                if let Some(NodeKind::Card { body, .. }) = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Card { todo: true, .. })).map(|n| &n.kind) {
+                    eprintln!("cards2 todo body: {body:?}");
+                }
+                // ⌘B on the terminal.
+                let t = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?.id;
+                self.set_focused_node(Some(t));
+                self.add_card_then("red", hosts::BLOCKED_STAND_IN.into(), true, Some(cardedit::Editing::Body), cx);
+                Some(("blocked-made", 1500))
+            }
+            ("cards2", 6) => {
+                eprintln!("cards2 blocked editing: {:?}", self.card_edit.as_ref().map(|e| (e.what, e.text.clone())));
+                for ch in "waiting on the schema PR".chars() {
+                    let c = ch.to_string();
+                    self.handle_card_edit_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                }
+                Some(("blocked-typing", 400))
+            }
+            ("cards2", 7) => {
+                self.handle_card_edit_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                Some(("blocked-saved", 2000))
+            }
+            ("cards2", 8) => {
+                let blocked = self.nodes.iter().find(|n| n.title == "Blocked").and_then(|n| if let NodeKind::Card { body, .. } = &n.kind { Some(body.clone()) } else { None });
+                eprintln!("cards2 blocked card: {blocked:?}");
+                // A lasso stroke across the middle of both cards and the terminal, never closed.
+                self.clear_selection();
+                let ys: Vec<(f32, f32, f32)> = self.nodes.iter().filter(|n| n.pin.is_none()).map(|n| (n.pos.x, n.pos.x + n.shown_size().width, n.pos.y + n.shown_size().height / 2.)).collect();
+                let (x0, x1) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), &(l, r, _)| (a.min(l), b.max(r)));
+                let ymid = ys.iter().map(|y| y.2).sum::<f32>() / ys.len().max(1) as f32;
+                let points: Vec<Point<f32>> = (0..=30).map(|k| k as f32 / 30.).map(|t| point(x0 - 40. + (x1 - x0 + 80.) * t, ymid + (t * 9.).sin() * 120.)).collect();
+                self.select_in_lasso(&points);
+                eprintln!("cards2 lasso selected {} of {} unpinned", self.selection_count(), ys.len());
+                self.drag = Some(Drag::Lasso { points });
+                Some(("lasso", 300))
+            }
+            ("cards2", 9) => {
+                self.drag = None;
+                Some(("lasso-bar", 300))
+            }
+            ("cards2", 10) => None,
             // Watch the canvas while a machine's line goes and comes back.
             ("link", k) if k < 40 => {
                 if k == 0 {
