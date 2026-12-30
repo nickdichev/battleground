@@ -359,7 +359,7 @@ impl CanvasView {
                 .py(px(2.))
                 .rounded(px(4.))
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(theme::SURFACE_HI)))
+                .hover(|d| d.bg(rgb(theme::t().surface_hi)))
                 .child(label)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                     v.apply_arrangement(arr);
@@ -388,12 +388,12 @@ impl CanvasView {
                 .px_2()
                 .py_1()
                 .rounded(px(8.))
-                .bg(rgb(theme::PANEL))
+                .bg(rgb(theme::t().panel))
                 .border_1()
-                .border_color(rgb(theme::BORDER))
+                .border_color(rgb(theme::t().border))
                 .text_size(px(12.))
-                .text_color(rgb(theme::TEXT_DIM))
-                .child(div().px_1().text_color(rgb(theme::ACCENT)).child(format!("{count} selected")))
+                .text_color(rgb(theme::t().text_dim))
+                .child(div().px_1().text_color(rgb(theme::t().accent)).child(format!("{count} selected")))
                 .child(button("↓ Column", Arrangement::Column))
                 .child(button("→ Row", Arrangement::Row))
                 .child(button("▦ Tidy", Arrangement::Tidy))
@@ -414,7 +414,7 @@ impl CanvasView {
                 if pts.len() < 2 {
                     return;
                 }
-                let c = theme::c(theme::ACCENT);
+                let c = theme::c(theme::t().accent);
                 let to = |p: Point<f32>| point(px(p.x), px(p.y));
                 let mut fill = gpui::PathBuilder::fill();
                 let mut line = gpui::PathBuilder::stroke(px(1.5));

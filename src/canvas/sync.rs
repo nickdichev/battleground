@@ -47,7 +47,7 @@ pub fn why_words(why: &Why, m: &Machine) -> String {
 
 fn parse_color(c: Option<&str>) -> Option<Hsla> {
     let h = c?.strip_prefix('#')?;
-    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(v).into())
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(crate::theme::workspace_color(v)).into())
 }
 
 fn to_point(p: (f64, f64)) -> Point<f32> {
@@ -205,7 +205,7 @@ impl CanvasView {
                 label: if name.is_empty() { "(no name)".into() } else { name },
                 pos,
                 size: sz,
-                color: parse_color(r.color.as_deref()).unwrap_or_else(|| crate::theme::c(crate::theme::INFO)),
+                color: parse_color(r.color.as_deref()).unwrap_or_else(|| crate::theme::c(crate::theme::t().info)),
                 access: r.access.clone(),
                 hold_until: old.and_then(|o| o.hold_until).filter(|t| *t > now),
             });
@@ -255,7 +255,7 @@ impl CanvasView {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut n = Node::new(id, String::new(), NodeKind::Placeholder { text: String::new() }, point(0., 0.), size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1), rgb(0x7f849c).into());
+                let mut n = Node::new(id, String::new(), NodeKind::Placeholder { text: String::new() }, point(0., 0.), size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1), crate::theme::Tone::TextFaint);
                 n.key = Some(key.clone());
                 self.nodes.push(n);
                 self.node_keys.insert(key, id);
@@ -272,7 +272,7 @@ impl CanvasView {
                 let rec = self.records.get(a).cloned();
                 let n = &mut self.nodes[ni];
                 n.addr = Some(a.clone());
-                n.accent = rgb(0xa6e3a1).into();
+                n.accent = crate::theme::Tone::Ok;
                 n.badge = Some(label);
                 if !matches!(n.kind, NodeKind::Terminal { .. }) {
                     n.title = rec.as_ref().map(|t| t.argv.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default()).filter(|s| !s.is_empty()).unwrap_or_else(|| "terminal".into());
@@ -311,7 +311,7 @@ impl CanvasView {
                 if let Some(d) = &data {
                     n.title = hosts::card_heading(&d.color, &d.text);
                     n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
-                    n.accent = hosts::card_color(&d.color);
+                    n.accent = crate::theme::card_tone(&d.color);
                     let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
                     if !held {
                         n.size = sz;
@@ -323,7 +323,7 @@ impl CanvasView {
                     n.title = "card".into();
                     n.kind = NodeKind::Card { todo: false, body: String::new() };
                     n.size = size(CARD_SIZE.0, CARD_SIZE.1);
-                    n.accent = hosts::card_color("yellow");
+                    n.accent = crate::theme::card_tone("yellow");
                 }
             }
             NodeWhat::Source { source, path } => self.sync_source_entry(ni, source, path, nv.label.as_deref(), is_new, held),
@@ -332,7 +332,7 @@ impl CanvasView {
                 let n = &mut self.nodes[ni];
                 n.title = nv.label.as_deref().map(remote::clean).filter(|l| !l.is_empty()).unwrap_or_else(|| nv.r.key());
                 n.kind = NodeKind::Placeholder { text: format!("Can't be shown here: {}", why_words(why, &m)) };
-                n.accent = rgb(0x7f849c).into();
+                n.accent = crate::theme::Tone::TextFaint;
                 if is_new {
                     n.size = size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1);
                 }
@@ -421,7 +421,7 @@ impl CanvasView {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut n = Node::new(id, String::new(), NodeKind::Card { body: String::new(), todo: false }, point(0., 0.), size(CARD_SIZE.0, CARD_SIZE.1), rgb(0xf9e2af).into());
+                let mut n = Node::new(id, String::new(), NodeKind::Card { body: String::new(), todo: false }, point(0., 0.), size(CARD_SIZE.0, CARD_SIZE.1), crate::theme::Tone::CardYellow);
                 n.key = Some(key.clone());
                 self.nodes.push(n);
                 self.node_keys.insert(key, id);
@@ -437,7 +437,7 @@ impl CanvasView {
         n.badge = author;
         n.title = hosts::card_heading(&d.color, &d.text);
         n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
-        n.accent = hosts::card_color(&d.color);
+        n.accent = crate::theme::card_tone(&d.color);
         let offset = d.pin.as_ref().map(|p| point(p.dx as f32, p.dy as f32)).unwrap_or(point(0., 0.));
         let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
         n.saved.pin_offset = Some(offset);

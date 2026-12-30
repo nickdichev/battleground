@@ -44,11 +44,12 @@ use battleground_hcclient::{Machine, Spec};
 use battleground_source::viz::{self, Class, FleetViz};
 use battleground_source::{self as source, Model, NodeAddr, Source, Spawn, Status, Update};
 use battleground_state::{Canvas, NodeRef, NodeWhat, RegionKey};
-use gpui::{Context, Hsla, Point, Size, point, rgb, size};
+use gpui::{Context, Point, Size, point, size};
 use serde_json::{Value, json};
 
 use super::{CanvasView, Drag, Key, Node, NodeKind, writes};
 use crate::camera::{Camera, CameraFlight};
+use crate::theme::Tone;
 
 /// The path of a source's whole fleet as one block (`s/portal/fleet`).
 pub const FLEET_PATH: &str = "fleet";
@@ -221,8 +222,8 @@ pub struct Fleet {
 }
 
 /// A run's colour: its outcome, a timeout amber.
-pub fn run_color(r: &source::Run) -> Hsla {
-    super::fleetviz::class_color(viz::class(&r.outcome, r.failure_reason.as_deref()))
+pub fn run_tone(r: &source::Run) -> Tone {
+    super::fleetviz::class_tone(viz::class(&r.outcome, r.failure_reason.as_deref()))
 }
 
 /// Seconds east of UTC on this computer.
@@ -644,7 +645,7 @@ impl CanvasView {
             n.kind = NodeKind::Source { node: addr.clone() };
             n.title = label.map(crate::remote::clean).filter(|l| !l.is_empty()).unwrap_or_else(|| crate::remote::clean(path));
             n.badge = Some(crate::remote::clean(source));
-            n.accent = rgb(super::fleetviz::pal::INTR).into();
+            n.accent = Tone::TextDim;
         }
         if addr.kind() == "agent" {
             if is_new || !held {
@@ -674,7 +675,7 @@ impl CanvasView {
     }
 
     /// A source node by its entry's key, made if it isn't on the canvas.
-    fn ensure_source_node(&mut self, r: &NodeRef, addr: &NodeAddr, title: String, accent: Hsla) -> usize {
+    fn ensure_source_node(&mut self, r: &NodeRef, addr: &NodeAddr, title: String, accent: Tone) -> usize {
         let key = Key::Node(r.clone());
         if let Some(id) = self.node_by_key(&key)
             && let Some(i) = self.node_index(id)
@@ -724,7 +725,7 @@ impl CanvasView {
             let aref = NodeRef::source(&name, FLEET_PATH);
             let aaddr = NodeAddr::new(&name, FLEET_PATH);
             want.insert(aaddr.clone());
-            let aid = self.ensure_source_node(&aref, &aaddr, format!("{name} · fleet"), super::fleetviz::class_color(Class::Running));
+            let aid = self.ensure_source_node(&aref, &aaddr, format!("{name} · fleet"), Tone::Info);
             // Slots of the agents with no entry of their own, from its corner.
             let row_top = LABEL_H + KPI_H + 16.;
             let mut x = PAD;
@@ -763,7 +764,7 @@ impl CanvasView {
                 let r = NodeRef::source(&name, &a.path);
                 let addr = NodeAddr::new(&name, &a.path);
                 want.insert(addr.clone());
-                let id = self.ensure_source_node(&r, &addr, a.name.clone(), super::fleetviz::state_color(a.state));
+                let id = self.ensure_source_node(&r, &addr, a.name.clone(), super::fleetviz::state_tone(a.state));
                 if !self.fleet.placed.contains(&r)
                     && let Some(i) = self.node_index(id)
                     && !self.nodes[i].held(now)
@@ -789,7 +790,7 @@ impl CanvasView {
             let r = self.fleet_model(&o.addr.source).and_then(|m| m.runs.get(&o.addr.path).cloned());
             if let (Some(i), Some(r)) = (self.node_index(o.node), r) {
                 self.nodes[i].title = format!("{} · run {}", r.agent, short_run(&r.id));
-                self.nodes[i].accent = run_color(&r);
+                self.nodes[i].accent = run_tone(&r);
             }
         }
         let gone: Vec<usize> = self.nodes.iter().filter(|n| self.source_node_of(n).is_some_and(|a| !want.contains(a))).map(|n| n.id).collect();
@@ -1117,7 +1118,7 @@ impl CanvasView {
         let id = self.next_id;
         self.next_id += 1;
         let title = format!("{agent} · run {}", short_run(&run.path));
-        let accent = m.runs.get(&run.path).map(run_color).unwrap_or_else(|| rgb(super::fleetviz::pal::INTR).into());
+        let accent = m.runs.get(&run.path).map(run_tone).unwrap_or(Tone::TextDim);
         let mut n = Node::new(id, title, NodeKind::Source { node: run.clone() }, at, size(RUN_W, RUN_H), accent);
         n.badge = Some(run.source.clone());
         // On its agent's canvas.

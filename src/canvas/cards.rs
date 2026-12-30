@@ -91,7 +91,7 @@ impl CanvasView {
 
     /// The agents panel's ARCHIVED section: each card with restore and delete.
     pub(super) fn render_archived(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let dim = theme::c(theme::TEXT_FAINT);
+        let dim = theme::c(theme::t().text_faint);
         let all: Vec<(CardRef, Hsla, String)> = self.archived_cards().into_iter().map(|c| (c.card.clone(), card_color(&c.data.color), c.data.text.clone())).collect();
         if all.is_empty() {
             return Vec::new();
@@ -103,7 +103,7 @@ impl CanvasView {
                 .rounded(px(3.))
                 .text_color(tip)
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(theme::BORDER)))
+                .hover(|d| d.bg(rgb(theme::t().border)))
                 .child(label)
         };
         let mut out = vec![
@@ -127,7 +127,7 @@ impl CanvasView {
                     .gap_2()
                     .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(color.opacity(0.6)))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(line))
-                    .child(button("restore", theme::c(theme::TEXT_FAINT)).on_mouse_down(
+                    .child(button("restore", theme::c(theme::t().text_faint)).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                             v.change_cards(vec![(restore.clone(), Some(CardChange::Archived(false)))], cx);
@@ -136,7 +136,7 @@ impl CanvasView {
                             cx.notify();
                         }),
                     ))
-                    .child(button("×", theme::c(theme::ERR).opacity(0.8)).on_mouse_down(
+                    .child(button("×", theme::c(theme::t().err).opacity(0.8)).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                             v.change_cards(vec![(delete.clone(), None)], cx);
@@ -162,9 +162,9 @@ impl CanvasView {
         let z = self.camera.zoom;
         let items = ops::items(body);
         if items.is_empty() {
-            return vec![div().text_color(rgb(theme::TEXT_FAINT)).child("No items yet. ⌘K → Add item").into_any_element()];
+            return vec![div().text_color(rgb(theme::t().text_faint)).child("No items yet. ⌘K → Add item").into_any_element()];
         }
-        let accent = theme::c(theme::ACCENT);
+        let accent = theme::c(theme::t().accent);
         items
             .into_iter()
             .enumerate()
@@ -175,13 +175,13 @@ impl CanvasView {
                     .mt(px(2. * z))
                     .rounded(px(3. * z))
                     .border_1()
-                    .border_color(if done { accent } else { theme::c(theme::TEXT_FAINT) })
+                    .border_color(if done { accent } else { theme::c(theme::t().text_faint) })
                     .when(done, |d| d.bg(accent))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(10. * z))
-                    .text_color(rgb(theme::ON_COLOR))
+                    .text_color(rgb(theme::t().on_color))
                     .when(done, |d| d.child("✓"))
                     .cursor_pointer()
                     .hover(|d| d.border_color(accent))
@@ -197,7 +197,7 @@ impl CanvasView {
                     .child(
                         div()
                             .flex_1()
-                            .when(done, |d| d.line_through().text_color(rgb(theme::TEXT_FAINT)))
+                            .when(done, |d| d.line_through().text_color(rgb(theme::t().text_faint)))
                             .child(text.to_string()),
                     )
                     .into_any_element()

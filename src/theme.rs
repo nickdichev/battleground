@@ -1,50 +1,161 @@
-//! The app's colors: a small set of semantic tokens, a muted dark palette
-//! derived from Catppuccin Mocha with the saturation and the steps between
-//! surfaces turned down. Chrome stays neutral and flat; color is kept for
-//! state (one accent, and ok / warn / err / info).
+//! The app's colors: the color scheme on screen, read by every render.
 //!
-//! Tokens are plain `0xRRGGBB` values for `gpui::rgb`; [`c`] makes an
-//! `Hsla` when an opacity is wanted.
+//! A scheme's tokens (`battleground_config::Colors`, listed with what each
+//! colors in `docs/design/themes.md`) are plain `0xRRGGBB` values for
+//! `gpui::rgb`; [`c`] makes an `Hsla` when an opacity is wanted. [`t`] is the
+//! scheme now: a load of one pointer, cheap enough for every element of every
+//! frame. [`set`] swaps it at runtime (⌘K → Color scheme…); the old one is
+//! leaked, so a `&'static` handed out before stays valid (a few hundred
+//! bytes per switch). Terminals notice through [`generation`].
+//!
+//! Which scheme: the one picked in the app (`bg-view` `theme`), else the
+//! config's `theme`, else `battleground-dark`; the config's `colors { }`
+//! go on top of whichever it is.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+use battleground_config::theme::DEFAULT_SCHEME;
 use gpui::{Hsla, rgb};
 
-/// The canvas behind everything.
-pub const BG: u32 = 0x1c1c25;
-/// Panels laid over the canvas: sidebar, status bar, menus, palette.
-pub const PANEL: u32 = 0x181820;
-/// Node bodies and headers, chips, inputs.
-pub const SURFACE: u32 = 0x24242e;
-/// A row under the pointer or picked; a pressed button.
-pub const SURFACE_HI: u32 = 0x2e2e3a;
-/// Hairlines: node edges, panel edges, separators.
-pub const BORDER: u32 = 0x34343f;
-/// A focused node's edge: a step brighter, nothing more.
-pub const BORDER_HI: u32 = 0x6b6e84;
-/// The dot grid on the canvas.
-pub const GRID: u32 = 0x30303b;
+pub use battleground_config::Colors as Theme;
 
-/// Body text.
-pub const TEXT: u32 = 0xcfd2e0;
-/// Secondary text: details, inactive labels.
-pub const TEXT_DIM: u32 = 0x9296a8;
-/// Section labels, hints, counts, idle buttons.
-pub const TEXT_FAINT: u32 = 0x666a7c;
-/// Text on a filled colored chip.
-pub const ON_COLOR: u32 = 0x16161d;
+static CURRENT: AtomicPtr<Theme> = AtomicPtr::new(std::ptr::null_mut());
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static NAME: Mutex<String> = Mutex::new(String::new());
 
-/// The one accent: selection, the palette's keys, focus where it needs color.
-pub const ACCENT: u32 = 0x9aa8e0;
+/// The scheme on screen.
+pub fn t() -> &'static Theme {
+    let p = CURRENT.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: only ever set from `Box::leak`, never freed.
+        return unsafe { &*p };
+    }
+    let name = crate::settings::get().theme.clone().unwrap_or_else(|| DEFAULT_SCHEME.into());
+    let fresh = Box::into_raw(Box::new(build(&name)));
+    match CURRENT.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            *NAME.lock().unwrap() = name;
+            // SAFETY: just leaked.
+            unsafe { &*fresh }
+        }
+        Err(other) => {
+            // SAFETY: `fresh` was never shared; `other` is leaked like any other.
+            drop(unsafe { Box::from_raw(fresh) });
+            unsafe { &*other }
+        }
+    }
+}
 
-/// Working, connected.
-pub const OK: u32 = 0x93c79d;
-/// Waiting, mail, warnings.
-pub const WARN: u32 = 0xe2bc7e;
-/// Needs you, errors, down.
-pub const ERR: u32 = 0xe08a98;
-/// Done.
-pub const INFO: u32 = 0x8fb0e8;
+/// `name`'s colors with the config's `colors { }` on top (an unknown name:
+/// the default scheme's).
+fn build(name: &str) -> Theme {
+    let loaded = crate::settings::loaded();
+    let mut colors = loaded
+        .schemes
+        .iter()
+        .find(|s| s.name == name)
+        .or_else(|| loaded.schemes.iter().find(|s| s.name == DEFAULT_SCHEME))
+        .map(|s| s.colors.clone())
+        .unwrap_or_else(battleground_config::theme::default_colors);
+    colors.apply(&loaded.config.colors);
+    colors
+}
+
+/// Show scheme `name`. False (and nothing changes) if there is none.
+pub fn set(name: &str) -> bool {
+    if !names().iter().any(|n| n == name) {
+        return false;
+    }
+    t();
+    let fresh: &'static mut Theme = Box::leak(Box::new(build(name)));
+    CURRENT.store(fresh, Ordering::Release);
+    *NAME.lock().unwrap() = name.to_string();
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    true
+}
+
+/// The scheme on screen's name.
+pub fn current() -> String {
+    t();
+    NAME.lock().unwrap().clone()
+}
+
+/// The schemes to choose from: built-ins, then the user's.
+pub fn names() -> Vec<String> {
+    crate::settings::loaded().schemes.iter().map(|s| s.name.clone()).collect()
+}
+
+/// Goes up by one each time the scheme changes.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// A token as `Hsla`, for `.opacity()`.
 pub fn c(token: u32) -> Hsla {
     rgb(token).into()
+}
+
+/// A color by its role, for things that keep a color (a node's accent) and
+/// must follow a change of scheme.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Ok,
+    Warn,
+    Err,
+    Info,
+    TextDim,
+    TextFaint,
+    CardYellow,
+    CardBlue,
+    CardRed,
+    CardGreen,
+}
+
+impl Tone {
+    pub fn token(self) -> u32 {
+        let t = t();
+        match self {
+            Tone::Ok => t.ok,
+            Tone::Warn => t.warn,
+            Tone::Err => t.err,
+            Tone::Info => t.info,
+            Tone::TextDim => t.text_dim,
+            Tone::TextFaint => t.text_faint,
+            Tone::CardYellow => t.card_yellow,
+            Tone::CardBlue => t.card_blue,
+            Tone::CardRed => t.card_red,
+            Tone::CardGreen => t.card_green,
+        }
+    }
+
+    pub fn hsla(self) -> Hsla {
+        c(self.token())
+    }
+}
+
+/// A card's color by the name its document gives (`yellow` for any other).
+pub fn card_tone(name: &str) -> Tone {
+    match name {
+        "red" => Tone::CardRed,
+        "green" => Tone::CardGreen,
+        "blue" => Tone::CardBlue,
+        _ => Tone::CardYellow,
+    }
+}
+
+/// A workspace's saved color (`#rrggbb`) as shown: one of any built-in
+/// scheme's workspace colors is that slot of this scheme's (so workspaces
+/// follow a change of scheme); any other is itself.
+pub fn workspace_color(saved: u32) -> u32 {
+    let t = t();
+    if t.workspaces.is_empty() {
+        return saved;
+    }
+    crate::settings::loaded()
+        .schemes
+        .iter()
+        .find_map(|s| s.colors.workspaces.iter().position(|&w| w == saved))
+        .map(|i| t.workspaces[i % t.workspaces.len()])
+        .unwrap_or(saved)
 }

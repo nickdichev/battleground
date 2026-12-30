@@ -1,0 +1,52 @@
+// Catppuccin Latte (https://catppuccin.com/palette), the light one, its
+// official terminal colors. The canvas is mantle so nodes (base) stand out.
+name "catppuccin-latte"
+
+bg "#e6e9ef"          // mantle
+panel "#dce0e8"       // crust
+surface "#eff1f5"     // base
+surface-hi "#ccd0da"  // surface0
+border "#bcc0cc"      // surface1
+border-hi "#8c8fa1"   // overlay1
+grid "#bcc0cc"        // surface1
+text "#4c4f69"        // text
+text-dim "#6c6f85"    // subtext0
+text-faint "#8c8fa1"  // overlay1
+on-color "#eff1f5"    // base
+accent "#7287fd"      // lavender
+ok "#40a02b"          // green
+warn "#df8e1d"        // yellow
+err "#d20f39"         // red
+info "#1e66f5"        // blue
+
+card-yellow "#df8e1d"
+card-blue "#1e66f5"
+card-red "#d20f39"
+card-green "#40a02b"
+role-orchestrator "#df8e1d"
+role-worker "#179299"    // teal
+role-reviewer "#8839ef"  // mauve
+role-other "#fe640b" "#ea76cb" "#04a5e5" "#7287fd"
+workspaces "#8839ef" "#40a02b" "#fe640b" "#179299" "#ea76cb" "#df8e1d"
+
+foreground "#4c4f69"
+background "#eff1f5"
+cursor "#dc8a78"         // rosewater
+selection-bg "#acb0be"   // surface2
+selection-fg "#4c4f69"
+ansi-0 "#5c5f77"
+ansi-1 "#d20f39"
+ansi-2 "#40a02b"
+ansi-3 "#df8e1d"
+ansi-4 "#1e66f5"
+ansi-5 "#ea76cb"
+ansi-6 "#179299"
+ansi-7 "#acb0be"
+ansi-8 "#6c6f85"
+ansi-9 "#d20f39"
+ansi-10 "#40a02b"
+ansi-11 "#df8e1d"
+ansi-12 "#1e66f5"
+ansi-13 "#ea76cb"
+ansi-14 "#179299"
+ansi-15 "#bcc0cc"

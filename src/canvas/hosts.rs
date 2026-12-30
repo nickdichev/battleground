@@ -39,13 +39,7 @@ fn json_strings(items: &[String]) -> String {
 }
 
 pub fn card_color(c: &str) -> Hsla {
-    rgb(match c {
-        "red" => theme::ERR,
-        "green" => theme::OK,
-        "blue" => theme::INFO,
-        _ => theme::WARN,
-    })
-    .into()
+    theme::card_tone(c).hsla()
 }
 
 fn card_title(c: &str) -> &'static str {
@@ -69,14 +63,13 @@ pub fn card_heading(c: &str, text: &str) -> String {
 
 /// Color for a role chip. Known roles get fixed colors; others are hashed.
 pub fn role_color(role: &str) -> Hsla {
+    let t = theme::t();
     let c = match role {
-        "orchestrator" => theme::WARN,
-        "worker" => 0x8cc7bf,
-        "reviewer" => 0xb7a3df,
-        _ => {
-            const OTHER: [u32; 4] = [0xdcaa8a, 0xd7b2cd, 0x8ec3d0, theme::ACCENT];
-            OTHER[role.bytes().map(|b| b as usize).sum::<usize>() % OTHER.len()]
-        }
+        "orchestrator" => t.role_orchestrator,
+        "worker" => t.role_worker,
+        "reviewer" => t.role_reviewer,
+        _ if t.role_other.is_empty() => t.accent,
+        _ => t.role_other[role.bytes().map(|b| b as usize).sum::<usize>() % t.role_other.len()],
     };
     rgb(c).into()
 }
@@ -245,6 +238,7 @@ impl CanvasView {
         self.run(cx, async move { s.view().await }, |v, r, cx| {
             if let Ok(view) = r {
                 v.apply_view(&view);
+                v.apply_theme_view(&view, cx);
                 v.apply_fleet_view(&view, cx);
                 // Left by a quit that outran its writes (any app on this
                 // core: only a starting app reads or clears it, so a
