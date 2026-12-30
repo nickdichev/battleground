@@ -83,6 +83,8 @@ pub struct Palette {
     /// Waiting for text for this command.
     asking: Option<(Cmd, &'static str)>,
     text: String,
+    /// Keeps the cursor's row in view when the list scrolls.
+    scroll: gpui::ScrollHandle,
 }
 
 impl Palette {
@@ -110,8 +112,14 @@ impl CanvasView {
                 p.text.clear();
             }
             "escape" => self.palette = None,
-            "up" => p.cursor = p.cursor.saturating_sub(1),
-            "down" => p.cursor = (p.cursor + 1).min(p.matches().len().saturating_sub(1)),
+            "up" => {
+                p.cursor = p.cursor.saturating_sub(1);
+                p.scroll.scroll_to_item(p.cursor);
+            }
+            "down" => {
+                p.cursor = (p.cursor + 1).min(p.matches().len().saturating_sub(1));
+                p.scroll.scroll_to_item(p.cursor);
+            }
             "backspace" if p.asking.is_some() => {
                 p.text.pop();
             }
@@ -141,6 +149,7 @@ impl CanvasView {
                 } else {
                     p.query.push_str(ch);
                     p.cursor = 0;
+                    p.scroll.scroll_to_item(0);
                 }
             }
         }
@@ -252,8 +261,8 @@ impl CanvasView {
                                     .text_color(if k < 9 { accent } else { dim })
                                     .child(if k < 9 { format!("{}", k + 1) } else { String::new() }),
                             )
-                            .child(div().flex_1().child(entry.title))
-                            .child(div().text_color(dim).child(entry.keys))
+                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(entry.title))
+                            .child(div().flex_none().flex().gap_1().children(entry.keys.split_whitespace().map(super::windows::key_chip)))
                             .into_any_element()
                     })
                     .collect()
@@ -270,20 +279,29 @@ impl CanvasView {
                 .child(
                     div()
                         .w(px(520.))
+                        .max_w(px((self.last_viewport.0 - 32.).max(240.)))
                         .p_2()
-                        .rounded(px(10.))
+                        .rounded(px(8.))
                         .bg(rgb(0x181825))
                         .border_1()
-                        .border_color(rgb(0x45475a))
-                        .shadow_lg()
+                        .border_color(rgb(0x313244))
                         .text_size(px(13.))
                         .text_color(rgb(0xcdd6f4))
                         .flex()
                         .flex_col()
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().px_2().py_2().border_b_1().border_color(rgb(0x313244)).child(input))
-                        .children(rows),
+                        .child(div().px_2().py_2().border_b_1().border_color(rgb(0x313244)).overflow_hidden().whitespace_nowrap().child(input))
+                        .child(
+                            div()
+                                .id("palette-rows")
+                                .flex()
+                                .flex_col()
+                                .max_h(px((self.last_viewport.1 - 70. - super::STATUS_H - 80.).max(120.)))
+                                .overflow_y_scroll()
+                                .track_scroll(&p.scroll)
+                                .children(rows),
+                        ),
                 )
                 .into_any_element(),
         )

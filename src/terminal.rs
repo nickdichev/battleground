@@ -97,8 +97,20 @@ pub fn reported_cell(cell_w: f32, cell_h: f32) -> (u32, u32) {
 const VCW: f32 = 10.0;
 const VCH: f32 = 20.0;
 
+/// The terminal font, with its fallbacks (Nerd Font icons) ahead of the
+/// system's. Cell metrics still come from the primary family; fallback glyphs
+/// are placed on the cell grid by `shape_line`'s forced width.
 pub fn term_font() -> Font {
-    font(crate::settings::get().font.family.clone())
+    static FONT: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let s = &crate::settings::get().font;
+        let mut f = font(s.family.clone());
+        if !s.fallbacks.is_empty() {
+            f.fallbacks = Some(gpui::FontFallbacks::from_fonts(s.fallbacks.clone()));
+        }
+        f
+    })
+    .clone()
 }
 
 /// Everything needed to paint one terminal frame, as plain data
