@@ -1,8 +1,10 @@
 //! The fake's Deploys side: deploy-control's deploys (topic `deploys`,
 //! Deploy source protocol v1), for tests, `bg-fake-fleet --deploys` and the
-//! `deploys` screenshot scene. It answers as deploy-control does in D1
-//! (read-only): the snapshot on join, pushes after every change, `read`,
-//! and `action` always refused as `unknown_action`.
+//! `deploys` screenshot scene. It answers as deploy-control does (D1 + D2)
+//! for an operator: the snapshot on join, pushes after every change, `read`,
+//! and the actions each node lists (`request_staging`, `promotion_prepare`,
+//! `ship`, `cancel`; `release_start` is refused, the client runs it), keyed
+//! by the caller's `attempt_id` and refused while the restore fence holds.
 //!
 //! The scenario is the mockups' (`docs/design/deploys-mockups/`): cms-staging
 //! is deploying the release train's c81d0b4 (migrate, step 3 of 6);
@@ -28,6 +30,8 @@ pub const HOST_SHA: &str = "5f07ab3c1e9d7b5a3c1e9f7d5b3a1c9e7f5d3b1a";
 pub const STAGING_DEPLOYMENT: &str = "deployment/0193f0a1-7c2e-7d4b-9e1a-3c5d7e9f1a2b";
 pub const HELD_DEPLOYMENT: &str = "deployment/0193f09c-41d8-7a2e-8b6c-1d3e5f7a9b0c";
 pub const PROMOTION: &str = "promotion/8b2e41d0-5a3c-7e1f-9d2b-4c6e8a0b2d4f";
+/// A candidate prepared for cms-production, ready for a promotion.
+pub const CANDIDATE: &str = "0193f0b2-1a2b-7c3d-8e4f-5a6b7c8d9e0f";
 
 fn uuid(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
@@ -127,6 +131,7 @@ pub fn staging_deployment(now: f64, done: usize) -> Deployment {
         admitted_at: n(now - 300.0),
         finished_at: if finished { n(now) } else { None },
         title: format!("staging {STAGING}: {}", if finished { "succeeded" } else { "running" }),
+        actions: if finished { vec![] } else { vec!["cancel".into()] },
         ..Deployment::default()
     }
 }
@@ -157,7 +162,7 @@ fn promotion(now: f64) -> Promotion {
         target: PRODUCTION.into(),
         promotion_action: "promote".into(),
         state: "open".into(),
-        candidate_id: Some("0193f0b2-1a2b-7c3d-8e4f-5a6b7c8d9e0f".into()),
+        candidate_id: Some(CANDIDATE.into()),
         review_url: Some(format!("https://deploy-control.example.ts.net/approvals/{}", uuid(PROMOTION))),
         requested_by_id: Some("nick@example.com".into()),
         inserted_at: n(now - 900.0),
@@ -167,9 +172,25 @@ fn promotion(now: f64) -> Promotion {
     }
 }
 
-/// The release train's staging requests: the admitted one and a newer one waiting.
+/// The release train's staging requests (the admitted one and a newer one
+/// waiting) and cms-production's prepared candidate.
 fn train_requests(now: f64) -> Vec<Request> {
     vec![
+        Request {
+            id: "request/candidate/0193f0b1-77aa-7c3d-8e4f-5a6b7c8d9e01".into(),
+            record_id: "0193f0b1-77aa-7c3d-8e4f-5a6b7c8d9e01".into(),
+            request_kind: "candidate".into(),
+            target: PRODUCTION.into(),
+            state: "prepared".into(),
+            source_sha: Some(TRAIN_SHA.into()),
+            candidate_id: Some(CANDIDATE.into()),
+            requested_by_kind: Some("operator".into()),
+            requested_by_id: Some("nick@example.com".into()),
+            inserted_at: n(now - 1500.0),
+            finished_at: n(now - 1200.0),
+            title: format!("candidate preparation {PRODUCTION}: prepared"),
+            ..Request::default()
+        },
         Request {
             id: "request/staging/0193f0a0-2b4d-7f6e-8a1c-3e5f7a9b1c2d".into(),
             record_id: "0193f0a0-2b4d-7f6e-8a1c-3e5f7a9b1c2d".into(),
@@ -211,6 +232,13 @@ pub fn deploys_model(now: f64) -> Model {
     let prod = target(PRODUCTION, "production", observed(PROD_SHA, "coherent", now - 240.0), None, &["promotion_open"]);
     let host = target(HOST, "staging", observed(HOST_SHA, "unknown", now - 2400.0), last(&held), &["deployment_unfinished"]);
     let brand = target(BRAND, "staging", observed("9d4c2b1", "coherent", now - 26.0 * 3600.0), None, &[]);
+    let mut prod = prod;
+    prod.actions = vec!["promotion_prepare".into(), "release_start".into()];
+    let mut brand = brand;
+    brand.actions = vec!["request_staging".into()];
+    staging_target.actions = vec!["request_staging".into()];
+    let mut host = host;
+    host.actions = vec!["request_staging".into()];
     for t in [staging_target, prod, host, brand] {
         m.upsert_target(t);
     }
@@ -233,9 +261,105 @@ pub fn read(m: &Model, node: &str) -> Result<String, String> {
     crate::text::node_text(m, "deploy", node).ok_or_else(|| "not_found".to_string())
 }
 
-/// `action`: none in D1.
-pub fn act(_m: &Model, _node: &str, _action: &str, _args: &Value) -> Result<Value, String> {
-    Err("unknown_action".into())
+fn refused(code: &str, message: &str) -> Value {
+    json!({"status": "refused", "code": code, "message": message})
+}
+
+fn accepted(node: &str, message: &str) -> Value {
+    json!({"status": "accepted", "node": node, "message": message})
+}
+
+/// A fresh uuid-shaped id (not random enough for anything but a fake).
+fn fake_uuid() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let h = format!("{:032x}", t ^ 0x0193_f0c0_0000_7000_8000_0000_0000_0000);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// `action`, as deploy-control answers an operator: `Ok((result, changes))`,
+/// or `Err(reason)` for an action no node of that kind has.
+pub fn act(m: &Model, node: &str, action: &str, args: &Value) -> Result<(Value, Vec<DeployRecord>), String> {
+    let known: &[&str] = match node.split('/').next().unwrap_or("") {
+        "target" => &["request_staging", "promotion_prepare", "release_start"],
+        "deployment" => &["cancel"],
+        "promotion" => &["ship"],
+        _ => &[],
+    };
+    if !known.contains(&action) {
+        return Err("unknown_action".into());
+    }
+    let listed = m.node_json(node).ok_or("not_found")?["actions"].as_array().is_some_and(|a| a.iter().any(|x| x == action));
+    if !listed {
+        return Ok((refused("not_available", &format!("{action} is not available on {node} for you now")), vec![]));
+    }
+    if action == "release_start" {
+        let target = node.trim_start_matches("target/");
+        return Ok((refused("client_runs_it", &format!("release_start runs `deployctl release prepare --target {target}` in a terminal: it needs your fresh Tailscale identity, which a socket never is")), vec![]));
+    }
+    let attempt = args.get("attempt_id").and_then(Value::as_str).filter(|a| a.len() >= 8);
+    let keyed = action != "cancel";
+    if keyed && attempt.is_none() {
+        return Ok((json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "attempt_id", "message": "is required"}]}), vec![]));
+    }
+    if m.fenced {
+        return Ok((refused("mutations_fenced", "A database restore fence holds: nothing is sent, admitted or approved."), vec![]));
+    }
+    // An attempt already made: the same record again.
+    if let Some(a) = attempt {
+        let seen = m.requests.values().map(|r| (&r.id, &r.extra)).chain(m.deployments.values().map(|d| (&d.id, &d.extra))).find(|(_, x)| x.get("idempotency_key").and_then(Value::as_str) == Some(a));
+        if let Some((id, _)) = seen {
+            return Ok((accepted(id, "recorded (joined the earlier attempt)"), vec![]));
+        }
+    }
+    let t = now();
+    let key = |x: &mut crate::model::Extra| {
+        if let Some(a) = attempt {
+            x.insert("idempotency_key".into(), json!(a));
+        }
+    };
+    match action {
+        "request_staging" => {
+            let commit = args.get("commit").and_then(Value::as_str).unwrap_or("");
+            if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                return Ok((json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "commit", "message": "must be a full 40-character commit SHA"}]}), vec![]));
+            }
+            let target = node.trim_start_matches("target/").to_string();
+            let id = fake_uuid();
+            let mut r = Request { id: format!("request/staging/{id}"), record_id: id, request_kind: "staging".into(), target: target.clone(), state: "requested".into(), commit_sha: Some(commit.into()), requested_by_kind: Some("operator".into()), requested_by_id: Some("nick@example.com".into()), inserted_at: n(t), title: format!("staging request {target}: requested"), ..Request::default() };
+            key(&mut r.extra);
+            Ok((accepted(&r.id.clone(), &format!("staging request for {} recorded: requested", &commit[..7])), vec![DeployRecord::Request(r)]))
+        }
+        "promotion_prepare" => {
+            let candidate = args.get("candidate_id").and_then(Value::as_str).unwrap_or("");
+            if candidate.is_empty() {
+                return Ok((json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "candidate_id", "message": "is required"}]}), vec![]));
+            }
+            let target = node.trim_start_matches("target/").to_string();
+            let id = fake_uuid();
+            let mut r = Request { id: format!("request/promotion/{id}"), record_id: id, request_kind: "promotion".into(), target: target.clone(), state: "requested".into(), candidate_id: Some(candidate.into()), requested_by_kind: Some("operator".into()), requested_by_id: Some("nick@example.com".into()), inserted_at: n(t), title: format!("promotion preparation {target}: requested"), ..Request::default() };
+            key(&mut r.extra);
+            Ok((accepted(&r.id.clone(), "promotion preparation recorded: requested"), vec![DeployRecord::Request(r)]))
+        }
+        "ship" => {
+            let mut p = m.promotions.get(node).cloned().ok_or("not_found")?;
+            p.state = "consumed".into();
+            p.actions.clear();
+            p.attention = None;
+            let id = fake_uuid();
+            let mut d = Deployment { id: format!("deployment/{id}"), record_id: id, target: p.target.clone(), deployment_kind: p.promotion_action.clone(), state: "queued".into(), requested_by_kind: Some("operator".into()), requested_by_id: Some("nick@example.com".into()), inserted_at: n(t), title: format!("{} {}: queued", p.promotion_action, p.target), actions: vec!["cancel".into()], ..Deployment::default() };
+            key(&mut d.extra);
+            Ok((accepted(&d.id.clone(), "production deployment queued"), vec![DeployRecord::Deployment(d), DeployRecord::Promotion(p)]))
+        }
+        _ => {
+            let mut d = m.deployments.get(node).cloned().ok_or("not_found")?;
+            d.state = if d.state == "queued" { "cancelled" } else { "cancelling" }.into();
+            if d.state == "cancelled" {
+                d.finished_at = n(t);
+            }
+            d.actions.clear();
+            Ok((accepted(node, &format!("cancel requested: {}", d.state)), vec![DeployRecord::Deployment(d)]))
+        }
+    }
 }
 
 /// The push for a record: (event, payload).
@@ -255,6 +379,10 @@ pub fn play_deploys(state: crate::fake::FakeState, every: std::time::Duration) {
         let start = now();
         for done in 3..=7 {
             std::thread::sleep(every);
+            // Cancelled (by an action) meanwhile: it moves no further.
+            if state.model().deployments.get(STAGING_DEPLOYMENT).is_some_and(|d| d.state != "running") {
+                return;
+            }
             let d = staging_deployment(start, done);
             state.push_deploy(DeployRecord::Deployment(d.clone()));
             let mut t = state.model().targets.get(&format!("target/{STAGING}")).cloned().unwrap_or_default();

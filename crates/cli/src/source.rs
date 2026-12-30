@@ -406,12 +406,33 @@ pub fn action(e: &SourceEntry, n: &NodeAddr, action: &str, args: Value) -> Resul
     action_on(&connect(e)?, n, action, args)
 }
 
-fn action_on(c: &Client, n: &NodeAddr, action: &str, args: Value) -> Result<ActionReply> {
+/// Deploy actions that create a durable record take an attempt id
+/// (deploy-control's idempotency key).
+const ATTEMPT_ACTIONS: &[&str] = &["request_staging", "promotion_prepare", "ship"];
+
+/// A new attempt id: `bgr-` and the time in nanoseconds, hex.
+fn attempt_id() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("bgr-{t:x}")
+}
+
+fn action_on(c: &Client, n: &NodeAddr, action: &str, mut args: Value) -> Result<ActionReply> {
     let m = c.model();
-    let listed = m
-        .items
+    // A deploy action without an attempt id gets one; resend with the same
+    // id after a lost reply, and the source joins the first request.
+    if c.topic() == "deploys" && ATTEMPT_ACTIONS.contains(&action) && args.get("attempt_id").is_none() {
+        let id = attempt_id();
+        eprintln!("attempt {id} (after a lost reply, send again with --arg attempt_id={id})");
+        args["attempt_id"] = json!(id);
+    }
+    let deploy_actions = m
+        .targets
         .get(&n.path)
-        .map(|i| i.actions.clone())
+        .map(|t| t.actions.clone())
+        .or_else(|| m.deployments.get(&n.path).map(|d| d.actions.clone()))
+        .or_else(|| m.promotions.get(&n.path).map(|p| p.actions.clone()));
+    let listed = deploy_actions
+        .or_else(|| m.items.get(&n.path).map(|i| i.actions.clone()))
         .or_else(|| m.agents.get(&n.path).map(|a| a.actions.clone()))
         .or_else(|| m.runs.get(&n.path).and_then(|r| m.agents.get(&r.agent_path())).map(|a| a.actions.clone()));
     if let Some(actions) = &listed
@@ -433,12 +454,17 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
         print_json(&serde_json::to_value(r)?);
     } else if r.accepted() {
         println!("{}", battleground_state::clean(if r.message.is_empty() { "accepted" } else { &r.message }));
+        if let Some(node) = r.extra.get("node").and_then(Value::as_str) {
+            println!("{}:{}", n.source, battleground_state::clean(node));
+        }
         if let Some(s) = &r.spawn {
             println!("spawn on {}: {}", battleground_state::clean(&s.host), battleground_state::clean(&source::text::command(&s.argv)));
         }
     }
     if !r.accepted() {
-        bail!("{action} on {n} {}: {}", if r.status.is_empty() { "refused" } else { &r.status }, battleground_state::clean(&r.message));
+        let code = r.extra.get("code").and_then(Value::as_str).map(|c| format!(" ({c})")).unwrap_or_default();
+        let fields = r.extra.get("fields").and_then(Value::as_array).map(|f| f.iter().map(|x| format!("; {}: {}", x["field"].as_str().unwrap_or("?"), x["message"].as_str().unwrap_or(""))).collect::<String>()).unwrap_or_default();
+        bail!("{action} on {n} {}{code}: {}{}", if r.status.is_empty() { "refused" } else { &r.status }, battleground_state::clean(&r.message), battleground_state::clean(&fields));
     }
     Ok(())
 }

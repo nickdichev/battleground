@@ -212,7 +212,15 @@ impl FakeState {
                     let action = f.payload.get("action").and_then(Value::as_str).unwrap_or("");
                     let args = f.payload.get("args").cloned().unwrap_or(json!({}));
                     match crate::fakedeploys::act(&g.model, node, action, &args) {
-                        Ok(r) => reply("ok", json!({ "result": r })),
+                        Ok((r, changes)) => {
+                            for c in changes {
+                                let (event, payload) = crate::fakedeploys::push_of(&c);
+                                c.apply(&mut g.model);
+                                let push = Frame::new(None, None, "deploys", event, payload);
+                                g.conns.retain(|conn| conn.send(push.clone()).is_ok());
+                            }
+                            reply("ok", json!({ "result": r }))
+                        }
                         Err(reason) => reply("error", json!({ "reason": reason })),
                     }
                 }
