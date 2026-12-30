@@ -11,12 +11,16 @@ use battleground_hcclient::{Addr, Compat, Machine, MachineInfo};
 /// - `t/<core id>/<addr>`: a terminal, by the id of the core it runs on
 ///   and its address there (`t7`).
 /// - `c/<core id>/<n>`: a free card, card `n` of that core's `bg-cards`.
+/// - `s/<source>/<path>`: a source's node (`s/portal/agent/o11y-triage`;
+///   `s/portal/fleet` is the source's whole fleet as one block). It has no
+///   machine of its own: an entry for it is near only on this client's core.
 /// - anything else: a kind this client doesn't know. It is kept, and drawn
 ///   as a placeholder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NodeRef {
     Terminal { core: String, id: String },
     Card { core: String, n: u64 },
+    Source { source: String, path: String },
     Other(String),
 }
 
@@ -29,7 +33,12 @@ impl NodeRef {
         NodeRef::Card { core: core.into(), n }
     }
 
-    /// Any key parses: what isn't a well-formed terminal or card is `Other`.
+    pub fn source(source: impl Into<String>, path: impl Into<String>) -> Self {
+        NodeRef::Source { source: source.into(), path: path.into() }
+    }
+
+    /// Any key parses: what isn't a well-formed terminal, card or source
+    /// node is `Other`.
     pub fn parse(key: &str) -> Self {
         let part = |s: &str| !s.is_empty() && !s.contains('/');
         let mut it = key.splitn(3, '/');
@@ -39,6 +48,8 @@ impl NodeRef {
                 Some(n) => NodeRef::card(core, n),
                 None => NodeRef::Other(key.into()),
             },
+            // The path may hold `/` (`agent/x`), never an empty segment.
+            (Some("s"), Some(src), Some(path)) if part(src) && path.split('/').all(|p| !p.is_empty()) => NodeRef::source(src, path),
             _ => NodeRef::Other(key.into()),
         }
     }
@@ -48,15 +59,17 @@ impl NodeRef {
         match self {
             NodeRef::Terminal { core, id } => format!("t/{core}/{id}"),
             NodeRef::Card { core, n } => format!("c/{core}/{n}"),
+            NodeRef::Source { source, path } => format!("s/{source}/{path}"),
             NodeRef::Other(k) => k.clone(),
         }
     }
 
-    /// The core it lives on; `None` for an unknown kind.
+    /// The core it lives on; `None` for a source's node (no machine of its
+    /// own) and an unknown kind.
     pub fn core(&self) -> Option<&str> {
         match self {
             NodeRef::Terminal { core, .. } | NodeRef::Card { core, .. } => Some(core),
-            NodeRef::Other(_) => None,
+            NodeRef::Source { .. } | NodeRef::Other(_) => None,
         }
     }
 
@@ -288,11 +301,17 @@ mod tests {
 
     #[test]
     fn node_keys_round_trip() {
-        for k in ["t/abc/t7", "c/abc/3", "c/abc/0", "x/abc", "t/abc", "t//t7", "c/abc/x", "c/abc/03", "t/a/b/c", "", "unit/1"] {
+        for k in ["t/abc/t7", "c/abc/3", "c/abc/0", "s/portal/agent/x", "s/portal/fleet", "s/portal", "s//fleet", "s/p/a//b", "x/abc", "t/abc", "t//t7", "c/abc/x", "c/abc/03", "t/a/b/c", "", "unit/1"] {
             assert_eq!(NodeRef::parse(k).key(), k);
         }
         assert_eq!(NodeRef::parse("t/abc/t7"), NodeRef::terminal("abc", "t7"));
         assert_eq!(NodeRef::parse("c/abc/3"), NodeRef::card("abc", 3));
+        assert_eq!(NodeRef::parse("s/portal/agent/o11y-triage"), NodeRef::source("portal", "agent/o11y-triage"));
+        assert_eq!(NodeRef::parse("s/portal/fleet").core(), None);
+        assert!(NodeRef::parse("s/portal/fleet").is_known());
+        for other in ["s/portal", "s//fleet", "s/p/a//b", "s/p/a/"] {
+            assert!(matches!(NodeRef::parse(other), NodeRef::Other(_)), "{other}");
+        }
         for other in ["t/abc", "t//t7", "c/abc/x", "c/abc/03", "t/a/b/c", "c//3", "c/abc/99999999999999999999999"] {
             assert!(matches!(NodeRef::parse(other), NodeRef::Other(_)), "{other}");
         }

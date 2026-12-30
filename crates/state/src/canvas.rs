@@ -48,6 +48,9 @@ pub struct Layout {
 pub enum NodeWhat {
     Terminal(Addr),
     Card(CardRef),
+    /// A source's node (`s/<source>/<path>`): what it shows is the source's
+    /// (the app's model of it), not the documents'.
+    Source { source: String, path: String },
     /// Drawn with the entry's `label`; nothing can be attached or sent.
     Placeholder(Why),
 }
@@ -357,6 +360,9 @@ fn view_raw<'a>(srcs: &[&'a RegionSrc], key: &RegionKey, node: &str) -> Option<&
 /// What a known-kind node is for this viewer; `None`: not drawn (a card
 /// that is gone, an archived one).
 fn what_of(s: &Snapshot, terminals: &BTreeMap<&Addr, &TerminalInfo>, r: &NodeRef) -> Option<NodeWhat> {
+    if let NodeRef::Source { source, path } = r {
+        return Some(NodeWhat::Source { source: source.clone(), path: path.clone() });
+    }
     let core = r.core()?;
     let Some(m) = s.cores.machine_of(core) else {
         // Its core is no machine here: not added, or not unique.
@@ -384,7 +390,7 @@ fn what_of(s: &Snapshot, terminals: &BTreeMap<&Addr, &TerminalInfo>, r: &NodeRef
                 _ => NodeWhat::Card(CardRef { machine: m.clone(), n: *n }),
             }),
         },
-        NodeRef::Other(_) => None,
+        NodeRef::Source { .. } | NodeRef::Other(_) => None,
     }
 }
 
@@ -544,6 +550,36 @@ mod tests {
         assert_eq!(c.drop_target_in(-50.0, 10.0, None), None);
         // A project is never a drop target itself (its 1×1 rect at the origin).
         assert_eq!(c.drop_target(0.5, 0.5).map(|k| k.id.as_str()), Some("dddddddd"));
+    }
+
+    /// A source's node: shown from an entry like any node; near only on
+    /// this computer's core (it has no machine), so a host's entry never
+    /// outranks a local one, whatever its stamp; a host's alone is shown.
+    #[test]
+    fn source_nodes_are_entries_near_only_here() {
+        let cores = Cores::new(L, [test_machine("box", B)]);
+        let agent = "s/portal/agent/o11y-triage";
+        let fleet = "s/portal/fleet";
+        let other = "s/beads/issue/7";
+        let project = json!({"bg": "region", "v": 1, "name": "Dashboard", "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "meta": {"kind": "project"},
+            "nodes": {fleet: {"x": 40, "y": 60, "placed": 5, "label": "fleet · portal"}, agent: {"x": 900, "y": 60, "placed": 3}}});
+        let srcs = [
+            src(Machine::Local, "pppppppp", 1, project),
+            src(Machine::named("box"), "bbbbbbbb", 2, region("boxr", 1000.0, json!({agent: {"x": 1, "y": 1, "placed": 99}, other: {"x": 2, "y": 3, "placed": 4}}))),
+        ];
+        let snap = Snapshot { cores, regions: srcs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+        let c = build(&snap);
+        let n = c.node(&NodeRef::parse(agent)).unwrap();
+        assert_eq!(n.what, NodeWhat::Source { source: "portal".into(), path: "agent/o11y-triage".into() });
+        assert_eq!((n.region.as_ref().unwrap().id.as_str(), n.pos), ("pppppppp", Some((900.0, 60.0))), "the local entry wins over a newer far one");
+        let f = c.node(&NodeRef::parse(fleet)).unwrap();
+        assert_eq!((f.pos, f.label.as_deref()), (Some((40.0, 60.0)), Some("fleet · portal")));
+        assert_eq!(c.project_of_node(&NodeRef::parse(fleet)), Some(RegionKey::new(Machine::Local, "pppppppp")));
+        // Only on a host: shown there.
+        let o = c.node(&NodeRef::parse(other)).unwrap();
+        assert_eq!((o.region.as_ref().unwrap().id.as_str(), o.pos), ("bbbbbbbb", Some((1002.0, 3.0))));
+        // Each once.
+        assert_eq!(c.regions.iter().flat_map(|g| &g.nodes).filter(|n| n.r.key() == agent).count(), 1);
     }
 
     #[test]
