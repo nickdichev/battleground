@@ -62,7 +62,20 @@ pub struct Font {
     pub family: String,
     pub size: f32,
     pub line_height: f32,
+    /// Families tried, in order, for characters `family` doesn't have (Nerd
+    /// Font icons, powerline symbols), before the system's own fallbacks.
+    /// Families that aren't installed are skipped.
+    pub fallbacks: Vec<String>,
 }
+
+/// Nerd Font families tried by default for the icons `ls`/prompt tools print.
+pub const DEFAULT_FONT_FALLBACKS: &[&str] = &[
+    "Symbols Nerd Font Mono",
+    "FiraCode Nerd Font Mono",
+    "JetBrainsMono Nerd Font Mono",
+    "MesloLGS Nerd Font Mono",
+    "Hack Nerd Font Mono",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Browser {
@@ -121,7 +134,12 @@ impl Host {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            font: Font { family: "Menlo".into(), size: 13.0, line_height: 1.3 },
+            font: Font {
+                family: "Menlo".into(),
+                size: 13.0,
+                line_height: 1.3,
+                fallbacks: DEFAULT_FONT_FALLBACKS.iter().map(|f| f.to_string()).collect(),
+            },
             padding: 6.0,
             scrollback: 10_000,
             shell: None,
@@ -138,6 +156,9 @@ pub const TEMPLATE: &str = r#"// Battleground config (KDL). Every line is option
 
 // Terminal text. line-height is a multiple of the font size.
 font "Menlo" size=13 line-height=1.3
+// Fonts for characters it lacks (Nerd Font icons), comma-separated, tried
+// before the system's. Default: the common Nerd Font Mono families.
+// font "Menlo" fallbacks="Symbols Nerd Font Mono, FiraCode Nerd Font Mono"
 
 terminal padding=6 scrollback=10000
 
@@ -225,7 +246,10 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 }
                 p.number(node, "size", 4.0, 72.0, &mut c.font.size);
                 p.number(node, "line-height", 0.8, 3.0, &mut c.font.line_height);
-                p.only(node, &["size", "line-height"], 1);
+                if let Some(list) = p.prop_str(node, "fallbacks") {
+                    c.font.fallbacks = list.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect();
+                }
+                p.only(node, &["size", "line-height", "fallbacks"], 1);
             }
             "terminal" => {
                 p.number(node, "padding", 0.0, 64.0, &mut c.padding);
@@ -475,7 +499,9 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
 "#,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(c.font, Font { family: "JetBrains Mono".into(), size: 14.5, line_height: 1.2 });
+        assert_eq!(c.font.family, "JetBrains Mono");
+        assert_eq!((c.font.size, c.font.line_height), (14.5, 1.2));
+        assert_eq!(c.font.fallbacks, Config::default().font.fallbacks);
         assert_eq!((c.padding, c.scrollback), (4.0, 50_000));
         assert_eq!(c.shell.as_deref(), Some("/opt/homebrew/bin/fish"));
         assert_eq!(c.agent, ["claude", "--model", "opus"]);
@@ -483,6 +509,19 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
         assert_eq!(c.hosts[0].command, ["ssh", "mini", "battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[1].command, ["ssh", "nas", "~/bin/battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[2].command, ["ssh", "-p", "2222", "box", "battleground-daemon", "proxy"]);
+    }
+
+    #[test]
+    fn font_fallbacks() {
+        let (c, problems) = parse("font \"Menlo\" fallbacks=\" Symbols Nerd Font Mono, Apple Color Emoji ,\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.font.fallbacks, ["Symbols Nerd Font Mono", "Apple Color Emoji"]);
+        // Empty: only the system's fallbacks.
+        let (c, _) = parse("font \"Menlo\" fallbacks=\"\"\n");
+        assert!(c.font.fallbacks.is_empty());
+        let (c, problems) = parse("font \"Menlo\" fallbacks=3\n");
+        assert_eq!(c.font.fallbacks, Config::default().font.fallbacks);
+        assert_eq!(problems, ["line 1: fallbacks wants text, got 3"]);
     }
 
     #[test]
