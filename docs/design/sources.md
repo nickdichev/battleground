@@ -332,6 +332,9 @@ runs don't raise new attention while it is down.
 
 ## Layout
 
+**Built** (2026-12-29, issue #4: widgets saved per canvas). Below the
+proposal, then what was built and how it differs.
+
 **Proposal:** an agent node is an entry in a region document under a new
 key kind:
 
@@ -353,9 +356,49 @@ The alternative is one document per source (`bg-src-portal`) holding just
 that source's layout. It is simpler, but agents couldn't sit in a project's
 region next to the terminals working on the same thing, which is the point.
 
-**In the spike** the app draws the source's agents in a computed "Fleet"
-region to the right of everything else, in a grid by host, and writes
-nothing. Moving one works until the next snapshot.
+**In the spike** the app drew the source's agents in a computed "Fleet"
+region to the right of everything else, in a grid by host, and wrote
+nothing.
+
+**Built:**
+
+- `NodeRef::Source { source, path }` in `crates/state` (`s/<source>/<path>`;
+  the path may hold `/`, never an empty segment), shown as
+  `NodeWhat::Source`. It has no core: near only in this computer's
+  documents; layout before any entry goes into this computer's `home`; its
+  `label` is `o11y-triage · portal`. Tests: `canvas::tests::source_nodes_*`,
+  `tests/local.rs` `source_nodes_are_entries`.
+- **The fleet block is a node too:** `s/portal/fleet`, at the block's
+  top-left corner. Its header (label, KPI row) is what you drag; its ⋯ is
+  the node menu, so "Move to project" moves the whole block. With no entry
+  the block is on the Inbox, right of everything else (as in the spike).
+- **An agent with no entry is in its block.** Dragging it out places it on
+  its own (`s/portal/agent/x`, its **centre**: agents are drawn at a fixed
+  size on screen, so a corner would drift with the zoom); dropping it back
+  onto its block removes its entry. The app writes source entries only into
+  this computer's documents (a drop on another machine's workspace lands in
+  the canvas on screen).
+- A source that is off (below) or not configured: its entries are kept
+  and not drawn. A placed agent the source stops listing is drawn as
+  `name · not listed` until moved back.
+- Runs stay unsaved; a run node opens beside its agent (right of the
+  block, or of an agent placed on its own) and is on its agent's canvas.
+- **Jumping:** the sidebar's WIDGETS (each fleet, with its canvas and
+  needs-you count, then agents placed on their own), ⌘K "Go to widget"
+  (by name: exact, containing, then letters in order), HUD segments and
+  ⌘J all switch to the widget's canvas first.
+- **HUD per canvas:** shown where widgets are, unless turned on or off for
+  that canvas (⌘⇧F); collapsible to a small bar (its chevron). Toasts show
+  where the HUD does. `bg-view` keys: `fleet_hud: {collapsed, on: {<canvas>:
+  bool}}` (canvases keyed as `cameras`), and `sources_off: [names]`.
+- **Settings** (⌘,, ⌘K "Settings", the gear by PROJECTS): each configured
+  source on or off with its connection, where its fleet is and "Place on
+  this canvas", and the HUD's two switches. Off means not connected (the
+  client is dropped). Saved in `bg-view`, never in the KDL file (Nix writes
+  it). Sources start once `bg-view` is read (or after 3 s without it), so
+  one turned off never connects.
+- Scene: `BG_SHOT_SCENE=widgets` (then `widgets2` against the same core for
+  the restart).
 
 ## Config (KDL)
 

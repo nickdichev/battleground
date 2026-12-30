@@ -17,7 +17,6 @@ pub const LABEL_H: f32 = 34.0;
 /// World-unit size of a workspace's resize corner.
 pub const CORNER: f32 = 22.0;
 const NEW_SIZE: (f32, f32) = (1000., 640.);
-const COLORS: [u32; 6] = [0xcba6f7, 0xa6e3a1, 0xfab387, 0x94e2d5, 0xf5c2e7, 0xf9e2af];
 
 /// Where a world point falls on a workspace.
 #[derive(Clone, Copy, PartialEq)]
@@ -35,12 +34,18 @@ impl CanvasView {
         };
         let (vw, vh) = self.last_viewport;
         let c = self.camera.screen_to_world(point(vw / 2., vh / 2.));
-        let color = COLORS[self.regions.iter().filter(|r| r.key.machine.is_local()).count() % COLORS.len()];
+        // The scheme's workspace colors in turn (saved as hex; shown as the
+        // same slot of whichever scheme is on screen, `theme::workspace_color`).
+        let colors = &crate::theme::t().workspaces;
+        let n = self.regions.iter().filter(|r| r.key.machine.is_local()).count();
+        let color = colors.get(n % colors.len().max(1)).copied().unwrap_or(crate::theme::t().info);
         let label = if label.trim().is_empty() { "workspace".to_string() } else { label.trim().to_string() };
         let new = NewRegion {
             name: label.clone(),
             color: Some(format!("#{color:06x}")),
             rect: ((c.x - NEW_SIZE.0 / 2.) as f64, (c.y - NEW_SIZE.1 / 2.) as f64, NEW_SIZE.0 as f64, NEW_SIZE.1 as f64),
+            // In the project on screen.
+            meta: self.project.iter().map(|p| (st::META_PROJECT.to_string(), p.id.clone())).collect(),
             ..Default::default()
         };
         self.status = format!("Created workspace {label:?} (drag its label to move it, its corner to resize)");
@@ -49,7 +54,7 @@ impl CanvasView {
         let inside: Vec<(st::NodeRef, (f64, f64))> = self
             .nodes
             .iter()
-            .filter(|n| n.pin.is_none() && n.region.as_ref().is_none_or(|r| r.is_home()))
+            .filter(|n| n.pin.is_none() && self.shown(n) && n.region.as_ref().is_none_or(|r| r.is_home() || Some(r) == self.project.as_ref()))
             .filter(|n| {
                 let s = n.shown_size();
                 let m = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
@@ -104,9 +109,33 @@ impl CanvasView {
                 let label = self.regions[k].label.clone();
                 self.selected_regions.clear();
                 self.status = format!("Deleted workspace {label:?}");
+                // In a project, its members stay in the project, where they
+                // are (a delete alone sends them to their core's home: the Inbox).
+                let project = self.project.clone();
+                let members: Vec<(st::NodeRef, (f64, f64))> = match &project {
+                    Some(_) => self
+                        .nodes_in_region(k)
+                        .into_iter()
+                        .filter_map(|id| self.node_index(id))
+                        .filter_map(|i| match &self.nodes[i].key {
+                            Some(Key::Node(r)) => Some((r.clone(), (self.nodes[i].pos.x as f64, self.nodes[i].pos.y as f64))),
+                            _ => None,
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
                 // Its members move to home: not while a layout flush is out.
-                let lanes = [super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
-                self.run_write(cx, format!("deleting workspace {label}"), &lanes, async move { s.delete_region(&key).await }, |v, r, _| {
+                let mut lanes = vec![super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
+                lanes.extend(members.iter().map(|(r, _)| super::writes::node_lane(r)));
+                let fut = async move {
+                    if let Some(p) = &project {
+                        for (r, at) in members {
+                            s.place(&r, p, Some(at)).await?;
+                        }
+                    }
+                    s.delete_region(&key).await
+                };
+                self.run_write(cx, format!("deleting workspace {label}"), &lanes, fut, |v, r, _| {
                     if let Err(e) = r {
                         v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));
                         v.stop_quitting();
@@ -158,5 +187,5 @@ pub fn contains(r: &Region, p: Point<f32>) -> bool {
 
 /// Faint color for a workspace's resize corner.
 pub fn corner_color(r: &Region) -> Hsla {
-    r.color.opacity(0.6)
+    r.color.opacity(0.22)
 }

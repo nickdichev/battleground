@@ -1,0 +1,607 @@
+//! A node's menu (⋯ in its header): rename a terminal, move a node to a
+//! workspace (of the project on screen) or to another project, close it. ↑↓ Enter Esc work while it is open; a click
+//! outside closes it.
+
+use battleground_hcclient::Machine;
+use battleground_state::{self as st, RegionKey};
+use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, Size, div, point, prelude::*, px, rgb, size};
+
+use super::{CanvasView, HEADER_H, Key, NodeKind, STATUS_H, workspaces};
+use crate::{remote, theme};
+
+const MENU_W: f32 = 232.;
+const CONFIRM_LINE: &str = "Closing ends the program running in this terminal · click Close again, or Esc";
+/// Space kept between a moved node and its new neighbours, in world units.
+const GAP: f32 = 24.;
+/// Space kept between a moved node and its workspace's edge.
+const PAD: f32 = 24.;
+
+pub struct NodeMenu {
+    /// Node id.
+    pub node: usize,
+    cursor: usize,
+    view: View,
+    /// Close was picked once: the next pick ends the program.
+    confirm_close: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum View {
+    Main,
+    Move,
+    /// The projects (and the Inbox) to move it to.
+    Project,
+    /// Typing a new name.
+    Rename(String),
+}
+
+#[derive(Clone)]
+enum Item {
+    Rename,
+    Move,
+    MoveProject,
+    Close,
+    /// A card, deleted for good (Close archives it).
+    DeleteCard,
+    /// `None`: no workspace (the project on screen, or the node's
+    /// machine's home on the Inbox).
+    Region(Option<RegionKey>),
+    /// `None`: the Inbox.
+    Project(Option<RegionKey>),
+}
+
+struct Row {
+    item: Item,
+    label: String,
+    right: String,
+    /// Close, armed.
+    danger: bool,
+}
+
+impl CanvasView {
+    /// Open a node's menu (or close it, if it is open on that node already).
+    pub(super) fn toggle_node_menu(&mut self, node_id: usize) {
+        if self.node_menu.as_ref().is_some_and(|m| m.node == node_id) {
+            self.node_menu = None;
+        } else {
+            self.node_menu = Some(NodeMenu { node: node_id, cursor: 0, view: View::Main, confirm_close: false });
+        }
+    }
+
+    /// The node's menu, open on its workspace list.
+    pub(super) fn open_move_menu(&mut self, node_id: usize) {
+        let mut m = NodeMenu { node: node_id, cursor: 0, view: View::Move, confirm_close: false };
+        m.cursor = self.menu_rows(&m).iter().position(|r| r.right == "✓").unwrap_or(0);
+        self.node_menu = Some(m);
+    }
+
+    /// The node's menu, open on the projects (palette, scenes).
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    pub(super) fn open_project_menu(&mut self, node_id: usize) {
+        let mut m = NodeMenu { node: node_id, cursor: 0, view: View::Project, confirm_close: false };
+        m.cursor = self.menu_rows(&m).iter().position(|r| r.right == "✓").unwrap_or(0);
+        self.node_menu = Some(m);
+    }
+
+    /// The header's ×: closes an exited terminal at once; a running one
+    /// asks first (its menu opens with Close armed).
+    pub(super) fn close_button(&mut self, node_id: usize, cx: &mut Context<Self>) {
+        if self.node_menu.as_ref().is_some_and(|m| m.node == node_id && m.confirm_close) {
+            self.node_menu = None;
+            self.close_node(node_id, cx);
+            return;
+        }
+        if !self.close_needs_confirm(node_id) {
+            self.node_menu = None;
+            self.close_node(node_id, cx);
+            return;
+        }
+        self.status = CONFIRM_LINE.into();
+        let mut m = NodeMenu { node: node_id, cursor: 0, view: View::Main, confirm_close: true };
+        m.cursor = self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::Close)).unwrap_or(0);
+        self.node_menu = Some(m);
+    }
+
+    /// Closing it ends a program that is still running.
+    fn close_needs_confirm(&self, node_id: usize) -> bool {
+        let Some(ni) = self.node_index(node_id) else { return false };
+        let n = &self.nodes[ni];
+        match &n.addr {
+            Some(a) if n.card.is_none() => self.records.get(a).is_none_or(|t| t.is_live()),
+            _ => false,
+        }
+    }
+
+    /// Close a node the way ⌘W does: a terminal ends its program and goes,
+    /// a card is archived, a source's run is put away.
+    pub(super) fn close_node(&mut self, node_id: usize, cx: &mut Context<Self>) {
+        let Some(ni) = self.node_index(node_id) else { return };
+        self.status = format!("Closed {}", self.node_label(ni));
+        if self.maximized.as_ref().is_some_and(|m| m.node == node_id) {
+            self.restore_maximized();
+        }
+        let ni = self.node_index(node_id).unwrap_or(ni);
+        if self.source_node_of(&self.nodes[ni]).is_some_and(|a| a.kind() == "run") {
+            self.close_run_node(node_id);
+            return;
+        }
+        if self.nodes[ni].card.is_some() {
+            // Cards are archived, not deleted (restore them from the agents panel).
+            self.archive_cards(vec![node_id], cx);
+            return;
+        }
+        match self.nodes[ni].addr.clone() {
+            Some(a) => self.close_terminal(a, cx),
+            None if self.nodes[ni].key.is_none() => self.remove_node(node_id),
+            None => self.status = "Nothing to close here (a member this computer can't reach)".into(),
+        }
+    }
+
+    /// Set a terminal's name (its `bg.name` label, as `bgr set --name`
+    /// does). Empty clears it.
+    pub(super) fn rename_terminal(&mut self, node_id: usize, name: String, cx: &mut Context<Self>) {
+        let Some(a) = self.node_index(node_id).and_then(|ni| self.nodes[ni].addr.clone()) else {
+            self.status = "Only terminals have names".into();
+            return;
+        };
+        let Some(c) = self.hc.clone() else {
+            self.status = "Not connected to herdr-core yet".into();
+            return;
+        };
+        let name: String = name.trim().chars().take(64).collect();
+        let labels = std::collections::BTreeMap::from([("bg.name".to_string(), name.clone())]);
+        let a2 = a.clone();
+        let lanes = [super::writes::terminal_lane(&a)];
+        self.run_write(cx, format!("renaming {a}"), &lanes, async move { c.label(&a2, &labels).await }, move |v, r, _| match r {
+            Ok(labels) => {
+                // The core's answer: the whole set. Its change event says the same.
+                if let Some(t) = v.records.get_mut(&a) {
+                    t.labels = labels;
+                }
+                v.status = if name.is_empty() { "Name cleared".into() } else { format!("Renamed to {:?}", remote::clean(&name)) };
+            }
+            Err(e) => {
+                v.status = format!("rename {a}: {}", remote::clean(&e.to_string()));
+                v.stop_quitting();
+            }
+        });
+    }
+
+    /// Move a node into a workspace (`RegionKey::home` of its machine: out
+    /// of every workspace), at a free spot inside it. Written like a drag
+    /// into it: the target's entry first, then the source's is dropped.
+    pub(super) fn move_node_to_region(&mut self, node_id: usize, target: RegionKey, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = super::sync::STILL_READING.into();
+            return;
+        };
+        let Some(ni) = self.node_index(node_id) else { return };
+        let Some(Key::Node(r)) = self.nodes[ni].key.clone() else {
+            self.status = "This node can't go in a workspace".into();
+            return;
+        };
+        if self.maximized.as_ref().is_some_and(|m| m.node == node_id) {
+            self.restore_maximized();
+        }
+        let ni = self.node_index(node_id).unwrap_or(ni);
+        let name = if target.is_home() || Some(&target) == self.project.as_ref() { "no workspace".to_string() } else { self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone()).unwrap_or_else(|| target.to_string()) };
+        let current = self.nodes[ni].region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
+        let loose = target.is_home() || Some(&target) == self.project.as_ref();
+        if current.as_ref() == Some(&target) || (current.is_none() && loose) {
+            self.status = format!("Already in {}", remote::clean(&name));
+            return;
+        }
+        let at = self.spot_in(ni, &target);
+        self.nodes[ni].pos = at;
+        self.nodes[ni].auto = false;
+        self.hold_nodes(&[node_id]);
+        let who = self.node_label(ni);
+        self.status = format!("Moved {who} to {}", remote::clean(&name));
+        let lanes = [super::writes::node_lane(&r), super::writes::region_lane(&target), super::writes::FLUSH_LANE.to_string()];
+        let at = self.entry_at(ni);
+        self.run_write(cx, format!("moving {who}"), &lanes, async move { super::sync::move_to(&s, &r, &target, at).await }, move |v, res: Result<(), st::Error>, _| {
+            if let Err(e) = res {
+                v.on_write_error(Some(node_id), format!("Not moved: {}", remote::clean(&e.to_string())));
+            }
+        });
+    }
+
+    /// A node's name for messages.
+    fn node_label(&self, ni: usize) -> String {
+        let n = &self.nodes[ni];
+        match (&n.addr, &n.card) {
+            (Some(a), _) => self.addr_name(a),
+            (None, Some(_)) => "the card".into(),
+            _ => remote::clean(&n.title),
+        }
+    }
+
+    /// Where node `ni` goes in `target`: the first free spot inside it
+    /// (row by row), else its top-left corner. Into home: just right of
+    /// the workspace it is leaving, else where it is.
+    fn spot_in(&self, ni: usize, target: &RegionKey) -> Point<f32> {
+        let n = &self.nodes[ni];
+        let sz = n.shown_size();
+        let id = n.id;
+        let taken: Vec<(Point<f32>, Size<f32>)> = self
+            .nodes
+            .iter()
+            .filter(|o| o.id != id && self.shown(o) && o.pin.as_ref().is_none_or(|p| p.anchor != id))
+            .map(|o| (o.pos, o.shown_size()))
+            .collect();
+        match self.regions.iter().find(|g| &g.key == target) {
+            Some(g) => {
+                let area = (point(g.pos.x + PAD, g.pos.y + workspaces::LABEL_H + PAD), size(g.size.width - 2. * PAD, g.size.height - workspaces::LABEL_H - 2. * PAD));
+                free_spot(area, sz, &taken).unwrap_or(area.0)
+            }
+            None => {
+                let from = n.region.as_ref().and_then(|k| self.regions.iter().find(|g| &g.key == k));
+                match from {
+                    Some(g) => {
+                        let area = (point(g.pos.x + g.size.width + 2. * GAP, g.pos.y), size(sz.width, 100_000.));
+                        free_spot(area, sz, &taken).unwrap_or(area.0)
+                    }
+                    None => n.pos,
+                }
+            }
+        }
+    }
+
+    fn menu_rows(&self, m: &NodeMenu) -> Vec<Row> {
+        let Some(ni) = self.node_index(m.node) else { return Vec::new() };
+        let n = &self.nodes[ni];
+        let row = |item, label: &str, right: &str| Row { item, label: label.into(), right: right.into(), danger: false };
+        match &m.view {
+            View::Main => {
+                let mut out = Vec::new();
+                if n.addr.is_some() && n.card.is_none() {
+                    out.push(row(Item::Rename, "Rename…", ""));
+                }
+                if matches!(n.key, Some(Key::Node(_))) && self.state.is_some() {
+                    out.push(row(Item::Move, "Move to workspace", "▸"));
+                    out.push(row(Item::MoveProject, "Move to project", "▸"));
+                }
+                let closable = n.card.is_some() || n.addr.is_some() || n.key.is_none() || self.source_node_of(n).is_some_and(|a| a.kind() == "run");
+                if closable {
+                    let mut r = row(Item::Close, if n.card.is_some() { "Archive" } else { "Close" }, if n.card.is_some() { "⌘W" } else { "" });
+                    if m.confirm_close {
+                        r.label = "Click again to close".into();
+                        r.right = "Esc".into();
+                        r.danger = true;
+                    }
+                    out.push(r);
+                }
+                if n.card.is_some() {
+                    out.push(Row { item: Item::DeleteCard, label: "Delete for good".into(), right: String::new(), danger: true });
+                }
+                out
+            }
+            View::Move => {
+                let current = n.region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
+                let mut out: Vec<Row> = self
+                    .regions
+                    .iter()
+                    .filter(|g| g.editable())
+                    .map(|g| row(Item::Region(Some(g.key.clone())), &remote::clean(&g.label), if current.as_ref() == Some(&g.key) { "✓" } else { "" }))
+                    .collect();
+                out.push(row(Item::Region(None), "No workspace", if current.is_none() { "✓" } else { "" }));
+                out
+            }
+            View::Project => std::iter::once((None, super::projects::INBOX.to_string()))
+                .chain(self.projects.iter().map(|(k, name)| (Some(k.clone()), name.clone())))
+                .map(|(k, name)| {
+                    let here = if n.project == k { "✓" } else { "" };
+                    row(Item::Project(k), &name, here)
+                })
+                .collect(),
+            View::Rename(_) => Vec::new(),
+        }
+    }
+
+    fn menu_pick(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(m) = &self.node_menu else { return };
+        let node = m.node;
+        let Some(row) = self.menu_rows(m).into_iter().nth(k) else { return };
+        match row.item {
+            Item::Rename => {
+                let ni = self.node_index(node);
+                let now = ni.and_then(|ni| self.term_name(&self.nodes[ni])).unwrap_or_default();
+                if let Some(m) = &mut self.node_menu {
+                    m.view = View::Rename(now);
+                }
+            }
+            Item::Move => self.open_move_menu(node),
+            Item::MoveProject => {
+                if let Some(m) = &mut self.node_menu {
+                    m.view = View::Project;
+                }
+                let rows = self.node_menu.as_ref().map(|m| self.menu_rows(m)).unwrap_or_default();
+                if let Some(m) = &mut self.node_menu {
+                    m.cursor = rows.iter().position(|r| r.right == "✓").unwrap_or(0);
+                }
+            }
+            Item::Project(p) => {
+                self.node_menu = None;
+                self.move_node_to_project(node, p, cx);
+            }
+            Item::Close if !self.node_menu.as_ref().is_some_and(|m| m.confirm_close) && self.close_needs_confirm(node) => {
+                self.status = CONFIRM_LINE.into();
+                if let Some(m) = &mut self.node_menu {
+                    m.confirm_close = true;
+                    m.cursor = k;
+                }
+            }
+            Item::Close => {
+                self.node_menu = None;
+                self.close_node(node, cx);
+            }
+            Item::DeleteCard => {
+                self.node_menu = None;
+                self.delete_cards(vec![node], cx);
+            }
+            Item::Region(key) => {
+                self.node_menu = None;
+                let target = match key.or_else(|| self.project.clone()) {
+                    Some(k) => k,
+                    None => {
+                        let machine = self.node_index(node).and_then(|ni| {
+                            let n = &self.nodes[ni];
+                            n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone()))
+                        });
+                        RegionKey::home(machine.unwrap_or(Machine::Local))
+                    }
+                };
+                self.move_node_to_region(node, target, cx);
+            }
+        }
+    }
+
+    /// Keys while a node's menu is open. It takes them all.
+    pub(super) fn handle_menu_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let len = match &self.node_menu {
+            Some(m) => self.menu_rows(m).len(),
+            None => return,
+        };
+        let Some(m) = &mut self.node_menu else { return };
+        let mods = &ks.modifiers;
+        if let View::Rename(text) = &mut m.view {
+            match ks.key.as_str() {
+                "escape" => {
+                    m.view = View::Main;
+                    m.cursor = 0;
+                }
+                "enter" => {
+                    let (node, name) = (m.node, std::mem::take(text));
+                    self.node_menu = None;
+                    self.rename_terminal(node, name, cx);
+                }
+                "backspace" if mods.platform || mods.alt => text.clear(),
+                "backspace" => {
+                    text.pop();
+                }
+                _ if mods.platform || mods.control => {}
+                _ => {
+                    if let Some(ch) = ks.key_char.as_deref().filter(|c| !c.chars().any(char::is_control)) {
+                        text.push_str(ch);
+                    }
+                }
+            }
+            return;
+        }
+        match ks.key.as_str() {
+            "escape" | "left" if matches!(m.view, View::Move | View::Project) => {
+                m.view = View::Main;
+                m.cursor = 0;
+            }
+            "escape" if m.confirm_close => m.confirm_close = false,
+            "escape" => self.node_menu = None,
+            "up" => m.cursor = m.cursor.saturating_sub(1),
+            "down" => m.cursor = (m.cursor + 1).min(len.saturating_sub(1)),
+            "enter" | "space" => {
+                let k = m.cursor;
+                self.menu_pick(k, cx);
+            }
+            "right" => {
+                let k = m.cursor;
+                if self.menu_rows(self.node_menu.as_ref().expect("open")).get(k).is_some_and(|r| matches!(r.item, Item::Move | Item::MoveProject)) {
+                    self.menu_pick(k, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The open menu, under its node's header (right-aligned to it).
+    pub(super) fn render_node_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.node_menu.as_ref()?;
+        let Some(ni) = self.node_index(m.node) else {
+            self.node_menu = None;
+            return None;
+        };
+        let m = self.node_menu.as_ref()?;
+        let n = &self.nodes[ni];
+        let z = self.camera.zoom;
+        let p = self.camera.world_to_screen(n.pos);
+        let (vw, vh) = self.last_viewport;
+        let x = (p.x + n.shown_size().width * z - MENU_W - 4.).clamp(8., (vw - MENU_W - 8.).max(8.));
+        let y = (p.y + HEADER_H * z + 2.).clamp(8., (vh - STATUS_H - 60.).max(8.));
+        let text = theme::c(theme::t().text);
+        let dim = theme::c(theme::t().text_faint);
+        let line = theme::c(theme::t().border);
+        let head = match &m.view {
+            View::Main => None,
+            View::Move => Some("Move to workspace".to_string()),
+            View::Project => Some("Move to project".to_string()),
+            View::Rename(_) => Some("Rename".to_string()),
+        };
+        let rows = self.menu_rows(m);
+        let cursor = m.cursor;
+        let mut body: Vec<AnyElement> = Vec::new();
+        if let Some(h) = head {
+            body.push(
+                div()
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .flex()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .text_color(dim)
+                    .child(h)
+                    .child(if matches!(m.view, View::Move | View::Project) { "← Esc" } else { "Enter · Esc" })
+                    .into_any_element(),
+            );
+        }
+        if let View::Rename(t) = &m.view {
+            body.push(
+                div()
+                    .mx(px(4.))
+                    .my(px(2.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(theme::t().border))
+                    .bg(rgb(theme::t().bg))
+                    .child(if t.is_empty() { div().text_color(dim).child("name (empty clears it)▏") } else { div().child(format!("{t}▏")) })
+                    .into_any_element(),
+            );
+        }
+        if matches!(m.view, View::Move) && rows.len() == 1 {
+            body.push(div().px(px(8.)).py(px(3.)).text_size(px(11.)).text_color(dim).child("No workspaces yet (⌘K → Create workspace)").into_any_element());
+        }
+        for (k, r) in rows.into_iter().enumerate() {
+            let selected = k == cursor;
+            let color = if r.danger { theme::c(theme::t().err) } else { text };
+            body.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .text_color(color)
+                    .when(selected, |d| d.bg(rgb(theme::t().surface_hi)))
+                    .cursor_pointer()
+                    .on_mouse_move(cx.listener(move |v, _: &MouseMoveEvent, _, cx| {
+                        if let Some(m) = &mut v.node_menu
+                            && m.cursor != k
+                        {
+                            m.cursor = k;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.menu_pick(k, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(r.label))
+                    .child(div().flex_none().text_color(if r.danger { color.opacity(0.7) } else { dim }).child(r.right))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .w(px(MENU_W))
+                .p(px(4.))
+                .rounded(px(6.))
+                .bg(rgb(theme::t().panel))
+                .border_1()
+                .border_color(line)
+                .text_size(px(13.))
+                .text_color(text)
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(body)
+                .into_any_element(),
+        )
+    }
+
+    /// A header button that opens this menu (⋯) and, on terminals, a × to close.
+    pub(super) fn menu_buttons(&self, i: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let z = self.camera.zoom;
+        let n = &self.nodes[i];
+        let id = n.id;
+        let open = self.node_menu.as_ref().is_some_and(|m| m.node == id);
+        let flat = |text: &'static str, hover: u32, on: bool| {
+            super::windows::header_button(text, z, false, hover).when(on, |d| d.text_color(rgb(theme::t().text)).bg(rgb(theme::t().surface_hi)))
+        };
+        let mut out = vec![
+            flat("⋯", theme::t().text, open)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.toggle_node_menu(id);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ];
+        let terminal = n.addr.is_some() && n.card.is_none() && matches!(n.kind, NodeKind::Terminal { .. } | NodeKind::Placeholder { .. });
+        if terminal {
+            out.push(
+                flat("×", theme::t().err, false)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.close_button(id, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+}
+
+/// The first spot (row by row, in steps) in `area` where a box of `sz`
+/// fits without coming within `GAP` of any of `taken`. A box bigger than
+/// the area only tries the area's corner.
+pub fn free_spot(area: (Point<f32>, Size<f32>), sz: Size<f32>, taken: &[(Point<f32>, Size<f32>)]) -> Option<Point<f32>> {
+    const STEP: f32 = 20.;
+    let (o, a) = area;
+    let free = |p: Point<f32>| {
+        taken.iter().all(|(q, s)| {
+            p.x + sz.width + GAP <= q.x || q.x + s.width + GAP <= p.x || p.y + sz.height + GAP <= q.y || q.y + s.height + GAP <= p.y
+        })
+    };
+    let (max_x, max_y) = ((a.width - sz.width).max(0.), (a.height - sz.height).max(0.));
+    let mut y = 0.;
+    while y <= max_y {
+        let mut x = 0.;
+        while x <= max_x {
+            let p = point(o.x + x, o.y + y);
+            if free(p) {
+                return Some(p);
+            }
+            x += STEP;
+        }
+        y += STEP;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_spot_skips_taken_boxes() {
+        let area = (point(0., 0.), size(1000., 600.));
+        let sz = size(300., 200.);
+        assert_eq!(free_spot(area, sz, &[]), Some(point(0., 0.)));
+        // One box at the corner: the next free column to its right.
+        let taken = [(point(0., 0.), size(300., 200.))];
+        let p = free_spot(area, sz, &taken).unwrap();
+        assert_eq!(p.y, 0.);
+        assert!(p.x >= 300. + GAP);
+        // Full: nothing.
+        let full = [(point(-10., -10.), size(1100., 700.))];
+        assert_eq!(free_spot(area, sz, &full), None);
+        // Bigger than the area: only the corner.
+        assert_eq!(free_spot(area, size(2000., 2000.), &[]), Some(point(0., 0.)));
+    }
+}

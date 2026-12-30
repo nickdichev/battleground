@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::{CanvasView, Key, NodeKind, writes};
 use crate::remote::{self, HcPty, HostPlan};
 use crate::terminal::TerminalSession;
+use crate::theme;
 
 pub const DEFAULT_GRID: (u16, u16) = (90, 26);
 const RETRY: Duration = Duration::from_secs(3);
@@ -38,13 +39,7 @@ fn json_strings(items: &[String]) -> String {
 }
 
 pub fn card_color(c: &str) -> Hsla {
-    rgb(match c {
-        "red" => 0xf38ba8,
-        "green" => 0xa6e3a1,
-        "blue" => 0x89b4fa,
-        _ => 0xf9e2af,
-    })
-    .into()
+    theme::card_tone(c).hsla()
 }
 
 fn card_title(c: &str) -> &'static str {
@@ -68,14 +63,13 @@ pub fn card_heading(c: &str, text: &str) -> String {
 
 /// Color for a role chip. Known roles get fixed colors; others are hashed.
 pub fn role_color(role: &str) -> Hsla {
+    let t = theme::t();
     let c = match role {
-        "orchestrator" => 0xf9e2af,
-        "worker" => 0x94e2d5,
-        "reviewer" => 0xcba6f7,
-        _ => {
-            const OTHER: [u32; 4] = [0xfab387, 0xf5c2e7, 0x89dceb, 0xb4befe];
-            OTHER[role.bytes().map(|b| b as usize).sum::<usize>() % OTHER.len()]
-        }
+        "orchestrator" => t.role_orchestrator,
+        "worker" => t.role_worker,
+        "reviewer" => t.role_reviewer,
+        _ if t.role_other.is_empty() => t.accent,
+        _ => t.role_other[role.bytes().map(|b| b as usize).sum::<usize>() % t.role_other.len()],
     };
     rgb(c).into()
 }
@@ -244,6 +238,8 @@ impl CanvasView {
         self.run(cx, async move { s.view().await }, |v, r, cx| {
             if let Ok(view) = r {
                 v.apply_view(&view);
+                v.apply_theme_view(&view, cx);
+                v.apply_fleet_view(&view, cx);
                 // Left by a quit that outran its writes (any app on this
                 // core: only a starting app reads or clears it, so a
                 // running one never shows or loses another's).
@@ -298,6 +294,7 @@ impl CanvasView {
             self.camera.zoom = (z as f32).clamp(0.05, 8.0);
             self.view_saved = (self.camera, Instant::now());
         }
+        self.apply_project_view(view);
     }
 
     /// The camera into `bg-view`, at most once a second.
@@ -951,6 +948,7 @@ impl CanvasView {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
                 if let Some(p) = pos {
+                    v.pending_project.insert(a.clone(), v.project.clone());
                     v.pending_pos.insert(a.clone(), p);
                     v.place_new(a, p, cx);
                 }
@@ -970,13 +968,15 @@ impl CanvasView {
         let Some(r) = s.node_of(&a) else { return };
         let (w, h) = (DEFAULT_GRID.0 as f32 * self.cell.0, DEFAULT_GRID.1 as f32 * self.cell.1);
         let center = (p.x as f64 + w as f64 / 2., p.y as f64 + h as f64 / 2.);
+        // Into the project it was made in (the one on screen then).
+        let project = self.pending_project.get(&a).cloned().unwrap_or_else(|| self.project.clone());
         let lanes = [writes::node_lane(&r), writes::FLUSH_LANE.to_string()];
         self.run_write(
             cx,
             format!("the place of {a}"),
             &lanes,
             async move {
-                let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
+                let target = s.canvas().drop_target_in(center.0, center.1, project.as_ref()).unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
                 s.place(&r, &target, Some((p.x as f64, p.y as f64))).await
             },
             |v, r, _| {
@@ -1120,7 +1120,7 @@ impl CanvasView {
                 let (vw, vh) = self.last_viewport;
                 let p = self.camera.screen_to_world(point(vw / 2. - CARD_SIZE.0 / 2., vh / 2. - CARD_SIZE.1 / 2.));
                 let center = (p.x as f64 + CARD_SIZE.0 as f64 / 2., p.y as f64 + CARD_SIZE.1 as f64 / 2.);
-                let r = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(Machine::Local));
+                let r = s.canvas().drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| st::RegionKey::home(Machine::Local));
                 let m = r.machine.clone();
                 new.region = Some((r, Some((p.x as f64, p.y as f64))));
                 m
@@ -1285,10 +1285,15 @@ impl CanvasView {
                     self.toggle_maximize(id);
                 }
             }
-            ("f", true) => {
-                self.fleet.hud = !self.fleet.hud;
-                self.status = format!("Fleet HUD {}", if self.fleet.hud { "on" } else { "off (⌘⇧F)" });
+            (d, false) if d.len() == 1 && ("1"..="9").contains(&d) => {
+                let k = d.parse::<usize>().unwrap_or(1) - 1;
+                self.switch_to_row(k, cx);
             }
+            ("f", true) => {
+                let on = !self.hud_here();
+                self.set_hud_here(on, cx);
+            }
+            (",", false) => self.toggle_settings(),
             ("w", false) if fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
                 if let Some(id) = fid {
                     self.close_run_node(id);
@@ -1318,18 +1323,8 @@ impl CanvasView {
             }
             "w" => {
                 let Some(ni) = focused else { return true };
-                let nid = self.nodes[ni].id;
-                if self.nodes[ni].card.is_some() {
-                    // Cards are archived, not deleted (restore them from the agents panel).
-                    self.archive_cards(vec![nid], cx);
-                    cx.notify();
-                    return true;
-                }
-                match self.nodes[ni].addr.clone() {
-                    Some(a) => self.close_terminal(a, cx),
-                    None if self.nodes[ni].key.is_none() => self.remove_node(nid),
-                    None => self.status = "Nothing to close here (a member this computer can't reach)".into(),
-                }
+                self.node_menu = None;
+                self.close_node(self.nodes[ni].id, cx);
             }
             "j" => self.jump_to_next_attention(cx),
             "b" => {

@@ -10,6 +10,7 @@ use gpui::{
 
 use super::{CanvasView, STATUS_H, attention, hosts};
 use crate::camera::{Camera, CameraFlight};
+use crate::theme;
 
 pub const SIDEBAR_W: f32 = 270.0;
 pub(super) const MINIMAP: (f32, f32) = (240., 160.);
@@ -52,6 +53,8 @@ struct Row {
     detail: String,
     group: Group,
     color: Option<Hsla>,
+    /// The project it is in, when that isn't the one on screen.
+    elsewhere: Option<String>,
 }
 
 impl CanvasView {
@@ -75,6 +78,7 @@ impl CanvasView {
         let rects = self
             .nodes
             .iter()
+            .filter(|n| self.shown(n))
             .map(|n| (n.pos, n.shown_size()))
             .chain(self.regions.iter().map(|r| (r.pos, r.size)));
         let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
@@ -133,7 +137,8 @@ impl CanvasView {
                     },
                     None => Group::Unknown,
                 };
-                Some(Row { node: n.id, name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color) })
+                let elsewhere = (n.project != self.project).then(|| self.project_name(n.project.as_ref()));
+                Some(Row { node: n.id, name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color), elsewhere })
             })
             .collect()
     }
@@ -142,16 +147,26 @@ impl CanvasView {
     /// used, "+ terminal", and "resume all" when terminals there are
     /// offered a resume. Clicking a row sends ⌘T and new agents there.
     fn render_machines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let dim: Hsla = rgb(0x6c7086).into();
-        let text: Hsla = rgb(0xcdd6f4).into();
+        let dim = theme::c(theme::t().text_faint);
+        let text = theme::c(theme::t().text);
+        let soft = theme::c(theme::t().text_dim);
         let mut rows: Vec<(Machine, String, Option<&'static str>, Option<String>)> = vec![(Machine::Local, "local".into(), None, None)];
         for (name, row) in &self.machines {
             let word = crate::remote::link_word(row.info.as_ref()).filter(|_| row.info.is_some()).or(if row.info.is_none() { Some("not added") } else { None });
             rows.push((Machine::Named(name.clone()), crate::remote::clean(name), word, row.problem.clone()));
         }
         let mut out = Vec::new();
-        let chip = |label: String, bg: Hsla| {
-            div().px_1().rounded(px(3.)).bg(bg).text_color(rgb(0x11111b)).text_size(px(10.)).cursor_pointer().child(label)
+        // Text buttons: dim until the pointer is on them.
+        let chip = |label: String, color: u32| {
+            div()
+                .flex_none()
+                .px_1()
+                .rounded(px(4.))
+                .text_size(px(11.))
+                .text_color(rgb(color))
+                .cursor_pointer()
+                .hover(|d| d.text_color(rgb(theme::t().text)).bg(rgb(theme::t().border)))
+                .child(label)
         };
         for (m, name, word, problem) in rows {
             let offered = self.offered.iter().filter(|a| a.machine == m).count();
@@ -161,14 +176,9 @@ impl CanvasView {
             let pick = m.clone();
             let new_on = m.clone();
             out.push(
-                div()
-                    .flex()
+                side_row()
                     .flex_col()
-                    .px_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .when(picked, |d| d.bg(rgb(0x313244)))
-                    .hover(|d| d.bg(rgb(0x313244)))
+                    .when(picked, |d| d.bg(rgb(theme::t().surface_hi)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.pick_machine(pick.clone());
                         cx.stop_propagation();
@@ -179,11 +189,11 @@ impl CanvasView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().size(px(8.)).flex_none().rounded_full().bg(if ok { rgb(0xa6e3a1) } else { rgb(0xf38ba8) }))
-                            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(name))
-                            .children(word.map(|w| div().text_color(rgb(0xf38ba8)).child(w)))
+                            .child(div().size(px(6.)).flex_none().rounded_full().bg(if ok { rgb(theme::t().ok) } else { rgb(theme::t().err) }))
+                            .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if picked { text } else { soft }).child(name))
+                            .children(word.map(|w| div().text_color(rgb(theme::t().err)).child(w)))
                             .when(usable, |d| {
-                                d.child(chip("+ terminal".into(), Hsla::from(rgb(0x89b4fa)).opacity(0.85)).on_mouse_down(
+                                d.child(chip("+ terminal".into(), theme::t().text_faint).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                         v.new_terminal_on(new_on.clone(), cx);
@@ -194,7 +204,7 @@ impl CanvasView {
                             })
                             .when(offered > 0, |d| {
                                 let m = m.clone();
-                                d.child(chip(format!("⟲ resume all ({offered})"), Hsla::from(rgb(0xa6e3a1)).opacity(0.85)).on_mouse_down(
+                                d.child(chip(format!("⟲ resume all ({offered})"), theme::t().ok).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                         v.resume_all(m.clone(), cx);
@@ -204,13 +214,13 @@ impl CanvasView {
                                 ))
                             }),
                     )
-                    .children(problem.map(|p| div().pl(px(16.)).text_size(px(11.)).text_color(dim).child(p)))
+                    .children(problem.map(|p| div().pl(px(14.)).text_size(px(11.)).text_color(dim).child(p)))
                     .into_any_element(),
             );
         }
         // A broken config file stays in view (status lines come and go).
         if let Some(note) = &self.config_note {
-            out.push(div().px_3().py_1().text_size(px(11.)).text_color(rgb(0xfab387)).child(format!("config: {note}")).into_any_element());
+            out.push(div().px(px(16.)).py_1().text_size(px(11.)).text_color(rgb(theme::t().warn)).child(format!("config: {note}")).into_any_element());
         }
         out
     }
@@ -219,11 +229,12 @@ impl CanvasView {
         if self.sidebar_width() == 0. {
             return None;
         }
-        let dim: Hsla = rgb(0x6c7086).into();
-        let text: Hsla = rgb(0xcdd6f4).into();
+        let dim = theme::c(theme::t().text_faint);
+        let text = theme::c(theme::t().text);
+        let soft = theme::c(theme::t().text_dim);
         let rows = self.agent_rows();
         let header = |title: String, color: Hsla| {
-            div().pt_3().pb_1().px_3().text_size(px(11.)).text_color(color).child(title)
+            div().pt(px(16.)).pb(px(4.)).px(px(16.)).text_size(px(10.5)).text_color(color).child(title)
         };
 
         let machines = self.render_machines(cx);
@@ -232,22 +243,17 @@ impl CanvasView {
             let inside = self.nodes_in_region(k);
             let agents = rows.iter().filter(|row| inside.contains(&row.node)).count();
             let blocked = rows.iter().filter(|row| inside.contains(&row.node) && row.group == Group::Blocked).count();
-            div()
-                .flex()
+            side_row()
                 .items_center()
                 .gap_2()
-                .px_3()
-                .py_1()
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(0x313244)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                     v.fly_to_region(k);
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .child(div().size(px(8.)).flex_none().rounded(px(2.)).bg(r.color))
-                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(r.label.clone()))
-                .when(blocked > 0, |d| d.child(div().text_color(rgb(0xf38ba8)).child(format!("{blocked} blocked"))))
+                .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(r.color.opacity(0.8)))
+                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(soft).child(r.label.clone()))
+                .when(blocked > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("{blocked} blocked"))))
                 .child(div().text_color(dim).child(format!("{agents}")))
         }).collect();
 
@@ -256,10 +262,10 @@ impl CanvasView {
             (title.to_string(), color, items)
         };
         let groups = [
-            group("BLOCKED", Group::Blocked, rgb(0xf38ba8).into()),
-            group("DONE", Group::Done, rgb(0x89b4fa).into()),
-            group("WAITING", Group::Waiting, rgb(0xfab387).into()),
-            group("WORKING", Group::Working, rgb(0xa6e3a1).into()),
+            group("BLOCKED", Group::Blocked, dim),
+            group("DONE", Group::Done, dim),
+            group("WAITING", Group::Waiting, dim),
+            group("WORKING", Group::Working, dim),
             group("DONE · REPORTED TO THEIR AGENT", Group::Reported, dim),
             group("IDLE", Group::Idle, dim),
             group("NO STATUS", Group::Unknown, dim),
@@ -275,14 +281,9 @@ impl CanvasView {
                 let focused = self.focused_node == Some(node);
                 let dot = row.color.unwrap_or(dim);
                 agent_els.push(
-                    div()
-                        .flex()
+                    side_row()
                         .flex_col()
-                        .px_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .when(focused, |d| d.bg(rgb(0x313244)))
-                        .hover(|d| d.bg(rgb(0x313244)))
+                        .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                             v.fly_to_node(node, cx);
                             cx.stop_propagation();
@@ -293,22 +294,17 @@ impl CanvasView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().size(px(8.)).flex_none().rounded_full().bg(dot))
-                                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(row.name.clone()))
+                                .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
+                                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if focused { text } else { soft }).child(row.name.clone()))
+                                .children(row.elsewhere.clone().map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
                                 .children(row.role.clone().map(|r| {
-                                    div()
-                                        .px_1()
-                                        .rounded(px(3.))
-                                        .text_size(px(10.))
-                                        .bg(hosts::role_color(&r).opacity(0.85))
-                                        .text_color(rgb(0x11111b))
-                                        .child(r)
+                                    div().flex_none().text_size(px(10.5)).text_color(hosts::role_color(&r).opacity(0.85)).child(r)
                                 })),
                         )
                         .when(!row.detail.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .pl(px(16.))
+                                    .pl(px(14.))
                                     .text_size(px(11.))
                                     .text_color(dim)
                                     .overflow_hidden()
@@ -321,7 +317,7 @@ impl CanvasView {
             }
         }
         if rows.is_empty() {
-            agent_els.push(div().px_3().py_2().text_color(dim).child("No terminals yet. ⌘K → Start agent").into_any_element());
+            agent_els.push(div().px(px(16.)).py_2().text_color(dim).child("No terminals yet. ⌘K → Start agent").into_any_element());
         }
 
         Some(
@@ -333,28 +329,19 @@ impl CanvasView {
                 .bottom(px(STATUS_H))
                 .w(px(SIDEBAR_W))
                 .overflow_y_scroll()
-                .bg(rgb(0x181825))
+                .bg(rgb(theme::t().panel))
                 .border_r_1()
-                .border_color(rgb(0x313244))
+                .border_color(rgb(theme::t().border))
                 .text_size(px(12.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .px_3()
-                        .pt_3()
-                        .text_size(px(13.))
-                        .text_color(text)
-                        .child("Battleground")
-                        .child(div().text_color(dim).child("⌘K · ⌘\\")),
-                )
-                .child(header("MACHINES".into(), rgb(0x89b4fa).into()))
+                .children(self.render_projects(cx))
+                .child(header("MACHINES".into(), dim))
                 .children(machines)
-                .child(header("WORKSPACES".into(), rgb(0x89b4fa).into()))
+                .child(header("WORKSPACES".into(), dim))
                 .children(workspaces)
+                .children(self.render_widgets(cx))
                 .children(agent_els)
                 .children(self.render_archived(cx))
                 .into_any_element(),
@@ -376,12 +363,14 @@ impl CanvasView {
         let nodes: Vec<(Point<f32>, gpui::Size<f32>, Hsla, bool)> = self
             .nodes
             .iter()
+            .filter(|n| self.shown(n))
             .map(|n| {
                 let att = self.attention_of(n);
                 let color = att
                     .filter(|a| (a.needs_user && !parked.contains(&n.id)) || matches!(a.state, Shown::Working | Shown::Waiting))
                     .and_then(attention::state_color)
-                    .unwrap_or(n.accent.opacity(0.7));
+                    .map(|c| c.opacity(0.65))
+                    .unwrap_or(if n.card.is_some() { n.accent.hsla().opacity(0.5) } else { theme::c(theme::t().text_faint).opacity(0.7) });
                 (n.pos, n.shown_size(), color, self.focused_node == Some(n.id))
             })
             .collect();
@@ -403,17 +392,17 @@ impl CanvasView {
             let to = |p: Point<f32>| point(px(xf.origin.x + (p.x - xf.world.x) * xf.scale), px(xf.origin.y + (p.y - xf.world.y) * xf.scale));
             let rect = |p: Point<f32>, s: gpui::Size<f32>| Bounds::new(to(p), size(px((s.width * xf.scale).max(2.)), px((s.height * xf.scale).max(2.))));
             for &(p, s, c) in &regions {
-                window.paint_quad(fill(rect(p, s), c.opacity(0.12)));
+                window.paint_quad(fill(rect(p, s), c.opacity(0.08)));
             }
             for &(p, s, c, focused) in &nodes {
                 let r = rect(p, s);
                 window.paint_quad(fill(r, c));
                 if focused {
-                    window.paint_quad(gpui::outline(r, Hsla::from(rgb(0xffffff)), gpui::BorderStyle::Solid));
+                    window.paint_quad(gpui::outline(r, theme::c(theme::t().text).opacity(0.8), gpui::BorderStyle::Solid));
                 }
             }
             let view = rect(view_a, gpui::Size { width: view_b.x - view_a.x, height: view_b.y - view_a.y });
-            window.paint_quad(gpui::outline(view, Hsla::from(rgb(0xcdd6f4)).opacity(0.8), gpui::BorderStyle::Solid));
+            window.paint_quad(gpui::outline(view, theme::c(theme::t().text_dim).opacity(0.45), gpui::BorderStyle::Solid));
         };
         Some(
             div()
@@ -422,10 +411,11 @@ impl CanvasView {
                 .top(px(origin.y))
                 .w(px(MINIMAP.0))
                 .h(px(MINIMAP.1))
-                .rounded(px(8.))
-                .bg(Hsla::from(rgb(0x11111b)).opacity(0.85))
+                .rounded(px(6.))
+                .bg(theme::c(theme::t().panel).opacity(0.7))
                 .border_1()
-                .border_color(rgb(0x45475a))
+                .border_color(theme::c(theme::t().border).opacity(0.6))
+                .opacity(0.85)
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
@@ -457,12 +447,11 @@ impl CanvasView {
                 .w(px(w))
                 .p_3()
                 .rounded(px(8.))
-                .bg(rgb(0x181825))
+                .bg(rgb(theme::t().panel))
                 .border_1()
-                .border_color(rgb(0x89b4fa))
-                .shadow_lg()
+                .border_color(rgb(theme::t().border))
                 .text_size(px(12.))
-                .text_color(rgb(0xcdd6f4))
+                .text_color(rgb(theme::t().text))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -474,9 +463,9 @@ impl CanvasView {
                         .flex_none()
                         .px_2()
                         .rounded(px(4.))
-                        .bg(rgb(0x313244))
+                        .bg(rgb(theme::t().surface))
                         .cursor_pointer()
-                        .hover(|d| d.bg(rgb(0x45475a)))
+                        .hover(|d| d.bg(rgb(theme::t().surface_hi)))
                         .child("OK")
                         .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
                             v.note = None;
@@ -496,7 +485,7 @@ pub fn is_over(view: &CanvasView, screen: Point<f32>) -> bool {
         return true;
     }
     let inside = |r: Option<(Point<f32>, gpui::Size<f32>)>| r.is_some_and(|(p, s)| screen.x >= p.x && screen.x <= p.x + s.width && screen.y >= p.y && screen.y <= p.y + s.height);
-    if inside(view.fleet.hud_rect) || inside(view.fleet.toast_rect) {
+    if inside(view.fleet.hud_rect) || inside(view.fleet.toast_rect) || inside(view.fleet.settings_rect) {
         return true;
     }
     view.minimap_xf.is_some()
@@ -504,4 +493,9 @@ pub fn is_over(view: &CanvasView, screen: Point<f32>) -> bool {
         && screen.x <= vw - MINIMAP_MARGIN
         && screen.y >= vh - STATUS_H - MINIMAP.1 - MINIMAP_MARGIN
         && screen.y <= vh - STATUS_H - MINIMAP_MARGIN
+}
+
+/// A sidebar row: inset 8px, padded 8 × 4, rounded, lit under the pointer.
+pub(super) fn side_row() -> gpui::Div {
+    div().flex().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)))
 }

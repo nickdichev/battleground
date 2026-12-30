@@ -9,6 +9,10 @@ use std::path::PathBuf;
 
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
+pub mod theme;
+
+pub use theme::{ColorSet, Colors, Scheme};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub font: Font,
@@ -26,6 +30,13 @@ pub struct Config {
     pub hosts: Vec<Host>,
     /// Programs that own nodes (`docs/design/sources.md`).
     pub sources: Vec<SourceEntry>,
+    /// The color scheme shown by default (`theme "catppuccin-mocha"`); the
+    /// one picked in the app (⌘K → Color scheme) wins over it.
+    pub theme: Option<String>,
+    /// User scheme files besides `themes/*.kdl` (`theme-file "…"`).
+    pub theme_files: Vec<String>,
+    /// `colors { accent "#…" }`: tokens changed on top of any scheme.
+    pub colors: Vec<ColorSet>,
 }
 
 /// `source NAME url=… [token-env=…]` or `source NAME command=…`.
@@ -62,7 +73,20 @@ pub struct Font {
     pub family: String,
     pub size: f32,
     pub line_height: f32,
+    /// Families tried, in order, for characters `family` doesn't have (Nerd
+    /// Font icons, powerline symbols), before the system's own fallbacks.
+    /// Families that aren't installed are skipped.
+    pub fallbacks: Vec<String>,
 }
+
+/// Nerd Font families tried by default for the icons `ls`/prompt tools print.
+pub const DEFAULT_FONT_FALLBACKS: &[&str] = &[
+    "Symbols Nerd Font Mono",
+    "FiraCode Nerd Font Mono",
+    "JetBrainsMono Nerd Font Mono",
+    "MesloLGS Nerd Font Mono",
+    "Hack Nerd Font Mono",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Browser {
@@ -121,7 +145,12 @@ impl Host {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            font: Font { family: "Menlo".into(), size: 13.0, line_height: 1.3 },
+            font: Font {
+                family: "Menlo".into(),
+                size: 13.0,
+                line_height: 1.3,
+                fallbacks: DEFAULT_FONT_FALLBACKS.iter().map(|f| f.to_string()).collect(),
+            },
             padding: 6.0,
             scrollback: 10_000,
             shell: None,
@@ -129,15 +158,21 @@ impl Default for Config {
             browser: Browser { home: "https://example.com".into(), cols: 120, rows: 38 },
             hosts: Vec::new(),
             sources: Vec::new(),
+            theme: None,
+            theme_files: Vec::new(),
+            colors: Vec::new(),
         }
     }
 }
 
 /// A commented config with every setting at its default.
-pub const TEMPLATE: &str = r#"// Battleground config (KDL). Every line is optional.
+pub const TEMPLATE: &str = r##"// Battleground config (KDL). Every line is optional.
 
 // Terminal text. line-height is a multiple of the font size.
 font "Menlo" size=13 line-height=1.3
+// Fonts for characters it lacks (Nerd Font icons), comma-separated, tried
+// before the system's. Default: the common Nerd Font Mono families.
+// font "Menlo" fallbacks="Symbols Nerd Font Mono, FiraCode Nerd Font Mono"
 
 terminal padding=6 scrollback=10000
 
@@ -166,7 +201,24 @@ browser home="https://example.com" size="120x38"
 // source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 // A program speaking the same frames on stdio:
 // source "fake" command="bg-fake-fleet --stdio --play"
-"#;
+
+// Colors. Built-in schemes: battleground-dark (the default), catppuccin-mocha,
+// catppuccin-latte, tokyo-night, gruvbox-dark. ⌘K → Color scheme… (or
+// Settings → Appearance) picks one live and remembers it on this computer;
+// that choice wins over this line.
+// theme "catppuccin-mocha"
+// Your own schemes: any themes/*.kdl beside this file, or a file named here.
+// A scheme is one line per color (accent "#89b4fa"), may start from another
+// (base "catppuccin-latte") and is named by its file or name "…".
+// Every color is listed in docs/design/themes.md.
+// theme-file "~/.config/battleground/themes/mine.kdl"
+// Colors changed on top of whichever scheme is shown:
+// colors {
+//     accent "#89b4fa"
+//     ansi-1 "#f38ba8"
+//     workspaces "#cba6f7" "#a6e3a1" "#fab387"
+// }
+"##;
 
 /// `$BG_CONFIG`, else `$XDG_CONFIG_HOME/battleground/config.kdl`, else
 /// `~/.config/battleground/config.kdl`.
@@ -185,17 +237,29 @@ pub struct Loaded {
     pub path: PathBuf,
     /// Problems found, each "line N: ..." (empty when all is well).
     pub problems: Vec<String>,
+    /// The color schemes to choose from: built-ins, then the user's.
+    pub schemes: Vec<Scheme>,
 }
 
-/// Read the config file. Never fails: problems come back with defaults.
+/// Read the config file and the user's color schemes. Never fails: problems
+/// come back with defaults.
 pub fn load() -> Loaded {
     let path = path();
-    let (config, problems) = match std::fs::read_to_string(&path) {
+    let (mut config, mut problems) = match std::fs::read_to_string(&path) {
         Ok(text) => parse(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), Vec::new()),
         Err(e) => (Config::default(), vec![format!("can't read it: {e}")]),
     };
-    Loaded { config, path, problems }
+    let (schemes, more) = theme::catalog(&config.theme_files, &path);
+    problems.extend(more);
+    if let Some(t) = &config.theme
+        && !schemes.iter().any(|s| &s.name == t)
+    {
+        let names: Vec<&str> = schemes.iter().map(|s| s.name.as_str()).collect();
+        problems.push(format!("theme {t:?} isn't a scheme (have: {}); using {}", names.join(", "), theme::DEFAULT_SCHEME));
+        config.theme = None;
+    }
+    Loaded { config, path, problems, schemes }
 }
 
 /// Parse config text: the settings, and any problems.
@@ -225,7 +289,10 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 }
                 p.number(node, "size", 4.0, 72.0, &mut c.font.size);
                 p.number(node, "line-height", 0.8, 3.0, &mut c.font.line_height);
-                p.only(node, &["size", "line-height"], 1);
+                if let Some(list) = p.prop_str(node, "fallbacks") {
+                    c.font.fallbacks = list.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect();
+                }
+                p.only(node, &["size", "line-height", "fallbacks"], 1);
             }
             "terminal" => {
                 p.number(node, "padding", 0.0, 64.0, &mut c.padding);
@@ -316,6 +383,28 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                     p.at(node, format!("source {name:?} is listed twice"));
                 } else {
                     c.sources.push(SourceEntry { name, url, token_env, command });
+                }
+            }
+            "theme" => {
+                c.theme = p.arg_str(node, 0).map(String::from);
+                p.only(node, &[], 1);
+            }
+            "theme-file" => {
+                if let Some(f) = p.arg_str(node, 0) {
+                    c.theme_files.push(f.into());
+                }
+                p.only(node, &[], 1);
+            }
+            "colors" => {
+                if node.entries().iter().next().is_some() {
+                    p.at(node, "colors takes a { } block of colors, e.g. colors { accent \"#89b4fa\"; }".into());
+                }
+                match node.children() {
+                    Some(kids) => {
+                        let sets = theme::read_sets(kids.nodes(), &mut p);
+                        c.colors.extend(sets);
+                    }
+                    None => p.at(node, "colors takes a { } block of colors, e.g. colors { accent \"#89b4fa\"; }".into()),
                 }
             }
             other => p.at(node, format!("unknown setting {other:?}")),
@@ -475,7 +564,9 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
 "#,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(c.font, Font { family: "JetBrains Mono".into(), size: 14.5, line_height: 1.2 });
+        assert_eq!(c.font.family, "JetBrains Mono");
+        assert_eq!((c.font.size, c.font.line_height), (14.5, 1.2));
+        assert_eq!(c.font.fallbacks, Config::default().font.fallbacks);
         assert_eq!((c.padding, c.scrollback), (4.0, 50_000));
         assert_eq!(c.shell.as_deref(), Some("/opt/homebrew/bin/fish"));
         assert_eq!(c.agent, ["claude", "--model", "opus"]);
@@ -483,6 +574,60 @@ host "box" command="ssh -p 2222 box battleground-daemon proxy"
         assert_eq!(c.hosts[0].command, ["ssh", "mini", "battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[1].command, ["ssh", "nas", "~/bin/battleground-daemon", "proxy"]);
         assert_eq!(c.hosts[2].command, ["ssh", "-p", "2222", "box", "battleground-daemon", "proxy"]);
+    }
+
+    #[test]
+    fn font_fallbacks() {
+        let (c, problems) = parse("font \"Menlo\" fallbacks=\" Symbols Nerd Font Mono, Apple Color Emoji ,\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.font.fallbacks, ["Symbols Nerd Font Mono", "Apple Color Emoji"]);
+        // Empty: only the system's fallbacks.
+        let (c, _) = parse("font \"Menlo\" fallbacks=\"\"\n");
+        assert!(c.font.fallbacks.is_empty());
+        let (c, problems) = parse("font \"Menlo\" fallbacks=3\n");
+        assert_eq!(c.font.fallbacks, Config::default().font.fallbacks);
+        assert_eq!(problems, ["line 1: fallbacks wants text, got 3"]);
+    }
+
+    #[test]
+    fn theme_and_colors() {
+        let (c, problems) = parse(
+            "theme \"catppuccin-mocha\"\ntheme-file \"~/themes/mine.kdl\"\ncolors {\n    accent \"#89b4fa\"\n    ansi-1 \"#f38ba8\"\n    workspaces \"#111\" \"#222222\"\n}\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.theme.as_deref(), Some("catppuccin-mocha"));
+        assert_eq!(c.theme_files, ["~/themes/mine.kdl"]);
+        assert_eq!(
+            c.colors,
+            [
+                ColorSet { key: "accent".into(), values: vec![0x89b4fa] },
+                ColorSet { key: "ansi-1".into(), values: vec![0xf38ba8] },
+                ColorSet { key: "workspaces".into(), values: vec![0x111111, 0x222222] },
+            ]
+        );
+        // Overrides go on top of the scheme.
+        let defs = theme::builtin_defs();
+        let mut colors = theme::resolve(&defs, "catppuccin-latte").unwrap();
+        colors.apply(&c.colors);
+        assert_eq!((colors.accent, colors.ansi[1], colors.bg), (0x89b4fa, 0xf38ba8, 0xe6e9ef));
+        assert_eq!(colors.workspaces, [0x111111, 0x222222]);
+    }
+
+    #[test]
+    fn color_mistakes_are_reported_and_skipped() {
+        let (c, problems) = parse("theme 3\ncolors {\n    accent \"blue\"\n    acent \"#89b4fa\"\n    ok \"#a6e3a1\"\n}\ncolors \"x\"\n");
+        assert_eq!(c.theme, None);
+        assert_eq!(c.colors, [ColorSet { key: "ok".into(), values: vec![0xa6e3a1] }]);
+        assert_eq!(
+            problems,
+            [
+                "line 1: theme wants text, got 3",
+                "line 3: accent: \"blue\" isn't a color (\"#rrggbb\")",
+                "line 4: unknown color \"acent\"",
+                "line 7: colors takes a { } block of colors, e.g. colors { accent \"#89b4fa\"; }",
+                "line 7: colors takes a { } block of colors, e.g. colors { accent \"#89b4fa\"; }",
+            ]
+        );
     }
 
     #[test]

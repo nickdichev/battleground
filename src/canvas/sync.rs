@@ -3,7 +3,7 @@
 //! (one entry per node); a node the user just moved keeps its spot until
 //! the documents agree, or the write is refused and it goes back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{Addr, Machine};
@@ -16,7 +16,7 @@ use crate::remote;
 
 /// How long a change of ours keeps a node where the user put it while
 /// the documents catch up.
-const HOLD: Duration = Duration::from_secs(3);
+pub(super) const HOLD: Duration = Duration::from_secs(3);
 const PLACEHOLDER_SIZE: (f32, f32) = (280., HEADER_H + 64.);
 /// Where nodes in no region start (the old first shell's spot).
 const UNPLACED_AT: (f32, f32) = (80., 260.);
@@ -47,7 +47,7 @@ pub fn why_words(why: &Why, m: &Machine) -> String {
 
 fn parse_color(c: Option<&str>) -> Option<Hsla> {
     let h = c?.strip_prefix('#')?;
-    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(v).into())
+    (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(crate::theme::workspace_color(v)).into())
 }
 
 fn to_point(p: (f64, f64)) -> Point<f32> {
@@ -136,6 +136,8 @@ impl CanvasView {
         let now = Instant::now();
         self.sync_regions(canvas, now);
 
+        // Which project each region is in (`None`: the Inbox).
+        let project_of: HashMap<RegionKey, Option<RegionKey>> = canvas.regions.iter().map(|r| (r.key.clone(), canvas.project_of(&r.key))).collect();
         let mut seen: HashSet<Key> = HashSet::new();
         // New nodes by id (removals below shift indices), with their layout.
         let mut fresh: Vec<(usize, Option<st::Layout>)> = Vec::new();
@@ -145,9 +147,14 @@ impl CanvasView {
             {
                 continue;
             }
+            // A source that is off: its widgets aren't drawn (fleet.rs).
+            if self.fleet_hides(&nv.what) {
+                continue;
+            }
             let key = Key::Node(nv.r.clone());
             seen.insert(key.clone());
-            if let Some(ni) = self.sync_node(key, nv, now) {
+            let project = nv.region.as_ref().and_then(|k| project_of.get(k).cloned().flatten());
+            if let Some(ni) = self.sync_node(key, nv, project, now) {
                 let terminal = matches!(nv.what, NodeWhat::Terminal(_));
                 fresh.push((self.nodes[ni].id, terminal.then(|| nv.layout.clone())));
             }
@@ -157,7 +164,8 @@ impl CanvasView {
             seen.insert(key.clone());
             self.sync_pinned(key, cv, now);
         }
-        let gone: Vec<usize> = self.nodes.iter().filter(|n| n.key.as_ref().is_some_and(|k| !seen.contains(k))).map(|n| n.id).collect();
+        // Source nodes come and go with their source (`sync_fleet`).
+        let gone: Vec<usize> = self.nodes.iter().filter(|n| n.key.as_ref().is_some_and(|k| !seen.contains(k) && !super::fleet::is_source_key(k))).map(|n| n.id).collect();
         for id in gone {
             self.remove_node(id);
         }
@@ -165,7 +173,9 @@ impl CanvasView {
         let fresh: Vec<usize> = fresh.iter().filter_map(|(id, _)| self.node_index(*id)).collect();
         self.place_auto(&fresh);
         self.link_pins();
+        self.inherit_projects();
         self.attach_missing(cx);
+        self.fleet_placed_from(canvas);
         self.sync_fleet();
         cx.notify();
     }
@@ -179,8 +189,10 @@ impl CanvasView {
             _ => None,
         };
         let gliding: Vec<(usize, Option<RegionKey>)> = self.glides.iter().enumerate().filter_map(|(g, gl)| gl.region().map(|k| (g, key_at(self, k)))).collect();
+        self.sync_projects(canvas);
         let mut out = Vec::new();
-        for r in canvas.regions.iter().filter(|r| !r.home) {
+        // Only the workspaces of the project on screen; projects are canvases, not boxes.
+        for r in canvas.regions.iter().filter(|r| !r.home && !r.is_project() && canvas.project_of(&r.key) == self.project) {
             let old = self.regions.iter().find(|o| o.key == r.key);
             let held = dragging.as_ref() == Some(&r.key) || gliding.iter().any(|(_, k)| k.as_ref() == Some(&r.key)) || old.is_some_and(|o| o.hold_until.is_some_and(|t| t > now));
             let (pos, sz) = match old {
@@ -193,7 +205,7 @@ impl CanvasView {
                 label: if name.is_empty() { "(no name)".into() } else { name },
                 pos,
                 size: sz,
-                color: parse_color(r.color.as_deref()).unwrap_or_else(|| rgb(0x89b4fa).into()),
+                color: parse_color(r.color.as_deref()).unwrap_or_else(|| crate::theme::c(crate::theme::t().info)),
                 access: r.access.clone(),
                 hold_until: old.and_then(|o| o.hold_until).filter(|t| *t > now),
             });
@@ -233,7 +245,7 @@ impl CanvasView {
     }
 
     /// One node from its entry. Returns its index when it is new.
-    fn sync_node(&mut self, key: Key, nv: &NodeView, now: Instant) -> Option<usize> {
+    fn sync_node(&mut self, key: Key, nv: &NodeView, project: Option<RegionKey>, now: Instant) -> Option<usize> {
         let key_for_lane = key.clone();
         let moving = self.moving();
         let existing = self.node_by_key(&key).and_then(|id| self.node_index(id));
@@ -243,7 +255,7 @@ impl CanvasView {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut n = Node::new(id, String::new(), NodeKind::Placeholder { text: String::new() }, point(0., 0.), size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1), rgb(0x7f849c).into());
+                let mut n = Node::new(id, String::new(), NodeKind::Placeholder { text: String::new() }, point(0., 0.), size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1), crate::theme::Tone::TextFaint);
                 n.key = Some(key.clone());
                 self.nodes.push(n);
                 self.node_keys.insert(key, id);
@@ -260,7 +272,7 @@ impl CanvasView {
                 let rec = self.records.get(a).cloned();
                 let n = &mut self.nodes[ni];
                 n.addr = Some(a.clone());
-                n.accent = rgb(0xa6e3a1).into();
+                n.accent = crate::theme::Tone::Ok;
                 n.badge = Some(label);
                 if !matches!(n.kind, NodeKind::Terminal { .. }) {
                     n.title = rec.as_ref().map(|t| t.argv.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default()).filter(|s| !s.is_empty()).unwrap_or_else(|| "terminal".into());
@@ -299,7 +311,7 @@ impl CanvasView {
                 if let Some(d) = &data {
                     n.title = hosts::card_heading(&d.color, &d.text);
                     n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
-                    n.accent = hosts::card_color(&d.color);
+                    n.accent = crate::theme::card_tone(&d.color);
                     let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
                     if !held {
                         n.size = sz;
@@ -311,15 +323,16 @@ impl CanvasView {
                     n.title = "card".into();
                     n.kind = NodeKind::Card { todo: false, body: String::new() };
                     n.size = size(CARD_SIZE.0, CARD_SIZE.1);
-                    n.accent = hosts::card_color("yellow");
+                    n.accent = crate::theme::card_tone("yellow");
                 }
             }
+            NodeWhat::Source { source, path } => self.sync_source_entry(ni, source, path, nv.label.as_deref(), is_new, held),
             NodeWhat::Placeholder(why) => {
                 let m = nv.region.as_ref().map(|r| r.machine.clone()).unwrap_or_default();
                 let n = &mut self.nodes[ni];
                 n.title = nv.label.as_deref().map(remote::clean).filter(|l| !l.is_empty()).unwrap_or_else(|| nv.r.key());
                 n.kind = NodeKind::Placeholder { text: format!("Can't be shown here: {}", why_words(why, &m)) };
-                n.accent = rgb(0x7f849c).into();
+                n.accent = crate::theme::Tone::TextFaint;
                 if is_new {
                     n.size = size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1);
                 }
@@ -334,6 +347,9 @@ impl CanvasView {
             n.saved.minimized = nv.layout.min.unwrap_or(false);
             n.saved.minimize_workers = nv.layout.min_workers.unwrap_or(false);
             n.saved.lock_workers = nv.layout.lock_workers.unwrap_or(false);
+        }
+        if is_new || !held {
+            n.project = project;
         }
         if held {
             return None;
@@ -405,7 +421,7 @@ impl CanvasView {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut n = Node::new(id, String::new(), NodeKind::Card { body: String::new(), todo: false }, point(0., 0.), size(CARD_SIZE.0, CARD_SIZE.1), rgb(0xf9e2af).into());
+                let mut n = Node::new(id, String::new(), NodeKind::Card { body: String::new(), todo: false }, point(0., 0.), size(CARD_SIZE.0, CARD_SIZE.1), crate::theme::Tone::CardYellow);
                 n.key = Some(key.clone());
                 self.nodes.push(n);
                 self.node_keys.insert(key, id);
@@ -421,7 +437,7 @@ impl CanvasView {
         n.badge = author;
         n.title = hosts::card_heading(&d.color, &d.text);
         n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
-        n.accent = hosts::card_color(&d.color);
+        n.accent = crate::theme::card_tone(&d.color);
         let offset = d.pin.as_ref().map(|p| point(p.dx as f32, p.dy as f32)).unwrap_or(point(0., 0.));
         let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
         n.saved.pin_offset = Some(offset);
@@ -523,7 +539,7 @@ impl CanvasView {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(k, n)| *k != i && placed.contains(k) && n.auto && n.region == me.region && n.pin.is_none())
+            .filter(|(k, n)| *k != i && placed.contains(k) && n.auto && n.region == me.region && n.project == me.project && n.pin.is_none())
             .map(|(_, n)| n)
             .collect();
         let heads = peers.iter().filter(|n| self.parent_of(n).and_then(|p| self.terminal_node(&p)).is_none());
@@ -583,6 +599,9 @@ impl CanvasView {
     /// write on the node's lane: a move first, then the layout, so the
     /// layout lands where the node now is.
     pub(super) fn save_layout(&mut self, ni: usize) {
+        if self.fleet_save(ni) {
+            return;
+        }
         let Some(key) = self.nodes[ni].key.clone() else { return };
         let Some(s) = self.state.clone() else {
             self.status = STILL_READING.into();
@@ -718,7 +737,7 @@ impl CanvasView {
         let sz = n.shown_size();
         let center = (n.pos.x as f64 + sz.width as f64 / 2., n.pos.y as f64 + sz.height as f64 / 2.);
         let machine = n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone())).or_else(|| n.region.as_ref().map(|r| r.machine.clone())).unwrap_or_default();
-        let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| RegionKey::home(machine));
+        let target = s.canvas().drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| RegionKey::home(machine));
         let name = self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone());
         (target, (n.pos.x as f64, n.pos.y as f64), name)
     }
@@ -764,7 +783,7 @@ pub const STILL_READING: &str = "Still reading the canvas: that change isn't sav
 /// Move a node into `target` at `at`, unless it is shown there already
 /// (then only its spot changes). Decided when the write runs, after the
 /// writes before it on the node's lane.
-async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
+pub(super) async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
     let shown = s.canvas().node(r).map(|v| v.region.clone());
     let same = match &shown {
         Some(Some(g)) => g == target,

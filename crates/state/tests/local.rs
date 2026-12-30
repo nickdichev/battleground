@@ -369,6 +369,89 @@ fn a_new_child_goes_into_its_parents_region() {
     assert_eq!(shown_in(&w, &kn).as_deref(), Some("home"));
 }
 
+/// A project is a frameless region with `meta.kind = project`; a workspace
+/// joins it by `meta.project`. Nodes move in and out with plain moves, and
+/// a deleted project's nodes go back to the Inbox (`home`).
+#[test]
+fn projects_are_regions() {
+    let hc = need_hc!();
+    let root = Root::new("projects");
+    let a = Core::new(&root, &hc, "a");
+    let (s, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let new = NewRegion { name: "alpha".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() };
+    let p = within(T, s.create_region(&Machine::Local, new)).unwrap();
+    let mut ws = new_region("api", 100.0);
+    ws.meta.insert(META_PROJECT.into(), p.id.clone());
+    let w = within(T, s.create_region(&Machine::Local, ws)).unwrap();
+    let inbox_ws = within(T, s.create_region(&Machine::Local, new_region("loose", 3000.0))).unwrap();
+    let c = s.canvas();
+    assert!(c.region(&p).unwrap().is_project());
+    assert_eq!(c.projects().map(|g| g.key.clone()).collect::<Vec<_>>(), vec![p.clone()]);
+    assert_eq!((c.project_of(&w), c.project_of(&inbox_ws)), (Some(p.clone()), None));
+
+    let t = cat(s.client(), Machine::Local, "t");
+    until(T, "watched", || s.node_of(&t).is_some());
+    let n = s.node_of(&t).unwrap();
+    within(T, s.place(&n, &home(), Some((40.0, 40.0)))).unwrap();
+    assert_eq!(s.canvas().project_of_node(&n), None);
+    // Into the project: absolute positions kept.
+    within(T, s.place(&n, &p, Some((40.0, 40.0)))).unwrap();
+    let c = s.canvas();
+    assert_eq!((c.project_of_node(&n), c.node(&n).unwrap().pos), (Some(p.clone()), Some((40.0, 40.0))));
+    // A workspace moved out of the project by its meta.
+    within(T, s.update_region(&w, RegionChange::Meta(META_PROJECT.into(), None))).unwrap();
+    until(T, "workspace in the Inbox", || s.canvas().project_of(&w).is_none());
+    // Renamed like any region; a name taken by a workspace is refused.
+    within(T, s.update_region(&p, RegionChange::Name("alpha 2".into()))).unwrap();
+    assert_eq!(within(T, s.update_region(&p, RegionChange::Name("api".into()))), Err(Error::NameTaken));
+    // Deleting the project sends its nodes to the Inbox.
+    within(T, s.delete_region(&p)).unwrap();
+    until(T, "back home", || shown_in(&s, &n).as_deref() == Some("home"));
+    assert_eq!(s.canvas().node(&n).unwrap().pos, Some((40.0, 40.0)));
+}
+
+/// A source's node (`s/<source>/<path>`) is an entry like any other: placed,
+/// moved between regions and projects, laid out, returned (its entry
+/// removed), and sent home with a deleted region.
+#[test]
+fn source_nodes_are_entries() {
+    let hc = need_hc!();
+    let root = Root::new("sources");
+    let a = Core::new(&root, &hc, "a");
+    let (s, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let (s2, _e2) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let dash = within(T, s.create_region(&Machine::Local, NewRegion { name: "Dashboard".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() })).unwrap();
+    let fleet = NodeRef::parse("s/portal/fleet");
+    let agent = NodeRef::source("portal", "agent/o11y-triage");
+    assert_eq!(fleet, NodeRef::source("portal", "fleet"));
+    // Unplaced: the source's nodes are nobody's until placed.
+    assert!(s.canvas().node(&fleet).is_none());
+    within(T, s.place(&fleet, &dash, Some((40.0, 60.0)))).unwrap();
+    let v = s.canvas().node(&fleet).cloned().unwrap();
+    assert_eq!((v.what.clone(), v.pos, v.label.as_deref()), (NodeWhat::Source { source: "portal".into(), path: "fleet".into() }, Some((40.0, 60.0)), Some("fleet · portal")));
+    assert_eq!(s.canvas().project_of_node(&fleet), Some(dash.clone()));
+    until(T, "another client sees it", || s2.canvas().node(&fleet).is_some_and(|v| v.pos == Some((40.0, 60.0))));
+    // Layout before any entry: written into this computer's home.
+    s.set_layout(&agent, LayoutChange::Pos { x: 500.0, y: 20.0 });
+    within(T, s.flush()).unwrap();
+    assert_eq!((shown_in(&s, &agent).as_deref(), s.canvas().node(&agent).unwrap().pos), (Some("home"), Some((500.0, 20.0))));
+    // Into a workspace (relative there), then the project.
+    let w = within(T, s.create_region(&Machine::Local, new_region("ops", 1000.0))).unwrap();
+    within(T, s.place(&agent, &w, Some((1100.0, 50.0)))).unwrap();
+    assert_eq!((shown_in(&s, &agent), s.canvas().node(&agent).unwrap().pos), (Some(w.id.clone()), Some((1100.0, 50.0))));
+    assert_eq!(raw(s.client(), &Machine::Local, &w.doc()).1["nodes"]["s/portal/agent/o11y-triage"]["x"], json!(100.0));
+    within(T, s.place(&agent, &dash, Some((900.0, 60.0)))).unwrap();
+    assert_eq!(s.canvas().project_of_node(&agent), Some(dash.clone()));
+    assert!(raw(s.client(), &Machine::Local, &w.doc()).1["nodes"].get("s/portal/agent/o11y-triage").is_none(), "the move dropped the old entry");
+    // Back to the block: its entry removed.
+    within(T, s.remove_entry(&agent, &dash)).unwrap();
+    until(T, "unplaced again", || s.canvas().node(&agent).is_none());
+    // Deleting the project sends the fleet home at its absolute spot.
+    within(T, s.delete_region(&dash)).unwrap();
+    until(T, "fleet home", || shown_in(&s, &fleet).as_deref() == Some("home"));
+    assert_eq!(s.canvas().node(&fleet).unwrap().pos, Some((40.0, 60.0)));
+}
+
 #[test]
 fn labels_status_and_attention() {
     let hc = need_hc!();

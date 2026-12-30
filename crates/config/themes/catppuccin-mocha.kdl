@@ -1,0 +1,51 @@
+// Catppuccin Mocha (https://catppuccin.com/palette), its official terminal colors.
+name "catppuccin-mocha"
+
+bg "#1e1e2e"          // base
+panel "#181825"       // mantle
+surface "#313244"     // surface0
+surface-hi "#45475a"  // surface1
+border "#45475a"      // surface1
+border-hi "#7f849c"   // overlay1
+grid "#313244"        // surface0
+text "#cdd6f4"        // text
+text-dim "#a6adc8"    // subtext0
+text-faint "#6c7086"  // overlay0
+on-color "#1e1e2e"    // base
+accent "#b4befe"      // lavender
+ok "#a6e3a1"          // green
+warn "#f9e2af"        // yellow
+err "#f38ba8"         // red
+info "#89b4fa"        // blue
+
+card-yellow "#f9e2af"
+card-blue "#89b4fa"
+card-red "#f38ba8"
+card-green "#a6e3a1"
+role-orchestrator "#f9e2af"
+role-worker "#94e2d5"    // teal
+role-reviewer "#cba6f7"  // mauve
+role-other "#fab387" "#f5c2e7" "#89dceb" "#b4befe"
+workspaces "#cba6f7" "#a6e3a1" "#fab387" "#94e2d5" "#f5c2e7" "#f9e2af"
+
+foreground "#cdd6f4"
+background "#1e1e2e"
+cursor "#f5e0dc"         // rosewater
+selection-bg "#585b70"   // surface2
+selection-fg "#cdd6f4"
+ansi-0 "#45475a"
+ansi-1 "#f38ba8"
+ansi-2 "#a6e3a1"
+ansi-3 "#f9e2af"
+ansi-4 "#89b4fa"
+ansi-5 "#f5c2e7"
+ansi-6 "#94e2d5"
+ansi-7 "#bac2de"
+ansi-8 "#585b70"
+ansi-9 "#f38ba8"
+ansi-10 "#a6e3a1"
+ansi-11 "#f9e2af"
+ansi-12 "#89b4fa"
+ansi-13 "#f5c2e7"
+ansi-14 "#94e2d5"
+ansi-15 "#a6adc8"

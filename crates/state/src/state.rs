@@ -1396,13 +1396,19 @@ impl Inner {
 
     /// A node entry's `label`: `bg.name` or the program, then the machine.
     pub(crate) fn label_for(&self, n: &NodeRef) -> Option<String> {
+        if let NodeRef::Source { source, path } = n {
+            // `o11y-triage · portal`; the block: `fleet · portal`.
+            let what = path.rsplit('/').next().unwrap_or(path);
+            let l = clean(&format!("{what} · {source}"));
+            return Some(l.chars().take(doc::MAX_LABEL).collect());
+        }
         let (what, m) = {
             let st = self.lock();
             let m = st.cores.machine_of(n.core()?)?;
             let what = match n {
                 NodeRef::Terminal { id, .. } => name_of(st.terminals.get(&Addr::on(m.clone(), id.clone()))?),
                 NodeRef::Card { .. } => "card".into(),
-                NodeRef::Other(_) => return None,
+                NodeRef::Source { .. } | NodeRef::Other(_) => return None,
             };
             (what, m)
         };
@@ -1478,7 +1484,11 @@ impl Inner {
         let (region, unplaced) = match shown {
             Some(r) => (r, false),
             None => {
-                let m = n.core().and_then(|c| self.lock().cores.machine_of(c)).ok_or(Error::NotFound { what: format!("the machine of {n}") })?;
+                // A source's node has no machine: this computer's home.
+                let m = match n {
+                    NodeRef::Source { .. } => Machine::Local,
+                    _ => n.core().and_then(|c| self.lock().cores.machine_of(c)).ok_or(Error::NotFound { what: format!("the machine of {n}") })?,
+                };
                 (RegionKey::home(m), true)
             }
         };

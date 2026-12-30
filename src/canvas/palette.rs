@@ -2,10 +2,11 @@
 //! one of the numbered rows straight away. Commands that need text (a card's
 //! text, a workspace's name, an agent's first prompt) ask for it inline.
 
-use gpui::{AnyElement, Context, Hsla, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
 use super::CanvasView;
 use super::arrange::Arrangement;
+use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
@@ -30,6 +31,15 @@ pub enum Cmd {
     ArchiveCards,
     DeleteCards,
     ShowKeys,
+    RenameNode,
+    MoveNode,
+    SwitchProject,
+    NewProject,
+    RenameProject,
+    MoveToProject,
+    GoToWidget,
+    Settings,
+    ColorScheme,
 }
 
 pub struct Entry {
@@ -63,9 +73,18 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::LockWorkers, "Lock / unlock workers to focused node", "", None),
     e(Cmd::MinimizeWorkers, "Minimize / show focused node's workers", "⌘⇧M", None),
     e(Cmd::ArrangeTidy, "Arrange selection or workers in a grid", "⌘L G", None),
+    e(Cmd::RenameNode, "Rename focused terminal", "", Some("New name (empty clears it)")),
+    e(Cmd::MoveNode, "Move focused node to workspace", "", None),
     e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
     e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
     e(Cmd::DeleteWorkspace, "Delete workspace in the middle of the view", "", None),
+    e(Cmd::SwitchProject, "Switch project", "⌘1–⌘9", Some("Project (empty: Inbox)")),
+    e(Cmd::NewProject, "New project", "", Some("Project name")),
+    e(Cmd::RenameProject, "Rename project", "", Some("New name for this project")),
+    e(Cmd::MoveToProject, "Move focused node to project", "", Some("Project (empty: Inbox)")),
+    e(Cmd::GoToWidget, "Go to widget (a source's agent or fleet)", "", Some("Widget name")),
+    e(Cmd::Settings, "Settings: sources, the fleet HUD and appearance", "⌘,", None),
+    e(Cmd::ColorScheme, "Color scheme…", "", None),
     e(Cmd::RemoveExited, "Remove exited terminals", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
 ];
@@ -83,11 +102,24 @@ pub struct Palette {
     /// Waiting for text for this command.
     asking: Option<(Cmd, &'static str)>,
     text: String,
+    /// Picking a color scheme (⌘K → Color scheme…): the one shown before,
+    /// put back on Esc. The rows are schemes and moving over one shows it.
+    schemes: Option<String>,
+    /// Keeps the cursor's row in view when the list scrolls.
+    scroll: gpui::ScrollHandle,
 }
 
 impl Palette {
     fn matches(&self) -> Vec<&'static Entry> {
         ENTRIES.iter().filter(|e| fuzzy(&self.query, e.title)).collect()
+    }
+
+    fn scheme_matches(&self) -> Vec<String> {
+        crate::theme::names().into_iter().filter(|n| fuzzy(&self.query, n)).collect()
+    }
+
+    fn len(&self) -> usize {
+        if self.schemes.is_some() { self.scheme_matches().len() } else { self.matches().len() }
     }
 }
 
@@ -99,6 +131,10 @@ impl CanvasView {
     /// Keys while the palette is open. It takes them all.
     pub(super) fn handle_palette_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
         let Some(p) = &mut self.palette else { return };
+        if p.schemes.is_some() {
+            self.handle_scheme_key(ks, cx);
+            return;
+        }
         let m = &ks.modifiers;
         if m.platform && ks.key == "k" {
             self.palette = None;
@@ -110,8 +146,14 @@ impl CanvasView {
                 p.text.clear();
             }
             "escape" => self.palette = None,
-            "up" => p.cursor = p.cursor.saturating_sub(1),
-            "down" => p.cursor = (p.cursor + 1).min(p.matches().len().saturating_sub(1)),
+            "up" => {
+                p.cursor = p.cursor.saturating_sub(1);
+                p.scroll.scroll_to_item(p.cursor);
+            }
+            "down" => {
+                p.cursor = (p.cursor + 1).min(p.len().saturating_sub(1));
+                p.scroll.scroll_to_item(p.cursor);
+            }
             "backspace" if p.asking.is_some() => {
                 p.text.pop();
             }
@@ -141,9 +183,105 @@ impl CanvasView {
                 } else {
                     p.query.push_str(ch);
                     p.cursor = 0;
+                    p.scroll.scroll_to_item(0);
                 }
             }
         }
+    }
+
+    /// Keys while picking a color scheme: ↑↓ show one, Enter (or 1–9)
+    /// keeps it, Esc puts the one before back.
+    fn handle_scheme_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.palette else { return };
+        let m = &ks.modifiers;
+        let mut show: Option<String> = None;
+        let mut keep: Option<String> = None;
+        match ks.key.as_str() {
+            "escape" => {
+                let before = p.schemes.take().unwrap_or_default();
+                self.palette = None;
+                self.set_scheme(&before, false, cx);
+                return;
+            }
+            _ if m.platform && ks.key == "k" => {
+                let before = p.schemes.take().unwrap_or_default();
+                self.palette = None;
+                self.set_scheme(&before, false, cx);
+                return;
+            }
+            "up" | "down" => {
+                let n = p.scheme_matches().len();
+                p.cursor = if ks.key == "up" { p.cursor.saturating_sub(1) } else { (p.cursor + 1).min(n.saturating_sub(1)) };
+                p.scroll.scroll_to_item(p.cursor);
+                show = p.scheme_matches().get(p.cursor).cloned();
+            }
+            "backspace" => {
+                p.query.pop();
+                p.cursor = 0;
+                show = p.scheme_matches().first().cloned();
+            }
+            "enter" => keep = p.scheme_matches().get(p.cursor).cloned(),
+            _ if m.platform || m.control => {}
+            _ => {
+                let Some(ch) = ks.key_char.as_deref().filter(|c| !c.chars().any(char::is_control)) else { return };
+                match ch.parse::<usize>().ok().filter(|d| (1..=9).contains(d)) {
+                    Some(d) => keep = p.scheme_matches().get(d - 1).cloned(),
+                    None => {
+                        p.query.push_str(ch);
+                        p.cursor = 0;
+                        p.scroll.scroll_to_item(0);
+                        show = p.scheme_matches().first().cloned();
+                    }
+                }
+            }
+        }
+        if let Some(name) = keep {
+            self.palette = None;
+            self.set_scheme(&name, true, cx);
+        } else if let Some(name) = show {
+            self.set_scheme(&name, false, cx);
+        }
+    }
+
+    /// The scheme list's rows.
+    fn scheme_rows(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme::t();
+        let (accent, dim) = (theme::c(t.accent), theme::c(t.text_faint));
+        let saved = p.schemes.clone().unwrap_or_default();
+        let names = p.scheme_matches();
+        if names.is_empty() {
+            return vec![div().text_color(dim).child("No matching color scheme").into_any_element()];
+        }
+        let mut rows: Vec<AnyElement> = names
+            .into_iter()
+            .enumerate()
+            .map(|(k, name)| {
+                let pick = name.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .when(k == p.cursor, |d| d.bg(rgb(t.surface_hi)))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(t.surface_hi)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.palette = None;
+                        v.set_scheme(&pick, true, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().w(px(18.)).flex_none().text_color(if k < 9 { accent } else { dim }).child(if k < 9 { format!("{}", k + 1) } else { String::new() }))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
+                    .when(name == saved, |d| d.child(div().flex_none().text_size(px(11.)).text_color(dim).child("current")))
+                    .child(super::appearance::swatch(&name))
+                    .into_any_element()
+            })
+            .collect();
+        rows.push(div().px_2().pt_1().text_size(px(11.)).text_color(dim).child("↑↓ to try one · Enter to keep it · Esc to put it back").into_any_element());
+        rows
     }
 
     fn choose(&mut self, entry: &'static Entry, cx: &mut Context<Self>) {
@@ -202,14 +340,42 @@ impl CanvasView {
             Cmd::ArchiveCards => self.archive_cards(self.card_targets(), cx),
             Cmd::DeleteCards => self.delete_cards(self.card_targets(), cx),
             Cmd::ShowKeys => self.show_help = true,
+            Cmd::RenameNode => match focused {
+                Some(id) => self.rename_terminal(id, text, cx),
+                None => self.status = "Focus a terminal first".into(),
+            },
+            Cmd::MoveNode => match focused {
+                Some(id) => self.open_move_menu(id),
+                None => self.status = "Focus a node first".into(),
+            },
+            Cmd::SwitchProject => match self.find_project(&text) {
+                Ok(p) => self.switch_project(p, cx),
+                Err(e) => self.status = e,
+            },
+            Cmd::NewProject => self.create_project(text, cx),
+            Cmd::RenameProject => self.rename_project(text, cx),
+            Cmd::MoveToProject => match (focused, self.find_project(&text)) {
+                (None, _) => self.status = "Focus a node first".into(),
+                (_, Err(e)) => self.status = e,
+                (Some(id), Ok(p)) => self.move_node_to_project(id, p, cx),
+            },
+            Cmd::GoToWidget => self.go_to_widget(&text, cx),
+            Cmd::Settings => self.toggle_settings(),
+            Cmd::ColorScheme => {
+                let now = crate::theme::current();
+                let p = Palette { cursor: crate::theme::names().iter().position(|n| *n == now).unwrap_or(0), schemes: Some(now), ..Default::default() };
+                p.scroll.scroll_to_item(p.cursor);
+                self.palette = Some(p);
+            }
         }
     }
 
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
-        let accent: Hsla = rgb(0xb4befe).into();
-        let dim: Hsla = rgb(0x6c7086).into();
+        let accent = theme::c(theme::t().accent);
+        let dim = theme::c(theme::t().text_faint);
         let input = match p.asking {
+            _ if p.schemes.is_some() => div().flex().gap_2().child(div().text_color(accent).child("Color scheme:")).child(format!("{}▏", p.query)),
             Some((_, prompt)) => div()
                 .flex()
                 .gap_2()
@@ -218,7 +384,9 @@ impl CanvasView {
             None if p.query.is_empty() => div().text_color(dim).child("Type a command, or press 1–9▏"),
             None => div().child(format!("{}▏", p.query)),
         };
-        let rows = if p.asking.is_some() {
+        let rows = if p.schemes.is_some() {
+            self.scheme_rows(p, cx)
+        } else if p.asking.is_some() {
             vec![div().text_color(dim).child("Enter to run · Esc to go back").into_any_element()]
         } else {
             let matches = p.matches();
@@ -237,9 +405,9 @@ impl CanvasView {
                             .px_2()
                             .py_1()
                             .rounded(px(5.))
-                            .when(selected, |d| d.bg(rgb(0x313244)))
+                            .when(selected, |d| d.bg(rgb(theme::t().surface_hi)))
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(0x313244)))
+                            .hover(|d| d.bg(rgb(theme::t().surface_hi)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                 v.choose(entry, cx);
                                 cx.stop_propagation();
@@ -252,8 +420,8 @@ impl CanvasView {
                                     .text_color(if k < 9 { accent } else { dim })
                                     .child(if k < 9 { format!("{}", k + 1) } else { String::new() }),
                             )
-                            .child(div().flex_1().child(entry.title))
-                            .child(div().text_color(dim).child(entry.keys))
+                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(entry.title))
+                            .child(div().flex_none().flex().gap_1().children(entry.keys.split_whitespace().map(super::windows::key_chip)))
                             .into_any_element()
                     })
                     .collect()
@@ -270,20 +438,29 @@ impl CanvasView {
                 .child(
                     div()
                         .w(px(520.))
+                        .max_w(px((self.last_viewport.0 - 32.).max(240.)))
                         .p_2()
-                        .rounded(px(10.))
-                        .bg(rgb(0x181825))
+                        .rounded(px(8.))
+                        .bg(rgb(theme::t().panel))
                         .border_1()
-                        .border_color(rgb(0x45475a))
-                        .shadow_lg()
+                        .border_color(rgb(theme::t().border))
                         .text_size(px(13.))
-                        .text_color(rgb(0xcdd6f4))
+                        .text_color(rgb(theme::t().text))
                         .flex()
                         .flex_col()
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().px_2().py_2().border_b_1().border_color(rgb(0x313244)).child(input))
-                        .children(rows),
+                        .child(div().px_2().py_2().border_b_1().border_color(rgb(theme::t().border)).overflow_hidden().whitespace_nowrap().child(input))
+                        .child(
+                            div()
+                                .id("palette-rows")
+                                .flex()
+                                .flex_col()
+                                .max_h(px((self.last_viewport.1 - 70. - super::STATUS_H - 80.).max(120.)))
+                                .overflow_y_scroll()
+                                .track_scroll(&p.scroll)
+                                .children(rows),
+                        ),
                 )
                 .into_any_element(),
         )

@@ -14,6 +14,7 @@ use gpui::{Context, Hsla, rgb};
 
 use super::{CanvasView, NodeKind};
 use crate::camera::CameraFlight;
+use crate::theme;
 
 pub struct Entry {
     pub node: usize,
@@ -42,12 +43,12 @@ pub fn next_after(queue: &[usize], current: Option<usize>) -> Option<usize> {
 pub fn state_color(a: &Attention) -> Option<Hsla> {
     Some(
         rgb(match a.state {
-            Shown::Blocked => 0xf38ba8,
+            Shown::Blocked => theme::t().err,
             // Someone else has it: not the user's.
-            Shown::Done if a.reports_to.is_some() => 0x7f849c,
-            Shown::Done => 0x89b4fa,
-            Shown::Working => 0xa6e3a1,
-            Shown::Waiting => 0xfab387,
+            Shown::Done if a.reports_to.is_some() => theme::t().text_faint,
+            Shown::Done => theme::t().info,
+            Shown::Working => theme::t().ok,
+            Shown::Waiting => theme::t().warn,
             _ => return None,
         })
         .into(),
@@ -86,7 +87,7 @@ pub fn state_label(a: &Attention, name: impl Fn(&Addr) -> String) -> Option<Stri
 impl CanvasView {
     /// Nodes the user parked with a red card: not in the queue, no glow.
     pub(super) fn parked_nodes(&self) -> Vec<usize> {
-        let red = super::hosts::card_color("red");
+        let red = crate::theme::Tone::CardRed;
         self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Card { .. }) && n.accent == red).filter_map(|n| n.pin.map(|p| p.anchor)).collect()
     }
 
@@ -146,6 +147,12 @@ impl CanvasView {
     /// (which marks it seen).
     pub(super) fn fly_to_node(&mut self, nid: usize, cx: &mut Context<Self>) {
         self.restore_maximized();
+        let Some(ni) = self.node_index(nid) else { return };
+        // On another project's canvas: go there first.
+        let project = self.nodes[ni].project.clone();
+        if project != self.project {
+            self.switch_project(project, cx);
+        }
         let Some(ni) = self.node_index(nid) else { return };
         if self.nodes[ni].minimized {
             self.nodes[ni].minimized = false;

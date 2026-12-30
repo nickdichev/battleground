@@ -1,10 +1,21 @@
 //! Source nodes on the canvas (`docs/design/sources.md`,
 //! `docs/design/fleet-viz.md`): each configured source's agents in a
-//! computed "Fleet" region to the right of everything else, grouped in
-//! clusters (by host, then a shared name prefix such as `pr-review-*`).
-//! Nothing here is stored: the layout is recomputed from the source's
-//! model, and an agent the user moved keeps its place until the app
-//! restarts.
+//! "fleet block" (its label, KPI row, and the agents grouped in clusters
+//! by host, then a shared name prefix such as `pr-review-*`).
+//!
+//! - **Widgets are saved per canvas**, as entries `s/<source>/<path>` in
+//!   region documents on this computer's core: `s/portal/fleet` is the
+//!   block (top-left corner), `s/portal/agent/x` an agent placed on its own
+//!   (its centre: agents are drawn at a fixed size on screen). So a block
+//!   or an agent sits in a project or a workspace like any node, and moves
+//!   with the node menu and by dragging.
+//! - **Not placed:** the block starts on the Inbox, right of everything
+//!   else; an agent with no entry of its own is in its source's block.
+//!   Dragging an agent out of the block places it on its own; dropping it
+//!   back onto the block removes its entry. Runs are never saved: they open
+//!   next to their agent, on its canvas.
+//! - Sources can be turned off (`bg-view` `sources_off`): not connected,
+//!   no widgets, no HUD; their entries are kept, not drawn.
 //!
 //! - **Agents change form with zoom** (`fleetviz.rs`): a dot far out, a
 //!   chip with a 24 h sparkline in the middle, the full card (24 h strip,
@@ -13,8 +24,10 @@
 //!   HUD, a toast, ⌘J, `bgr open`): the run's trace streaming, meters, and
 //!   Step in. It stays until closed; an unpinned one is reused by the next
 //!   run opened from the same agent.
-//! - **The HUD** (⌘⇧F) is a strip docked at the top of the window, and a run
-//!   that fails or times out live raises a **toast** for ~9 s.
+//! - **The HUD** is a strip docked at the top of the window, on the
+//!   canvases that hold widgets (or that the user turned it on for, ⌘⇧F),
+//!   collapsible to a pill; there a run that fails or times out live
+//!   raises a **toast** for ~9 s.
 //! - A failed or interrupted run that is its agent's latest needs the user
 //!   (⌘J) until it is seen: its run node focused, or a toast dismissed.
 //! - "Step in" sends `step_in`; the reply's spawn spec becomes an ordinary
@@ -30,11 +43,27 @@ use std::time::{Duration, Instant};
 use battleground_hcclient::{Machine, Spec};
 use battleground_source::viz::{self, Class, FleetViz};
 use battleground_source::{self as source, Model, NodeAddr, Source, Spawn, Status, Update};
-use gpui::{Context, Hsla, Point, Size, point, rgb, size};
-use serde_json::json;
+use battleground_state::{Canvas, NodeRef, NodeWhat, RegionKey};
+use gpui::{Context, Point, Size, point, size};
+use serde_json::{Value, json};
 
-use super::{CanvasView, Node, NodeKind};
+use super::{CanvasView, Drag, Key, Node, NodeKind, writes};
 use crate::camera::{Camera, CameraFlight};
+use crate::theme::Tone;
+
+/// The path of a source's whole fleet as one block (`s/portal/fleet`).
+pub const FLEET_PATH: &str = "fleet";
+/// How long after the app starts it connects its sources anyway, when
+/// `bg-view` (which says which are off) hasn't been read.
+const PREFS_WAIT: Duration = Duration::from_secs(3);
+
+/// Starts a source's client (the config's line, or a scene's fake).
+pub type Maker = Arc<dyn Fn() -> Arc<dyn Source>>;
+
+/// A key of a source's node (an entry `s/<source>/<path>`).
+pub fn is_source_key(k: &Key) -> bool {
+    matches!(k, Key::Node(NodeRef::Source { .. }))
+}
 
 /// Agent slots in world units (centre to centre).
 pub const UX: f32 = 200.;
@@ -108,7 +137,7 @@ pub struct ClusterBox {
     pub needs: usize,
 }
 
-/// The region of one source (world units).
+/// The block of one source (world units).
 #[derive(Clone, Debug)]
 pub struct RegionBox {
     pub source: String,
@@ -117,19 +146,47 @@ pub struct RegionBox {
     pub label: String,
     pub down: bool,
     pub clusters: Vec<ClusterBox>,
+    /// The canvas it is on (`None`: the Inbox), and its node (the header).
+    pub project: Option<RegionKey>,
+    pub anchor: usize,
 }
 
 #[derive(Default)]
 pub struct Fleet {
+    /// The sources connected now (the ones configured and not turned off).
     pub sources: Vec<Arc<dyn Source>>,
+    /// Every configured source, in config order, and how to start it.
+    pub makers: Vec<(String, Maker)>,
+    /// Turned off in Settings (`bg-view` `sources_off`).
+    pub disabled: HashSet<String>,
+    /// `bg-view` was read (or waited for long enough): sources may start.
+    pub prefs_read: bool,
+    /// Per source, which start is current (an older one's updates are dropped).
+    generation: HashMap<String, u64>,
+    tick_started: bool,
     /// Node address → canvas node id.
     pub nodes: HashMap<NodeAddr, usize>,
     /// Runs the user has looked at (in memory: `sources.md`, Open 3).
     pub seen: HashSet<NodeAddr>,
-    /// Where the Fleet region starts (fixed at the first sync).
-    origin: Option<Point<f32>>,
-    /// Per source: its region and cluster boxes, as last drawn.
+    /// Source nodes with an entry of their own (as of the last canvas).
+    pub placed: HashSet<NodeRef>,
+    /// Entries being removed (an agent dropped back onto its block): not
+    /// counted as placed until then.
+    unplacing: HashMap<NodeRef, Instant>,
+    /// A block agent's centre, from its block's top-left corner.
+    pub offsets: HashMap<NodeAddr, Point<f32>>,
+    /// Per source, its block's size from its agents' slots.
+    pub block_size: HashMap<String, Size<f32>>,
+    /// Per source: its block and cluster boxes, as last drawn.
     pub regions: Vec<RegionBox>,
+    /// The HUD is collapsed to a pill (`bg-view` `fleet_hud.collapsed`).
+    pub hud_collapsed: bool,
+    /// The HUD turned on or off per canvas (`bg-view` `fleet_hud.on`, keyed
+    /// as `cameras` is); absent: on where widgets are.
+    pub hud_on: HashMap<String, bool>,
+    /// The Settings overlay is open (⌘,), and where it was drawn.
+    pub settings_open: bool,
+    pub settings_rect: Option<(Point<f32>, Size<f32>)>,
     /// Per source: the model as of the last update (read by every frame;
     /// cloned from the source once per update, not per frame).
     pub models: HashMap<String, Arc<Model>>,
@@ -141,8 +198,6 @@ pub struct Fleet {
     /// Runs seen running: one of them ending failed raises a toast.
     live: HashSet<NodeAddr>,
     pub toasts: Vec<Toast>,
-    /// The HUD is shown (⌘⇧F).
-    pub hud: bool,
     /// Where the HUD and the toasts were drawn (screen), for clicks.
     pub hud_rect: Option<(Point<f32>, Size<f32>)>,
     pub toast_rect: Option<(Point<f32>, Size<f32>)>,
@@ -167,8 +222,8 @@ pub struct Fleet {
 }
 
 /// A run's colour: its outcome, a timeout amber.
-pub fn run_color(r: &source::Run) -> Hsla {
-    super::fleetviz::class_color(viz::class(&r.outcome, r.failure_reason.as_deref()))
+pub fn run_tone(r: &source::Run) -> Tone {
+    super::fleetviz::class_tone(viz::class(&r.outcome, r.failure_reason.as_deref()))
 }
 
 /// Seconds east of UTC on this computer.
@@ -189,19 +244,20 @@ pub fn now_secs() -> f64 {
 }
 
 impl CanvasView {
-    /// Start the configured sources (or the scene's), and follow each.
+    /// Learn the configured sources (or the scene's). They start once
+    /// `bg-view` says which are turned off ([`Self::apply_fleet_view`]), or
+    /// after [`PREFS_WAIT`] without it.
     pub(super) fn init_fleet(&mut self, cx: &mut Context<Self>) {
         self.fleet.tz_offset = local_offset();
         self.fleet.started_ms = Some((now_secs() * 1000.) as u64);
-        self.fleet.hud = true;
         #[cfg(feature = "screenshot")]
         match std::env::var("BG_SHOT_SCENE").as_deref() {
             Ok("fleet") => {
                 let src = Arc::new(scene_source());
                 self.fleet.scene = Some(src.clone());
-                self.fleet.sources.push(src);
+                self.fleet.makers.push(("portal".into(), Arc::new(move || src.clone() as Arc<dyn Source>)));
             }
-            Ok("fleetviz") => {
+            Ok("fleetviz" | "widgets" | "widgets2") => {
                 // The roster fake, in-process, playing; reached as a real
                 // source over a websocket (history request and all).
                 use battleground_source::fake::{FakeFleet, FakeState, fleet_model, play_fleet};
@@ -210,42 +266,131 @@ impl CanvasView {
                     play_fleet(state, 7);
                     let url = f.url();
                     self.fleet.fake = Some(f);
-                    self.fleet.sources.push(Arc::new(source::Client::start("portal", source::Endpoint::Url { url, token: None })));
+                    let make = move || Arc::new(source::Client::start("portal", source::Endpoint::Url { url: url.clone(), token: None })) as Arc<dyn Source>;
+                    self.fleet.makers.push(("portal".into(), Arc::new(make)));
                 }
             }
             _ => {}
         }
-        if self.fleet.sources.is_empty() {
+        if self.fleet.makers.is_empty() {
             for e in &crate::settings::get().sources {
-                self.fleet.sources.push(Arc::new(source::start(e)));
+                let e = e.clone();
+                self.fleet.makers.push((e.name.clone(), Arc::new(move || Arc::new(source::start(&e)) as Arc<dyn Source>)));
             }
         }
-        for src in self.fleet.sources.clone() {
-            let updates = src.subscribe();
-            let name = src.name().to_string();
-            cx.spawn(async move |this, cx| {
-                while let Ok(first) = updates.recv().await {
-                    // A burst is one rebuild; each update is still looked at.
-                    let mut batch = vec![first];
-                    while let Ok(u) = updates.try_recv() {
-                        batch.push(u);
-                    }
-                    if this
-                        .update(cx, |v, cx| {
-                            v.fleet_updates(&name, &batch, cx);
-                            v.sync_fleet();
-                            v.refetch_evicted(cx);
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .detach();
+        if self.fleet.makers.is_empty() {
+            return;
         }
-        if !self.fleet.sources.is_empty() {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREFS_WAIT).await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.fleet.prefs_read {
+                    v.fleet.prefs_read = true;
+                    v.start_enabled_sources(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `sources_off` and `fleet_hud` from `bg-view`; on the first read, the
+    /// sources not turned off start.
+    pub(super) fn apply_fleet_view(&mut self, view: &Value, cx: &mut Context<Self>) {
+        if let Some(off) = view.get("sources_off").and_then(Value::as_array) {
+            self.fleet.disabled = off.iter().filter_map(Value::as_str).map(String::from).collect();
+        }
+        if let Some(h) = view.get("fleet_hud") {
+            if let Some(b) = h.get("collapsed").and_then(Value::as_bool) {
+                self.fleet.hud_collapsed = b;
+            }
+            if let Some(m) = h.get("on").and_then(Value::as_object) {
+                self.fleet.hud_on = m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect();
+            }
+        }
+        if !self.fleet.prefs_read {
+            self.fleet.prefs_read = true;
+            self.start_enabled_sources(cx);
+        }
+    }
+
+    /// Save the sources turned off and the HUD's state in `bg-view`.
+    pub(super) fn save_fleet_prefs(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = super::sync::STILL_READING.into();
+            return;
+        };
+        let mut off: Vec<&String> = self.fleet.disabled.iter().collect();
+        off.sort();
+        let off = Value::from(off.into_iter().map(|s| Value::from(s.as_str())).collect::<Vec<_>>());
+        let on: serde_json::Map<String, Value> = self.fleet.hud_on.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect();
+        let hud = json!({"collapsed": self.fleet.hud_collapsed, "on": on});
+        self.run_write(
+            cx,
+            "the view",
+            &[writes::VIEW_LANE.to_string()],
+            async move {
+                s.set_view("sources_off", off).await?;
+                s.set_view("fleet_hud", hud).await
+            },
+            |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("Settings not saved: {}", crate::remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
+            },
+        );
+    }
+
+    fn start_enabled_sources(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<String> = self.fleet.makers.iter().map(|(n, _)| n.clone()).filter(|n| !self.fleet.disabled.contains(n)).collect();
+        for n in names {
+            self.start_source(&n, cx);
+        }
+    }
+
+    /// Connect a configured source and follow it.
+    fn start_source(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.fleet_source(name).is_some() {
+            return;
+        }
+        let Some(make) = self.fleet.makers.iter().find(|(n, _)| n == name).map(|(_, m)| m.clone()) else { return };
+        let src = make();
+        self.fleet.sources.push(src.clone());
+        let order: Vec<String> = self.fleet.makers.iter().map(|(n, _)| n.clone()).collect();
+        self.fleet.sources.sort_by_key(|s| order.iter().position(|n| n == s.name()));
+        let generation = {
+            let g = self.fleet.generation.entry(name.to_string()).or_default();
+            *g += 1;
+            *g
+        };
+        let updates = src.subscribe();
+        let name = name.to_string();
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = updates.recv().await {
+                // A burst is one rebuild; each update is still looked at.
+                let mut batch = vec![first];
+                while let Ok(u) = updates.try_recv() {
+                    batch.push(u);
+                }
+                let current = this.update(cx, |v, cx| {
+                    // Turned off (or started again) since: not this one's.
+                    if v.fleet.generation.get(&name) != Some(&generation) || v.fleet_source(&name).is_none() {
+                        return false;
+                    }
+                    v.fleet_updates(&name, &batch, cx);
+                    v.sync_fleet();
+                    v.refetch_evicted(cx);
+                    cx.notify();
+                    true
+                });
+                if !current.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        if !self.fleet.tick_started {
+            self.fleet.tick_started = true;
             // Time moves on: elapsed times, strips, toasts going away.
             cx.spawn(async move |this, cx| {
                 let mut k: u64 = 0;
@@ -263,7 +408,65 @@ impl CanvasView {
             })
             .detach();
         }
+        // Its saved widgets are read with the canvas.
+        self.canvas_dirty = true;
         self.sync_fleet();
+        self.sync_if_dirty(cx);
+    }
+
+    /// Disconnect a source: its widgets, runs, toasts and HUD go (its saved
+    /// places stay in the documents).
+    fn stop_source(&mut self, name: &str) {
+        self.fleet.sources.retain(|s| s.name() != name);
+        *self.fleet.generation.entry(name.to_string()).or_default() += 1;
+        self.fleet.models.remove(name);
+        self.fleet.viz.remove(name);
+        self.fleet.toasts.retain(|t| t.run.source != name);
+        self.fleet.live.retain(|a| a.source != name);
+        self.fleet.backlog.retain(|a| a.source != name);
+        self.fleet.open_runs.retain(|o| o.addr.source != name);
+        if self.fleet.pending_spawn.as_ref().is_some_and(|(_, a, _)| a.source == name) {
+            self.fleet.pending_spawn = None;
+        }
+        self.sync_fleet();
+    }
+
+    /// Settings: turn a source on or off (saved in `bg-view`).
+    pub(super) fn set_source_enabled(&mut self, name: &str, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.fleet.disabled.remove(name);
+            self.start_source(name, cx);
+            self.status = format!("{}: on", crate::remote::clean(name));
+        } else {
+            self.fleet.disabled.insert(name.to_string());
+            self.stop_source(name);
+            self.status = format!("{}: off (not connected; its widgets are kept for when it is on)", crate::remote::clean(name));
+        }
+        self.save_fleet_prefs(cx);
+    }
+
+    /// The HUD on the canvas on screen: as set there, else where widgets are.
+    pub(super) fn hud_here(&self) -> bool {
+        let key = super::projects::camera_key(self.project.as_ref());
+        self.fleet.hud_on.get(&key).copied().unwrap_or_else(|| self.canvas_has_widgets(self.project.as_ref()))
+    }
+
+    /// A canvas holds a block or an agent of a source that is on.
+    pub(super) fn canvas_has_widgets(&self, p: Option<&RegionKey>) -> bool {
+        self.nodes.iter().any(|n| n.project.as_ref() == p && self.source_node_of(n).is_some_and(|a| a.kind() == "agent" || a.path == FLEET_PATH))
+    }
+
+    /// ⌘⇧F, and Settings: the HUD on or off on this canvas.
+    pub(super) fn set_hud_here(&mut self, on: bool, cx: &mut Context<Self>) {
+        let key = super::projects::camera_key(self.project.as_ref());
+        self.fleet.hud_on.insert(key, on);
+        self.status = format!("Fleet HUD {} on {}", if on { "shown" } else { "hidden" }, self.project_name(self.project.as_ref()));
+        self.save_fleet_prefs(cx);
+    }
+
+    pub(super) fn set_hud_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        self.fleet.hud_collapsed = collapsed;
+        self.save_fleet_prefs(cx);
     }
 
     /// Look at a burst of updates: live runs that end failed raise toasts;
@@ -407,60 +610,178 @@ impl CanvasView {
         }
     }
 
-    /// A node drawn as an agent (dot, chip or card), not a boxed node.
+    /// A node fleetviz draws itself: an agent (dot, chip or card), or a
+    /// block's header (its node: drag it to move the block).
     pub(super) fn is_fleet_agent(&self, n: &Node) -> bool {
-        self.source_node_of(n).is_some_and(|a| a.kind() == "agent")
+        self.source_node_of(n).is_some_and(|a| a.kind() == "agent" || a.path == FLEET_PATH)
     }
 
-    /// Rebuild the source nodes from the models.
-    pub(super) fn sync_fleet(&mut self) {
-        if self.fleet.sources.is_empty() {
-            return;
+    /// A source's entry is drawn only while that source is on.
+    pub(super) fn fleet_hides(&self, what: &NodeWhat) -> bool {
+        matches!(what, NodeWhat::Source { source, .. } if self.fleet_source(source).is_none())
+    }
+
+    /// Which source nodes have an entry of their own, from the canvas read.
+    pub(super) fn fleet_placed_from(&mut self, canvas: &Canvas) {
+        let now = Instant::now();
+        self.fleet.unplacing.retain(|_, t| *t > now);
+        let unplacing = &self.fleet.unplacing;
+        self.fleet.placed = canvas
+            .regions
+            .iter()
+            .flat_map(|g| &g.nodes)
+            .filter(|n| matches!(n.what, NodeWhat::Source { .. }) && !unplacing.contains_key(&n.r))
+            .map(|n| n.r.clone())
+            .collect();
+    }
+
+    /// A source entry read from the documents (`sync_node`): the node
+    /// becomes the source's. An agent's entry is its centre, so it is
+    /// sized from nothing around that point ([`Self::size_fleet_nodes`]).
+    pub(super) fn sync_source_entry(&mut self, ni: usize, source: &str, path: &str, label: Option<&str>, is_new: bool, held: bool) {
+        let addr = NodeAddr::new(source, path);
+        let n = &mut self.nodes[ni];
+        if !matches!(n.kind, NodeKind::Source { .. }) {
+            n.kind = NodeKind::Source { node: addr.clone() };
+            n.title = label.map(crate::remote::clean).filter(|l| !l.is_empty()).unwrap_or_else(|| crate::remote::clean(path));
+            n.badge = Some(crate::remote::clean(source));
+            n.accent = Tone::TextDim;
         }
+        if addr.kind() == "agent" {
+            if is_new || !held {
+                n.size = size(0., 0.);
+            }
+        } else if is_new {
+            n.size = size(450., LABEL_H);
+        }
+        let id = n.id;
+        self.fleet.nodes.insert(addr, id);
+    }
+
+    /// Where the Inbox's block starts when it has no entry: right of
+    /// everything else there (terminals opened from a source node sit with
+    /// the fleet, so they don't count).
+    fn fleet_default_origin(&self) -> Point<f32> {
+        let others = || {
+            self.nodes.iter().filter(|n| n.project.is_none() && n.pin.is_none() && !matches!(n.kind, NodeKind::Source { .. }) && !self.record_of(n).is_some_and(|t| t.labels.contains_key("bg.source")))
+        };
+        let boxes: Vec<(f32, f32, f32)> = match &self.last_canvas {
+            Some(c) => c.regions.iter().filter(|g| !g.home && !g.is_project() && c.project_of(&g.key).is_none()).map(|g| (g.rect.x as f32 + g.rect.w as f32, g.rect.y as f32, 0.)).collect(),
+            None => self.regions.iter().filter(|_| self.project.is_none()).map(|g| (g.pos.x + g.size.width, g.pos.y, 0.)).collect(),
+        };
+        let right = others().map(|n| n.pos.x + n.shown_size().width).chain(boxes.iter().map(|b| b.0)).fold(0f32, f32::max);
+        let top = others().map(|n| n.pos.y).chain(boxes.iter().map(|b| b.1)).fold(f32::MAX, f32::min);
+        point(right + 300., if top == f32::MAX { 0. } else { top })
+    }
+
+    /// A source node by its entry's key, made if it isn't on the canvas.
+    fn ensure_source_node(&mut self, r: &NodeRef, addr: &NodeAddr, title: String, accent: Tone) -> usize {
+        let key = Key::Node(r.clone());
+        if let Some(id) = self.node_by_key(&key)
+            && let Some(i) = self.node_index(id)
+        {
+            let n = &mut self.nodes[i];
+            n.title = title;
+            n.accent = accent;
+            n.badge = Some(addr.source.clone());
+            if !matches!(n.kind, NodeKind::Source { .. }) {
+                n.kind = NodeKind::Source { node: addr.clone() };
+            }
+            self.fleet.nodes.insert(addr.clone(), id);
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let sz = if addr.path == FLEET_PATH { size(450., LABEL_H) } else { size(0., 0.) };
+        let mut n = Node::new(id, title, NodeKind::Source { node: addr.clone() }, point(0., 0.), sz, accent);
+        n.badge = Some(addr.source.clone());
+        n.key = Some(key.clone());
+        self.nodes.push(n);
+        self.node_keys.insert(key, id);
+        self.fleet.nodes.insert(addr.clone(), id);
+        id
+    }
+
+    /// Rebuild the source nodes from the models: each source's block (its
+    /// header node, and the slots of the agents in it), its agents, open runs.
+    pub(super) fn sync_fleet(&mut self) {
         for src in self.fleet.sources.clone() {
             self.fleet.models.insert(src.name().to_string(), src.model_arc());
         }
+        let on: HashSet<String> = self.fleet.sources.iter().map(|s| s.name().to_string()).collect();
+        self.fleet.models.retain(|k, _| on.contains(k));
+        self.fleet.viz.retain(|k, _| on.contains(k));
         self.fleet.viz_dirty = true;
         self.refresh_fleet_viz();
-        // To the right of everything else; when that moves, the fleet moves along.
-        // Terminals opened from a source node (`bg.source`) sit with the fleet.
-        let others = || self.nodes.iter().filter(|n| !matches!(n.kind, NodeKind::Source { .. }) && !self.record_of(n).is_some_and(|t| t.labels.contains_key("bg.source")));
-        let right = others().map(|n| n.pos.x + n.shown_size().width).chain(self.regions.iter().map(|r| r.pos.x + r.size.width)).fold(0f32, f32::max);
-        let top = others().map(|n| n.pos.y).chain(self.regions.iter().map(|r| r.pos.y)).fold(f32::MAX, f32::min);
-        let origin = point(right + 300., if top == f32::MAX { 0. } else { top });
-        if let Some(old) = self.fleet.origin
-            && old != origin
-        {
-            let d = point(origin.x - old.x, origin.y - old.y);
-            for n in self.nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Source { .. })) {
-                n.pos = point(n.pos.x + d.x, n.pos.y + d.y);
-            }
-        }
-        self.fleet.origin = Some(origin);
-        let mut want: HashSet<NodeAddr> = HashSet::new();
+        let now = Instant::now();
+        let origin = self.fleet_default_origin();
         let mut y = origin.y;
+        let mut want: HashSet<NodeAddr> = HashSet::new();
+        self.fleet.offsets.clear();
         for src in self.fleet.sources.clone() {
             let name = src.name().to_string();
             let Some(v) = self.fleet_viz(&name) else { continue };
-            let top = y;
-            let mut x = origin.x + PAD;
-            let row_top = top + LABEL_H + KPI_H + 16.;
+            // The block's header.
+            let aref = NodeRef::source(&name, FLEET_PATH);
+            let aaddr = NodeAddr::new(&name, FLEET_PATH);
+            want.insert(aaddr.clone());
+            let aid = self.ensure_source_node(&aref, &aaddr, format!("{name} · fleet"), Tone::Info);
+            // Slots of the agents with no entry of their own, from its corner.
+            let row_top = LABEL_H + KPI_H + 16.;
+            let mut x = PAD;
             let mut bottom = row_top + UY;
             for c in &v.clusters {
-                let cols = if c.agents.len() > 3 { 2 } else { 1 };
-                let rows = c.agents.len().div_ceil(cols);
-                for (k, &ai) in c.agents.iter().enumerate() {
-                    let a = &v.agents[ai];
-                    let addr = NodeAddr::new(&name, &a.path);
-                    want.insert(addr.clone());
-                    let center = point(x + CPAD + UX * ((k % cols) as f32 + 0.5), row_top + CLABEL + UY * ((k / cols) as f32 + 0.5));
-                    let accent = super::fleetviz::state_color(a.state);
-                    self.upsert_source_node(addr, a.name.clone(), accent, center, &name);
+                let members: Vec<usize> = c.agents.iter().copied().filter(|&ai| !self.fleet.placed.contains(&NodeRef::source(&name, &v.agents[ai].path))).collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let cols = if members.len() > 3 { 2 } else { 1 };
+                let rows = members.len().div_ceil(cols);
+                for (k, &ai) in members.iter().enumerate() {
+                    let off = point(x + CPAD + UX * ((k % cols) as f32 + 0.5), row_top + CLABEL + UY * ((k / cols) as f32 + 0.5));
+                    self.fleet.offsets.insert(NodeAddr::new(&name, &v.agents[ai].path), off);
                 }
                 x += cols as f32 * UX + 2. * CPAD + CLUSTER_GAP;
                 bottom = bottom.max(row_top + CLABEL + rows as f32 * UY + CPAD);
             }
-            y = bottom + 80.;
+            let bsize = size((x - CLUSTER_GAP + PAD).max(450.), bottom + PAD);
+            self.fleet.block_size.insert(name.clone(), bsize);
+            // No entry: on the Inbox, below the blocks before it.
+            if !self.fleet.placed.contains(&aref)
+                && let Some(i) = self.node_index(aid)
+                && !self.nodes[i].held(now)
+                && !self.fleet_moving().contains(&aid)
+            {
+                let n = &mut self.nodes[i];
+                n.pos = point(origin.x, y);
+                n.auto_at = n.pos;
+                n.region = None;
+                n.project = None;
+                n.saved.pos = None;
+                y += bsize.height + 80.;
+            }
+            for a in &v.agents {
+                let r = NodeRef::source(&name, &a.path);
+                let addr = NodeAddr::new(&name, &a.path);
+                want.insert(addr.clone());
+                let id = self.ensure_source_node(&r, &addr, a.name.clone(), super::fleetviz::state_tone(a.state));
+                if !self.fleet.placed.contains(&r)
+                    && let Some(i) = self.node_index(id)
+                    && !self.nodes[i].held(now)
+                {
+                    let n = &mut self.nodes[i];
+                    n.region = None;
+                    n.saved.pos = None;
+                }
+            }
+        }
+        // Placed agents their source no longer lists: kept, drawn as gone.
+        for r in &self.fleet.placed {
+            if let NodeRef::Source { source, path } = r
+                && on.contains(source)
+            {
+                want.insert(NodeAddr::new(source.as_str(), path.as_str()));
+            }
         }
         self.refresh_run_timeouts();
         // Open run nodes: kept until closed; title and colour follow the run.
@@ -469,16 +790,16 @@ impl CanvasView {
             let r = self.fleet_model(&o.addr.source).and_then(|m| m.runs.get(&o.addr.path).cloned());
             if let (Some(i), Some(r)) = (self.node_index(o.node), r) {
                 self.nodes[i].title = format!("{} · run {}", r.agent, short_run(&r.id));
-                self.nodes[i].accent = run_color(&r);
+                self.nodes[i].accent = run_tone(&r);
             }
         }
-        let gone: Vec<NodeAddr> = self.fleet.nodes.keys().filter(|k| !want.contains(*k)).cloned().collect();
-        for k in gone {
-            if let Some(id) = self.fleet.nodes.remove(&k) {
-                self.fleet.open_runs.retain(|o| o.node != id);
-                self.remove_node(id);
-            }
+        let gone: Vec<usize> = self.nodes.iter().filter(|n| self.source_node_of(n).is_some_and(|a| !want.contains(a))).map(|n| n.id).collect();
+        for id in gone {
+            self.fleet.open_runs.retain(|o| o.node != id);
+            self.remove_node(id);
         }
+        let ids: HashSet<usize> = self.nodes.iter().map(|n| n.id).collect();
+        self.fleet.nodes.retain(|a, id| want.contains(a) && ids.contains(id));
         self.size_fleet_nodes();
     }
 
@@ -496,47 +817,91 @@ impl CanvasView {
         self.fleet.nodes.get(a).and_then(|id| self.node_index(*id))
     }
 
-    /// Add or update an agent node, centred on `center` when new.
-    fn upsert_source_node(&mut self, addr: NodeAddr, title: String, accent: Hsla, center: Point<f32>, src: &str) {
-        if let Some(i) = self.fleet_index(&addr) {
-            let n = &mut self.nodes[i];
-            n.title = title;
-            n.accent = accent;
-            return;
+    /// The node of a source's block (its header).
+    pub(super) fn block_index(&self, source: &str) -> Option<usize> {
+        self.fleet_index(&NodeAddr::new(source, FLEET_PATH))
+    }
+
+    /// Nodes the user is moving right now (they don't follow their block).
+    fn fleet_moving(&self) -> HashSet<usize> {
+        let mut out: HashSet<usize> = HashSet::new();
+        match &self.drag {
+            Some(Drag::Node { index, followers, .. }) => {
+                out.extend(self.nodes.get(*index).map(|n| n.id));
+                out.extend(followers.iter().map(|f| f.0));
+            }
+            Some(Drag::Group { nodes, .. } | Drag::Region { nodes, .. }) => out.extend(nodes.iter().copied()),
+            _ => {}
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut n = Node::new(id, title, NodeKind::Source { node: addr.clone() }, point(center.x - 1., center.y - 1.), size(2., 2.), accent);
-        n.badge = Some(src.to_string());
-        self.nodes.push(n);
-        self.fleet.nodes.insert(addr, id);
+        out.extend(self.glides.iter().flat_map(|g| g.node_ids()));
+        out
+    }
+
+    /// An agent's centre.
+    fn center(n: &Node) -> Point<f32> {
+        point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.)
+    }
+
+    /// Where a node's entry puts it: an agent's centre, else its corner.
+    pub(super) fn entry_at(&self, ni: usize) -> (f64, f64) {
+        let n = &self.nodes[ni];
+        let p = if self.source_node_of(n).is_some_and(|a| a.kind() == "agent") { Self::center(n) } else { n.pos };
+        (p.x as f64, p.y as f64)
     }
 
     /// Agents are drawn at a fixed size on screen per zoom level (like the
     /// mockups): their world size follows the zoom, around their centre.
+    /// Agents in a block sit in their slots, on the block's canvas; runs
+    /// are on their agent's.
     pub(super) fn size_fleet_nodes(&mut self) {
         let z = self.camera.zoom;
         let (w, h) = super::fleetviz::form_px(z);
         let want = size(w / z, h / z);
-        for n in self.nodes.iter_mut().filter(|n| matches!(&n.kind, NodeKind::Source { node } if node.kind() == "agent")) {
+        let moving = self.fleet_moving();
+        let now = Instant::now();
+        let blocks: HashMap<String, (Point<f32>, Option<RegionKey>)> =
+            self.fleet.sources.iter().filter_map(|s| self.block_index(s.name()).map(|i| (s.name().to_string(), (self.nodes[i].pos, self.nodes[i].project.clone())))).collect();
+        let (placed, offsets) = (&self.fleet.placed, &self.fleet.offsets);
+        for n in self.nodes.iter_mut() {
+            let NodeKind::Source { node } = &n.kind else { continue };
+            if node.kind() != "agent" {
+                continue;
+            }
             if n.size != want {
-                let c = point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.);
+                let c = Self::center(n);
                 n.size = want;
                 n.pos = point(c.x - want.width / 2., c.y - want.height / 2.);
+            }
+            let (Some(off), Some((at, project))) = (offsets.get(node), blocks.get(&node.source)) else { continue };
+            if placed.contains(&NodeRef::source(node.source.as_str(), node.path.as_str())) || moving.contains(&n.id) || n.held(now) {
+                continue;
+            }
+            n.pos = point(at.x + off.x - want.width / 2., at.y + off.y - want.height / 2.);
+            n.auto_at = n.pos;
+            n.project = project.clone();
+        }
+        for o in self.fleet.open_runs.clone() {
+            let agent = self.fleet_index(&NodeAddr::new(&o.addr.source, format!("agent/{}", o.agent))).map(|i| self.nodes[i].project.clone());
+            if let (Some(p), Some(i)) = (agent, self.node_index(o.node)) {
+                self.nodes[i].project = p;
             }
         }
     }
 
-    /// The region and cluster boxes, from where the agents are now.
+    /// The block and cluster boxes, from where the block and its agents are now.
     pub(super) fn layout_fleet_boxes(&mut self) {
         let mut out = Vec::new();
         for src in &self.fleet.sources {
             let name = src.name().to_string();
             let Some(v) = self.fleet.viz.get(&name) else { continue };
+            let Some(ai) = self.block_index(&name) else { continue };
+            let anchor = &self.nodes[ai];
             let center_of = |path: &str| {
-                let id = self.fleet.nodes.get(&NodeAddr::new(name.as_str(), path))?;
-                let n = self.nodes.iter().find(|n| n.id == *id)?;
-                Some(point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.))
+                if self.fleet.placed.contains(&NodeRef::source(name.as_str(), path)) {
+                    return None;
+                }
+                let n = self.nodes.get(self.fleet_index(&NodeAddr::new(name.as_str(), path))?)?;
+                (n.project == anchor.project).then(|| Self::center(n))
             };
             let mut clusters = Vec::new();
             for c in &v.clusters {
@@ -551,17 +916,133 @@ impl CanvasView {
                 let y1 = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max) + hy;
                 clusters.push(ClusterBox { pos: point(x0, y0), size: size(x1 - x0, y1 - y0), label: c.label.clone(), live: c.live, needs: c.needs });
             }
-            let Some(origin) = self.fleet.origin else { continue };
-            let top = out.last().map_or(origin.y, |r: &RegionBox| r.pos.y + r.size.height + 80.);
-            let right = clusters.iter().map(|c| c.pos.x + c.size.width).fold(origin.x + 420., f32::max) + PAD;
-            let bottom = clusters.iter().map(|c| c.pos.y + c.size.height).fold(top + LABEL_H + KPI_H + 60., f32::max) + PAD;
+            let origin = anchor.pos;
+            let bs = self.fleet.block_size.get(&name).copied().unwrap_or(size(450., LABEL_H + KPI_H + 60.));
+            let right = clusters.iter().map(|c| c.pos.x + c.size.width + PAD).fold(origin.x + bs.width, f32::max);
+            let bottom = clusters.iter().map(|c| c.pos.y + c.size.height + PAD).fold(origin.y + LABEL_H + KPI_H + 60., f32::max);
             let label = format!("{name} · fleet · {}", match src.status() {
                 Status::Connected => src.describe(),
                 s => s.describe(),
             });
-            out.push(RegionBox { source: name.clone(), pos: point(origin.x, top), size: size(right - origin.x, bottom - top), label, down: !matches!(src.status(), Status::Connected), clusters });
+            out.push(RegionBox {
+                source: name.clone(),
+                pos: origin,
+                size: size(right - origin.x, bottom - origin.y),
+                label,
+                down: !matches!(src.status(), Status::Connected),
+                clusters,
+                project: anchor.project.clone(),
+                anchor: anchor.id,
+            });
+        }
+        // The header node spans the block.
+        for b in &out {
+            if let Some(i) = self.node_index(b.anchor) {
+                self.nodes[i].size = size(b.size.width, LABEL_H);
+            }
         }
         self.fleet.regions = out;
+    }
+
+    /// A drop (or arrange) of a source node, instead of `save_layout`'s:
+    /// an agent dropped on its own block goes back into it (its entry
+    /// removed); any other move is a place on this computer, into the
+    /// workspace under it (one on this core) or the canvas on screen. An
+    /// agent's entry is its centre. Runs are never saved. True when it was
+    /// a source node.
+    pub(super) fn fleet_save(&mut self, ni: usize) -> bool {
+        let Some(addr) = self.source_node_of(&self.nodes[ni]).cloned() else { return false };
+        let Some(Key::Node(r)) = self.nodes[ni].key.clone() else { return true };
+        let Some(s) = self.state.clone() else {
+            self.status = super::sync::STILL_READING.into();
+            return true;
+        };
+        let n = &self.nodes[ni];
+        let id = n.id;
+        let block = addr.path == FLEET_PATH;
+        let placed = self.fleet.placed.contains(&r);
+        let at = if block { n.pos } else { Self::center(n) };
+        let moved = match (block, placed) {
+            (true, true) => n.saved.pos != Some(n.pos),
+            (false, true) => n.saved.pos.is_none_or(|p| (p.x - at.x).abs() > 0.5 || (p.y - at.y).abs() > 0.5),
+            (_, false) => n.pos != n.auto_at,
+        };
+        if !moved {
+            return true;
+        }
+        let name = crate::remote::clean(&n.title);
+        let tx = self.write_errors.clone();
+        if !block
+            && self.fleet.regions.iter().any(|b| b.source == addr.source && b.project == self.project && at.x >= b.pos.x && at.x <= b.pos.x + b.size.width && at.y >= b.pos.y && at.y <= b.pos.y + b.size.height)
+        {
+            // Onto its block: back in its slot.
+            self.nodes[ni].hold_until = None;
+            if let (true, Some(from)) = (placed, self.nodes[ni].region.clone()) {
+                self.fleet.unplacing.insert(r.clone(), Instant::now() + super::sync::HOLD);
+                self.fleet.placed.remove(&r);
+                self.status = format!("{name}: back in the {} fleet", crate::remote::clean(&addr.source));
+                let lanes = [writes::node_lane(&r), writes::region_lane(&from)];
+                self.write_thread("bg-layout", format!("{name} back in its fleet"), &lanes, async move {
+                    if let Err(e) = s.remove_entry(&r, &from).await {
+                        let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
+                    }
+                });
+                self.sync_fleet();
+            }
+            return true;
+        }
+        let target = match s.canvas().drop_target_in(at.x as f64, at.y as f64, self.project.as_ref()) {
+            Some(k) if k.machine.is_local() => k,
+            _ => self.project.clone().unwrap_or_else(|| RegionKey::home(Machine::Local)),
+        };
+        if !block && !placed {
+            self.status = format!("{name} placed on its own (drop it on its fleet to put it back)");
+        }
+        self.nodes[ni].hold_until = Some(Instant::now() + super::sync::HOLD);
+        let lanes = vec![writes::node_lane(&r), writes::region_lane(&target), writes::FLUSH_LANE.to_string()];
+        let pt = (at.x as f64, at.y as f64);
+        let r2 = r.clone();
+        self.write_thread("bg-layout", format!("the place of {name}"), &lanes, async move {
+            if let Err(e) = super::sync::move_to(&s, &r2, &target, pt).await {
+                let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
+            }
+        });
+        self.flush_layout_soon(format!("the place of {name}"), vec![writes::node_lane(&r)]);
+        true
+    }
+
+    /// Settings: put a source's block on the canvas on screen (top left of
+    /// the view), or fly to it when it is here already.
+    pub(super) fn place_fleet_here(&mut self, source: &str, cx: &mut Context<Self>) {
+        let Some(ai) = self.block_index(source) else {
+            self.status = format!("{}: not connected yet", crate::remote::clean(source));
+            return;
+        };
+        if self.nodes[ai].project == self.project {
+            self.go_to_block(source, cx);
+            return;
+        }
+        let at = self.camera.screen_to_world(point(self.sidebar_width() + 60., 90.));
+        self.nodes[ai].pos = at;
+        let (id, here) = (self.nodes[ai].id, self.project_name(self.project.as_ref()));
+        self.status = format!("The {} fleet → {here}", crate::remote::clean(source));
+        self.move_node_to_project(id, self.project.clone(), cx);
+        self.size_fleet_nodes();
+    }
+
+    /// Fly to a source's block (on its canvas).
+    pub(super) fn go_to_block(&mut self, source: &str, cx: &mut Context<Self>) {
+        let Some(ai) = self.block_index(source) else { return };
+        let project = self.nodes[ai].project.clone();
+        if project != self.project {
+            self.switch_project(project, cx);
+        }
+        let Some(ai) = self.block_index(source) else { return };
+        let pos = self.nodes[ai].pos;
+        let bs = self.fleet.regions.iter().find(|b| b.source == source).map(|b| b.size).or_else(|| self.fleet.block_size.get(source).copied()).unwrap_or(size(900., 600.));
+        let target = self.framing(point(pos.x - 40., pos.y - 70.), (bs.width + 80., bs.height + 110.));
+        self.flight = Some(CameraFlight::new(self.camera, target));
+        self.status = format!("{} fleet", crate::remote::clean(source));
     }
 
     /// Whether a source node needs the user, and why: a run node whose run
@@ -621,10 +1102,8 @@ impl CanvasView {
         }
         let m = self.fleet_model(&run.source)?;
         let agent = m.runs.get(&run.path).map(|r| r.agent.clone()).or_else(|| m.history.get(&run.path).map(|h| h.agent.clone()))?;
-        let agent_center = self.fleet_index(&NodeAddr::new(&run.source, format!("agent/{agent}"))).map(|i| {
-            let n = &self.nodes[i];
-            point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.)
-        });
+        let agent_node = self.fleet_index(&NodeAddr::new(&run.source, format!("agent/{agent}")));
+        let project = agent_node.map(|i| self.nodes[i].project.clone()).unwrap_or_else(|| self.project.clone());
         // The agent's unpinned run node is reused.
         let mut at = None;
         if let Some(k) = self.fleet.open_runs.iter().position(|o| o.agent == agent && o.addr.source == run.source && !o.pinned) {
@@ -635,13 +1114,15 @@ impl CanvasView {
             self.fleet.nodes.remove(&o.addr);
             self.remove_node(o.node);
         }
-        let at = at.unwrap_or_else(|| self.free_run_spot(&run.source, agent_center));
+        let at = at.unwrap_or_else(|| self.free_run_spot(&run.source, agent_node));
         let id = self.next_id;
         self.next_id += 1;
         let title = format!("{agent} · run {}", short_run(&run.path));
-        let accent = m.runs.get(&run.path).map(run_color).unwrap_or_else(|| rgb(0x7d8590).into());
+        let accent = m.runs.get(&run.path).map(run_tone).unwrap_or(Tone::TextDim);
         let mut n = Node::new(id, title, NodeKind::Source { node: run.clone() }, at, size(RUN_W, RUN_H), accent);
         n.badge = Some(run.source.clone());
+        // On its agent's canvas.
+        n.project = project;
         self.nodes.push(n);
         self.fleet.nodes.insert(run.clone(), id);
         self.fleet.open_runs.push(OpenRun { addr: run.clone(), node: id, agent, pinned: false, timeout: viz::DEFAULT_TIMEOUT });
@@ -661,12 +1142,20 @@ impl CanvasView {
         }
     }
 
-    /// Right of the source's region, level with the agent, below other run nodes there.
-    fn free_run_spot(&self, src: &str, agent_center: Option<Point<f32>>) -> Point<f32> {
-        let r = self.fleet.regions.iter().find(|r| r.source == src);
-        let x = r.map_or(0., |r| r.pos.x + r.size.width + 60.);
-        let mut y = agent_center.map_or(r.map_or(0., |r| r.pos.y), |c| c.y - 80.);
-        let others: Vec<(f32, f32)> = self.fleet.open_runs.iter().filter_map(|o| self.node_index(o.node)).map(|i| (self.nodes[i].pos.y, self.nodes[i].shown_size().height)).collect();
+    /// Right of the agent's block (an agent placed on its own: right of
+    /// it), level with the agent, below other run nodes on that canvas.
+    fn free_run_spot(&self, src: &str, agent: Option<usize>) -> Point<f32> {
+        let a = agent.map(|i| &self.nodes[i]);
+        let project = a.map_or(self.project.clone(), |n| n.project.clone());
+        let in_block = a.and_then(|n| n.key.as_ref()).is_some_and(|k| matches!(k, Key::Node(r) if !self.fleet.placed.contains(r)));
+        let r = self.fleet.regions.iter().find(|r| r.source == src).filter(|_| in_block || a.is_none());
+        let x = match (r, a) {
+            (Some(r), _) => r.pos.x + r.size.width + 60.,
+            (None, Some(n)) => n.pos.x + n.size.width + 60.,
+            (None, None) => 0.,
+        };
+        let mut y = a.map_or(r.map_or(0., |r| r.pos.y), |n| Self::center(n).y - 80.);
+        let others: Vec<(f32, f32)> = self.fleet.open_runs.iter().filter_map(|o| self.node_index(o.node)).filter(|&i| self.nodes[i].project == project).map(|i| (self.nodes[i].pos.y, self.nodes[i].shown_size().height)).collect();
         while let Some((oy, oh)) = others.iter().find(|(oy, oh)| y < oy + oh + 30. && y + RUN_H + 30. > *oy).copied() {
             y = oy + oh + 40.;
         }
@@ -737,15 +1226,24 @@ impl CanvasView {
         let addr = NodeAddr::new(src, path);
         match addr.kind() {
             "run" => self.open_run_and_fly(&addr, cx),
-            "agent" => self.fly_to_agent(&addr),
+            "agent" => self.fly_to_agent(&addr, cx),
             _ => self.status = format!("bgr open: {} isn't a run or an agent", crate::remote::clean(node)),
         }
         cx.notify();
     }
 
-    /// A HUD segment: pan and zoom to the agent (its card).
-    pub(super) fn fly_to_agent(&mut self, agent: &NodeAddr) {
+    /// A HUD segment, the sidebar, ⌘K: pan and zoom to the agent (its
+    /// card), on its canvas.
+    pub(super) fn fly_to_agent(&mut self, agent: &NodeAddr, cx: &mut Context<Self>) {
         let Some(i) = self.fleet_index(agent) else { return };
+        let project = self.nodes[i].project.clone();
+        if project != self.project {
+            self.switch_project(project, cx);
+            self.size_fleet_nodes();
+        }
+        let Some(i) = self.fleet_index(agent) else { return };
+        let id = self.nodes[i].id;
+        self.set_focused_node(Some(id));
         let n = &self.nodes[i];
         let c = point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.);
         let left = self.sidebar_width();

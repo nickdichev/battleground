@@ -1,11 +1,11 @@
 //! Node window controls: minimize (header only), maximize (fill the window),
 //! an orchestrator's "minimize its workers" setting, and the keybinding help.
 
-use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, Size, div, prelude::*, px, rgb, size};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, Size, div, prelude::*, px, rgb, size};
 
-use super::{CanvasView, HEADER_H, STATUS_H};
+use super::{CanvasView, HEADER_H, NODE_HEADER, STATUS_H};
 use crate::camera::Camera;
-use crate::terminal;
+use crate::{terminal, theme};
 
 /// What to put back when a maximized node is restored.
 pub struct Maximized {
@@ -17,55 +17,82 @@ pub struct Maximized {
     viewport: (f32, f32),
 }
 
-/// Shown by `?` / ⌘/. Keep in step with the key handlers.
-pub const KEYS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "Canvas",
-        &[
-            ("scroll · drag empty space", "pan"),
-            ("pinch · ⌘-scroll · wheel", "zoom"),
-            ("F1–F4 · Ctrl+F1–F4", "recall · save a camera spot"),
-        ],
-    ),
-    (
+/// Shown by `?` / ⌘/, one inner list per column: (section, rows of (key
+/// chips, what it does)). Keep in step with the key handlers; commands
+/// without a key are found in the ⌘K palette.
+pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
+    &[
+        (
+            "Canvas",
+            &[
+                (&["scroll"], "Pan"),
+                (&["⌘ scroll"], "Zoom · or pinch"),
+                (&["F1–F4"], "Go to saved view"),
+                (&["⌃F1–F4"], "Save view"),
+                (&["⌘1–⌘9"], "Switch project (⌘1 Inbox)"),
+                (&["Esc"], "Clear selection"),
+            ],
+        ),
+        (
+            "Mouse",
+            &[
+                (&["drag"], "Move by header"),
+                (&["⇧ click"], "Select"),
+                (&["⇧ drag"], "Lasso select"),
+                (&["2× click"], "Maximize · open run"),
+                (&["⋯"], "Rename · move · close"),
+            ],
+        ),
+    ],
+    &[(
         "Nodes",
         &[
-            ("click", "focus (type into a terminal)"),
-            ("drag header · corner", "move · resize (terminals and cards)"),
-            ("⌘M · – (+ restores)", "minimize to the header"),
-            ("⌘↩ · □ · double-click header", "maximize to the window"),
-            ("⌘⇧M · ▼ workers", "minimize this node's workers, now and new ones"),
-            ("🔒 in an orchestrator's header", "its workers move when you drag it"),
-            ("⇧-click header or workspace label · ⇧-drag a lasso", "select agents, cards and workspaces (drag one to move them all)"),
-            ("⌘L then V · H · G · 1–9", "arrange the selection: column · row · tidy grid · N columns"),
-            ("⌘T", "new terminal"),
-            ("⌘W", "close (ends the program); on a card, archive it"),
-            ("📥 · 🗑 in a card's header", "archive (restore from the agents panel) · delete"),
-            ("click a todo item's box", "tick it (⌘K → Add item adds one)"),
-            ("⌘B", "park: red \"don't touch\" card"),
+            (&["⌘T"], "New terminal"),
+            (&["⌘W"], "Close · archive card"),
+            (&["⌘M"], "Minimize"),
+            (&["⌘↩"], "Maximize"),
+            (&["⌘⇧M"], "Minimize workers"),
+            (&["⌘B"], "Blocked card"),
+            (&["⌘L", "V H G"], "Column · row · grid"),
+            (&["⌘L", "1–9"], "N columns"),
         ],
-    ),
-    (
-        "Agents",
-        &[
-            ("⌘J", "jump to the next node that needs you (a failed fleet run opens its run node)"),
-            ("⌘⇧F", "fleet HUD: a strip of every source agent at the top; click one to go there"),
-            ("double-click an agent · its card footer", "open its run node (live, else the one that needs you, else the latest)"),
-            ("⌘W · × on a run node", "close it (Pin keeps it when another run of the agent opens)"),
-            ("⌘\\", "agents panel: machines, workspaces, blocked, done, waiting, working"),
-            ("⟲ resume · resume all", "type an agent's saved resume command (only on a click)"),
-        ],
-    ),
-    (
-        "Workspaces",
-        &[
-            ("drag its label · its corner", "move it with the nodes inside · resize"),
-            ("click · drag the minimap", "move the camera there"),
-        ],
-    ),
-    ("Terminal", &[("⌘C · ⌘V · ⌘A", "copy · paste · select all")]),
-    ("App", &[("⌘K", "command palette: 1–9 run the numbered rows"), ("? (no terminal focused) · ⌘/", "this help"), ("⌘Q", "quit")]),
+    )],
+    &[
+        ("Agents", &[(&["⌘J"], "Next that needs you"), (&["⌘⇧F"], "Fleet strip"), (&["⌘\\"], "Agents panel")]),
+        ("Terminal", &[(&["⌘C"], "Copy"), (&["⌘V"], "Paste"), (&["⌘A"], "Select all")]),
+        ("App", &[(&["⌘K"], "Commands"), (&["⌘/", "?"], "This help"), (&["⌘Q"], "Quit")]),
+    ],
 ];
+
+/// A node header button: faint until the header is hovered, brighter (in
+/// `hover`, on a faint wash) under the pointer; `active` ones in the accent.
+pub(super) fn header_button(text: impl Into<gpui::SharedString>, z: f32, active: bool, hover: u32) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(5. * z))
+        .rounded(px(4. * z))
+        .text_size(px(12. * z))
+        .text_color(if active { theme::c(theme::t().accent) } else { theme::c(theme::t().text_faint) })
+        .when(!active, |d| d.group_hover(NODE_HEADER, |s| s.text_color(rgb(theme::t().text_dim))))
+        .cursor_pointer()
+        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::t().surface_hi)))
+        .child(text.into())
+}
+
+/// A key drawn as a small flat chip.
+pub(super) fn key_chip(text: &str) -> gpui::Div {
+    div()
+        .flex_none()
+        .min_w(px(20.))
+        .px(px(5.))
+        .rounded(px(4.))
+        .bg(rgb(theme::t().surface_hi))
+        .text_size(px(11.5))
+        .text_color(rgb(theme::t().text))
+        .flex()
+        .justify_center()
+        .child(text.to_string())
+}
 
 impl CanvasView {
     pub(super) fn toggle_minimize(&mut self, node_id: usize) {
@@ -176,16 +203,10 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let maximized = self.maximized.as_ref().is_some_and(|m| m.node == id);
+        // A close or delete (×) turns red under the pointer.
         let button = |text: String, active: bool| {
-            div()
-                .flex_none()
-                .px(px(5. * z))
-                .rounded(px(4. * z))
-                .text_size(px(12. * z))
-                .text_color(if active { Hsla::from(rgb(0xf9e2af)) } else { Hsla::from(rgb(0xa6adc8)) })
-                .cursor_pointer()
-                .hover(|d| d.bg(Hsla::from(rgb(0x45475a)).opacity(0.8)))
-                .child(text)
+            let hover = if text == "×" { theme::t().err } else { theme::t().text };
+            header_button(text, z, active, hover)
         };
         let mut out = Vec::new();
         let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize, &mut Context<CanvasView>)| {
@@ -205,18 +226,15 @@ impl CanvasView {
             let on = n.minimize_workers;
             let label = format!("{} {workers} worker{}", if on { "▶" } else { "▼" }, if workers == 1 { "" } else { "s" });
             add(label, on, |v, id, _| v.toggle_minimize_workers(id));
-            let lock = if n.lock_workers { "🔒" } else { "🔓" };
+            let lock = if n.lock_workers { "locked" } else { "lock" };
             add(lock.into(), n.lock_workers, |v, id, _| v.toggle_lock_workers(id));
-        }
-        if n.card.is_some() {
-            add("📥".into(), false, |v, id, cx| v.archive_cards(vec![id], cx));
-            add("🗑".into(), false, |v, id, cx| v.delete_cards(vec![id], cx));
         }
         add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id, _| v.toggle_minimize(id));
         add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id, _| v.toggle_maximize(id));
         if self.source_node_of(n).is_some_and(|a| a.kind() == "run") {
             add("×".into(), false, |v, id, _| v.close_run_node(id));
         }
+        out.extend(self.menu_buttons(i, cx));
         out
     }
 
@@ -251,7 +269,23 @@ impl CanvasView {
 
 
     pub(super) fn render_help(&self) -> AnyElement {
-        let key_color: Hsla = rgb(0xf9e2af).into();
+        let dim = theme::c(theme::t().text_faint);
+        let (_, win_h) = self.last_viewport;
+        let section = |name: &str, rows: &'static [(&'static [&'static str], &'static str)]| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(11.)).text_color(dim).child(name.to_string()))
+                .children(rows.iter().map(|(keys, what)| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(78.)).flex_none().flex().gap_1().children(keys.iter().map(|k| key_chip(k))))
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(*what))
+                }))
+        };
         div()
             .absolute()
             .top_0()
@@ -261,42 +295,41 @@ impl CanvasView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(Hsla::from(rgb(0x11111b)).opacity(0.55))
+            .bg(theme::c(theme::t().bg).opacity(0.6))
             .child(
                 div()
-                    .w(px(560.))
-                    .p_4()
-                    .rounded(px(10.))
-                    .bg(rgb(0x181825))
+                    .id("keys-help")
+                    .w(px(740.))
+                    .max_w(px((self.last_viewport.0 - 32.).max(240.)))
+                    .max_h(px((win_h - STATUS_H - 48.).max(160.)))
+                    .overflow_y_scroll()
+                    .px_5()
+                    .py_4()
+                    .rounded(px(8.))
+                    .bg(rgb(theme::t().panel))
                     .border_1()
-                    .border_color(rgb(0x45475a))
-                    .shadow_lg()
-                    .text_size(px(13.))
-                    .text_color(rgb(0xcdd6f4))
+                    .border_color(rgb(theme::t().border))
+                    .text_size(px(12.5))
+                    .text_color(rgb(theme::t().text_dim))
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_4()
                     .child(
                         div()
                             .flex()
+                            .items_baseline()
                             .justify_between()
-                            .child(div().text_size(px(15.)).child("Keys"))
-                            .child(div().text_color(rgb(0x6c7086)).child("Esc or ? to close")),
+                            .child(div().text_size(px(14.)).text_color(rgb(theme::t().text)).child("Keys"))
+                            .child(div().text_size(px(11.5)).text_color(dim).child("⌘K for every command · Esc to close")),
                     )
-                    .children(KEYS.iter().map(|(section, rows)| {
+                    .child(div().flex().flex_wrap().gap_6().children(KEYS.iter().map(|column| {
                         div()
+                            .w(px(216.))
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(div().text_size(px(11.)).text_color(rgb(0x89b4fa)).child(section.to_uppercase()))
-                            .children(rows.iter().map(|(keys, what)| {
-                                div()
-                                    .flex()
-                                    .gap_3()
-                                    .child(div().w(px(210.)).flex_none().text_color(key_color).child(*keys))
-                                    .child(div().child(*what))
-                            }))
-                    })),
+                            .gap_4()
+                            .children(column.iter().map(|(name, rows)| section(name, rows)))
+                    }))),
             )
             .into_any_element()
     }
