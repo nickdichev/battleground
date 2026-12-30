@@ -697,7 +697,7 @@ impl CanvasView {
             return;
         }
         let pty = Rc::new(HcPty::new(term.clone()));
-        let (cw, ch) = self.cell;
+        let (cw, ch) = self.cell_of(ni);
         let session = match TerminalSession::new(pty.clone(), cols, rows, cw, ch, false) {
             Ok(s) => s,
             Err(e) => {
@@ -713,7 +713,7 @@ impl CanvasView {
             }
         }
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
-            self.nodes[ni].size = self.terminal_node_size(cols, rows);
+            self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
         if self.focused_node.is_none() {
             let id = self.nodes[ni].id;
@@ -768,7 +768,7 @@ impl CanvasView {
                 // Attached again after a reconnect: a fresh first paint follows.
                 Output::Restored => {
                     let (cols, rows) = self.terminals[s].grid_size();
-                    let (cw, ch) = self.cell;
+                    let (cw, ch) = self.cell_of(ni);
                     if let Ok(t) = TerminalSession::new(pty.clone(), cols, rows, cw, ch, false) {
                         self.terminals[s] = t;
                     }
@@ -793,7 +793,7 @@ impl CanvasView {
                     pty.quietly(|| t.resize(cols, rows));
                     let (c, r) = self.terminals[s].grid_size();
                     if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
-                        self.nodes[ni].size = self.terminal_node_size(c, r);
+                        self.nodes[ni].size = self.grid_node_size(ni, c, r);
                     }
                 }
                 Output::Ended(_) => {
@@ -1273,6 +1273,7 @@ impl CanvasView {
     /// ⌘B: drop a red "blocked" card on the focused terminal.
     /// ⌘J: jump to the next node that needs you.
     /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
+    /// ⌘= / ⌘− / ⌘0: the focused terminal's text size.
     /// ⌘/: keybindings.
     pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
@@ -1315,6 +1316,17 @@ impl CanvasView {
                 self.set_hud_here(on, cx);
             }
             (",", false) => self.toggle_settings(),
+            ("=" | "+", _) | ("-", false) | ("0", false) => {
+                let step = match ks.key.as_str() {
+                    "-" => super::windows::TextStep::Smaller,
+                    "0" => super::windows::TextStep::Reset,
+                    _ => super::windows::TextStep::Bigger,
+                };
+                match fid.filter(|&id| self.node_index(id).is_some_and(|i| self.session_of(i).is_some())) {
+                    Some(id) => self.step_text_size(id, step),
+                    None => self.status = "Focus a terminal to change its text size".into(),
+                }
+            }
             ("w", false) if fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
                 if let Some(id) = fid {
                     self.close_run_node(id);

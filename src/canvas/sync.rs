@@ -276,6 +276,13 @@ impl CanvasView {
                 n.addr = Some(a.clone());
                 n.accent = crate::theme::Tone::Ok;
                 n.badge = Some(label);
+                // Its own text size, before anything is sized from its grid.
+                let font = nv.layout.font.map(|f| f as f32);
+                n.saved.font = font;
+                let font_changed = !is_new && !held && n.font != font;
+                if is_new || !held {
+                    n.font = font;
+                }
                 if !matches!(n.kind, NodeKind::Terminal { .. }) {
                     n.title = rec.as_ref().map(|t| t.argv.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default()).filter(|s| !s.is_empty()).unwrap_or_else(|| "terminal".into());
                     let text = match &rec {
@@ -286,7 +293,7 @@ impl CanvasView {
                         },
                     };
                     let g = grid.unwrap_or(hosts::DEFAULT_GRID);
-                    let sz = self.terminal_node_size(g.0, g.1);
+                    let sz = self.grid_node_size(ni, g.0, g.1);
                     let n = &mut self.nodes[ni];
                     n.kind = NodeKind::Placeholder { text };
                     if is_new || !held {
@@ -294,14 +301,15 @@ impl CanvasView {
                     }
                 } else if !held
                     && let Some(g) = grid
-                    && self.nodes[ni].saved.grid != Some(g)
+                    && (self.nodes[ni].saved.grid != Some(g) || font_changed)
                     && self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id)
                     && let NodeKind::Terminal { session } = self.nodes[ni].kind
                 {
-                    // Sized elsewhere (another computer): follow.
-                    self.terminals[session].resize(g.0, g.1);
+                    // Sized elsewhere (another computer): follow, text size too.
+                    let (cw, ch) = self.cell_of(ni);
+                    self.terminals[session].resize_cells(g.0, g.1, cw, ch);
                     let (c, r) = self.terminals[session].grid_size();
-                    self.nodes[ni].size = self.terminal_node_size(c, r);
+                    self.nodes[ni].size = self.grid_node_size(ni, c, r);
                 }
             }
             NodeWhat::Card(c) => {
@@ -653,6 +661,9 @@ impl CanvasView {
                         }
                         if n.lock_workers != n.saved.lock_workers {
                             layout.push(LayoutChange::LockWorkers(n.lock_workers));
+                        }
+                        if n.font != n.saved.font {
+                            layout.push(LayoutChange::Font(n.font.map(f64::from)));
                         }
                         if let NodeKind::Terminal { session } = n.kind
                             && self.maximized.as_ref().is_none_or(|m| m.node != n.id)

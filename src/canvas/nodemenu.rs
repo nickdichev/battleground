@@ -49,6 +49,8 @@ enum View {
     Project,
     /// Typing a new name.
     Rename(String),
+    /// A terminal's text size.
+    Text,
 }
 
 #[derive(Clone)]
@@ -56,6 +58,10 @@ enum Item {
     Rename,
     /// Type into a card: its text, or a new item on a todo card.
     EditCard,
+    /// A terminal's text size: the list of steps.
+    TextSize,
+    /// One step of it (the menu stays open to step again).
+    Text(super::windows::TextStep),
     Move,
     MoveProject,
     Close,
@@ -364,6 +370,10 @@ impl CanvasView {
                 if n.addr.is_some() && n.card.is_none() {
                     out.push(row(Item::Rename, "Rename…", ""));
                 }
+                if self.session_of(ni).is_some() {
+                    let pt = n.font.unwrap_or(crate::terminal::base_font_size());
+                    out.push(row(Item::TextSize, "Text size", &format!("{pt:.0} pt ▸")));
+                }
                 if let (Some(_), NodeKind::Card { todo, .. }) = (&n.card, &n.kind) {
                     out.push(row(Item::EditCard, if *todo { "Add item" } else { "Edit text" }, ""));
                 }
@@ -411,6 +421,15 @@ impl CanvasView {
                     })
                     .collect()
             }
+            View::Text => {
+                use super::windows::TextStep;
+                let base = crate::terminal::base_font_size();
+                vec![
+                    row(Item::Text(TextStep::Bigger), "Bigger", "⌘="),
+                    row(Item::Text(TextStep::Smaller), "Smaller", "⌘−"),
+                    row(Item::Text(TextStep::Reset), &format!("Back to {base:.0} pt"), "⌘0"),
+                ]
+            }
             View::Rename(_) => Vec::new(),
         }
     }
@@ -444,6 +463,8 @@ impl CanvasView {
                 let todo = self.node_index(node).is_some_and(|ni| matches!(self.nodes[ni].kind, NodeKind::Card { todo: true, .. }));
                 self.edit_card(node, if todo { super::cardedit::Editing::NewItem } else { super::cardedit::Editing::Body }, cx);
             }
+            Item::TextSize => self.menu_view(View::Text),
+            Item::Text(step) => self.step_text_size(node, step),
             Item::Move => self.menu_view(View::Move),
             Item::MoveProject => self.menu_view(View::Project),
             Item::Project(p) => {
@@ -529,7 +550,7 @@ impl CanvasView {
             return;
         }
         match ks.key.as_str() {
-            "escape" | "left" if matches!(m.view, View::Move | View::Project) => {
+            "escape" | "left" if matches!(m.view, View::Move | View::Project | View::Text) => {
                 m.view = View::Main;
                 m.cursor = 0;
             }
@@ -543,7 +564,7 @@ impl CanvasView {
             }
             "right" => {
                 let k = m.cursor;
-                if self.menu_rows(self.node_menu.as_ref().expect("open")).get(k).is_some_and(|r| matches!(r.item, Item::Move | Item::MoveProject)) {
+                if self.menu_rows(self.node_menu.as_ref().expect("open")).get(k).is_some_and(|r| matches!(r.item, Item::Move | Item::MoveProject | Item::TextSize)) {
                     self.menu_pick(k, cx);
                 }
             }
@@ -582,6 +603,7 @@ impl CanvasView {
             View::Move => Some("Move to workspace".to_string()),
             View::Project => Some("Move to project".to_string()),
             View::Rename(_) => Some("Rename".to_string()),
+            View::Text => Some(format!("Text size · {:.0} pt", self.nodes[ni].font.unwrap_or(crate::terminal::base_font_size()))),
         };
         let rows = self.menu_rows(m);
         let cursor = m.cursor;
@@ -597,7 +619,7 @@ impl CanvasView {
                     .text_size(px(11.))
                     .text_color(dim)
                     .child(h)
-                    .child(match m.view { View::Move | View::Project => "← Esc", View::Main => "Esc", View::Rename(_) => "Enter · Esc" })
+                    .child(match m.view { View::Move | View::Project | View::Text => "← Esc", View::Main => "Esc", View::Rename(_) => "Enter · Esc" })
                     .into_any_element(),
             );
         }

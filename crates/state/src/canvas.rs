@@ -42,6 +42,8 @@ pub struct Layout {
     pub min: Option<bool>,
     pub min_workers: Option<bool>,
     pub lock_workers: Option<bool>,
+    /// Text size in points; `None`: the viewer's own.
+    pub font: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -308,7 +310,7 @@ pub fn build(s: &Snapshot) -> Canvas {
             r: r.clone(),
             region: Some(view.key.clone()),
             pos: f.entry.pos.map(|p| abs(view.rect, p)),
-            layout: Layout { cols: f.entry.cols, rows: f.entry.rows, min: f.entry.min, min_workers: f.entry.min_workers, lock_workers: f.entry.lock_workers },
+            layout: Layout { cols: f.entry.cols, rows: f.entry.rows, min: f.entry.min, min_workers: f.entry.min_workers, lock_workers: f.entry.lock_workers, font: f.entry.font },
             label: f.entry.label.clone(),
             placed: f.entry.placed,
             what,

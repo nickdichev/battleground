@@ -378,6 +378,23 @@ impl TerminalSession {
         self.dirty = true;
     }
 
+    /// A new cell size (the terminal's own text size) and the grid that
+    /// fits: the program hears the new pixel size along with the new grid.
+    pub fn resize_cells(&mut self, cols: u16, rows: u16, cell_w: f32, cell_h: f32) {
+        let (cols, rows) = (cols.max(10), rows.max(3));
+        if (cols, rows) == (self.cols, self.rows) && (cell_w, cell_h) == (self.cell_w, self.cell_h) {
+            return;
+        }
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.cols = cols;
+        self.rows = rows;
+        let (pw, ph) = reported_cell(cell_w, cell_h);
+        let _ = self.term.resize(cols, rows, pw, ph);
+        self.backend.resize(cols, rows, (cols as u32 * pw) as u16, (rows as u32 * ph) as u16);
+        self.dirty = true;
+    }
+
     /// Report focus changes to the app if it asked for them (mode 1004).
     pub fn set_focus(&mut self, focused: bool) {
         if self.focused == focused {

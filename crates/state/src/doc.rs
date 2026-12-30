@@ -170,6 +170,8 @@ pub struct Entry {
     pub min: Option<bool>,
     pub min_workers: Option<bool>,
     pub lock_workers: Option<bool>,
+    /// Its text size in points (4 to 72); `None`: the viewer's own.
+    pub font: Option<f64>,
     /// When the move that put it here was made; `0`: an automatic entry.
     pub placed: u64,
     pub label: Option<String>,
@@ -197,6 +199,7 @@ impl Entry {
             min: field(o, "min", Value::as_bool)?,
             min_workers: field(o, "min_workers", Value::as_bool)?,
             lock_workers: field(o, "lock_workers", Value::as_bool)?,
+            font: field(o, "font", |v| v.as_f64().filter(|f| f.is_finite()).map(|f| f.clamp(4.0, 72.0)))?,
             placed,
             label: field(o, "label", |v| v.as_str().map(|s| s.chars().take(MAX_LABEL).collect()))?,
         })
@@ -449,6 +452,11 @@ mod tests {
         let ok = Entry::parse(&json!({"x": 1, "y": 2.5, "cols": 5000, "rows": 1, "placed": 7, "label": "x".repeat(100), "new": [1]})).unwrap();
         assert_eq!((ok.pos, ok.cols, ok.rows, ok.placed, ok.label.unwrap().len()), (Some((1.0, 2.5)), Some(1000), Some(2), 7, MAX_LABEL));
         assert_eq!(Entry::parse(&json!({"placed": 0})).unwrap().pos, None);
+        // A text size: clamped to 4–72; not a number makes the entry unusable.
+        assert_eq!(Entry::parse(&json!({"placed": 1, "font": 100})).unwrap().font, Some(72.0));
+        assert_eq!(Entry::parse(&json!({"placed": 1, "font": 15.5})).unwrap().font, Some(15.5));
+        assert_eq!(Entry::parse(&json!({"placed": 1})).unwrap().font, None);
+        assert_eq!(Entry::parse(&json!({"placed": 1, "font": "big"})), None);
         assert_eq!(Entry::parse(&json!({"x": 1e300, "y": -1e300, "placed": 0})).unwrap().pos, Some((MAX_POS, -MAX_POS)));
         assert_eq!(Entry::parse(&json!({"placed": MAX_STAMP})).unwrap().placed, MAX_STAMP);
         for bad in [
