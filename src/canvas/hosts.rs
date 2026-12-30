@@ -298,6 +298,7 @@ impl CanvasView {
             self.camera.zoom = (z as f32).clamp(0.05, 8.0);
             self.view_saved = (self.camera, Instant::now());
         }
+        self.apply_project_view(view);
     }
 
     /// The camera into `bg-view`, at most once a second.
@@ -951,6 +952,7 @@ impl CanvasView {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
                 if let Some(p) = pos {
+                    v.pending_project.insert(a.clone(), v.project.clone());
                     v.pending_pos.insert(a.clone(), p);
                     v.place_new(a, p, cx);
                 }
@@ -970,13 +972,15 @@ impl CanvasView {
         let Some(r) = s.node_of(&a) else { return };
         let (w, h) = (DEFAULT_GRID.0 as f32 * self.cell.0, DEFAULT_GRID.1 as f32 * self.cell.1);
         let center = (p.x as f64 + w as f64 / 2., p.y as f64 + h as f64 / 2.);
+        // Into the project it was made in (the one on screen then).
+        let project = self.pending_project.get(&a).cloned().unwrap_or_else(|| self.project.clone());
         let lanes = [writes::node_lane(&r), writes::FLUSH_LANE.to_string()];
         self.run_write(
             cx,
             format!("the place of {a}"),
             &lanes,
             async move {
-                let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
+                let target = s.canvas().drop_target_in(center.0, center.1, project.as_ref()).unwrap_or_else(|| st::RegionKey::home(a.machine.clone()));
                 s.place(&r, &target, Some((p.x as f64, p.y as f64))).await
             },
             |v, r, _| {
@@ -1120,7 +1124,7 @@ impl CanvasView {
                 let (vw, vh) = self.last_viewport;
                 let p = self.camera.screen_to_world(point(vw / 2. - CARD_SIZE.0 / 2., vh / 2. - CARD_SIZE.1 / 2.));
                 let center = (p.x as f64 + CARD_SIZE.0 as f64 / 2., p.y as f64 + CARD_SIZE.1 as f64 / 2.);
-                let r = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| st::RegionKey::home(Machine::Local));
+                let r = s.canvas().drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| st::RegionKey::home(Machine::Local));
                 let m = r.machine.clone();
                 new.region = Some((r, Some((p.x as f64, p.y as f64))));
                 m
@@ -1284,6 +1288,10 @@ impl CanvasView {
                 if let Some(id) = fid {
                     self.toggle_maximize(id);
                 }
+            }
+            (d, false) if d.len() == 1 && ("1"..="9").contains(&d) => {
+                let k = d.parse::<usize>().unwrap_or(1) - 1;
+                self.switch_to_row(k, cx);
             }
             ("f", true) => {
                 self.fleet.hud = !self.fleet.hud;

@@ -52,6 +52,8 @@ struct Row {
     detail: String,
     group: Group,
     color: Option<Hsla>,
+    /// The project it is in, when that isn't the one on screen.
+    elsewhere: Option<String>,
 }
 
 impl CanvasView {
@@ -75,6 +77,7 @@ impl CanvasView {
         let rects = self
             .nodes
             .iter()
+            .filter(|n| self.shown(n))
             .map(|n| (n.pos, n.shown_size()))
             .chain(self.regions.iter().map(|r| (r.pos, r.size)));
         let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
@@ -133,7 +136,8 @@ impl CanvasView {
                     },
                     None => Group::Unknown,
                 };
-                Some(Row { node: n.id, name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color) })
+                let elsewhere = (n.project != self.project).then(|| self.project_name(n.project.as_ref()));
+                Some(Row { node: n.id, name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color), elsewhere })
             })
             .collect()
     }
@@ -295,6 +299,7 @@ impl CanvasView {
                                 .gap_2()
                                 .child(div().size(px(8.)).flex_none().rounded_full().bg(dot))
                                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(row.name.clone()))
+                                .children(row.elsewhere.clone().map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
                                 .children(row.role.clone().map(|r| {
                                     div()
                                         .px_1()
@@ -340,17 +345,7 @@ impl CanvasView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .px_3()
-                        .pt_3()
-                        .text_size(px(13.))
-                        .text_color(text)
-                        .child("Battleground")
-                        .child(div().text_color(dim).child("⌘K · ⌘\\")),
-                )
+                .children(self.render_projects(cx))
                 .child(header("MACHINES".into(), rgb(0x89b4fa).into()))
                 .children(machines)
                 .child(header("WORKSPACES".into(), rgb(0x89b4fa).into()))
@@ -376,6 +371,7 @@ impl CanvasView {
         let nodes: Vec<(Point<f32>, gpui::Size<f32>, Hsla, bool)> = self
             .nodes
             .iter()
+            .filter(|n| self.shown(n))
             .map(|n| {
                 let att = self.attention_of(n);
                 let color = att

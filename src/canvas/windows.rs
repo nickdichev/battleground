@@ -25,6 +25,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("scroll · drag empty space", "pan"),
             ("pinch · ⌘-scroll · wheel", "zoom"),
             ("F1–F4 · Ctrl+F1–F4", "recall · save a camera spot"),
+            ("⌘1–⌘9 · click in the sidebar", "switch project (⌘1 is the Inbox); each has its own canvas"),
         ],
     ),
     (

@@ -30,6 +30,10 @@ pub enum Cmd {
     ArchiveCards,
     DeleteCards,
     ShowKeys,
+    SwitchProject,
+    NewProject,
+    RenameProject,
+    MoveToProject,
 }
 
 pub struct Entry {
@@ -66,6 +70,10 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
     e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
     e(Cmd::DeleteWorkspace, "Delete workspace in the middle of the view", "", None),
+    e(Cmd::SwitchProject, "Switch project", "⌘1–⌘9", Some("Project (empty: Inbox)")),
+    e(Cmd::NewProject, "New project", "", Some("Project name")),
+    e(Cmd::RenameProject, "Rename project", "", Some("New name for this project")),
+    e(Cmd::MoveToProject, "Move focused node to project", "", Some("Project (empty: Inbox)")),
     e(Cmd::RemoveExited, "Remove exited terminals", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
 ];
@@ -202,6 +210,17 @@ impl CanvasView {
             Cmd::ArchiveCards => self.archive_cards(self.card_targets(), cx),
             Cmd::DeleteCards => self.delete_cards(self.card_targets(), cx),
             Cmd::ShowKeys => self.show_help = true,
+            Cmd::SwitchProject => match self.find_project(&text) {
+                Ok(p) => self.switch_project(p, cx),
+                Err(e) => self.status = e,
+            },
+            Cmd::NewProject => self.create_project(text, cx),
+            Cmd::RenameProject => self.rename_project(text, cx),
+            Cmd::MoveToProject => match (focused, self.find_project(&text)) {
+                (None, _) => self.status = "Focus a node first".into(),
+                (_, Err(e)) => self.status = e,
+                (Some(id), Ok(p)) => self.move_node_to_project(id, p, cx),
+            },
         }
     }
 

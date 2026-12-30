@@ -101,6 +101,26 @@ pub struct Canvas {
     pub pinned: Vec<CardView>,
 }
 
+/// `meta` key naming what a region is; [`KIND_PROJECT`] makes it a project.
+pub const META_KIND: &str = "kind";
+/// `meta.kind` of a project: a frameless region that is its canvas's home.
+pub const KIND_PROJECT: &str = "project";
+/// `meta` key putting a workspace in a project: the project's id (or,
+/// failing that, its name, so `bgr region set project=alpha` works).
+pub const META_PROJECT: &str = "project";
+
+impl RegionView {
+    /// A project: drawn as a canvas of its own, never as a box.
+    pub fn is_project(&self) -> bool {
+        !self.home && self.meta.get(META_KIND).is_some_and(|k| k == KIND_PROJECT)
+    }
+}
+
+/// A new project's `meta`.
+pub fn project_meta() -> BTreeMap<String, String> {
+    BTreeMap::from([(META_KIND.to_string(), KIND_PROJECT.to_string())])
+}
+
 impl Canvas {
     /// Where a node is shown.
     pub fn node(&self, r: &NodeRef) -> Option<&NodeView> {
@@ -111,9 +131,56 @@ impl Canvas {
         self.regions.iter().find(|g| &g.key == k)
     }
 
-    /// The topmost region (not `home`) under a point: where a drop lands.
+    /// The topmost region (not `home`, not a project) under a point,
+    /// whatever project it is in. The app uses [`Canvas::drop_target_in`].
     pub fn drop_target(&self, x: f64, y: f64) -> Option<&RegionKey> {
-        self.regions.iter().rev().find(|g| !g.home && g.rect.contains(x, y)).map(|g| &g.key)
+        self.regions.iter().rev().find(|g| !g.home && !g.is_project() && g.rect.contains(x, y)).map(|g| &g.key)
+    }
+
+    /// The projects, in drawing (creation) order.
+    pub fn projects(&self) -> impl Iterator<Item = &RegionView> {
+        self.regions.iter().filter(|g| g.is_project())
+    }
+
+    /// The project a region belongs to: a project itself; a workspace whose
+    /// `meta.project` names one (by id, on its own core first, then this
+    /// computer's, then anywhere; else by name if only one has it). `None`:
+    /// the Inbox (every `home`, and every workspace in no project).
+    pub fn project_of(&self, k: &RegionKey) -> Option<RegionKey> {
+        let g = self.region(k)?;
+        if g.is_project() {
+            return Some(g.key.clone());
+        }
+        if g.home {
+            return None;
+        }
+        let want = g.meta.get(META_PROJECT)?;
+        let by_id = |m: Option<&Machine>| self.projects().find(|p| &p.key.id == want && m.is_none_or(|m| &p.key.machine == m));
+        if let Some(p) = by_id(Some(&k.machine)).or_else(|| by_id(Some(&Machine::Local))).or_else(|| by_id(None)) {
+            return Some(p.key.clone());
+        }
+        let mut named = self.projects().filter(|p| &p.name == want);
+        match (named.next(), named.next()) {
+            (Some(p), None) => Some(p.key.clone()),
+            _ => None,
+        }
+    }
+
+    /// The project a shown node is in (`None`: the Inbox, unplaced included).
+    pub fn project_of_node(&self, r: &NodeRef) -> Option<RegionKey> {
+        self.project_of(self.node(r)?.region.as_ref()?)
+    }
+
+    /// Where a drop at a point lands on one project's canvas (`None`: the
+    /// Inbox): its topmost workspace there, else the project itself. On the
+    /// Inbox, `None` off every workspace: the node's machine's `home`.
+    pub fn drop_target_in(&self, x: f64, y: f64, project: Option<&RegionKey>) -> Option<RegionKey> {
+        self.regions
+            .iter()
+            .rev()
+            .find(|g| !g.home && !g.is_project() && g.rect.contains(x, y) && self.project_of(&g.key).as_ref() == project)
+            .map(|g| g.key.clone())
+            .or_else(|| project.cloned())
     }
 }
 
@@ -429,6 +496,54 @@ mod tests {
         assert_eq!(by("dddddddd").access, Access::ReadOnly(Why::Unreadable));
         assert_eq!(by("eeeeeeee").access, Access::ReadOnly(Why::DuplicateCoreId));
         assert!(by("eeeeeeee").nodes.is_empty(), "a duplicate core's entries are never used");
+    }
+
+    #[test]
+    fn projects_and_their_workspaces() {
+        let cores = Cores::new(L, [test_machine("box", B)]);
+        let lt1 = format!("t/{L}/t1");
+        let lt2 = format!("t/{L}/t2");
+        let project = |name: &str, nodes: Value| json!({"bg": "region", "v": 1, "name": name, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "meta": {"kind": "project"}, "nodes": nodes});
+        let ws = |name: &str, x: f64, p: Option<&str>| {
+            let mut v = region(name, x, json!({}));
+            if let Some(p) = p {
+                v["meta"] = json!({"project": p});
+            }
+            v
+        };
+        let srcs = [
+            src(Machine::Local, "pppppppp", 1, project("alpha", json!({lt1.clone(): {"x": 5, "y": 6, "placed": 10}}))),
+            src(Machine::Local, "qqqqqqqq", 2, project("beta", json!({}))),
+            src(Machine::Local, "aaaaaaaa", 3, ws("in alpha", 0.0, Some("pppppppp"))),
+            src(Machine::Local, "bbbbbbbb", 4, ws("inbox ws", 0.0, None)),
+            src(Machine::named("box"), "cccccccc", 5, ws("by name", 0.0, Some("beta"))),
+            src(Machine::named("box"), "dddddddd", 6, ws("dangling", 0.0, Some("gone"))),
+            src(Machine::Local, "home", 0, json!({"bg": "region", "v": 1, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "nodes": {lt2.clone(): {"x": 1, "y": 1, "placed": 3}}})),
+        ];
+        let snap = Snapshot { cores, regions: srcs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+        let c = build(&snap);
+        assert_eq!(c.projects().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["alpha", "beta"]);
+        let key = |m: Machine, id: &str| RegionKey::new(m, id);
+        let (alpha, beta) = (key(Machine::Local, "pppppppp"), key(Machine::Local, "qqqqqqqq"));
+        assert_eq!(c.project_of(&alpha), Some(alpha.clone()));
+        assert_eq!(c.project_of(&key(Machine::Local, "aaaaaaaa")), Some(alpha.clone()));
+        assert_eq!(c.project_of(&key(Machine::Local, "bbbbbbbb")), None);
+        assert_eq!(c.project_of(&key(Machine::named("box"), "cccccccc")), Some(beta.clone()), "by name");
+        assert_eq!(c.project_of(&key(Machine::named("box"), "dddddddd")), None, "names no project: the Inbox");
+        assert_eq!(c.project_of(&RegionKey::home(Machine::Local)), None);
+        // Nodes in a project are absolute (its rect is at the origin).
+        assert_eq!(c.node(&NodeRef::parse(&lt1)).unwrap().pos, Some((5.0, 6.0)));
+        assert_eq!(c.project_of_node(&NodeRef::parse(&lt1)), Some(alpha.clone()));
+        assert_eq!(c.project_of_node(&NodeRef::parse(&lt2)), None);
+        // Drops: only the current project's workspaces, else its home.
+        assert_eq!(c.drop_target_in(10.0, 10.0, Some(&alpha)), Some(key(Machine::Local, "aaaaaaaa")));
+        // On the Inbox, the topmost: the one naming no project that exists.
+        assert_eq!(c.drop_target_in(10.0, 10.0, None), Some(key(Machine::named("box"), "dddddddd")));
+        assert_eq!(c.drop_target_in(10.0, 10.0, Some(&beta)), Some(key(Machine::named("box"), "cccccccc")));
+        assert_eq!(c.drop_target_in(-50.0, 10.0, Some(&beta)), Some(beta.clone()));
+        assert_eq!(c.drop_target_in(-50.0, 10.0, None), None);
+        // A project is never a drop target itself (its 1×1 rect at the origin).
+        assert_eq!(c.drop_target(0.5, 0.5).map(|k| k.id.as_str()), Some("dddddddd"));
     }
 
     #[test]

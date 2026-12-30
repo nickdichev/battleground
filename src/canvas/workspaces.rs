@@ -41,6 +41,8 @@ impl CanvasView {
             name: label.clone(),
             color: Some(format!("#{color:06x}")),
             rect: ((c.x - NEW_SIZE.0 / 2.) as f64, (c.y - NEW_SIZE.1 / 2.) as f64, NEW_SIZE.0 as f64, NEW_SIZE.1 as f64),
+            // In the project on screen.
+            meta: self.project.iter().map(|p| (st::META_PROJECT.to_string(), p.id.clone())).collect(),
             ..Default::default()
         };
         self.status = format!("Created workspace {label:?} (drag its label to move it, its corner to resize)");
@@ -49,7 +51,7 @@ impl CanvasView {
         let inside: Vec<(st::NodeRef, (f64, f64))> = self
             .nodes
             .iter()
-            .filter(|n| n.pin.is_none() && n.region.as_ref().is_none_or(|r| r.is_home()))
+            .filter(|n| n.pin.is_none() && self.shown(n) && n.region.as_ref().is_none_or(|r| r.is_home() || Some(r) == self.project.as_ref()))
             .filter(|n| {
                 let s = n.shown_size();
                 let m = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
@@ -104,9 +106,33 @@ impl CanvasView {
                 let label = self.regions[k].label.clone();
                 self.selected_regions.clear();
                 self.status = format!("Deleted workspace {label:?}");
+                // In a project, its members stay in the project, where they
+                // are (a delete alone sends them to their core's home: the Inbox).
+                let project = self.project.clone();
+                let members: Vec<(st::NodeRef, (f64, f64))> = match &project {
+                    Some(_) => self
+                        .nodes_in_region(k)
+                        .into_iter()
+                        .filter_map(|id| self.node_index(id))
+                        .filter_map(|i| match &self.nodes[i].key {
+                            Some(Key::Node(r)) => Some((r.clone(), (self.nodes[i].pos.x as f64, self.nodes[i].pos.y as f64))),
+                            _ => None,
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
                 // Its members move to home: not while a layout flush is out.
-                let lanes = [super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
-                self.run_write(cx, format!("deleting workspace {label}"), &lanes, async move { s.delete_region(&key).await }, |v, r, _| {
+                let mut lanes = vec![super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
+                lanes.extend(members.iter().map(|(r, _)| super::writes::node_lane(r)));
+                let fut = async move {
+                    if let Some(p) = &project {
+                        for (r, at) in members {
+                            s.place(&r, p, Some(at)).await?;
+                        }
+                    }
+                    s.delete_region(&key).await
+                };
+                self.run_write(cx, format!("deleting workspace {label}"), &lanes, fut, |v, r, _| {
                     if let Err(e) = r {
                         v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));
                         v.stop_quitting();

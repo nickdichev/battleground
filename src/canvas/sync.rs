@@ -3,7 +3,7 @@
 //! (one entry per node); a node the user just moved keeps its spot until
 //! the documents agree, or the write is refused and it goes back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{Addr, Machine};
@@ -16,7 +16,7 @@ use crate::remote;
 
 /// How long a change of ours keeps a node where the user put it while
 /// the documents catch up.
-const HOLD: Duration = Duration::from_secs(3);
+pub(super) const HOLD: Duration = Duration::from_secs(3);
 const PLACEHOLDER_SIZE: (f32, f32) = (280., HEADER_H + 64.);
 /// Where nodes in no region start (the old first shell's spot).
 const UNPLACED_AT: (f32, f32) = (80., 260.);
@@ -136,6 +136,8 @@ impl CanvasView {
         let now = Instant::now();
         self.sync_regions(canvas, now);
 
+        // Which project each region is in (`None`: the Inbox).
+        let project_of: HashMap<RegionKey, Option<RegionKey>> = canvas.regions.iter().map(|r| (r.key.clone(), canvas.project_of(&r.key))).collect();
         let mut seen: HashSet<Key> = HashSet::new();
         // New nodes by id (removals below shift indices), with their layout.
         let mut fresh: Vec<(usize, Option<st::Layout>)> = Vec::new();
@@ -147,7 +149,8 @@ impl CanvasView {
             }
             let key = Key::Node(nv.r.clone());
             seen.insert(key.clone());
-            if let Some(ni) = self.sync_node(key, nv, now) {
+            let project = nv.region.as_ref().and_then(|k| project_of.get(k).cloned().flatten());
+            if let Some(ni) = self.sync_node(key, nv, project, now) {
                 let terminal = matches!(nv.what, NodeWhat::Terminal(_));
                 fresh.push((self.nodes[ni].id, terminal.then(|| nv.layout.clone())));
             }
@@ -165,6 +168,7 @@ impl CanvasView {
         let fresh: Vec<usize> = fresh.iter().filter_map(|(id, _)| self.node_index(*id)).collect();
         self.place_auto(&fresh);
         self.link_pins();
+        self.inherit_projects();
         self.attach_missing(cx);
         self.sync_fleet();
         cx.notify();
@@ -179,8 +183,10 @@ impl CanvasView {
             _ => None,
         };
         let gliding: Vec<(usize, Option<RegionKey>)> = self.glides.iter().enumerate().filter_map(|(g, gl)| gl.region().map(|k| (g, key_at(self, k)))).collect();
+        self.sync_projects(canvas);
         let mut out = Vec::new();
-        for r in canvas.regions.iter().filter(|r| !r.home) {
+        // Only the workspaces of the project on screen; projects are canvases, not boxes.
+        for r in canvas.regions.iter().filter(|r| !r.home && !r.is_project() && canvas.project_of(&r.key) == self.project) {
             let old = self.regions.iter().find(|o| o.key == r.key);
             let held = dragging.as_ref() == Some(&r.key) || gliding.iter().any(|(_, k)| k.as_ref() == Some(&r.key)) || old.is_some_and(|o| o.hold_until.is_some_and(|t| t > now));
             let (pos, sz) = match old {
@@ -233,7 +239,7 @@ impl CanvasView {
     }
 
     /// One node from its entry. Returns its index when it is new.
-    fn sync_node(&mut self, key: Key, nv: &NodeView, now: Instant) -> Option<usize> {
+    fn sync_node(&mut self, key: Key, nv: &NodeView, project: Option<RegionKey>, now: Instant) -> Option<usize> {
         let key_for_lane = key.clone();
         let moving = self.moving();
         let existing = self.node_by_key(&key).and_then(|id| self.node_index(id));
@@ -334,6 +340,9 @@ impl CanvasView {
             n.saved.minimized = nv.layout.min.unwrap_or(false);
             n.saved.minimize_workers = nv.layout.min_workers.unwrap_or(false);
             n.saved.lock_workers = nv.layout.lock_workers.unwrap_or(false);
+        }
+        if is_new || !held {
+            n.project = project;
         }
         if held {
             return None;
@@ -523,7 +532,7 @@ impl CanvasView {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(k, n)| *k != i && placed.contains(k) && n.auto && n.region == me.region && n.pin.is_none())
+            .filter(|(k, n)| *k != i && placed.contains(k) && n.auto && n.region == me.region && n.project == me.project && n.pin.is_none())
             .map(|(_, n)| n)
             .collect();
         let heads = peers.iter().filter(|n| self.parent_of(n).and_then(|p| self.terminal_node(&p)).is_none());
@@ -718,7 +727,7 @@ impl CanvasView {
         let sz = n.shown_size();
         let center = (n.pos.x as f64 + sz.width as f64 / 2., n.pos.y as f64 + sz.height as f64 / 2.);
         let machine = n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone())).or_else(|| n.region.as_ref().map(|r| r.machine.clone())).unwrap_or_default();
-        let target = s.canvas().drop_target(center.0, center.1).cloned().unwrap_or_else(|| RegionKey::home(machine));
+        let target = s.canvas().drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| RegionKey::home(machine));
         let name = self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone());
         (target, (n.pos.x as f64, n.pos.y as f64), name)
     }
@@ -764,7 +773,7 @@ pub const STILL_READING: &str = "Still reading the canvas: that change isn't sav
 /// Move a node into `target` at `at`, unless it is shown there already
 /// (then only its spot changes). Decided when the write runs, after the
 /// writes before it on the node's lane.
-async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
+pub(super) async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, at: (f64, f64)) -> Result<(), st::Error> {
     let shown = s.canvas().node(r).map(|v| v.region.clone());
     let same = match &shown {
         Some(Some(g)) => g == target,
