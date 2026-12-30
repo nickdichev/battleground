@@ -41,6 +41,8 @@ enum Item {
     Move,
     MoveProject,
     Close,
+    /// A card, deleted for good (Close archives it).
+    DeleteCard,
     /// `None`: no workspace (the project on screen, or the node's
     /// machine's home on the Inbox).
     Region(Option<RegionKey>),
@@ -269,6 +271,9 @@ impl CanvasView {
                     }
                     out.push(r);
                 }
+                if n.card.is_some() {
+                    out.push(Row { item: Item::DeleteCard, label: "Delete for good".into(), right: String::new(), danger: true });
+                }
                 out
             }
             View::Move => {
@@ -329,6 +334,10 @@ impl CanvasView {
             Item::Close => {
                 self.node_menu = None;
                 self.close_node(node, cx);
+            }
+            Item::DeleteCard => {
+                self.node_menu = None;
+                self.delete_cards(vec![node], cx);
             }
             Item::Region(key) => {
                 self.node_menu = None;

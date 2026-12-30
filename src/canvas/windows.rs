@@ -229,10 +229,6 @@ impl CanvasView {
             let lock = if n.lock_workers { "locked" } else { "lock" };
             add(lock.into(), n.lock_workers, |v, id, _| v.toggle_lock_workers(id));
         }
-        if n.card.is_some() {
-            add("↧".into(), false, |v, id, cx| v.archive_cards(vec![id], cx));
-            add("×".into(), false, |v, id, cx| v.delete_cards(vec![id], cx));
-        }
         add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id, _| v.toggle_minimize(id));
         add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id, _| v.toggle_maximize(id));
         if self.source_node_of(n).is_some_and(|a| a.kind() == "run") {
