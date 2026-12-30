@@ -34,6 +34,8 @@ pub enum Cmd {
     DeskOwnWords,
     /// The focused (or asking) decision card: send it back with a question.
     DeskSendBack,
+    /// The focused (or asking) target card: request staging of a commit.
+    DeployStagingCommit,
     DeleteCards,
     ShowKeys,
     RenameNode,
@@ -94,6 +96,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
     e(Cmd::DeskOwnWords, "Answer focused decision in your own words", "w", Some("Your answer, in your words")),
     e(Cmd::DeskSendBack, "Send focused decision back to its agent", "r", Some("Send back: what the agent should answer first")),
+    e(Cmd::DeployStagingCommit, "Request staging on focused target", "", Some("Request staging: the full commit SHA")),
 ];
 
 /// Every query character appears in the title, in order (case-insensitive).
@@ -385,6 +388,7 @@ impl CanvasView {
                 self.palette = Some(p);
             }
             Cmd::DeskOwnWords | Cmd::DeskSendBack => self.desk_typed(cmd, text, cx),
+            Cmd::DeployStagingCommit => self.deploy_typed(text, cx),
         }
     }
 

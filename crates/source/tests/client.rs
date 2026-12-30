@@ -501,5 +501,43 @@ fn a_deploys_source_holds_its_records_and_takes_pushes() {
 
     let t = read_text(&c, "target/cms-staging", T).unwrap();
     assert!(t.contains("cms-staging"), "{t}");
-    assert!(matches!(c.action("target/cms-staging", "request_staging", json!({})).wait(T), Err(Error::Reply(r)) if r == "unknown_action"));
+    assert!(matches!(c.action("target/cms-staging", "drop_tables", json!({})).wait(T), Err(Error::Reply(r)) if r == "unknown_action"));
+}
+
+// The fake answers actions as deploy-control does, so the app's controls
+// and `bgr action` are tested against the reply shapes they will get: an
+// accepted action names its record, an attempt id sent again joins the
+// first request, release_start is the client's to run, and the fence
+// refuses.
+#[test]
+fn deploys_actions_name_their_record_and_join_a_resent_attempt() {
+    use battleground_source::fakedeploys::{STAGING_DEPLOYMENT, TRAIN_SHA};
+    let f = deploys(None);
+    let c = deploys_client(&f, None, false);
+    c.wait_connected(T).unwrap();
+    let updates = c.subscribe();
+    let args = json!({"commit": TRAIN_SHA, "attempt_id": "bg-test-0001"});
+    let r = c.action("target/cms-staging", "request_staging", args.clone()).wait(T).unwrap();
+    assert!(r.accepted(), "{r:?}");
+    let node = r.extra["node"].as_str().unwrap().to_string();
+    assert!(node.starts_with("request/staging/"), "{node}");
+    next(&updates, |u| matches!(u, Update::Deploy(d) if d.id() == node));
+    let again = c.action("target/cms-staging", "request_staging", args).wait(T).unwrap();
+    assert_eq!(again.extra["node"].as_str(), Some(node.as_str()));
+    assert!(again.message.contains("joined"), "{}", again.message);
+
+    let no_attempt = c.action("target/cms-staging", "request_staging", json!({"commit": TRAIN_SHA})).wait(T).unwrap();
+    assert_eq!((no_attempt.status.as_str(), no_attempt.extra["code"].as_str()), ("refused", Some("validation_failed")));
+    let start = c.action("target/cms-production", "release_start", json!({})).wait(T).unwrap();
+    assert_eq!(start.extra["code"].as_str(), Some("client_runs_it"));
+
+    let cancel = c.action(STAGING_DEPLOYMENT, "cancel", json!({})).wait(T).unwrap();
+    assert!(cancel.accepted(), "{cancel:?}");
+    next(&updates, |u| matches!(u, Update::Deploy(d) if d.id() == STAGING_DEPLOYMENT));
+    assert_eq!(c.model().deployments[STAGING_DEPLOYMENT].state, "cancelling");
+
+    f.state.set_fence(true);
+    next(&updates, |u| matches!(u, Update::Fence(true)));
+    let fenced = c.action("target/cms-staging", "request_staging", json!({"commit": TRAIN_SHA, "attempt_id": "bg-test-0002"})).wait(T).unwrap();
+    assert_eq!(fenced.extra["code"].as_str(), Some("mutations_fenced"));
 }

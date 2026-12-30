@@ -1,9 +1,9 @@
 //! A Deploys source's records on the canvas (`docs/design/deploys.md`):
 //! deploy-control's targets as status cards in a "Deploys" region under the
 //! Fleet and Desk regions, each unfinished deployment as a step-list node
-//! beside its target. Read-only for now (protocol D1): nothing here sends an
-//! action. The one outward step is a promotion's Review button, which
-//! opens its approval page in the browser, where the passkey ceremony is.
+//! beside its target. Nodes show buttons for the actions their record lists
+//! (`deploys_act.rs`, protocol D2); a promotion's Review button opens its
+//! approval page in the browser, where the passkey ceremony is.
 //!
 //! - **One row per target**, production first: its card, then its unfinished
 //!   deployments (and any finished one `bgr open` asked for, until closed).
@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use battleground_source::deploys::short;
 use battleground_source::{DeployRecord, Deployment, NodeAddr, Promotion, Request, Source, Step, Target, text};
+use serde_json::json;
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, Point, Size, div, point, prelude::*, px, rgb, size};
 
 use super::fleetviz::{MONO, pal};
@@ -394,13 +395,13 @@ impl CanvasView {
             return div().flex_1().p(px(14. * z)).child(mono(12., pal::dim()).child("no longer in the source's snapshot")).into_any_element();
         };
         let body = match addr.kind() {
-            "deployment" => m.deployments.get(&addr.path).map(|d| self.deployment_body(d)),
-            _ => m.targets.get(&addr.path).map(|t| self.target_body(&m, t, cx)),
+            "deployment" => m.deployments.get(&addr.path).map(|d| self.deployment_body(&addr, d, cx)),
+            _ => m.targets.get(&addr.path).map(|t| self.target_body(&addr, &m, t, cx)),
         };
         body.unwrap_or_else(|| div().flex_1().p(px(14. * z)).child(mono(12., pal::dim()).child("no longer in the source's snapshot")).into_any_element())
     }
 
-    fn target_body(&self, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
+    fn target_body(&self, addr: &NodeAddr, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
         let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
@@ -435,7 +436,18 @@ impl CanvasView {
         rows.push(row("waits", if t.waits.is_empty() { "none recorded".into() } else { clean(&t.waits.join(", ")) }, pal::dim()).into_any_element());
 
         // Production: the release stepper; staging: the train's requests.
-        let lower: AnyElement = if t.is_production() { self.stepper(m, t, cx) } else { self.request_list(&m.requests_of(&t.name)) };
+        let lower: AnyElement = if t.is_production() { self.stepper(addr, m, t, cx) } else { self.request_list(&m.requests_of(&t.name)) };
+
+        // The card's own actions, and the last reply.
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        if t.actions.iter().any(|a| a == "request_staging") {
+            buttons.push(self.deploy_button(addr, "request_staging", json!({}), "request staging".into(), "Request staging…", cx));
+        }
+        if t.actions.iter().any(|a| a == "release_start") {
+            let open = self.release_terminal(addr).is_some();
+            buttons.push(self.deploy_button(addr, "release_start", json!({}), format!("start a release of {}", t.name), if open { "Release terminal" } else { "Start release" }, cx));
+        }
+        let note = self.deploy_note(addr);
 
         div()
             .flex_1()
@@ -450,11 +462,13 @@ impl CanvasView {
             .child(div().flex_none().flex().gap(u(6.)).children(chips))
             .child(div().flex_none().flex().flex_col().gap(u(4.)).children(rows))
             .child(div().flex_1().min_h_0().overflow_hidden().child(lower))
+            .when_some(note, |d, n| d.child(mono(11., pal::dim()).flex_none().truncate().child(n)))
+            .when(!buttons.is_empty(), |d| d.child(div().flex_none().flex().flex_wrap().gap(u(6.)).children(buttons)))
             .into_any_element()
     }
 
     /// Candidate → promotion → passkey → ship, from the newest records.
-    fn stepper(&self, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
+    fn stepper(&self, addr: &NodeAddr, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
         let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
@@ -505,12 +519,25 @@ impl CanvasView {
             })
             .collect();
         let review = promotion.filter(|p| p.state == "open").and_then(|p| p.review_link().map(String::from));
+        // Prepare a promotion of the newest prepared candidate, when none is on its way.
+        let prepare = candidate
+            .filter(|r| r.state == "prepared" && promotion.is_none() && t.actions.iter().any(|a| a == "promotion_prepare"))
+            .and_then(|r| r.candidate_id.clone())
+            .map(|cand| self.deploy_button(addr, "promotion_prepare", json!({"candidate_id": cand, "action": "promote"}), format!("prepare a promotion of {}", short(&cand)), "Prepare promotion", cx));
+        // Ship an approved promotion.
+        let ship = promotion.filter(|p| p.actions.iter().any(|a| a == "ship")).map(|p| {
+            let node = NodeAddr::new(&addr.source, &p.id);
+            self.deploy_button(&node, "ship", json!({}), format!("ship {} to {}", short(&p.record_id), p.target), "Ship to production", cx)
+        });
+        let ship_note = promotion.and_then(|p| self.deploy_note(&NodeAddr::new(&addr.source, &p.id)));
         div()
             .flex()
             .flex_col()
             .gap(u(5.))
             .child(mono(11., pal::faint()).child("release to production"))
             .children(lines)
+            .when(prepare.is_some() || ship.is_some(), |d| d.child(div().mt(u(4.)).flex().gap(u(6.)).children(prepare).children(ship)))
+            .when_some(ship_note, |d, n| d.child(mono(11., pal::dim()).truncate().child(n)))
             .when_some(review, |d, url| {
                 d.child(
                     div()
@@ -576,7 +603,7 @@ impl CanvasView {
     }
 
     /// A deployment's step list: each step's state, what it is, how long.
-    fn deployment_body(&self, d: &Deployment) -> AnyElement {
+    fn deployment_body(&self, addr: &NodeAddr, d: &Deployment, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
         let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
@@ -624,6 +651,10 @@ impl CanvasView {
             .when_some(d.attention.clone(), |el, a| el.child(mono(11.5, pal::fail()).flex_none().truncate().child(clean(&format!("needs you: {}", a.text)))))
             .child(div().flex_1().min_h_0().overflow_hidden().flex().flex_col().gap(u(3.)).children(steps))
             .child(mono(10.5, pal::faint()).flex_none().child("bookkeeping steps (faint) never change the outcome"))
+            .when_some(self.deploy_note(addr), |el, n| el.child(mono(11., pal::dim()).flex_none().truncate().child(n)))
+            .when(d.actions.iter().any(|a| a == "cancel"), |el| {
+                el.child(div().flex_none().flex().child(self.deploy_button(addr, "cancel", json!({}), format!("cancel this {} deployment", d.deployment_kind), "Cancel deployment", cx)))
+            })
             .into_any_element()
     }
 }

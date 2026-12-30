@@ -26,6 +26,7 @@ mod arrange;
 mod cardedit;
 mod cards;
 mod deploys;
+mod deploys_act;
 mod desk;
 mod fleet;
 mod fleetviz;
@@ -361,6 +362,8 @@ pub struct CanvasView {
     desk: desk::Desk,
     /// Deploys sources' target cards and deployment nodes (`deploys.rs`).
     deploys: deploys::Deploys,
+    /// Their action buttons' state: armed, busy, the last replies (`deploys_act.rs`).
+    deploy_acts: deploys_act::DeployActs,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -540,6 +543,7 @@ impl CanvasView {
             pending_project: HashMap::new(),
             desk: desk::Desk::default(),
             deploys: deploys::Deploys::default(),
+            deploy_acts: deploys_act::DeployActs::default(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
@@ -1800,6 +1804,7 @@ impl Render for CanvasView {
         if maximized.is_none() && self.project.is_none() {
             fleet_regions.extend(self.render_desk_regions());
             fleet_regions.extend(self.render_deploys_regions());
+            fleet_regions.extend(self.render_release_links());
         }
         let hud = self.render_hud(cx);
         let toasts = self.render_toasts(cx);
@@ -2217,9 +2222,28 @@ impl CanvasView {
                 Some(("toast", 1500))
             }
             ("deploys", 5) => {
+                // A first press arms Start release (it is never pressed twice
+                // here: that would run the real deployctl).
                 self.sync_fleet();
                 self.deploys_shot_camera(0.8);
-                Some(("later", 9000))
+                let prod = battleground_source::NodeAddr::new("deploy", "target/cms-production");
+                self.press_deploy(prod, "release_start", serde_json::json!({}), "start a release of cms-production".into(), cx);
+                Some(("armed", 600))
+            }
+            ("deploys", 6) => {
+                // Cancel on the staging deployment, pressed twice: the fake
+                // answers and pushes it cancelling.
+                self.deploy_acts.armed = None;
+                let dep = battleground_source::NodeAddr::new("deploy", battleground_source::fakedeploys::STAGING_DEPLOYMENT);
+                let label = "cancel this staging deployment".to_string();
+                self.press_deploy(dep.clone(), "cancel", serde_json::json!({}), label.clone(), cx);
+                self.press_deploy(dep, "cancel", serde_json::json!({}), label, cx);
+                Some(("cancelled", 1500))
+            }
+            ("deploys", 7) => {
+                self.sync_fleet();
+                self.deploys_shot_camera(0.8);
+                Some(("later", 3000))
             }
             // BG_SHOT_SCENE=fleetvizlive: the fleet visuals of the configured
             // sources (the real console's demo).
