@@ -116,6 +116,14 @@ pub fn list(json: bool) -> Result<()> {
             "token": token,
         });
         match r {
+            Ok(()) if c.topic() == "deploys" => {
+                row["source"] = json!(m.source);
+                row["topic"] = json!("deploys");
+                row["targets"] = json!(m.targets.len());
+                row["deploying"] = json!(m.deployments.values().filter(|d| !d.is_final()).count());
+                row["fenced"] = json!(m.fenced);
+                row["attention"] = json!(m.deploy_attention().into_iter().map(|(id, _, _)| format!("{}:{id}", e.name)).collect::<Vec<_>>());
+            }
             Ok(()) if c.topic() == "queue" => {
                 row["source"] = json!(m.source);
                 row["topic"] = json!("queue");
@@ -141,7 +149,9 @@ pub fn list(json: bool) -> Result<()> {
     for r in &rows {
         let counts = if r["status"] == "connected" {
             let att = r["attention"].as_array().map_or(0, Vec::len);
-            if r["topic"] == "queue" {
+            if r["topic"] == "deploys" {
+                format!("{} targets, {} deploying, {} need attention{}", r["targets"], r["deploying"], att, if r["fenced"] == true { ", restore fence holds" } else { "" })
+            } else if r["topic"] == "queue" {
                 format!("{} open items, {} to answer, {} need attention", r["items"], r["to_answer"], att)
             } else {
                 format!("{} agents, {} live runs, {} need attention", r["agents"], r["live_runs"], att)
@@ -187,7 +197,12 @@ fn no_node(n: &NodeAddr, m: &source::Model) -> anyhow::Error {
         }
         "run" => anyhow!("no run {n}"),
         "item" => anyhow!("no open item {n} (a decided one: `bgr read {n}`)"),
-        k => anyhow!("{n}: {} has no node kind {k:?} that bgr knows (agent, run, item)", n.source),
+        "target" => {
+            let names: Vec<&str> = m.targets.values().map(|t| t.name.as_str()).collect();
+            anyhow!("no target {n} (targets: {})", if names.is_empty() { "none".into() } else { names.join(", ") })
+        }
+        "deployment" | "promotion" | "request" => anyhow!("no {} {n} in the snapshot (an older one: `bgr read {n}`)", n.kind()),
+        k => anyhow!("{n}: {} has no node kind {k:?} that bgr knows (agent, run, item, target, deployment, promotion, request)", n.source),
     }
 }
 
@@ -274,6 +289,44 @@ fn wait_line(m: &source::Model, n: &NodeAddr) -> String {
     }
 }
 
+/// A deploy record's wait is over once it is final: a deployment
+/// finished, a request decided, a promotion no longer `open` (approved
+/// included). `Some((done, ok, line))`; `ok`: it went the way it was for
+/// (succeeded; admitted or prepared; approved or consumed).
+fn deploy_settled(m: &source::Model, n: &NodeAddr) -> Option<(bool, bool, String)> {
+    match n.kind() {
+        "deployment" => m.deployments.get(&n.path).map(|d| (d.is_final(), d.state == "succeeded", format!("{n} {}", text::deployment_status(d)))),
+        "request" => m.requests.get(&n.path).map(|r| (r.is_decided(), matches!(r.state.as_str(), "admitted" | "prepared"), format!("{n} {}", text::request_status(r)))),
+        "promotion" => m.promotions.get(&n.path).map(|p| (p.state != "open", matches!(p.state.as_str(), "approved" | "consumed"), format!("{n} {}", text::promotion_status(p)))),
+        _ => None,
+    }
+}
+
+/// `bgr wait <source>:deployment|request|promotion/<id>`: until it is final.
+fn wait_deploy(c: &Client, n: &NodeAddr, end: Instant, json: bool, want_ok: bool) -> Result<()> {
+    let updates = c.subscribe();
+    if deploy_settled(&c.model(), n).is_none() {
+        // Not in the snapshot: older, or not there at all.
+        return match c.read(&n.path).wait(REPLY) {
+            Ok(_) => bail!("{n} is not in the snapshot, so it finished a while ago (`bgr read {n}` for how)"),
+            Err(_) => Err(no_node(n, &c.model())),
+        };
+    }
+    let Some((ok, line)) = until(c, &updates, end, |m| deploy_settled(m, n).filter(|s| s.0).map(|s| (s.1, s.2))) else {
+        let now = deploy_settled(&c.model(), n).map(|s| s.2).unwrap_or_else(|| n.to_string());
+        bail!("timed out; {}{}", battleground_state::clean(&now), down_note(c));
+    };
+    if json {
+        print_json(&node_json(c, n)?);
+    } else {
+        println!("{}", battleground_state::clean(&line));
+    }
+    if want_ok && !ok {
+        bail!("{n} did not go through (--ok)");
+    }
+    Ok(())
+}
+
 /// Block until `f` gives a value, an update at a time, or `end`.
 fn until<T>(c: &Client, updates: &async_channel::Receiver<Update>, end: Instant, mut f: impl FnMut(&source::Model) -> Option<T>) -> Option<T> {
     loop {
@@ -300,14 +353,20 @@ fn down_note(c: &Client) -> String {
 
 /// `bgr wait <source>:run/<id>` (until it isn't running) or
 /// `<source>:agent/<name>` (until it has no live run).
-pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool) -> Result<()> {
-    if !matches!(n.kind(), "run" | "agent" | "item") {
-        bail!("{n}: bgr waits on runs, agents and items");
+pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool, ok: bool) -> Result<()> {
+    if !matches!(n.kind(), "run" | "agent" | "item" | "deployment" | "request" | "promotion") {
+        bail!("{n}: bgr waits on runs, agents, items, deployments, requests and promotions");
+    }
+    if ok && !matches!(n.kind(), "deployment" | "request" | "promotion") {
+        bail!("--ok is for a deployment, a request or a promotion");
     }
     let end = Instant::now() + timeout;
     let c = connect(e)?;
     if n.kind() == "item" {
         return wait_item(&c, n, end, json);
+    }
+    if matches!(n.kind(), "deployment" | "request" | "promotion") {
+        return wait_deploy(&c, n, end, json, ok);
     }
     let updates = c.subscribe();
     // A run older than the snapshot: ask for it (also: it exists at all).

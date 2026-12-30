@@ -10,7 +10,8 @@ Status: **proposal**. It amends the Plugin System note's runtime decision
 for this kind of plugin; see [Plugins](#how-this-relates-to-the-plugin-notes).
 
 The second source, agent-desk's decision queue (topic `queue`, `item`
-nodes, answered in the app), is `desk.md`.
+nodes, answered in the app), is `desk.md`; the third, deploy-control's
+deploys (topic `deploys`, target cards and deployment nodes), is `deploys.md`.
 
 ## Decisions in one screen
 
@@ -415,8 +416,10 @@ source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_P
 ```
 
 - `url=` or `command=`, not both; `token-env=` only with `url=`.
-- `topic=`: the channel joined, `fleet` (default) or `queue` (agent-desk,
-  `desk.md`).
+- `topic=`: the channel joined, `fleet` (default), `queue` (agent-desk,
+  `desk.md`) or `deploys` (deploy-control, `deploys.md`).
+- `token-in=`: `"query"` (default, `?token=`) or `"header"` (`Authorization:
+  Bearer`, which deploy-control requires); only with `token-env=`.
 - Unknown settings and reserved or repeated names are reported by
   `bgr config check` and in the app's status bar, and the entry is skipped.
 - `BG_SOURCES` is not read; sources come only from the file (they carry

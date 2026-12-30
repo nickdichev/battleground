@@ -125,6 +125,10 @@ impl CanvasView {
             self.close_run_node(node_id);
             return;
         }
+        if self.is_opened_deploy(&self.nodes[ni]) {
+            self.close_deploy_node(node_id);
+            return;
+        }
         if self.nodes[ni].card.is_some() {
             // Cards are archived, not deleted (restore them from the agents panel).
             self.archive_cards(vec![node_id], cx);

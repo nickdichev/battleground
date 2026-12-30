@@ -299,7 +299,8 @@ enum Cmd {
     /// info), until a source's run finishes / agent has no live run, or
     /// until an item is decided or changes state (sent back: reply to it).
     Wait {
-        /// Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>.
+        /// Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>,
+        /// <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>.
         target: String,
         /// States to wait for (default: blocked, done). `waiting` isn't done.
         #[arg(long = "until", value_delimiter = ',')]
@@ -311,6 +312,10 @@ enum Cmd {
         /// JSON anyway).
         #[arg(long)]
         json: bool,
+        /// For a deploy node: exit 1 unless it went through (a deployment
+        /// succeeded, a request admitted or prepared, a promotion approved).
+        #[arg(long)]
+        ok: bool,
     },
     /// Mark a terminal as seen (a counted done becomes idle).
     Seen { target: String },
@@ -670,12 +675,15 @@ fn run(cli: Cli) -> Result<()> {
                 return source::read(&e, &n, *lines, *json);
             }
         }
-        Cmd::Wait { target, until, timeout, json } => {
+        Cmd::Wait { target, until, timeout, json, ok } => {
             if let Some((e, n)) = source::target(target)? {
                 if !until.is_empty() {
                     bail!("--until is for terminals; a source node is waited on until it finishes");
                 }
-                return source::wait(&e, &n, Duration::from_secs(*timeout), *json);
+                return source::wait(&e, &n, Duration::from_secs(*timeout), *json, *ok);
+            }
+            if *ok {
+                bail!("--ok is for a deploy node (<source>:deployment/<id>, …)");
             }
         }
         Cmd::Send { target, text, wait, timeout, json } => {
@@ -924,7 +932,7 @@ fn run(cli: Cli) -> Result<()> {
             let r = (!argv.is_empty()).then_some((argv, cwd));
             Ok(block(c.state.set_restore(&a, r))?)
         }
-        Cmd::Wait { target, until, timeout, json: _ } => {
+        Cmd::Wait { target, until, timeout, json: _, ok: _ } => {
             let a = c.resolve(&target)?;
             let until: Vec<Shown> = if until.is_empty() { vec![Shown::Blocked, Shown::Done] } else { until.iter().map(|s| shown_of(s)).collect::<Result<_>>()? };
             let end = Instant::now() + Duration::from_secs(timeout);
@@ -958,8 +966,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Open { target } => {
             let Some((_, n)) = source::target(&target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
-            if !matches!(n.kind(), "run" | "agent" | "item") {
-                bail!("bgr open shows a run, an agent or an item (got {n})");
+            if !matches!(n.kind(), "run" | "agent" | "item" | "target" | "deployment" | "promotion" | "request") {
+                bail!("bgr open shows a run, an agent, an item or a deploy node (got {n})");
             }
             if !c.machine.is_local() {
                 bail!("bgr open asks the app on this computer; drop --host");

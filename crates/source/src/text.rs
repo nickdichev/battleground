@@ -4,6 +4,7 @@
 
 use serde_json::{Number, Value};
 
+use crate::deploys::{Deployment, Promotion, Request, Target, short};
 use crate::model::{Agent, Event, Item, Model, Run};
 
 /// `2026-12-24 07:00:03Z` from unix seconds.
@@ -254,8 +255,135 @@ pub fn item_text(source: &str, i: &Item, now: f64) -> String {
     s
 }
 
+/// A target's one line: what was observed and how old that is, who owns it.
+pub fn target_status(t: &Target, now: f64) -> String {
+    let mut parts = Vec::new();
+    match &t.observed {
+        Some(o) if o.release.is_some() => parts.push(format!("observed {} {}", short(o.release.as_deref().unwrap_or("")), o.state)),
+        Some(o) => parts.push(format!("observed {}", o.state)),
+        None => parts.push("nothing observed".into()),
+    }
+    match (t.freshness(now), t.observed_age(now)) {
+        ("stale", Some(a)) => parts.push(format!("stale, {} ago", duration(a))),
+        (_, Some(a)) => parts.push(format!("{} ago", duration(a))),
+        _ => {}
+    }
+    if t.owner != "deploy_control" && !t.owner.is_empty() {
+        parts.push(format!("owned by {}", t.owner));
+    }
+    if !t.waits.is_empty() {
+        parts.push(format!("waits: {}", t.waits.join(", ")));
+    }
+    parts.join(" · ")
+}
+
+/// A deployment's one line: `running 3/6 ecs_run_task migrate`, `succeeded in 4m10s`.
+pub fn deployment_status(d: &Deployment) -> String {
+    let (done, all) = d.progress();
+    let mut s = d.state.clone();
+    if !d.is_final() && all > 0 {
+        s.push_str(&format!(" step {}/{all}", (done + 1).min(all)));
+        if let Some(step) = d.current_step() {
+            s.push_str(&format!(" {}{}", step.family, step.subject.as_ref().map(|x| format!(" {x}")).unwrap_or_default()));
+        }
+    }
+    if let (Some(end), Some(start)) = (d.finished(), num(&d.admitted_at).or(num(&d.inserted_at))) {
+        s.push_str(&format!(" in {}", duration(end - start)));
+    }
+    s
+}
+
+pub fn promotion_status(p: &Promotion) -> String {
+    match p.state.as_str() {
+        "open" => "open: waits for a passkey approval".into(),
+        "approved" => "approved: waits to ship".into(),
+        other => other.into(),
+    }
+}
+
+pub fn request_status(r: &Request) -> String {
+    match (&r.refusal, r.outcome_path()) {
+        (Some(why), _) => format!("{}: {why}", r.state),
+        (None, Some(p)) => format!("{} → {p}", r.state),
+        _ => r.state.clone(),
+    }
+}
+
+fn attention_line(s: &mut String, a: &Option<crate::model::AttentionInfo>) {
+    if let Some(a) = a {
+        s.push_str(&format!("attention: {} ({})\n", a.text, a.reason));
+    }
+}
+
+pub fn target_text(m: &Model, source: &str, t: &Target, now: f64) -> String {
+    let mut s = format!("{source}:{} {}{}\n", t.id, t.name, t.environment.as_ref().map(|e| format!(" ({e})")).unwrap_or_default());
+    row(&mut s, "status", target_status(t, now));
+    if let Some(d) = &t.last_deployment {
+        row(&mut s, "last", format!("{} {} {}{}", d.kind, d.state, d.commit.as_deref().map(short).unwrap_or(""), d.requested_by.as_ref().map(|b| format!(" by {b}")).unwrap_or_default()));
+    }
+    for d in m.deployments_of(&t.name).iter().filter(|d| !d.is_final()) {
+        row(&mut s, "deploying", format!("{source}:{} {}", d.id, deployment_status(d)));
+    }
+    for p in m.promotions_of(&t.name) {
+        row(&mut s, "promotion", format!("{source}:{} {}", p.id, promotion_status(p)));
+    }
+    for r in m.requests_of(&t.name).iter().filter(|r| !r.is_decided()) {
+        row(&mut s, "requested", format!("{source}:{} {}", r.id, r.commit().map(short).unwrap_or("")));
+    }
+    s
+}
+
+pub fn deployment_text(source: &str, d: &Deployment) -> String {
+    let mut s = format!("{source}:{} {} {}\n", d.id, d.deployment_kind, d.target);
+    row(&mut s, "state", deployment_status(d));
+    if let Some(c) = &d.commit {
+        row(&mut s, "commit", c);
+    }
+    if let Some(by) = &d.requested_by_id {
+        row(&mut s, "asked by", format!("{}{by}", d.requested_by_kind.as_ref().map(|k| format!("{k}:")).unwrap_or_default()));
+    }
+    attention_line(&mut s, &d.attention);
+    for st in &d.steps {
+        s.push_str(&format!("  {:>2} {:<10} {}{}{}\n", st.position, st.state, st.family, st.subject.as_ref().map(|x| format!(" {x}")).unwrap_or_default(), st.error_code.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()));
+    }
+    s
+}
+
+pub fn promotion_text(source: &str, p: &Promotion) -> String {
+    let mut s = format!("{source}:{} {} {}\n", p.id, p.promotion_action, p.target);
+    row(&mut s, "state", promotion_status(p));
+    if let Some(u) = p.review_link() {
+        row(&mut s, "review", u);
+    }
+    attention_line(&mut s, &p.attention);
+    s
+}
+
+pub fn request_text(source: &str, r: &Request) -> String {
+    let mut s = format!("{source}:{} {} {}\n", r.id, r.request_kind, r.target);
+    row(&mut s, "state", request_status(r));
+    if let Some(c) = r.commit() {
+        row(&mut s, "commit", c);
+    }
+    attention_line(&mut s, &r.attention);
+    s
+}
+
 /// The text view of any node the model has.
 pub fn node_text(m: &Model, source: &str, path: &str) -> Option<String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    if let Some(t) = m.targets.get(path) {
+        return Some(target_text(m, source, t, now));
+    }
+    if let Some(d) = m.deployments.get(path) {
+        return Some(deployment_text(source, d));
+    }
+    if let Some(p) = m.promotions.get(path) {
+        return Some(promotion_text(source, p));
+    }
+    if let Some(r) = m.requests.get(path) {
+        return Some(request_text(source, r));
+    }
     if let Some(i) = m.items.get(path) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         return Some(item_text(source, i, now));

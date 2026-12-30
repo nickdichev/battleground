@@ -24,6 +24,7 @@ use crate::theme;
 mod appearance;
 mod arrange;
 mod cards;
+mod deploys;
 mod desk;
 mod fleet;
 mod fleetviz;
@@ -350,6 +351,8 @@ pub struct CanvasView {
     pending_project: HashMap<Addr, Option<RegionKey>>,
     /// Desk sources' decision cards (`desk.rs`).
     desk: desk::Desk,
+    /// Deploys sources' target cards and deployment nodes (`deploys.rs`).
+    deploys: deploys::Deploys,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -526,6 +529,7 @@ impl CanvasView {
             naming_project: None,
             pending_project: HashMap::new(),
             desk: desk::Desk::default(),
+            deploys: deploys::Deploys::default(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
@@ -1743,6 +1747,7 @@ impl Render for CanvasView {
         // The cards live on the Home canvas, and so does their region.
         if maximized.is_none() && self.project.is_none() {
             fleet_regions.extend(self.render_desk_regions());
+            fleet_regions.extend(self.render_deploys_regions());
         }
         let hud = self.render_hud(cx);
         let toasts = self.render_toasts(cx);
@@ -1942,6 +1947,13 @@ impl CanvasView {
     }
 
     /// Point the camera at the first Desk region at `zoom`.
+    /// Point the camera at the first Deploys region at `zoom`.
+    fn deploys_shot_camera(&mut self, zoom: f32) {
+        self.flight = None;
+        let Some(r) = self.deploys.regions.first() else { return };
+        self.camera = Camera { pos: point(r.pos.x - 30. / zoom - self.sidebar_width() / zoom, r.pos.y - 70. / zoom), zoom };
+    }
+
     fn desk_shot_camera(&mut self, zoom: f32) {
         self.flight = None;
         let Some(r) = self.desk.regions.first() else { return };
@@ -2108,6 +2120,53 @@ impl CanvasView {
                 self.desk_shot_camera(1.0);
                 self.handle_desk_key("w", cx);
                 Some(("own-words", 600))
+            }
+            // BG_SHOT_SCENE=deploys: a fake deploy-control (in-process): the
+            // target cards and deployment nodes, ⌘J, a push that raises a toast.
+            ("deploys", 0) => {
+                self.show_sidebar = false;
+                Some(("connect", 1500))
+            }
+            ("deploys", 1) => {
+                self.sync_fleet();
+                self.demo_fit_all(viewport);
+                Some(("overview", 600))
+            }
+            ("deploys", 2) => {
+                self.deploys_shot_camera(0.8);
+                Some(("cards", 600))
+            }
+            ("deploys", 3) => {
+                // ⌘J: the held deployment or the promotion awaiting a passkey.
+                self.jump_to_next_attention_now(cx);
+                Some(("attention", 1800))
+            }
+            ("deploys", 4) => {
+                // A staging request refused live: a toast.
+                use battleground_source::{DeployRecord, Request};
+                if let Some(f) = &self.fleet.fake {
+                    let now = fleet::now_secs() as u64;
+                    f.state.push_deploy(DeployRecord::Request(Request {
+                        id: "request/staging/0193f0b9-0000-7000-8000-000000000001".into(),
+                        record_id: "0193f0b9-0000-7000-8000-000000000001".into(),
+                        request_kind: "staging".into(),
+                        target: "brand-builder-staging".into(),
+                        state: "refused".into(),
+                        refusal: Some("would_move_backward".into()),
+                        commit_sha: Some("1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".into()),
+                        requested_by_id: Some("nick@example.com".into()),
+                        inserted_at: Some(now.into()),
+                        attention: Some(battleground_source::model::AttentionInfo { reason: "refused".into(), text: "refused: would_move_backward".into(), ..Default::default() }),
+                        ..Request::default()
+                    }));
+                }
+                self.deploys_shot_camera(0.8);
+                Some(("toast", 1500))
+            }
+            ("deploys", 5) => {
+                self.sync_fleet();
+                self.deploys_shot_camera(0.8);
+                Some(("later", 9000))
             }
             // BG_SHOT_SCENE=fleetvizlive: the fleet visuals of the configured
             // sources (the real console's demo).

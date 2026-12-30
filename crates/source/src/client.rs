@@ -545,6 +545,18 @@ fn fail(w: Want, e: Error) {
 fn push(shared: &Shared, f: &Frame) {
     let p = &f.payload;
     match f.event.as_str() {
+        "target" | "deployment" | "promotion" | "request" => {
+            if let Some(r) = crate::DeployRecord::from_push(&f.event, p) {
+                shared.edit(|m| r.clone().apply(m));
+                shared.tell(Update::Deploy(Box::new(r)));
+            }
+        }
+        "fence" => {
+            if let Some(fenced) = p.get("fenced").and_then(Value::as_bool) {
+                shared.edit(|m| m.fenced = fenced);
+                shared.tell(Update::Fence(fenced));
+            }
+        }
         "item" => {
             if let Ok(i) = serde_json::from_value::<Item>(p.get("item").cloned().unwrap_or_default()) {
                 shared.edit(|m| m.upsert_item(i.clone()));

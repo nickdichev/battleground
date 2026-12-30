@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
+use crate::deploys::{Deployment, FINISHED_KEPT, Promotion, Request, Target};
+
 /// Unknown fields, kept as they came.
 pub type Extra = Map<String, Value>;
 
@@ -610,6 +612,29 @@ pub struct Model {
     /// active ones; an `item` push that makes one terminal keeps it here
     /// (at most [`DECIDED_ITEMS`] of those), so a wait sees how it ended.
     pub items: BTreeMap<String, Item>,
+    /// A Deploys source's (topic `deploys`) records, by `id`: every
+    /// registered target, and deployments, promotions and requests. Final
+    /// ones a push brought stay (at most [`FINISHED_KEPT`] of each kind),
+    /// so a wait sees how one ended.
+    pub targets: BTreeMap<String, Target>,
+    pub deployments: BTreeMap<String, Deployment>,
+    pub promotions: BTreeMap<String, Promotion>,
+    pub requests: BTreeMap<String, Request>,
+    /// A Deploys source's restore fence: while it holds, nothing is sent,
+    /// admitted or approved (the source enforces it; controls show it).
+    pub fenced: bool,
+}
+
+/// Drop the oldest of `map`'s finished records past [`FINISHED_KEPT`].
+fn prune_finished<T>(map: &mut BTreeMap<String, T>, finished: impl Fn(&T) -> bool, at: impl Fn(&T) -> f64) {
+    let mut done: Vec<(f64, String)> = map.iter().filter(|(_, v)| finished(v)).map(|(k, v)| (at(v), k.clone())).collect();
+    if done.len() > FINISHED_KEPT {
+        done.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let extra = done.len() - FINISHED_KEPT;
+        for (_, k) in done.into_iter().take(extra) {
+            map.remove(&k);
+        }
+    }
 }
 
 /// The run node path for a raw run id.
@@ -646,6 +671,19 @@ impl Model {
         for i in parse_list::<Item>(v.get("items"), &mut skipped) {
             m.items.insert(i.id.clone(), i);
         }
+        for t in parse_list::<Target>(v.get("targets"), &mut skipped) {
+            m.targets.insert(t.id.clone(), t);
+        }
+        for d in parse_list::<Deployment>(v.get("deployments"), &mut skipped) {
+            m.deployments.insert(d.id.clone(), d);
+        }
+        for p in parse_list::<Promotion>(v.get("promotions"), &mut skipped) {
+            m.promotions.insert(p.id.clone(), p);
+        }
+        for r in parse_list::<Request>(v.get("requests"), &mut skipped) {
+            m.requests.insert(r.id.clone(), r);
+        }
+        m.fenced = v.get("fenced").and_then(Value::as_bool).unwrap_or(false);
         m.skipped = skipped;
         m
     }
@@ -675,6 +713,23 @@ impl Model {
         for (k, i) in old.items {
             if !i.is_active() {
                 self.items.entry(k).or_insert(i);
+            }
+        }
+        // Likewise finished deploy records; an unfinished one the new
+        // snapshot lacks finished unseen (or fell off its page): it goes.
+        for (k, d) in old.deployments {
+            if d.is_final() {
+                self.deployments.entry(k).or_insert(d);
+            }
+        }
+        for (k, p) in old.promotions {
+            if !p.is_active() {
+                self.promotions.entry(k).or_insert(p);
+            }
+        }
+        for (k, r) in old.requests {
+            if r.is_decided() {
+                self.requests.entry(k).or_insert(r);
             }
         }
     }
@@ -783,7 +838,64 @@ impl Model {
         if !self.items.is_empty() {
             v["items"] = serde_json::json!(self.items.values().filter(|i| i.is_active()).collect::<Vec<_>>());
         }
+        if !self.targets.is_empty() {
+            v["fenced"] = serde_json::json!(self.fenced);
+            v["targets"] = serde_json::json!(self.targets.values().collect::<Vec<_>>());
+            v["deployments"] = serde_json::json!(self.deployments.values().collect::<Vec<_>>());
+            v["promotions"] = serde_json::json!(self.promotions.values().collect::<Vec<_>>());
+            v["requests"] = serde_json::json!(self.requests.values().collect::<Vec<_>>());
+        }
         v
+    }
+
+    pub fn upsert_target(&mut self, t: Target) {
+        self.targets.insert(t.id.clone(), t);
+    }
+
+    /// A `deployment` push: an upsert, final ones included (kept, bounded).
+    pub fn upsert_deployment(&mut self, d: Deployment) {
+        self.deployments.insert(d.id.clone(), d);
+        prune_finished(&mut self.deployments, Deployment::is_final, |d| d.finished().unwrap_or(d.inserted()));
+    }
+
+    pub fn upsert_promotion(&mut self, p: Promotion) {
+        self.promotions.insert(p.id.clone(), p);
+        prune_finished(&mut self.promotions, |p| !p.is_active(), Promotion::inserted);
+    }
+
+    pub fn upsert_request(&mut self, r: Request) {
+        self.requests.insert(r.id.clone(), r);
+        prune_finished(&mut self.requests, Request::is_decided, Request::inserted);
+    }
+
+    /// A target's deployments, newest first.
+    pub fn deployments_of(&self, target: &str) -> Vec<&Deployment> {
+        let mut v: Vec<&Deployment> = self.deployments.values().filter(|d| d.target == target).collect();
+        v.sort_by(|a, b| b.inserted().total_cmp(&a.inserted()).then_with(|| b.id.cmp(&a.id)));
+        v
+    }
+
+    /// A target's promotions still on their way (open, approved), newest first.
+    pub fn promotions_of(&self, target: &str) -> Vec<&Promotion> {
+        let mut v: Vec<&Promotion> = self.promotions.values().filter(|p| p.target == target && p.is_active()).collect();
+        v.sort_by(|a, b| b.inserted().total_cmp(&a.inserted()));
+        v
+    }
+
+    /// A target's requests, newest first.
+    pub fn requests_of(&self, target: &str) -> Vec<&Request> {
+        let mut v: Vec<&Request> = self.requests.values().filter(|r| r.target == target).collect();
+        v.sort_by(|a, b| b.inserted().total_cmp(&a.inserted()).then_with(|| b.id.cmp(&a.id)));
+        v
+    }
+
+    /// Deploy records the source flagged for an operator (`attention`), as
+    /// (path, reason, text).
+    pub fn deploy_attention(&self) -> Vec<(String, String, String)> {
+        let d = self.deployments.values().filter_map(|d| d.attention.as_ref().map(|a| (d.id.clone(), a)));
+        let p = self.promotions.values().filter_map(|p| p.attention.as_ref().map(|a| (p.id.clone(), a)));
+        let r = self.requests.values().filter_map(|r| r.attention.as_ref().map(|a| (r.id.clone(), a)));
+        d.chain(p).chain(r).map(|(id, a)| (id, a.reason.clone(), a.text.clone())).collect()
     }
 
     /// An `item` push: an upsert, terminal ones included (kept, at most
@@ -893,6 +1005,18 @@ impl Model {
     pub fn node_json(&self, path: &str) -> Option<Value> {
         if let Some(i) = self.items.get(path) {
             return serde_json::to_value(i).ok();
+        }
+        if let Some(t) = self.targets.get(path) {
+            return serde_json::to_value(t).ok();
+        }
+        if let Some(d) = self.deployments.get(path) {
+            return serde_json::to_value(d).ok();
+        }
+        if let Some(p) = self.promotions.get(path) {
+            return serde_json::to_value(p).ok();
+        }
+        if let Some(r) = self.requests.get(path) {
+            return serde_json::to_value(r).ok();
         }
         if let Some(a) = self.agents.get(path) {
             return serde_json::to_value(a).ok();

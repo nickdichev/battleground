@@ -18,7 +18,7 @@ fn fake(token: Option<&str>) -> FakeFleet {
 }
 
 fn ws(f: &FakeFleet, token: Option<&str>) -> Client {
-    Client::start("portal", Endpoint::Url { url: f.url(), token: token.map(String::from) })
+    Client::start("portal", Endpoint::Url { url: f.url(), token: token.map(String::from), bearer: false })
 }
 
 /// The next update matching `pred`, within `T`.
@@ -371,7 +371,7 @@ fn desk(actor: battleground_source::fakedesk::DeskActor) -> FakeFleet {
 }
 
 fn desk_client(f: &FakeFleet) -> Client {
-    Client::start_on("desk", Endpoint::Url { url: f.url(), token: None }, "queue", None)
+    Client::start_on("desk", Endpoint::Url { url: f.url(), token: None, bearer: false }, "queue", None)
 }
 
 #[test]
@@ -432,4 +432,74 @@ fn an_agent_replies_to_its_sent_back_item() {
     let Update::Item(i) = next(&updates, |u| matches!(u, Update::Item(_))) else { unreachable!() };
     assert_eq!((i.state.as_str(), i.actions.as_slice()), ("open", &["withdraw".to_string()][..]));
     assert_eq!(c.model().items["item/01JD8Q1B7E"].state, "open");
+}
+
+// --- A Deploys source (deploy-control, topic `deploys`) ---
+
+fn deploys(token: Option<&str>) -> FakeFleet {
+    use battleground_source::fakedeploys::deploys_model;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let mut s = FakeState::deploys(deploys_model(now));
+    if let Some(t) = token {
+        s = s.with_token(t);
+    }
+    FakeFleet::serve("127.0.0.1:0", s).unwrap()
+}
+
+fn deploys_client(f: &FakeFleet, token: Option<&str>, bearer: bool) -> Client {
+    Client::start_on("deploy", Endpoint::Url { url: f.url(), token: token.map(String::from), bearer }, "deploys", None)
+}
+
+// deploy-control refuses a credential in a URL (R25): an agent key must
+// travel in the handshake's Authorization header, and Battleground's
+// default `?token=` must not be what token-header sends.
+#[test]
+fn a_deploys_token_goes_in_the_header_never_the_url() {
+    let f = deploys(Some("dca_s3cret"));
+    let c = deploys_client(&f, Some("dca_s3cret"), true);
+    c.wait_connected(T).unwrap();
+    assert_eq!(c.topic(), "deploys");
+
+    let in_url = deploys_client(&f, Some("dca_s3cret"), false);
+    assert!(in_url.wait_connected(Duration::from_millis(800)).is_err());
+    let down = in_url.last_down().unwrap_or_default();
+    assert!(down.contains("400") && down.contains("credential_in_url"), "{down}");
+}
+
+// The snapshot is what the Deploys region draws: every target, the
+// deployments with their steps, the open promotion with its review URL,
+// the release train's requests; and a push upserts one record.
+#[test]
+fn a_deploys_source_holds_its_records_and_takes_pushes() {
+    use battleground_source::DeployRecord;
+    use battleground_source::fakedeploys::{PROMOTION, STAGING_DEPLOYMENT, staging_deployment};
+    let f = deploys(None);
+    assert!(f.url().ends_with("/deploy/socket/websocket"), "{}", f.url());
+    let c = deploys_client(&f, None, false);
+    c.wait_connected(T).unwrap();
+    let m = c.model();
+    assert_eq!((m.source.name.as_str(), m.targets.len(), m.agents.len()), ("deploy", 4, 0));
+    assert!(m.targets["target/cms-production"].is_production());
+    let d = &m.deployments[STAGING_DEPLOYMENT];
+    assert_eq!((d.state.as_str(), d.progress()), ("running", (2, 6)));
+    assert_eq!(d.current_step().map(|s| s.subject.as_deref()), Some(Some("migrate")));
+    assert!(m.promotions[PROMOTION].review_link().is_some());
+    assert_eq!(m.requests_of("cms-staging").len(), 2);
+    let flagged: Vec<String> = m.deploy_attention().into_iter().map(|(_, reason, _)| reason).collect();
+    assert_eq!(flagged.len(), 2, "{flagged:?}");
+    assert!(!m.fenced);
+    assert!(f.state.history_asks().is_empty(), "no history on deploys");
+
+    let updates = c.subscribe();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    f.state.push_deploy(DeployRecord::Deployment(staging_deployment(now, 7)));
+    next(&updates, |u| matches!(u, Update::Deploy(r) if r.id() == STAGING_DEPLOYMENT));
+    assert!(c.model().deployments[STAGING_DEPLOYMENT].is_final());
+    f.state.set_fence(true);
+    next(&updates, |u| matches!(u, Update::Fence(true)));
+    assert!(c.model().fenced);
+
+    let t = read_text(&c, "target/cms-staging", T).unwrap();
+    assert!(t.contains("cms-staging"), "{t}");
+    assert!(matches!(c.action("target/cms-staging", "request_staging", json!({})).wait(T), Err(Error::Reply(r)) if r == "unknown_action"));
 }

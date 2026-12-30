@@ -50,12 +50,17 @@ pub struct SourceEntry {
     /// A program speaking the frames on stdio, split on whitespace.
     pub command: Vec<String>,
     /// The channel topic joined: `fleet` (the agent console's Fleet feed,
-    /// the default) or `queue` (agent-desk's decision queue).
+    /// the default), `queue` (agent-desk's decision queue) or `deploys`
+    /// (deploy-control).
     pub topic: Option<String>,
+    /// `token-in="header"`: send `token-env`'s token as `Authorization:
+    /// Bearer` on the handshake rather than as `?token=` (`"query"`, the
+    /// default). deploy-control refuses a credential in a URL.
+    pub token_header: bool,
 }
 
 /// The topics a source may name with `topic=`.
-pub const SOURCE_TOPICS: &[&str] = &["fleet", "queue"];
+pub const SOURCE_TOPICS: &[&str] = &["fleet", "queue", "deploys"];
 
 impl SourceEntry {
     /// The channel topic joined (`topic=`, else `fleet`).
@@ -217,6 +222,9 @@ browser home="https://example.com" size="120x38"
 // agent-desk's decision queue (topic "queue"). No token: through Tailscale
 // Serve the app is you, and answers; with a token it is that agent.
 // source "desk" url="wss://<agent-desk host>/desk/socket/websocket" topic="queue"
+// deploy-control's deploys (topic "deploys"). No token: you, through
+// Tailscale Serve; an agent key goes in a header (token-in="header").
+// source "deploy" url="wss://<deploy-control host>/deploy/socket/websocket" topic="deploys"
 
 // Colors. Built-in schemes: battleground-dark (the default), catppuccin-mocha,
 // catppuccin-latte, tokyo-night, gruvbox-dark. ⌘K → Color scheme… (or
@@ -382,7 +390,9 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 let token_env = p.prop_str(node, "token-env").map(String::from);
                 let command: Vec<String> = p.prop_str(node, "command").map(|c| c.split_whitespace().map(String::from).collect()).unwrap_or_default();
                 let topic = p.prop_str(node, "topic").map(String::from);
-                p.only(node, &["url", "token-env", "command", "topic"], 1);
+                let token_in = p.prop_str(node, "token-in").map(String::from);
+                let token_header = token_in.as_deref() == Some("header");
+                p.only(node, &["url", "token-env", "command", "topic", "token-in"], 1);
                 if let Err(e) = check_source_name(&name) {
                     p.at(node, e);
                     continue;
@@ -391,8 +401,10 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                     (Some(_), false) => Some("source takes url= or command=, not both"),
                     (None, true) => Some("source needs url=\"ws://…\" or command=\"…\""),
                     (None, false) if token_env.is_some() => Some("token-env= goes with url="),
+                    _ if token_in.as_deref().is_some_and(|t| t != "header" && t != "query") => Some("token-in= is \"query\" (the default) or \"header\""),
+                    _ if token_in.is_some() && token_env.is_none() => Some("token-in= goes with token-env="),
                     (Some(u), true) if !u.starts_with("ws://") && !u.starts_with("wss://") => Some("url= should start with ws:// (or wss://)"),
-                    _ if topic.as_deref().is_some_and(|t| !SOURCE_TOPICS.contains(&t)) => Some("topic= is \"fleet\" (the default) or \"queue\" (agent-desk)"),
+                    _ if topic.as_deref().is_some_and(|t| !SOURCE_TOPICS.contains(&t)) => Some("topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)"),
                     _ => None,
                 };
                 if let Some(msg) = problem {
@@ -400,7 +412,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 } else if c.sources.iter().any(|s| s.name == name) {
                     p.at(node, format!("source {name:?} is listed twice"));
                 } else {
-                    c.sources.push(SourceEntry { name, url, token_env, command, topic });
+                    c.sources.push(SourceEntry { name, url, token_env, command, topic, token_header });
                 }
             }
             "theme" => {
@@ -694,14 +706,16 @@ host "dev" command="fly ssh console -C 'hc connect'"
 source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 source "fake" command="bg-fake-fleet --stdio --play"
 source "desk" url="wss://desk.example/desk/socket/websocket" topic="queue"
+source "deploy" url="wss://deploy.example/deploy/socket/websocket" topic="deploys" token-env="DC_KEY" token-in="header"
 "#,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new(), topic: None });
+        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new(), topic: None, token_header: false });
         assert_eq!(c.sources[1].command, ["bg-fake-fleet", "--stdio", "--play"]);
-        assert_eq!((c.sources[0].topic(), c.sources[2].topic()), ("fleet", "queue"));
+        assert_eq!((c.sources[0].topic(), c.sources[2].topic(), c.sources[3].topic()), ("fleet", "queue", "deploys"));
+        assert!(c.sources[3].token_header);
         let (c, problems) = parse(
-            "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\nsource \"f\" url=\"ws://x\" topic=\"items\"\n",
+            "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\nsource \"f\" url=\"ws://x\" topic=\"items\"\nsource \"g\" url=\"ws://x\" token-in=\"header\"\nsource \"h\" url=\"ws://x\" token-env=\"T\" token-in=\"body\"\n",
         );
         assert_eq!(c.sources.len(), 1);
         assert_eq!(
@@ -714,7 +728,9 @@ source "desk" url="wss://desk.example/desk/socket/websocket" topic="queue"
                 "line 5: url= should start with ws:// (or wss://)",
                 "line 6: source has no setting \"bogus\"",
                 "line 7: source \"e\" is listed twice",
-                "line 8: topic= is \"fleet\" (the default) or \"queue\" (agent-desk)",
+                "line 8: topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)",
+                "line 9: token-in= goes with token-env=",
+                "line 10: token-in= is \"query\" (the default) or \"header\"",
             ]
         );
     }
