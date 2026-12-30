@@ -311,7 +311,7 @@ impl CanvasView {
             let Some(Key::Node(r)) = &n.key else { continue };
             let machine = n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone())).unwrap_or_default();
             let target = project.clone().unwrap_or_else(|| RegionKey::home(machine));
-            moves.push((r.clone(), target, (n.pos.x as f64, n.pos.y as f64)));
+            moves.push((r.clone(), target, self.entry_at(i)));
         }
         // Off this canvas now; the documents say the rest.
         let until = Instant::now() + super::sync::HOLD;
@@ -391,7 +391,7 @@ impl CanvasView {
                 .text_size(px(11.))
                 .text_color(dim)
                 .child("PROJECTS")
-                .child("⌘K · ⌘\\")
+                .child(div().flex().items_center().gap_2().child("⌘K · ⌘\\").child(self.settings_gear(cx)))
                 .into_any_element(),
         ];
         let rows: Vec<(Option<RegionKey>, String)> = std::iter::once((None, INBOX.to_string())).chain(self.projects.iter().map(|(k, n)| (Some(k.clone()), n.clone()))).collect();

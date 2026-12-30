@@ -196,7 +196,7 @@ impl CanvasView {
         let who = self.node_label(ni);
         self.status = format!("Moved {who} to {}", remote::clean(&name));
         let lanes = [super::writes::node_lane(&r), super::writes::region_lane(&target), super::writes::FLUSH_LANE.to_string()];
-        let at = (at.x as f64, at.y as f64);
+        let at = self.entry_at(ni);
         self.run_write(cx, format!("moving {who}"), &lanes, async move { super::sync::move_to(&s, &r, &target, at).await }, move |v, res: Result<(), st::Error>, _| {
             if let Err(e) = res {
                 v.on_write_error(Some(node_id), format!("Not moved: {}", remote::clean(&e.to_string())));

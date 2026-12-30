@@ -147,6 +147,10 @@ impl CanvasView {
             {
                 continue;
             }
+            // A source that is off: its widgets aren't drawn (fleet.rs).
+            if self.fleet_hides(&nv.what) {
+                continue;
+            }
             let key = Key::Node(nv.r.clone());
             seen.insert(key.clone());
             let project = nv.region.as_ref().and_then(|k| project_of.get(k).cloned().flatten());
@@ -160,7 +164,8 @@ impl CanvasView {
             seen.insert(key.clone());
             self.sync_pinned(key, cv, now);
         }
-        let gone: Vec<usize> = self.nodes.iter().filter(|n| n.key.as_ref().is_some_and(|k| !seen.contains(k))).map(|n| n.id).collect();
+        // Source nodes come and go with their source (`sync_fleet`).
+        let gone: Vec<usize> = self.nodes.iter().filter(|n| n.key.as_ref().is_some_and(|k| !seen.contains(k) && !super::fleet::is_source_key(k))).map(|n| n.id).collect();
         for id in gone {
             self.remove_node(id);
         }
@@ -170,6 +175,7 @@ impl CanvasView {
         self.link_pins();
         self.inherit_projects();
         self.attach_missing(cx);
+        self.fleet_placed_from(canvas);
         self.sync_fleet();
         cx.notify();
     }
@@ -320,6 +326,7 @@ impl CanvasView {
                     n.accent = hosts::card_color("yellow");
                 }
             }
+            NodeWhat::Source { source, path } => self.sync_source_entry(ni, source, path, nv.label.as_deref(), is_new, held),
             NodeWhat::Placeholder(why) => {
                 let m = nv.region.as_ref().map(|r| r.machine.clone()).unwrap_or_default();
                 let n = &mut self.nodes[ni];
@@ -592,6 +599,9 @@ impl CanvasView {
     /// write on the node's lane: a move first, then the layout, so the
     /// layout lands where the node now is.
     pub(super) fn save_layout(&mut self, ni: usize) {
+        if self.fleet_save(ni) {
+            return;
+        }
         let Some(key) = self.nodes[ni].key.clone() else { return };
         let Some(s) = self.state.clone() else {
             self.status = STILL_READING.into();
