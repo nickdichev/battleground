@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use battleground_hcclient::Machine;
 use battleground_state::{self as st, Canvas, NewRegion, RegionChange, RegionKey};
-use gpui::{AnyElement, Context, Hsla, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 use serde_json::Value;
 
 use super::{CanvasView, Key, Node, hosts, writes};
 use crate::camera::Camera;
-use crate::remote;
+use crate::{remote, theme};
 
 /// The canvas of nodes in no project.
 pub const INBOX: &str = "Inbox";
@@ -378,17 +378,17 @@ impl CanvasView {
     /// The top of the sidebar: the Inbox and the projects, the one on
     /// screen marked, and "+ New project".
     pub(super) fn render_projects(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let dim: Hsla = rgb(0x6c7086).into();
-        let soft: Hsla = rgb(0xa6adc8).into();
-        let bright: Hsla = rgb(0xcdd6f4).into();
+        let dim = theme::c(theme::TEXT_FAINT);
+        let soft = theme::c(theme::TEXT_DIM);
+        let bright = theme::c(theme::TEXT);
         let mut out: Vec<AnyElement> = vec![
             div()
                 .flex()
                 .justify_between()
-                .px_3()
-                .pt_3()
-                .pb_1()
-                .text_size(px(11.))
+                .px(px(16.))
+                .pt(px(16.))
+                .pb(px(4.))
+                .text_size(px(10.5))
                 .text_color(dim)
                 .child("PROJECTS")
                 .child(div().flex().items_center().gap_2().child("⌘K · ⌘\\").child(self.settings_gear(cx)))
@@ -407,35 +407,35 @@ impl CanvasView {
                     .gap_2()
                     .mx_2()
                     .px_2()
-                    .py(px(3.))
+                    .py_1()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .when(here, |d| d.bg(rgb(0x313244)))
-                    .hover(|d| d.bg(rgb(0x313244)))
+                    .when(here, |d| d.bg(rgb(theme::SURFACE_HI)))
+                    .hover(|d| d.bg(rgb(theme::SURFACE_HI)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.switch_project(go.clone(), cx);
                         cx.stop_propagation();
                         cx.notify();
                     }))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name))
-                    .when(needs > 0, |d| d.child(div().text_color(rgb(0xf38ba8)).child(format!("● {needs}"))))
+                    .when(needs > 0, |d| d.child(div().text_color(rgb(theme::ERR)).child(format!("● {needs}"))))
                     .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
                     .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))))
                     .into_any_element(),
             );
         }
-        let new_row = div().mx_2().px_2().py(px(3.)).rounded(px(4.)).text_color(dim);
+        let new_row = div().mx_2().px_2().py_1().rounded(px(4.)).text_color(dim);
         out.push(match &self.naming_project {
             Some(text) => new_row
                 .flex()
                 .gap_2()
-                .bg(rgb(0x313244))
+                .bg(rgb(theme::SURFACE_HI))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(bright).child(format!("{text}▏")))
                 .child(div().text_size(px(10.)).child("↩ · esc"))
                 .into_any_element(),
             None => new_row
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(0x313244)).text_color(soft))
+                .hover(|d| d.bg(rgb(theme::SURFACE_HI)).text_color(soft))
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
                     v.naming_project = Some(String::new());
                     v.palette = None;

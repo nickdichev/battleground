@@ -1,11 +1,11 @@
 //! Node window controls: minimize (header only), maximize (fill the window),
 //! an orchestrator's "minimize its workers" setting, and the keybinding help.
 
-use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, Size, div, prelude::*, px, rgb, size};
+use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, Size, div, prelude::*, px, rgb, size};
 
-use super::{CanvasView, HEADER_H, STATUS_H};
+use super::{CanvasView, HEADER_H, NODE_HEADER, STATUS_H};
 use crate::camera::Camera;
-use crate::terminal;
+use crate::{terminal, theme};
 
 /// What to put back when a maximized node is restored.
 pub struct Maximized {
@@ -64,6 +64,21 @@ pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
     ],
 ];
 
+/// A node header button: faint until the header is hovered, brighter (in
+/// `hover`, on a faint wash) under the pointer; `active` ones in the accent.
+pub(super) fn header_button(text: impl Into<gpui::SharedString>, z: f32, active: bool, hover: u32) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(5. * z))
+        .rounded(px(4. * z))
+        .text_size(px(12. * z))
+        .text_color(if active { theme::c(theme::ACCENT) } else { theme::c(theme::TEXT_FAINT) })
+        .when(!active, |d| d.group_hover(NODE_HEADER, |s| s.text_color(rgb(theme::TEXT_DIM))))
+        .cursor_pointer()
+        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::SURFACE_HI)))
+        .child(text.into())
+}
+
 /// A key drawn as a small flat chip.
 pub(super) fn key_chip(text: &str) -> gpui::Div {
     div()
@@ -71,9 +86,9 @@ pub(super) fn key_chip(text: &str) -> gpui::Div {
         .min_w(px(20.))
         .px(px(5.))
         .rounded(px(4.))
-        .bg(rgb(0x313244))
+        .bg(rgb(theme::SURFACE_HI))
         .text_size(px(11.5))
-        .text_color(rgb(0xcdd6f4))
+        .text_color(rgb(theme::TEXT))
         .flex()
         .justify_center()
         .child(text.to_string())
@@ -188,16 +203,10 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let maximized = self.maximized.as_ref().is_some_and(|m| m.node == id);
+        // A close or delete (×) turns red under the pointer.
         let button = |text: String, active: bool| {
-            div()
-                .flex_none()
-                .px(px(5. * z))
-                .rounded(px(4. * z))
-                .text_size(px(12. * z))
-                .text_color(if active { Hsla::from(rgb(0xf9e2af)) } else { Hsla::from(rgb(0xa6adc8)) })
-                .cursor_pointer()
-                .hover(|d| d.bg(Hsla::from(rgb(0x45475a)).opacity(0.8)))
-                .child(text)
+            let hover = if text == "×" { theme::ERR } else { theme::TEXT };
+            header_button(text, z, active, hover)
         };
         let mut out = Vec::new();
         let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize, &mut Context<CanvasView>)| {
@@ -217,12 +226,8 @@ impl CanvasView {
             let on = n.minimize_workers;
             let label = format!("{} {workers} worker{}", if on { "▶" } else { "▼" }, if workers == 1 { "" } else { "s" });
             add(label, on, |v, id, _| v.toggle_minimize_workers(id));
-            let lock = if n.lock_workers { "🔒" } else { "🔓" };
+            let lock = if n.lock_workers { "locked" } else { "lock" };
             add(lock.into(), n.lock_workers, |v, id, _| v.toggle_lock_workers(id));
-        }
-        if n.card.is_some() {
-            add("📥".into(), false, |v, id, cx| v.archive_cards(vec![id], cx));
-            add("🗑".into(), false, |v, id, cx| v.delete_cards(vec![id], cx));
         }
         add(if n.minimized { "+".into() } else { "–".into() }, false, |v, id, _| v.toggle_minimize(id));
         add(if maximized { "❐".into() } else { "□".into() }, maximized, |v, id, _| v.toggle_maximize(id));
@@ -264,7 +269,7 @@ impl CanvasView {
 
 
     pub(super) fn render_help(&self) -> AnyElement {
-        let dim: Hsla = rgb(0x7f849c).into();
+        let dim = theme::c(theme::TEXT_FAINT);
         let (_, win_h) = self.last_viewport;
         let section = |name: &str, rows: &'static [(&'static [&'static str], &'static str)]| {
             div()
@@ -290,7 +295,7 @@ impl CanvasView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(Hsla::from(rgb(0x11111b)).opacity(0.55))
+            .bg(theme::c(theme::BG).opacity(0.6))
             .child(
                 div()
                     .id("keys-help")
@@ -301,11 +306,11 @@ impl CanvasView {
                     .px_5()
                     .py_4()
                     .rounded(px(8.))
-                    .bg(rgb(0x181825))
+                    .bg(rgb(theme::PANEL))
                     .border_1()
-                    .border_color(rgb(0x313244))
+                    .border_color(rgb(theme::BORDER))
                     .text_size(px(12.5))
-                    .text_color(rgb(0xbac2de))
+                    .text_color(rgb(theme::TEXT_DIM))
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -314,7 +319,7 @@ impl CanvasView {
                             .flex()
                             .items_baseline()
                             .justify_between()
-                            .child(div().text_size(px(14.)).text_color(rgb(0xcdd6f4)).child("Keys"))
+                            .child(div().text_size(px(14.)).text_color(rgb(theme::TEXT)).child("Keys"))
                             .child(div().text_size(px(11.5)).text_color(dim).child("⌘K for every command · Esc to close")),
                     )
                     .child(div().flex().flex_wrap().gap_6().children(KEYS.iter().map(|column| {

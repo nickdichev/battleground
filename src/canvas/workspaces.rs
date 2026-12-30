@@ -17,7 +17,7 @@ pub const LABEL_H: f32 = 34.0;
 /// World-unit size of a workspace's resize corner.
 pub const CORNER: f32 = 22.0;
 const NEW_SIZE: (f32, f32) = (1000., 640.);
-const COLORS: [u32; 6] = [0xcba6f7, 0xa6e3a1, 0xfab387, 0x94e2d5, 0xf5c2e7, 0xf9e2af];
+const COLORS: [u32; 6] = [0xb7a3df, 0x93c79d, 0xdcaa8a, 0x8cc7bf, 0xd7b2cd, 0xe2c98e];
 
 /// Where a world point falls on a workspace.
 #[derive(Clone, Copy, PartialEq)]
@@ -184,5 +184,5 @@ pub fn contains(r: &Region, p: Point<f32>) -> bool {
 
 /// Faint color for a workspace's resize corner.
 pub fn corner_color(r: &Region) -> Hsla {
-    r.color.opacity(0.6)
+    r.color.opacity(0.22)
 }

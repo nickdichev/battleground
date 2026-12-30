@@ -4,10 +4,10 @@
 
 use battleground_hcclient::Machine;
 use battleground_state::{self as st, RegionKey};
-use gpui::{AnyElement, Context, Hsla, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, Size, div, point, prelude::*, px, rgb, size};
+use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, Size, div, point, prelude::*, px, rgb, size};
 
 use super::{CanvasView, HEADER_H, Key, NodeKind, STATUS_H, workspaces};
-use crate::remote;
+use crate::{remote, theme};
 
 const MENU_W: f32 = 232.;
 const CONFIRM_LINE: &str = "Closing ends the program running in this terminal · click Close again, or Esc";
@@ -41,6 +41,8 @@ enum Item {
     Move,
     MoveProject,
     Close,
+    /// A card, deleted for good (Close archives it).
+    DeleteCard,
     /// `None`: no workspace (the project on screen, or the node's
     /// machine's home on the Inbox).
     Region(Option<RegionKey>),
@@ -269,6 +271,9 @@ impl CanvasView {
                     }
                     out.push(r);
                 }
+                if n.card.is_some() {
+                    out.push(Row { item: Item::DeleteCard, label: "Delete for good".into(), right: String::new(), danger: true });
+                }
                 out
             }
             View::Move => {
@@ -329,6 +334,10 @@ impl CanvasView {
             Item::Close => {
                 self.node_menu = None;
                 self.close_node(node, cx);
+            }
+            Item::DeleteCard => {
+                self.node_menu = None;
+                self.delete_cards(vec![node], cx);
             }
             Item::Region(key) => {
                 self.node_menu = None;
@@ -416,9 +425,9 @@ impl CanvasView {
         let (vw, vh) = self.last_viewport;
         let x = (p.x + n.shown_size().width * z - MENU_W - 4.).clamp(8., (vw - MENU_W - 8.).max(8.));
         let y = (p.y + HEADER_H * z + 2.).clamp(8., (vh - STATUS_H - 60.).max(8.));
-        let text: Hsla = rgb(0xcdd6f4).into();
-        let dim: Hsla = rgb(0x6c7086).into();
-        let line: Hsla = rgb(0x313244).into();
+        let text = theme::c(theme::TEXT);
+        let dim = theme::c(theme::TEXT_FAINT);
+        let line = theme::c(theme::BORDER);
         let head = match &m.view {
             View::Main => None,
             View::Move => Some("Move to workspace".to_string()),
@@ -452,8 +461,8 @@ impl CanvasView {
                     .py(px(4.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(rgb(0x45475a))
-                    .bg(rgb(0x11111b))
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::BG))
                     .child(if t.is_empty() { div().text_color(dim).child("name (empty clears it)▏") } else { div().child(format!("{t}▏")) })
                     .into_any_element(),
             );
@@ -463,7 +472,7 @@ impl CanvasView {
         }
         for (k, r) in rows.into_iter().enumerate() {
             let selected = k == cursor;
-            let color = if r.danger { Hsla::from(rgb(0xf38ba8)) } else { text };
+            let color = if r.danger { theme::c(theme::ERR) } else { text };
             body.push(
                 div()
                     .flex()
@@ -473,7 +482,7 @@ impl CanvasView {
                     .py(px(3.))
                     .rounded(px(4.))
                     .text_color(color)
-                    .when(selected, |d| d.bg(line))
+                    .when(selected, |d| d.bg(rgb(theme::SURFACE_HI)))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |v, _: &MouseMoveEvent, _, cx| {
                         if let Some(m) = &mut v.node_menu
@@ -501,7 +510,7 @@ impl CanvasView {
                 .w(px(MENU_W))
                 .p(px(4.))
                 .rounded(px(6.))
-                .bg(rgb(0x181825))
+                .bg(rgb(theme::PANEL))
                 .border_1()
                 .border_color(line)
                 .text_size(px(13.))
@@ -520,21 +529,11 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let open = self.node_menu.as_ref().is_some_and(|m| m.node == id);
-        let dim: Hsla = rgb(0x7f849c).into();
-        let flat = |text: &'static str, hover: Hsla, on: bool| {
-            div()
-                .flex_none()
-                .px(px(5. * z))
-                .rounded(px(4. * z))
-                .text_size(px(12. * z))
-                .text_color(if on { Hsla::from(rgb(0xcdd6f4)) } else { dim })
-                .when(on, |d| d.bg(Hsla::from(rgb(0x45475a)).opacity(0.8)))
-                .cursor_pointer()
-                .hover(move |d| d.text_color(hover).bg(Hsla::from(rgb(0x45475a)).opacity(0.5)))
-                .child(text)
+        let flat = |text: &'static str, hover: u32, on: bool| {
+            super::windows::header_button(text, z, false, hover).when(on, |d| d.text_color(rgb(theme::TEXT)).bg(rgb(theme::SURFACE_HI)))
         };
         let mut out = vec![
-            flat("⋯", rgb(0xcdd6f4).into(), open)
+            flat("⋯", theme::TEXT, open)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                     v.toggle_node_menu(id);
                     cx.stop_propagation();
@@ -545,7 +544,7 @@ impl CanvasView {
         let terminal = n.addr.is_some() && n.card.is_none() && matches!(n.kind, NodeKind::Terminal { .. } | NodeKind::Placeholder { .. });
         if terminal {
             out.push(
-                flat("×", rgb(0xf38ba8).into(), false)
+                flat("×", theme::ERR, false)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.close_button(id, cx);
                         cx.stop_propagation();

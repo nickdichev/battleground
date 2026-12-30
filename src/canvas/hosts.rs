@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::{CanvasView, Key, NodeKind, writes};
 use crate::remote::{self, HcPty, HostPlan};
 use crate::terminal::TerminalSession;
+use crate::theme;
 
 pub const DEFAULT_GRID: (u16, u16) = (90, 26);
 const RETRY: Duration = Duration::from_secs(3);
@@ -39,10 +40,10 @@ fn json_strings(items: &[String]) -> String {
 
 pub fn card_color(c: &str) -> Hsla {
     rgb(match c {
-        "red" => 0xf38ba8,
-        "green" => 0xa6e3a1,
-        "blue" => 0x89b4fa,
-        _ => 0xf9e2af,
+        "red" => theme::ERR,
+        "green" => theme::OK,
+        "blue" => theme::INFO,
+        _ => theme::WARN,
     })
     .into()
 }
@@ -69,11 +70,11 @@ pub fn card_heading(c: &str, text: &str) -> String {
 /// Color for a role chip. Known roles get fixed colors; others are hashed.
 pub fn role_color(role: &str) -> Hsla {
     let c = match role {
-        "orchestrator" => 0xf9e2af,
-        "worker" => 0x94e2d5,
-        "reviewer" => 0xcba6f7,
+        "orchestrator" => theme::WARN,
+        "worker" => 0x8cc7bf,
+        "reviewer" => 0xb7a3df,
         _ => {
-            const OTHER: [u32; 4] = [0xfab387, 0xf5c2e7, 0x89dceb, 0xb4befe];
+            const OTHER: [u32; 4] = [0xdcaa8a, 0xd7b2cd, 0x8ec3d0, theme::ACCENT];
             OTHER[role.bytes().map(|b| b as usize).sum::<usize>() % OTHER.len()]
         }
     };
