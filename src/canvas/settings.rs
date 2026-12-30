@@ -150,11 +150,12 @@ impl CanvasView {
             let project = w.node.and_then(|id| self.node_index(id)).map(|i| self.nodes[i].project.clone());
             let elsewhere = project.filter(|p| *p != self.project).map(|p| self.project_name(p.as_ref()));
             let block = w.agent.is_none();
-            let (needs, count) = match (&w.agent, self.fleet.viz.get(&w.source)) {
+            let desk = self.desk.regions.iter().find(|r| w.agent.is_none() && r.source == w.source);
+            let (needs, count) = if let Some(r) = desk { (r.to_answer, r.open) } else { match (&w.agent, self.fleet.viz.get(&w.source)) {
                 (None, Some(v)) => (v.kpis.needs, v.agents.iter().filter(|a| !self.fleet.placed.contains(&battleground_state::NodeRef::source(w.source.as_str(), a.path.as_str()))).count()),
                 (Some(a), Some(v)) => (usize::from(v.agent(&a.path).is_some_and(|x| x.needs.is_some())), 0),
                 _ => (0, 0),
-            };
+            } };
             let focused = w.node.is_some_and(|id| self.focused_node == Some(id));
             let go = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
             out.push(

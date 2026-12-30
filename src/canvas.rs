@@ -1740,7 +1740,8 @@ impl Render for CanvasView {
             node_elements.push(self.render_node(i, cx));
         }
         let mut fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
-        if maximized.is_none() {
+        // The cards live on the Home canvas, and so does their region.
+        if maximized.is_none() && self.project.is_none() {
             fleet_regions.extend(self.render_desk_regions());
         }
         let hud = self.render_hud(cx);
@@ -2082,10 +2083,15 @@ impl CanvasView {
                 Some(("overview", 600))
             }
             ("desk", 2) => {
-                self.desk_shot_camera(1.0);
-                Some(("cards", 600))
+                // The sidebar's desk row, from far away: the camera flies there.
+                self.camera = Camera { pos: point(-9000., -9000.), zoom: 1.0 };
+                if let Some(src) = self.desk.regions.first().map(|r| r.source.clone()) {
+                    self.go_to_block(&src, cx);
+                }
+                Some(("flight", 1000))
             }
-            ("desk", 3) => {
+            ("desk", 3) => Some(("cards", 600)),
+            ("desk", 4) => {
                 // ⌘J: the urgent item first; `a` holds its recommendation.
                 self.jump_to_next_attention_now(cx);
                 self.flight = None;
@@ -2093,8 +2099,8 @@ impl CanvasView {
                 self.handle_desk_key("a", cx);
                 Some(("held", 700))
             }
-            ("desk", 4) => Some(("answered", (desk::HOLD.as_millis() as u64) + 1500)),
-            ("desk", 5) => {
+            ("desk", 5) => Some(("answered", (desk::HOLD.as_millis() as u64) + 1500)),
+            ("desk", 6) => {
                 self.sync_fleet();
                 self.desk_shot_camera(1.0);
                 self.jump_to_next_attention_now(cx);

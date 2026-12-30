@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use super::fleetviz::{MONO, pal};
 use super::palette::Cmd;
 use super::{CanvasView, Node, NodeKind};
+use crate::camera::CameraFlight;
 use crate::theme::Tone;
 
 /// A card, in world units.
@@ -63,6 +64,7 @@ pub struct Held {
 /// One Desk source's region (world units).
 #[derive(Clone, Debug)]
 pub struct DeskRegion {
+    pub source: String,
     pub pos: Point<f32>,
     pub size: Size<f32>,
     pub label: String,
@@ -158,7 +160,7 @@ impl CanvasView {
             let h = LABEL_H + 12. + rows as f32 * (ITEM_H + GAP) - GAP + PAD;
             let down = !matches!(src.status(), battleground_source::Status::Connected);
             let label = format!("{name} · decisions · {}", if down { src.status().describe() } else { src.describe() });
-            regions.push(DeskRegion { pos: point(origin.x, top), size: size(w.max(560.), h), label, down, open: items.len(), to_answer: items.iter().filter(|i| i.needs_answer()).count() });
+            regions.push(DeskRegion { source: name, pos: point(origin.x, top), size: size(w.max(560.), h), label, down, open: items.len(), to_answer: items.iter().filter(|i| i.needs_answer()).count() });
             y = top + h + 80.;
         }
         self.desk.regions = regions;
@@ -368,6 +370,26 @@ impl CanvasView {
             }
             None => self.status = format!("{item}: not open on the desk (answered, or not yours)"),
         }
+    }
+
+    /// Fly to a Desk source's region, on the Home canvas. False when the
+    /// source is no desk.
+    pub(super) fn go_to_desk(&mut self, source: &str, cx: &mut Context<Self>) -> bool {
+        if !self.is_desk(source) {
+            return false;
+        }
+        let Some((pos, area)) = self.desk.regions.iter().find(|r| r.source == source).map(|r| (r.pos, r.size)) else {
+            self.status = format!("{}: not connected yet", crate::remote::clean(source));
+            return true;
+        };
+        self.restore_maximized();
+        if self.project.is_some() {
+            self.switch_project(None, cx);
+        }
+        let target = self.framing(point(pos.x - 40., pos.y - 40.), (area.width + 80., area.height + 80.));
+        self.flight = Some(CameraFlight::new(self.camera, target));
+        self.status = format!("{} decisions", crate::remote::clean(source));
+        true
     }
 
     /// The Desk regions, under the nodes.

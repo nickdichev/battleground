@@ -1062,8 +1062,11 @@ impl CanvasView {
         self.size_fleet_nodes();
     }
 
-    /// Fly to a source's block (on its canvas).
+    /// Fly to a source's block (on its canvas), or a desk's region.
     pub(super) fn go_to_block(&mut self, source: &str, cx: &mut Context<Self>) {
+        if self.go_to_desk(source, cx) {
+            return;
+        }
         let Some(ai) = self.block_index(source) else { return };
         let project = self.nodes[ai].project.clone();
         if project != self.project {
