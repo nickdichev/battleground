@@ -72,10 +72,10 @@ pub(super) fn header_button(text: impl Into<gpui::SharedString>, z: f32, active:
         .px(px(5. * z))
         .rounded(px(4. * z))
         .text_size(px(12. * z))
-        .text_color(if active { theme::c(theme::ACCENT) } else { theme::c(theme::TEXT_FAINT) })
-        .when(!active, |d| d.group_hover(NODE_HEADER, |s| s.text_color(rgb(theme::TEXT_DIM))))
+        .text_color(if active { theme::c(theme::t().accent) } else { theme::c(theme::t().text_faint) })
+        .when(!active, |d| d.group_hover(NODE_HEADER, |s| s.text_color(rgb(theme::t().text_dim))))
         .cursor_pointer()
-        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::SURFACE_HI)))
+        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::t().surface_hi)))
         .child(text.into())
 }
 
@@ -86,9 +86,9 @@ pub(super) fn key_chip(text: &str) -> gpui::Div {
         .min_w(px(20.))
         .px(px(5.))
         .rounded(px(4.))
-        .bg(rgb(theme::SURFACE_HI))
+        .bg(rgb(theme::t().surface_hi))
         .text_size(px(11.5))
-        .text_color(rgb(theme::TEXT))
+        .text_color(rgb(theme::t().text))
         .flex()
         .justify_center()
         .child(text.to_string())
@@ -205,7 +205,7 @@ impl CanvasView {
         let maximized = self.maximized.as_ref().is_some_and(|m| m.node == id);
         // A close or delete (×) turns red under the pointer.
         let button = |text: String, active: bool| {
-            let hover = if text == "×" { theme::ERR } else { theme::TEXT };
+            let hover = if text == "×" { theme::t().err } else { theme::t().text };
             header_button(text, z, active, hover)
         };
         let mut out = Vec::new();
@@ -269,7 +269,7 @@ impl CanvasView {
 
 
     pub(super) fn render_help(&self) -> AnyElement {
-        let dim = theme::c(theme::TEXT_FAINT);
+        let dim = theme::c(theme::t().text_faint);
         let (_, win_h) = self.last_viewport;
         let section = |name: &str, rows: &'static [(&'static [&'static str], &'static str)]| {
             div()
@@ -295,7 +295,7 @@ impl CanvasView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::c(theme::BG).opacity(0.6))
+            .bg(theme::c(theme::t().bg).opacity(0.6))
             .child(
                 div()
                     .id("keys-help")
@@ -306,11 +306,11 @@ impl CanvasView {
                     .px_5()
                     .py_4()
                     .rounded(px(8.))
-                    .bg(rgb(theme::PANEL))
+                    .bg(rgb(theme::t().panel))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::t().border))
                     .text_size(px(12.5))
-                    .text_color(rgb(theme::TEXT_DIM))
+                    .text_color(rgb(theme::t().text_dim))
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -319,7 +319,7 @@ impl CanvasView {
                             .flex()
                             .items_baseline()
                             .justify_between()
-                            .child(div().text_size(px(14.)).text_color(rgb(theme::TEXT)).child("Keys"))
+                            .child(div().text_size(px(14.)).text_color(rgb(theme::t().text)).child("Keys"))
                             .child(div().text_size(px(11.5)).text_color(dim).child("⌘K for every command · Esc to close")),
                     )
                     .child(div().flex().flex_wrap().gap_6().children(KEYS.iter().map(|column| {

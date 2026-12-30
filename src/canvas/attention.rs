@@ -43,12 +43,12 @@ pub fn next_after(queue: &[usize], current: Option<usize>) -> Option<usize> {
 pub fn state_color(a: &Attention) -> Option<Hsla> {
     Some(
         rgb(match a.state {
-            Shown::Blocked => theme::ERR,
+            Shown::Blocked => theme::t().err,
             // Someone else has it: not the user's.
-            Shown::Done if a.reports_to.is_some() => theme::TEXT_FAINT,
-            Shown::Done => theme::INFO,
-            Shown::Working => theme::OK,
-            Shown::Waiting => theme::WARN,
+            Shown::Done if a.reports_to.is_some() => theme::t().text_faint,
+            Shown::Done => theme::t().info,
+            Shown::Working => theme::t().ok,
+            Shown::Waiting => theme::t().warn,
             _ => return None,
         })
         .into(),
@@ -87,7 +87,7 @@ pub fn state_label(a: &Attention, name: impl Fn(&Addr) -> String) -> Option<Stri
 impl CanvasView {
     /// Nodes the user parked with a red card: not in the queue, no glow.
     pub(super) fn parked_nodes(&self) -> Vec<usize> {
-        let red = super::hosts::card_color("red");
+        let red = crate::theme::Tone::CardRed;
         self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Card { .. }) && n.accent == red).filter_map(|n| n.pin.map(|p| p.anchor)).collect()
     }
 

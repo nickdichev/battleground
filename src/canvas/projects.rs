@@ -378,9 +378,9 @@ impl CanvasView {
     /// The top of the sidebar: the Inbox and the projects, the one on
     /// screen marked, and "+ New project".
     pub(super) fn render_projects(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let dim = theme::c(theme::TEXT_FAINT);
-        let soft = theme::c(theme::TEXT_DIM);
-        let bright = theme::c(theme::TEXT);
+        let dim = theme::c(theme::t().text_faint);
+        let soft = theme::c(theme::t().text_dim);
+        let bright = theme::c(theme::t().text);
         let mut out: Vec<AnyElement> = vec![
             div()
                 .flex()
@@ -410,15 +410,15 @@ impl CanvasView {
                     .py_1()
                     .rounded(px(4.))
                     .cursor_pointer()
-                    .when(here, |d| d.bg(rgb(theme::SURFACE_HI)))
-                    .hover(|d| d.bg(rgb(theme::SURFACE_HI)))
+                    .when(here, |d| d.bg(rgb(theme::t().surface_hi)))
+                    .hover(|d| d.bg(rgb(theme::t().surface_hi)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.switch_project(go.clone(), cx);
                         cx.stop_propagation();
                         cx.notify();
                     }))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name))
-                    .when(needs > 0, |d| d.child(div().text_color(rgb(theme::ERR)).child(format!("● {needs}"))))
+                    .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
                     .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
                     .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))))
                     .into_any_element(),
@@ -429,13 +429,13 @@ impl CanvasView {
             Some(text) => new_row
                 .flex()
                 .gap_2()
-                .bg(rgb(theme::SURFACE_HI))
+                .bg(rgb(theme::t().surface_hi))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(bright).child(format!("{text}▏")))
                 .child(div().text_size(px(10.)).child("↩ · esc"))
                 .into_any_element(),
             None => new_row
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(theme::SURFACE_HI)).text_color(soft))
+                .hover(|d| d.bg(rgb(theme::t().surface_hi)).text_color(soft))
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
                     v.naming_project = Some(String::new());
                     v.palette = None;

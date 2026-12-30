@@ -425,9 +425,9 @@ impl CanvasView {
         let (vw, vh) = self.last_viewport;
         let x = (p.x + n.shown_size().width * z - MENU_W - 4.).clamp(8., (vw - MENU_W - 8.).max(8.));
         let y = (p.y + HEADER_H * z + 2.).clamp(8., (vh - STATUS_H - 60.).max(8.));
-        let text = theme::c(theme::TEXT);
-        let dim = theme::c(theme::TEXT_FAINT);
-        let line = theme::c(theme::BORDER);
+        let text = theme::c(theme::t().text);
+        let dim = theme::c(theme::t().text_faint);
+        let line = theme::c(theme::t().border);
         let head = match &m.view {
             View::Main => None,
             View::Move => Some("Move to workspace".to_string()),
@@ -461,8 +461,8 @@ impl CanvasView {
                     .py(px(4.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::BG))
+                    .border_color(rgb(theme::t().border))
+                    .bg(rgb(theme::t().bg))
                     .child(if t.is_empty() { div().text_color(dim).child("name (empty clears it)▏") } else { div().child(format!("{t}▏")) })
                     .into_any_element(),
             );
@@ -472,7 +472,7 @@ impl CanvasView {
         }
         for (k, r) in rows.into_iter().enumerate() {
             let selected = k == cursor;
-            let color = if r.danger { theme::c(theme::ERR) } else { text };
+            let color = if r.danger { theme::c(theme::t().err) } else { text };
             body.push(
                 div()
                     .flex()
@@ -482,7 +482,7 @@ impl CanvasView {
                     .py(px(3.))
                     .rounded(px(4.))
                     .text_color(color)
-                    .when(selected, |d| d.bg(rgb(theme::SURFACE_HI)))
+                    .when(selected, |d| d.bg(rgb(theme::t().surface_hi)))
                     .cursor_pointer()
                     .on_mouse_move(cx.listener(move |v, _: &MouseMoveEvent, _, cx| {
                         if let Some(m) = &mut v.node_menu
@@ -510,7 +510,7 @@ impl CanvasView {
                 .w(px(MENU_W))
                 .p(px(4.))
                 .rounded(px(6.))
-                .bg(rgb(theme::PANEL))
+                .bg(rgb(theme::t().panel))
                 .border_1()
                 .border_color(line)
                 .text_size(px(13.))
@@ -530,10 +530,10 @@ impl CanvasView {
         let id = n.id;
         let open = self.node_menu.as_ref().is_some_and(|m| m.node == id);
         let flat = |text: &'static str, hover: u32, on: bool| {
-            super::windows::header_button(text, z, false, hover).when(on, |d| d.text_color(rgb(theme::TEXT)).bg(rgb(theme::SURFACE_HI)))
+            super::windows::header_button(text, z, false, hover).when(on, |d| d.text_color(rgb(theme::t().text)).bg(rgb(theme::t().surface_hi)))
         };
         let mut out = vec![
-            flat("⋯", theme::TEXT, open)
+            flat("⋯", theme::t().text, open)
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                     v.toggle_node_menu(id);
                     cx.stop_propagation();
@@ -544,7 +544,7 @@ impl CanvasView {
         let terminal = n.addr.is_some() && n.card.is_none() && matches!(n.kind, NodeKind::Terminal { .. } | NodeKind::Placeholder { .. });
         if terminal {
             out.push(
-                flat("×", theme::ERR, false)
+                flat("×", theme::t().err, false)
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.close_button(id, cx);
                         cx.stop_propagation();

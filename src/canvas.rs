@@ -21,6 +21,7 @@ use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
 use crate::theme;
 
+mod appearance;
 mod arrange;
 mod cards;
 mod fleet;
@@ -91,7 +92,7 @@ pub struct Node {
     pub kind: NodeKind,
     pub pos: Point<f32>,
     pub size: Size<f32>,
-    pub accent: Hsla,
+    pub accent: crate::theme::Tone,
     /// Small label on the right of the header (which machine).
     pub badge: Option<String>,
     /// Its place in the state documents; `None` for the app's own local
@@ -123,7 +124,7 @@ pub struct Node {
 }
 
 impl Node {
-    fn new(id: usize, title: String, kind: NodeKind, pos: Point<f32>, size: Size<f32>, accent: Hsla) -> Self {
+    fn new(id: usize, title: String, kind: NodeKind, pos: Point<f32>, size: Size<f32>, accent: crate::theme::Tone) -> Self {
         Self {
             id,
             title,
@@ -408,7 +409,7 @@ fn grip(z: f32) -> gpui::Div {
             canvas(
                 |_, _, _| {},
                 move |b, _, window, _| {
-                    let c = theme::c(theme::TEXT_FAINT);
+                    let c = theme::c(theme::t().text_faint);
                     let s = px((2. * z).max(1.));
                     for k in 1..=3 {
                         let d = px(4. * k as f32 * z);
@@ -594,7 +595,7 @@ impl CanvasView {
         let index = self.terminals.len();
         self.terminals.push(session);
         let node_size = self.terminal_node_size(cols, rows);
-        self.nodes.push(Node::new(id, title, NodeKind::Terminal { session: index }, pos, node_size, rgb(0xa6e3a1).into()));
+        self.nodes.push(Node::new(id, title, NodeKind::Terminal { session: index }, pos, node_size, crate::theme::Tone::Ok));
         // Feed PTY output into the terminal on the main thread, batching
         // whatever has queued up so a burst becomes one redraw.
         cx.spawn(async move |this, cx| {
@@ -1191,7 +1192,7 @@ impl CanvasView {
             .rounded(px(10. * z))
             .bg(r.color.opacity(if editable { 0.035 } else { 0.02 }))
             .border_1()
-            .border_color(if selected { theme::c(theme::ACCENT) } else { r.color.opacity(if editable { 0.22 } else { 0.1 }) })
+            .border_color(if selected { theme::c(theme::t().accent) } else { r.color.opacity(if editable { 0.22 } else { 0.1 }) })
             .text_size(px(14. * z))
             .text_color(r.color.opacity(if editable { 0.75 } else { 0.45 }))
             .child(
@@ -1246,7 +1247,7 @@ impl CanvasView {
                 .flex_1()
                 .w_full()
                 .p(px(10. * z))
-                .text_color(rgb(theme::TEXT_FAINT))
+                .text_color(rgb(theme::t().text_faint))
                 .child(text.clone())
                 .into_any_element(),
             NodeKind::Terminal { session } => {
@@ -1333,7 +1334,7 @@ impl CanvasView {
         let attn = self.attention_of(n).filter(|_| !self.parked.contains(&n.id)).cloned();
         // A source's failed run: needs the user until looked at.
         let src_attn = self.source_attention(n);
-        let attn_color = attn.as_ref().and_then(attention::state_color).or(src_attn.as_ref().map(|_| theme::c(theme::ERR)));
+        let attn_color = attn.as_ref().and_then(attention::state_color).or(src_attn.as_ref().map(|_| theme::c(theme::t().err)));
         let needs_user = attn.as_ref().is_some_and(|a| a.needs_user) || src_attn.is_some();
         let selected = self.selected.contains(&n.id);
         // Its machine is down or not answering: dimmed, and it takes no input.
@@ -1341,32 +1342,32 @@ impl CanvasView {
         // Flat: a hairline edge, a step brighter when focused; needs-you
         // tints it (no glow); the status dot in the header carries the rest.
         let border = match attn_color {
-            _ if selected => theme::c(theme::ACCENT),
+            _ if selected => theme::c(theme::t().accent),
             Some(c) if needs_user => c.opacity(0.7),
-            _ if focused => theme::c(theme::BORDER_HI),
-            _ => theme::c(theme::BORDER),
+            _ if focused => theme::c(theme::t().border_hi),
+            _ => theme::c(theme::t().border),
         };
         // The header's status dot: the attention state's color; a card's or
         // a source node's own color; else faint.
         let dot = match attn_color {
-            _ if down.is_some() => theme::c(theme::ERR),
+            _ if down.is_some() => theme::c(theme::t().err),
             Some(c) => c,
-            None if n.card.is_some() || matches!(n.kind, NodeKind::Source { .. }) => n.accent,
-            None => theme::c(theme::TEXT_FAINT).opacity(0.6),
+            None if n.card.is_some() || matches!(n.kind, NodeKind::Source { .. }) => n.accent.hsla(),
+            None => theme::c(theme::t().text_faint).opacity(0.6),
         };
         let attn_chip = attn
             .as_ref()
             .and_then(|a| Some((attention::state_label(a, |t| self.addr_name(t))?, attention::state_color(a)?, a.needs_user)))
-            .or(src_attn.as_ref().map(|_| ("needs you".to_string(), theme::c(theme::ERR), true)));
+            .or(src_attn.as_ref().map(|_| ("needs you".to_string(), theme::c(theme::t().err), true)));
         // An agent's `bgr need-user`: the user can dismiss it.
         let dismiss = attn.as_ref().is_some_and(|a| a.needs_user && a.kind.as_deref() == Some("user")).then(|| n.addr.clone()).flatten();
         let resume = n.addr.clone().filter(|a| self.offered.contains(a));
         let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|l| l.0).filter(|&b| b > 0);
         let bg: Hsla = if n.card.is_some() {
             // Cards read as sticky notes: tinted by their color.
-            theme::c(theme::SURFACE).blend(n.accent.opacity(0.08))
+            theme::c(theme::t().surface).blend(n.accent.hsla().opacity(0.08))
         } else {
-            theme::c(theme::SURFACE)
+            theme::c(theme::t().surface)
         };
         let badge = match (&n.badge, down) {
             (Some(b), Some(w)) => Some(format!("{b} · {w}")),
@@ -1385,7 +1386,7 @@ impl CanvasView {
             .border_color(border)
             .overflow_hidden()
             .text_size(px(13. * z))
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::t().text))
             .flex()
             .flex_col()
             .child(
@@ -1396,7 +1397,7 @@ impl CanvasView {
                     .px(px(10. * z))
                     .flex()
                     .items_center()
-                    .when(!minimized, |d| d.border_b_1().border_color(rgb(theme::BORDER)))
+                    .when(!minimized, |d| d.border_b_1().border_color(rgb(theme::t().border)))
                     .cursor(CursorStyle::OpenHand)
                     .overflow_hidden()
                     .gap(px(8. * z))
@@ -1406,13 +1407,13 @@ impl CanvasView {
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_color(if focused || needs_user { theme::c(theme::TEXT) } else { theme::c(theme::TEXT_DIM) })
+                            .text_color(if focused || needs_user { theme::c(theme::t().text) } else { theme::c(theme::t().text_dim) })
                             .child(title),
                     )
-                    .when(unread > 0, |d| d.child(chip(format!("✉ {unread}"), theme::c(theme::WARN), true)))
+                    .when(unread > 0, |d| d.child(chip(format!("✉ {unread}"), theme::c(theme::t().warn), true)))
                     .children(attn_chip.map(|(t, c, solid)| chip(t, c, solid)))
                     .children(dismiss.map(|a| {
-                        chip("dismiss".into(), theme::c(theme::TEXT_DIM), false).cursor_pointer().hover(|d| d.text_color(rgb(theme::TEXT))).on_mouse_down(
+                        chip("dismiss".into(), theme::c(theme::t().text_dim), false).cursor_pointer().hover(|d| d.text_color(rgb(theme::t().text))).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                 v.dismiss_need_user(&a, cx);
@@ -1427,7 +1428,7 @@ impl CanvasView {
                             .flex()
                             .flex_none()
                             .gap(px(4. * z))
-                            .child(chip("⟲ resume".into(), theme::c(theme::OK), true).cursor_pointer().on_mouse_down(
+                            .child(chip("⟲ resume".into(), theme::c(theme::t().ok), true).cursor_pointer().on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                     v.resume(&a, true, cx);
@@ -1435,7 +1436,7 @@ impl CanvasView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(chip("×".into(), theme::c(theme::TEXT_DIM), false).cursor_pointer().hover(|d| d.text_color(rgb(theme::TEXT))).on_mouse_down(
+                            .child(chip("×".into(), theme::c(theme::t().text_dim), false).cursor_pointer().hover(|d| d.text_color(rgb(theme::t().text))).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                     v.resume(&b, false, cx);
@@ -1445,8 +1446,8 @@ impl CanvasView {
                             ))
                     }))
                     .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), false)))
-                    .children(tags.into_iter().map(|t| chip(format!("#{t}"), theme::c(theme::TEXT_FAINT), false)))
-                    .children(badge.map(|b| chip(b, if down.is_some() { theme::c(theme::ERR) } else { theme::c(theme::TEXT_FAINT) }, false)))
+                    .children(tags.into_iter().map(|t| chip(format!("#{t}"), theme::c(theme::t().text_faint), false)))
+                    .children(badge.map(|b| chip(b, if down.is_some() { theme::c(theme::t().err) } else { theme::c(theme::t().text_faint) }, false)))
                     .children(controls),
             )
             .children(lost.filter(|_| !minimized).map(|bytes| {
@@ -1454,8 +1455,8 @@ impl CanvasView {
                     .flex_none()
                     .px(px(10. * z))
                     .py(px(2. * z))
-                    .bg(theme::c(theme::WARN).opacity(0.14))
-                    .text_color(rgb(theme::WARN))
+                    .bg(theme::c(theme::t().warn).opacity(0.14))
+                    .text_color(rgb(theme::t().warn))
                     .text_size(px(11. * z))
                     .cursor_pointer()
                     .child(format!("⚠ the last {bytes} typed bytes may not have arrived · check before going on · click to dismiss"))
@@ -1475,8 +1476,8 @@ impl CanvasView {
                     .flex_none()
                     .px(px(10. * z))
                     .py(px(2. * z))
-                    .bg(theme::c(theme::ERR).opacity(0.1))
-                    .text_color(rgb(theme::ERR))
+                    .bg(theme::c(theme::t().err).opacity(0.1))
+                    .text_color(rgb(theme::t().err))
                     .text_size(px(11. * z))
                     .child(match w {
                         "not answering" => "Not answering: typing is off until it answers again".to_string(),
@@ -1609,7 +1610,7 @@ impl CanvasView {
             if !self.shown(n) || !self.shown(p) {
                 continue;
             }
-            let color = self.role_of(n).as_deref().map(hosts::role_color).unwrap_or(n.accent);
+            let color = self.role_of(n).as_deref().map(hosts::role_color).unwrap_or(n.accent.hsla());
             out.push((
                 point(p.pos.x + p.size.width, p.pos.y + HEADER_H / 2.),
                 point(n.pos.x, n.pos.y + HEADER_H / 2.),
@@ -1649,7 +1650,7 @@ fn paint_grid(bounds: Bounds<Pixels>, cam: Camera, window: &mut Window) {
     let start_x = (tl.x / step).floor() * step;
     let start_y = (tl.y / step).floor() * step;
     let dot = (1.5 * cam.zoom.sqrt()).max(1.0);
-    let color = theme::c(theme::GRID);
+    let color = theme::c(theme::t().grid);
     let mut y = start_y;
     while (y - cam.pos.y) * cam.zoom < h {
         let mut x = start_x;
@@ -1737,7 +1738,7 @@ impl Render for CanvasView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(rgb(theme::BG))
+            .bg(rgb(theme::t().bg))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_any_mouse_down(cx.listener(Self::on_mouse_down))
@@ -1771,13 +1772,13 @@ impl Render for CanvasView {
                     .flex()
                     .items_center()
                     .px_3()
-                    .bg(rgb(theme::PANEL))
+                    .bg(rgb(theme::t().panel))
                     .border_t_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::t().border))
                     .text_xs()
-                    .text_color(rgb(theme::TEXT_FAINT))
+                    .text_color(rgb(theme::t().text_faint))
                     .when(waiting > 0, |d| {
-                        d.child(div().flex_none().mr(px(24.)).text_color(rgb(theme::ERR)).child(format!("● {waiting} need{} you (⌘J)", if waiting == 1 { "s" } else { "" })))
+                        d.child(div().flex_none().mr(px(24.)).text_color(rgb(theme::t().err)).child(format!("● {waiting} need{} you (⌘J)", if waiting == 1 { "s" } else { "" })))
                     })
                     .child(format!(
                         "{}    [cam ({:.0}, {:.0}) zoom {:.2}]{}",
@@ -2488,6 +2489,81 @@ impl CanvasView {
                 self.camera = Camera { pos: point(n.pos.x - 330., n.pos.y - 60.), zoom: 1.0 };
                 Some(("closeup", 600))
             }
+            // BG_SHOT_SCENE=themes: the flat scene's content (a workspace,
+            // a terminal printing the 16 colors, one that needs you, cards)
+            // under each color scheme in turn, the palette open on Color
+            // scheme…; then a close-up of the terminals, and Settings.
+            ("themes", 0) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_workspace("api".into(), cx);
+                let mut text = String::from("default text \x1b[1mbold\x1b[0m \x1b[7minverse\x1b[0m \x1b[2mdim\x1b[0m\n");
+                let names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+                for (i, n) in names.iter().enumerate() {
+                    let ink = if i == 7 { "30;" } else { "" };
+                    text.push_str(&format!("\x1b[3{i}m{n:<8}\x1b[0m \x1b[9{i}mbright {n:<8}\x1b[0m \x1b[{ink}4{i}m  {i}  \x1b[0m \x1b[{ink}10{i}m  {}  \x1b[0m\n", i + 8));
+                }
+                text.push_str("256: ");
+                for i in [16, 52, 88, 124, 160, 196, 202, 208, 214, 220, 226, 232, 240, 248, 255] {
+                    text.push_str(&format!("\x1b[48;5;{i}m  \x1b[0m"));
+                }
+                text.push('\n');
+                let argv = vec!["/bin/sh".into(), "-c".into(), format!("printf '%s' '{text}'; exec cat")];
+                let spec = battleground_hcclient::Spec { machine: battleground_hcclient::Machine::Local, argv, ..Default::default() };
+                self.create(Some(point(c.x - 520., c.y - 420.)), spec, cx);
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 520., c.y + 40.)), cx);
+                self.add_card("yellow", "check the retry budget".into(), false, cx);
+                self.add_card("blue", "- [x] schema\n- [ ] handlers\n- [ ] docs".into(), false, cx);
+                self.add_card("red", "Blocked: don't touch".into(), false, cx);
+                Some(("made", 3000))
+            }
+            ("themes", 1) => {
+                let terms: Vec<usize> = self.nodes.iter().filter(|n| n.addr.is_some() && n.card.is_none()).map(|n| n.id).collect();
+                let (&needy, &other) = (terms.last()?, terms.first()?);
+                let addr = self.nodes[self.node_index(needy)?].addr.clone()?;
+                let s = self.state.clone()?;
+                self.run(cx, async move { s.declare(&addr, Some(battleground_state::Declaration::NeedUser { why: "pick a migration".into() })).await }, |_, _, _| {});
+                if other != needy {
+                    self.set_focused_node(Some(other));
+                }
+                let right = self.nodes.iter().filter(|n| terms.contains(&n.id)).map(|n| n.pos.x + n.size.width).fold(f32::MIN, f32::max);
+                let top = self.nodes.iter().filter(|n| terms.contains(&n.id)).map(|n| n.pos.y).fold(f32::MAX, f32::min);
+                let cards: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].card.is_some()).collect();
+                for (k, i) in cards.into_iter().enumerate() {
+                    self.nodes[i].pos = point(right + 40., top + k as f32 * 150.);
+                    self.save_layout(i);
+                }
+                self.fly_to_fit_all();
+                Some(("fit", 2000))
+            }
+            ("themes", k) if k >= 2 && k - 2 < crate::theme::names().len() => {
+                let name = crate::theme::names()[k - 2].clone();
+                self.palette = None;
+                self.set_scheme(&name, true, cx);
+                self.flight = None;
+                // The 16 colors below the palette, the cards beside them.
+                let n = &self.nodes[(0..self.nodes.len()).filter(|&i| self.nodes[i].addr.is_some() && self.nodes[i].card.is_none()).min_by(|&a, &b| self.nodes[a].pos.y.total_cmp(&self.nodes[b].pos.y))?];
+                self.camera = Camera { pos: point(n.pos.x - 290. / 0.5, n.pos.y - 320. / 0.5), zoom: 0.5 };
+                self.run_command(palette::Cmd::ColorScheme, String::new(), cx);
+                Some((Box::leak(name.into_boxed_str()), 1500))
+            }
+            ("themes", k) if k - 2 == crate::theme::names().len() => {
+                // The default again, then a close-up of the colors in Latte.
+                self.palette = None;
+                self.set_scheme("catppuccin-latte", false, cx);
+                let n = &self.nodes[self.nodes.iter().position(|n| n.addr.is_some() && n.card.is_none())?];
+                self.camera = Camera { pos: point(n.pos.x - 330., n.pos.y - 60.), zoom: 1.0 };
+                Some(("latte-closeup", 800))
+            }
+            ("themes", k) if k - 3 == crate::theme::names().len() => {
+                self.toggle_settings();
+                Some(("latte-settings", 800))
+            }
+            ("themes", k) if k - 4 == crate::theme::names().len() => {
+                self.fleet.settings_open = false;
+                self.set_scheme("battleground-dark", true, cx);
+                Some(("dark-closeup", 800))
+            }
             // The state layer, first run: type, make things, move and resize them.
             // Projects: the Inbox with its shell; a project "alpha" with a
             // terminal and a workspace; back and forth (each canvas keeps its
@@ -3151,12 +3227,12 @@ impl CanvasView {
                     .top(px(s.y - size / 2.))
                     .size(px(size))
                     .rounded(px(size / 4.))
-                    .bg(rgb(theme::WARN))
+                    .bg(rgb(theme::t().warn))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(size * 0.7))
-                    .text_color(rgb(theme::ON_COLOR))
+                    .text_color(rgb(theme::t().on_color))
                     .child("✉")
                     .into_any_element(),
             );

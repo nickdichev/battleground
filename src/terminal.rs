@@ -16,7 +16,7 @@ use std::time::Instant;
 use anyhow::Result;
 use gpui::{
     App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun,
-    UnderlineStyle, Window, fill, font, point, px, rgb, size,
+    UnderlineStyle, Window, fill, font, point, px, size,
 };
 use libghostty_vt::{
     Terminal, focus,
@@ -206,14 +206,32 @@ pub struct TerminalSession {
     app_buttons: u8,
     focused: bool,
     kitty: crate::kitty::Cache,
+    /// The `theme::generation` its colors are from.
+    theme_gen: u64,
 }
 
 fn hsla(c: RgbColor) -> Hsla {
     gpui::Rgba { r: c.r as f32 / 255., g: c.g as f32 / 255., b: c.b as f32 / 255., a: 1.0 }.into()
 }
 
-fn selection_bg() -> Hsla {
-    rgb(0x3d5a99).into()
+fn rgb_of(v: u32) -> RgbColor {
+    RgbColor { r: (v >> 16) as u8, g: (v >> 8) as u8, b: v as u8 }
+}
+
+/// The scheme's terminal colors as libghostty's defaults: foreground,
+/// background, cursor and the 16 colors (the rest of the 256 stay
+/// Ghostty's). A program's own OSC 4/10/11/12 changes still win.
+fn apply_theme(term: &mut Terminal<'_>) -> Result<()> {
+    let t = crate::theme::t();
+    let mut palette = libghostty_vt::color::Palette::default();
+    for (i, &v) in t.ansi.iter().enumerate() {
+        palette.0[i] = rgb_of(v);
+    }
+    term.set_default_fg_color(rgb_of(t.foreground))?;
+    term.set_default_bg_color(rgb_of(t.background))?;
+    term.set_default_cursor_color(rgb_of(t.cursor))?;
+    term.set_default_color_palette(palette)?;
+    Ok(())
 }
 
 fn key_mods(m: &Modifiers) -> key::Mods {
@@ -270,6 +288,7 @@ impl TerminalSession {
     ) -> Result<Self> {
         crate::kitty::install_png_decoder();
         let mut term = Terminal::new(cols, rows)?;
+        apply_theme(&mut term)?;
         term.set_scrollback_max_lines(crate::settings::get().scrollback)?;
         let (pw, ph) = reported_cell(cell_w, cell_h);
         term.resize(cols, rows, pw, ph)?;
@@ -316,6 +335,7 @@ impl TerminalSession {
             app_buttons: 0,
             focused: false,
             kitty: Default::default(),
+            theme_gen: crate::theme::generation(),
         })
     }
 
@@ -629,6 +649,14 @@ impl TerminalSession {
 
     /// Current frame, rebuilt from libghostty's render state only when something changed.
     pub fn frame(&mut self) -> Rc<TermFrame> {
+        let generation = crate::theme::generation();
+        if generation != self.theme_gen {
+            self.theme_gen = generation;
+            if let Err(e) = apply_theme(&mut self.term) {
+                eprintln!("terminal colors: {e}");
+            }
+            self.dirty = true;
+        }
         if self.dirty {
             match self.build_frame() {
                 Ok(f) => self.frame = Rc::new(f),
@@ -693,8 +721,9 @@ impl TerminalSession {
                     bold = style.bold;
                 }
                 let mut bg = bg.map(hsla);
-                if cell.is_selected()? {
-                    bg = Some(selection_bg());
+                let selected = cell.is_selected()?;
+                if selected {
+                    bg = Some(crate::theme::c(crate::theme::t().selection_bg));
                 }
 
                 // Background spans, merged across adjacent cells of the same color.
@@ -727,7 +756,7 @@ impl TerminalSession {
                     new_segment = false;
                 }
                 let seg = line.segments.last_mut().unwrap();
-                let color = hsla(fg);
+                let color = if selected { crate::theme::c(crate::theme::t().selection_fg) } else { hsla(fg) };
                 match seg.runs.last_mut() {
                     Some((len, c, b)) if *c == color && *b == bold => *len += grapheme.len(),
                     _ => seg.runs.push((grapheme.len(), color, bold)),
@@ -859,8 +888,8 @@ pub fn paint_frame(
             let run = TextRun {
                 len: text.len(),
                 font: base.clone(),
-                color: rgb(0xffffff).into(),
-                background_color: Some(rgb(0x313244).into()),
+                color: crate::theme::c(crate::theme::t().selection_fg),
+                background_color: Some(crate::theme::c(crate::theme::t().selection_bg)),
                 underline: Some(UnderlineStyle { thickness: thick, color: Some(c), wavy: false }),
                 strikethrough: None,
             };
@@ -874,7 +903,7 @@ pub fn paint_frame(
         let run = TextRun {
             len: text.len(),
             font: base,
-            color: rgb(0xf38ba8).into(),
+            color: crate::theme::c(crate::theme::t().err),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -1051,8 +1080,26 @@ mod tests {
         let frame = s.frame();
         let red_line = frame.lines.iter().find(|l| l.text().trim() == "RED").expect("RED line");
         let (_, color, _) = red_line.segments[0].runs[0];
-        let rgba = gpui::Rgba::from(color);
-        assert!(rgba.r > 0.5 && rgba.g < 0.5, "expected red, got {rgba:?}");
+        // The scheme's red, on the scheme's background.
+        let t = crate::theme::t();
+        assert_eq!(color, crate::theme::c(t.ansi[1]));
+        assert_eq!(frame.background, crate::theme::c(t.background));
+
+        // A new scheme recolors it (the one test that changes the scheme:
+        // it is global, and tests run at once).
+        let (mut s, _rx) = TerminalSession::spawn_local("/bin/sh", &["-c", "exec cat"], 40, 5, 8., 17.).unwrap();
+        s.feed(b"\x1b[34mBLUE\x1b[0m plain");
+        let before = s.frame();
+        assert_eq!(before.background, crate::theme::c(crate::theme::t().background));
+        let name = crate::theme::names().into_iter().find(|n| *n != crate::theme::current()).unwrap();
+        assert!(crate::theme::set(&name));
+        assert!(!crate::theme::set("no-such-scheme"));
+        let t = crate::theme::t();
+        let frame = s.frame();
+        assert_eq!(frame.background, crate::theme::c(t.background));
+        let runs = &frame.lines[0].segments[0].runs;
+        assert_eq!(runs[0].1, crate::theme::c(t.ansi[4]));
+        assert_eq!(runs.last().unwrap().1, crate::theme::c(t.foreground));
     }
 
     #[test]

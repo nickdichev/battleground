@@ -17,7 +17,6 @@ pub const LABEL_H: f32 = 34.0;
 /// World-unit size of a workspace's resize corner.
 pub const CORNER: f32 = 22.0;
 const NEW_SIZE: (f32, f32) = (1000., 640.);
-const COLORS: [u32; 6] = [0xb7a3df, 0x93c79d, 0xdcaa8a, 0x8cc7bf, 0xd7b2cd, 0xe2c98e];
 
 /// Where a world point falls on a workspace.
 #[derive(Clone, Copy, PartialEq)]
@@ -35,7 +34,11 @@ impl CanvasView {
         };
         let (vw, vh) = self.last_viewport;
         let c = self.camera.screen_to_world(point(vw / 2., vh / 2.));
-        let color = COLORS[self.regions.iter().filter(|r| r.key.machine.is_local()).count() % COLORS.len()];
+        // The scheme's workspace colors in turn (saved as hex; shown as the
+        // same slot of whichever scheme is on screen, `theme::workspace_color`).
+        let colors = &crate::theme::t().workspaces;
+        let n = self.regions.iter().filter(|r| r.key.machine.is_local()).count();
+        let color = colors.get(n % colors.len().max(1)).copied().unwrap_or(crate::theme::t().info);
         let label = if label.trim().is_empty() { "workspace".to_string() } else { label.trim().to_string() };
         let new = NewRegion {
             name: label.clone(),

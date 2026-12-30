@@ -1,0 +1,51 @@
+// Tokyo Night, the "night" style (folke/tokyonight.nvim), its terminal colors.
+name "tokyo-night"
+
+bg "#1a1b26"          // bg
+panel "#16161e"       // bg_dark
+surface "#1f2335"
+surface-hi "#292e42"  // bg_highlight
+border "#3b4261"      // fg_gutter
+border-hi "#545c7e"   // dark3
+grid "#292e42"        // bg_highlight
+text "#c0caf5"        // fg
+text-dim "#a9b1d6"    // fg_dark
+text-faint "#565f89"  // comment
+on-color "#1a1b26"
+accent "#7aa2f7"      // blue
+ok "#9ece6a"          // green
+warn "#e0af68"        // yellow
+err "#f7768e"         // red
+info "#7dcfff"        // cyan
+
+card-yellow "#e0af68"
+card-blue "#7aa2f7"
+card-red "#f7768e"
+card-green "#9ece6a"
+role-orchestrator "#e0af68"
+role-worker "#73daca"    // green1
+role-reviewer "#bb9af7"  // magenta
+role-other "#ff9e64" "#9d7cd8" "#2ac3de" "#7aa2f7"
+workspaces "#bb9af7" "#9ece6a" "#ff9e64" "#73daca" "#9d7cd8" "#e0af68"
+
+foreground "#c0caf5"
+background "#1a1b26"
+cursor "#c0caf5"
+selection-bg "#283457"
+selection-fg "#c0caf5"
+ansi-0 "#15161e"
+ansi-1 "#f7768e"
+ansi-2 "#9ece6a"
+ansi-3 "#e0af68"
+ansi-4 "#7aa2f7"
+ansi-5 "#bb9af7"
+ansi-6 "#7dcfff"
+ansi-7 "#a9b1d6"
+ansi-8 "#414868"
+ansi-9 "#f7768e"
+ansi-10 "#9ece6a"
+ansi-11 "#e0af68"
+ansi-12 "#7aa2f7"
+ansi-13 "#bb9af7"
+ansi-14 "#7dcfff"
+ansi-15 "#c0caf5"
