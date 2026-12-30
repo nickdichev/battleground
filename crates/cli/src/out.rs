@@ -189,6 +189,7 @@ pub fn node_json(n: &NodeView) -> Value {
     let (kind, what) = match &n.what {
         NodeWhat::Terminal(a) => ("terminal", json!(addr(a))),
         NodeWhat::Card(c) => ("card", json!(c.n)),
+        NodeWhat::Source { source, path } => ("source", json!(clean(&format!("{source}:{path}")))),
         NodeWhat::Placeholder(w) => ("placeholder", json!(why(w))),
     };
     json!({

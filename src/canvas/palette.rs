@@ -37,6 +37,8 @@ pub enum Cmd {
     NewProject,
     RenameProject,
     MoveToProject,
+    GoToWidget,
+    Settings,
 }
 
 pub struct Entry {
@@ -79,6 +81,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::NewProject, "New project", "", Some("Project name")),
     e(Cmd::RenameProject, "Rename project", "", Some("New name for this project")),
     e(Cmd::MoveToProject, "Move focused node to project", "", Some("Project (empty: Inbox)")),
+    e(Cmd::GoToWidget, "Go to widget (a source's agent or fleet)", "", Some("Widget name")),
+    e(Cmd::Settings, "Settings: sources and the fleet HUD", "⌘,", None),
     e(Cmd::RemoveExited, "Remove exited terminals", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
 ];
@@ -243,6 +247,8 @@ impl CanvasView {
                 (_, Err(e)) => self.status = e,
                 (Some(id), Ok(p)) => self.move_node_to_project(id, p, cx),
             },
+            Cmd::GoToWidget => self.go_to_widget(&text, cx),
+            Cmd::Settings => self.toggle_settings(),
         }
     }
 

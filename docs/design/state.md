@@ -185,6 +185,7 @@ Names live only in the region documents, so the two can't drift.
 |---|---|
 | `t/<core>/<addr>` | a terminal (browser nodes are terminals with tag `browser`) |
 | `c/<core>/<n>` | a free card (pinned cards follow their terminal and aren't listed) |
+| `s/<source>/<path>` | a source's node: an agent, or `s/portal/fleet` its whole fleet ([sources.md](sources.md#layout)); near only on this computer's core |
 | anything else | an unknown kind: kept, drawn as a placeholder at `x`, `y` (or the corner) |
 
 ### `bg-cards`

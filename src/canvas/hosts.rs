@@ -245,6 +245,7 @@ impl CanvasView {
         self.run(cx, async move { s.view().await }, |v, r, cx| {
             if let Ok(view) = r {
                 v.apply_view(&view);
+                v.apply_fleet_view(&view, cx);
                 // Left by a quit that outran its writes (any app on this
                 // core: only a starting app reads or clears it, so a
                 // running one never shows or loses another's).
@@ -1295,9 +1296,10 @@ impl CanvasView {
                 self.switch_to_row(k, cx);
             }
             ("f", true) => {
-                self.fleet.hud = !self.fleet.hud;
-                self.status = format!("Fleet HUD {}", if self.fleet.hud { "on" } else { "off (⌘⇧F)" });
+                let on = !self.hud_here();
+                self.set_hud_here(on, cx);
             }
+            (",", false) => self.toggle_settings(),
             ("w", false) if fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
                 if let Some(id) = fid {
                     self.close_run_node(id);

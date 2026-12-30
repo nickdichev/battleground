@@ -31,6 +31,7 @@ mod nodemenu;
 mod palette;
 mod panels;
 mod projects;
+mod settings;
 mod sync;
 mod windows;
 mod workspaces;
@@ -696,11 +697,12 @@ impl CanvasView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        if self.show_help || self.palette.is_some() || self.node_menu.is_some() {
+        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.fleet.settings_open {
             // A click outside an overlay closes it.
             self.show_help = false;
             self.palette = None;
             self.node_menu = None;
+            self.fleet.settings_open = false;
             cx.notify();
             return;
         }
@@ -1095,6 +1097,12 @@ impl CanvasView {
         if self.layout_keys {
             self.handle_layout_key(ks.key.as_str());
             self.layout_keys = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.fleet.settings_open && plain && ks.key == "escape" {
+            self.fleet.settings_open = false;
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1721,7 +1729,7 @@ impl Render for CanvasView {
             }
             node_elements.push(self.render_node(i, cx));
         }
-        let fleet_regions = if maximized.is_some() || self.project.is_some() { Vec::new() } else { self.render_fleet_regions() };
+        let fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
         let hud = self.render_hud(cx);
         let toasts = self.render_toasts(cx);
         self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
@@ -1790,6 +1798,7 @@ impl Render for CanvasView {
             .when(self.show_help, |d| d.child(self.render_help()))
             .children(self.render_node_menu(cx))
             .children(self.render_palette(cx))
+            .children(self.render_settings(cx))
     }
 }
 
@@ -2083,6 +2092,105 @@ impl CanvasView {
                 self.sync_fleet();
                 self.demo_fit_all(viewport);
                 Some(("real-later", 6000))
+            }
+            // BG_SHOT_SCENE=widgets: the fleet's block saved per canvas.
+            // On the Inbox first; a "Dashboard" project gets it; the Inbox
+            // then has neither block nor HUD; an agent placed on its own;
+            // the HUD collapsed; Settings, the source off and on again.
+            // BG_SHOT_SCENE=widgets2 against the same core: all of it back.
+            ("widgets", 0) => {
+                self.size_fleet_nodes();
+                self.fleet_shot_camera(0.55, None);
+                Some(("inbox", 1200))
+            }
+            ("widgets", 1) => {
+                self.create_project("Dashboard".into(), cx);
+                Some(("dashboard-empty", 1500))
+            }
+            ("widgets", 2) => {
+                self.place_fleet_here("portal", cx);
+                Some(("dashboard-placing", 1500))
+            }
+            ("widgets", 3) => {
+                self.go_to_block("portal", cx);
+                Some(("dashboard-fleet", 1500))
+            }
+            ("widgets", 4) => {
+                self.switch_project(None, cx);
+                Some(("inbox-after", 1000))
+            }
+            ("widgets", 5) => {
+                let p = self.projects.iter().find(|(_, n)| n == "Dashboard")?.0.clone();
+                self.switch_project(Some(p), cx);
+                // An agent dragged out of the block: placed on its own.
+                let ai = self.block_index("portal")?;
+                let b = self.fleet.regions.iter().find(|r| r.source == "portal")?.clone();
+                let i = self.nodes.iter().position(|n| matches!(&n.kind, NodeKind::Source { node } if node.path == "agent/o11y-triage"))?;
+                let _ = ai;
+                let n = &mut self.nodes[i];
+                n.pos = point(b.pos.x + b.size.width + 160., b.pos.y + 120.);
+                self.save_layout(i);
+                Some(("agent-out", 1500))
+            }
+            ("widgets", 6) => {
+                self.go_to_block("portal", cx);
+                self.camera.zoom *= 0.8;
+                self.flight = None;
+                Some(("agent-placed", 1500))
+            }
+            ("widgets", 7) => {
+                self.set_hud_collapsed(true, cx);
+                Some(("hud-collapsed", 800))
+            }
+            ("widgets", 8) => {
+                self.toggle_settings();
+                Some(("settings", 800))
+            }
+            ("widgets", 9) => {
+                self.set_source_enabled("portal", false, cx);
+                Some(("source-off", 1500))
+            }
+            ("widgets", 10) => {
+                self.set_source_enabled("portal", true, cx);
+                Some(("source-on", 3500))
+            }
+            ("widgets", 11) => {
+                self.fleet.settings_open = false;
+                self.toggle_palette();
+                for k in ["g", "o", "t", "o", "w", "i", "d", "g", "e", "t"] {
+                    let ks = gpui::Keystroke { key: k.into(), key_char: Some(k.into()), modifiers: Default::default() };
+                    self.handle_palette_key(&ks, cx);
+                }
+                Some(("palette", 500))
+            }
+            ("widgets", 12) => {
+                let enter = gpui::Keystroke { key: "enter".into(), key_char: None, modifiers: Default::default() };
+                self.handle_palette_key(&enter, cx);
+                for c in "triage".chars() {
+                    let s = c.to_string();
+                    let ks = gpui::Keystroke { key: s.clone(), key_char: Some(s), modifiers: Default::default() };
+                    self.handle_palette_key(&ks, cx);
+                }
+                self.handle_palette_key(&enter, cx);
+                Some(("go-to-widget", 1500))
+            }
+            ("widgets", 13) => {
+                // From the Inbox, the sidebar's row of the block flies there.
+                self.switch_project(None, cx);
+                self.go_to_block("portal", cx);
+                Some(("sidebar-jump", 1500))
+            }
+            ("widgets2", 0) => {
+                self.size_fleet_nodes();
+                Some(("restarted", 1500))
+            }
+            ("widgets2", 1) => {
+                self.go_to_block("portal", cx);
+                Some(("restarted-fleet", 1500))
+            }
+            ("widgets2", 2) => {
+                self.switch_project(None, cx);
+                Some(("restarted-inbox", 1000))
             }
             ("agents", 0) => {
                 self.demo_fit_all(viewport);

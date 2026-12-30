@@ -341,6 +341,7 @@ impl CanvasView {
                 .children(machines)
                 .child(header("WORKSPACES".into(), dim))
                 .children(workspaces)
+                .children(self.render_widgets(cx))
                 .children(agent_els)
                 .children(self.render_archived(cx))
                 .into_any_element(),
@@ -484,7 +485,7 @@ pub fn is_over(view: &CanvasView, screen: Point<f32>) -> bool {
         return true;
     }
     let inside = |r: Option<(Point<f32>, gpui::Size<f32>)>| r.is_some_and(|(p, s)| screen.x >= p.x && screen.x <= p.x + s.width && screen.y >= p.y && screen.y <= p.y + s.height);
-    if inside(view.fleet.hud_rect) || inside(view.fleet.toast_rect) {
+    if inside(view.fleet.hud_rect) || inside(view.fleet.toast_rect) || inside(view.fleet.settings_rect) {
         return true;
     }
     view.minimap_xf.is_some()

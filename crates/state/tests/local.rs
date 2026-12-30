@@ -410,6 +410,48 @@ fn projects_are_regions() {
     assert_eq!(s.canvas().node(&n).unwrap().pos, Some((40.0, 40.0)));
 }
 
+/// A source's node (`s/<source>/<path>`) is an entry like any other: placed,
+/// moved between regions and projects, laid out, returned (its entry
+/// removed), and sent home with a deleted region.
+#[test]
+fn source_nodes_are_entries() {
+    let hc = need_hc!();
+    let root = Root::new("sources");
+    let a = Core::new(&root, &hc, "a");
+    let (s, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let (s2, _e2) = within(T, State::watch(a.client(), Options::default())).unwrap();
+    let dash = within(T, s.create_region(&Machine::Local, NewRegion { name: "Dashboard".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() })).unwrap();
+    let fleet = NodeRef::parse("s/portal/fleet");
+    let agent = NodeRef::source("portal", "agent/o11y-triage");
+    assert_eq!(fleet, NodeRef::source("portal", "fleet"));
+    // Unplaced: the source's nodes are nobody's until placed.
+    assert!(s.canvas().node(&fleet).is_none());
+    within(T, s.place(&fleet, &dash, Some((40.0, 60.0)))).unwrap();
+    let v = s.canvas().node(&fleet).cloned().unwrap();
+    assert_eq!((v.what.clone(), v.pos, v.label.as_deref()), (NodeWhat::Source { source: "portal".into(), path: "fleet".into() }, Some((40.0, 60.0)), Some("fleet · portal")));
+    assert_eq!(s.canvas().project_of_node(&fleet), Some(dash.clone()));
+    until(T, "another client sees it", || s2.canvas().node(&fleet).is_some_and(|v| v.pos == Some((40.0, 60.0))));
+    // Layout before any entry: written into this computer's home.
+    s.set_layout(&agent, LayoutChange::Pos { x: 500.0, y: 20.0 });
+    within(T, s.flush()).unwrap();
+    assert_eq!((shown_in(&s, &agent).as_deref(), s.canvas().node(&agent).unwrap().pos), (Some("home"), Some((500.0, 20.0))));
+    // Into a workspace (relative there), then the project.
+    let w = within(T, s.create_region(&Machine::Local, new_region("ops", 1000.0))).unwrap();
+    within(T, s.place(&agent, &w, Some((1100.0, 50.0)))).unwrap();
+    assert_eq!((shown_in(&s, &agent), s.canvas().node(&agent).unwrap().pos), (Some(w.id.clone()), Some((1100.0, 50.0))));
+    assert_eq!(raw(s.client(), &Machine::Local, &w.doc()).1["nodes"]["s/portal/agent/o11y-triage"]["x"], json!(100.0));
+    within(T, s.place(&agent, &dash, Some((900.0, 60.0)))).unwrap();
+    assert_eq!(s.canvas().project_of_node(&agent), Some(dash.clone()));
+    assert!(raw(s.client(), &Machine::Local, &w.doc()).1["nodes"].get("s/portal/agent/o11y-triage").is_none(), "the move dropped the old entry");
+    // Back to the block: its entry removed.
+    within(T, s.remove_entry(&agent, &dash)).unwrap();
+    until(T, "unplaced again", || s.canvas().node(&agent).is_none());
+    // Deleting the project sends the fleet home at its absolute spot.
+    within(T, s.delete_region(&dash)).unwrap();
+    until(T, "fleet home", || shown_in(&s, &fleet).as_deref() == Some("home"));
+    assert_eq!(s.canvas().node(&fleet).unwrap().pos, Some((40.0, 60.0)));
+}
+
 #[test]
 fn labels_status_and_attention() {
     let hc = need_hc!();

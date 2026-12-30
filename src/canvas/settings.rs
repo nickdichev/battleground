@@ -1,0 +1,348 @@
+//! Settings (⌘,, ⌘K → Settings, the gear in the sidebar): the configured
+//! sources, each on or off with its connection, where its fleet is and
+//! "Place on this canvas"; the fleet HUD on this canvas and collapsed. All
+//! of it is saved in `bg-view`, never in the config file (Nix writes that).
+//! Also the sidebar's WIDGETS list and ⌘K's "Go to widget".
+
+use battleground_source::{NodeAddr, Status};
+use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, point, prelude::*, px, rgb, size};
+
+use super::CanvasView;
+use super::fleetviz::{MONO, pal};
+use crate::theme;
+
+const PANEL_W: f32 = 440.;
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+/// An on/off switch, flat.
+fn switch(on: bool) -> gpui::Div {
+    div()
+        .flex_none()
+        .w(px(28.))
+        .h(px(16.))
+        .px(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(if on { pal::RUN } else { pal::LINE }))
+        .bg(if on { c(pal::RUN).opacity(0.25) } else { c(pal::PANEL2) })
+        .flex()
+        .items_center()
+        .when(on, |d| d.justify_end())
+        .cursor_pointer()
+        .child(div().size(px(10.)).rounded_full().bg(c(if on { pal::RUN } else { pal::FAINT })))
+}
+
+fn button(label: impl Into<String>) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(c(pal::LINE))
+        .bg(c(pal::PANEL2))
+        .text_color(c(pal::TEXT))
+        .cursor_pointer()
+        .hover(|d| d.bg(c(pal::LINE)))
+        .child(label.into())
+}
+
+/// A widget the sidebar lists and ⌘K finds.
+struct Widget {
+    source: String,
+    /// `None`: the source's block.
+    agent: Option<NodeAddr>,
+    name: String,
+    color: Hsla,
+    node: Option<usize>,
+}
+
+impl CanvasView {
+    pub(super) fn toggle_settings(&mut self) {
+        self.fleet.settings_open = !self.fleet.settings_open;
+        if self.fleet.settings_open {
+            self.palette = None;
+            self.node_menu = None;
+            self.show_help = false;
+        }
+    }
+
+    /// The gear in the sidebar's header.
+    pub(super) fn settings_gear(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_none()
+            .px(px(3.))
+            .rounded(px(3.))
+            .text_size(px(12.))
+            .text_color(if self.fleet.settings_open { c(pal::TEXT) } else { c(pal::DIM) })
+            .cursor_pointer()
+            .hover(|d| d.text_color(c(pal::TEXT)).bg(c(pal::LINE)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                v.toggle_settings();
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child("⚙\u{fe0e}")
+            .into_any_element()
+    }
+
+    /// Each source's block, then its agents placed on their own; with
+    /// `all`, every agent (⌘K).
+    fn widgets(&self, all: bool) -> Vec<Widget> {
+        let mut out = Vec::new();
+        for src in &self.fleet.sources {
+            let name = src.name().to_string();
+            out.push(Widget { source: name.clone(), agent: None, name: format!("{name} fleet"), color: c(pal::ACCENT), node: self.block_index(&name).map(|i| self.nodes[i].id) });
+            let Some(v) = self.fleet.viz.get(&name) else { continue };
+            let mut agents: Vec<_> = v.agents.iter().filter(|a| all || self.fleet.placed.contains(&battleground_state::NodeRef::source(name.as_str(), a.path.as_str()))).collect();
+            agents.sort_by(|a, b| a.name.cmp(&b.name));
+            for a in agents {
+                let addr = NodeAddr::new(name.as_str(), a.path.as_str());
+                let node = self.fleet.nodes.get(&addr).copied();
+                out.push(Widget { source: name.clone(), agent: Some(addr), name: a.name.clone(), color: super::fleetviz::state_color(a.state), node });
+            }
+        }
+        out
+    }
+
+    fn go_to(&mut self, w: &Widget, cx: &mut Context<Self>) {
+        match &w.agent {
+            Some(a) => self.fly_to_agent(a, cx),
+            None => self.go_to_block(&w.source, cx),
+        }
+    }
+
+    /// ⌘K → Go to widget: a fleet or an agent by name (exact, then
+    /// containing it, then its letters in order), on whichever canvas.
+    pub(super) fn go_to_widget(&mut self, text: &str, cx: &mut Context<Self>) {
+        let ws = self.widgets(true);
+        let t = text.trim().to_lowercase();
+        let found = ws
+            .iter()
+            .find(|w| w.name.to_lowercase() == t)
+            .or_else(|| ws.iter().find(|w| !t.is_empty() && w.name.to_lowercase().contains(&t)))
+            .or_else(|| ws.iter().find(|w| super::palette::fuzzy(&t, &w.name)));
+        match found {
+            Some(w) => {
+                let w = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
+                self.go_to(&w, cx);
+            }
+            None if ws.is_empty() => self.status = "No widgets: no source is on (⌘, Settings)".into(),
+            None => self.status = format!("No widget called {:?}", crate::remote::clean(text.trim())),
+        }
+    }
+
+    /// The sidebar's WIDGETS: each source's fleet and the agents placed on
+    /// their own, with the canvas they are on when it isn't this one.
+    pub(super) fn render_widgets(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.fleet.makers.is_empty() {
+            return Vec::new();
+        }
+        let dim = theme::c(theme::TEXT_FAINT);
+        let text = theme::c(theme::TEXT);
+        let mut out = vec![div().pt(px(16.)).pb(px(4.)).px(px(16.)).text_size(px(10.5)).text_color(dim).child("WIDGETS").into_any_element()];
+        let row = || div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::SURFACE_HI)));
+        for w in self.widgets(false) {
+            let project = w.node.and_then(|id| self.node_index(id)).map(|i| self.nodes[i].project.clone());
+            let elsewhere = project.filter(|p| *p != self.project).map(|p| self.project_name(p.as_ref()));
+            let block = w.agent.is_none();
+            let (needs, count) = match (&w.agent, self.fleet.viz.get(&w.source)) {
+                (None, Some(v)) => (v.kpis.needs, v.agents.iter().filter(|a| !self.fleet.placed.contains(&battleground_state::NodeRef::source(w.source.as_str(), a.path.as_str()))).count()),
+                (Some(a), Some(v)) => (usize::from(v.agent(&a.path).is_some_and(|x| x.needs.is_some())), 0),
+                _ => (0, 0),
+            };
+            let focused = w.node.is_some_and(|id| self.focused_node == Some(id));
+            let go = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
+            out.push(
+                row()
+                    .when(!block, |d| d.pl(px(24.)))
+                    .when(focused, |d| d.bg(rgb(theme::SURFACE_HI)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.go_to(&go, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().size(px(8.)).flex_none().when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(w.name.clone()))
+                    .children(elsewhere.map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
+                    .when(needs > 0, |d| d.child(div().text_color(c(pal::FAIL)).child(format!("● {needs}"))))
+                    .when(block, |d| d.child(div().text_color(dim).child(format!("{count}"))))
+                    .into_any_element(),
+            );
+        }
+        for (name, _) in &self.fleet.makers {
+            let state = if self.fleet.disabled.contains(name) {
+                "off"
+            } else if self.fleet_source(name).is_none() {
+                "starting"
+            } else {
+                continue;
+            };
+            out.push(
+                row()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.fleet.settings_open = true;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().size(px(8.)).flex_none().rounded(px(2.)).border_1().border_color(dim))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(format!("{} fleet", crate::remote::clean(name))))
+                    .child(div().text_color(dim).child(state))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// The Settings overlay.
+    pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.fleet.settings_rect = None;
+        if !self.fleet.settings_open {
+            return None;
+        }
+        let (vw, _) = self.last_viewport;
+        let left = ((vw - PANEL_W) / 2.).max(8.);
+        let here = self.project_name(self.project.as_ref());
+        let section = |t: String| div().pt(px(10.)).pb(px(4.)).text_size(px(10.5)).text_color(c(pal::FAINT)).font_family(MONO).child(t);
+        let mut body: Vec<AnyElement> = Vec::new();
+        body.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pb(px(6.))
+                .border_b_1()
+                .border_color(c(pal::LINE))
+                .child(div().text_size(px(14.)).text_color(c(pal::TEXT)).child("Settings"))
+                .child(div().text_size(px(11.)).text_color(c(pal::FAINT)).child("⌘, · Esc"))
+                .into_any_element(),
+        );
+        body.push(section("SOURCES".into()).into_any_element());
+        if self.fleet.makers.is_empty() {
+            body.push(div().text_color(c(pal::DIM)).child("None configured. Add source \"portal\" url=… to config.kdl.").into_any_element());
+        }
+        let makers: Vec<String> = self.fleet.makers.iter().map(|(n, _)| n.clone()).collect();
+        for name in makers {
+            let on = !self.fleet.disabled.contains(&name);
+            let (word, color) = match self.fleet_source(&name).map(|s| s.status()) {
+                _ if !on => ("off · not connected".to_string(), pal::FAINT),
+                None => ("starting".to_string(), pal::DIM),
+                Some(Status::Connected) => ("connected".to_string(), pal::OK),
+                Some(Status::Connecting) => ("connecting…".to_string(), pal::DIM),
+                Some(Status::Down { reason }) => (format!("unreachable: {}", crate::remote::clean(&reason)), pal::FAIL),
+            };
+            let toggle_name = name.clone();
+            body.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(4.))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(c(color)))
+                    .child(div().flex_none().font_family(MONO).text_color(c(pal::TEXT)).child(crate::remote::clean(&name)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c(if color == pal::OK { pal::DIM } else { color })).child(word))
+                    .child(switch(on).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.set_source_enabled(&toggle_name, !on, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                    .into_any_element(),
+            );
+            if on {
+                let block = self.block_index(&name).map(|i| self.nodes[i].project.clone());
+                let (line, act) = match &block {
+                    Some(p) if *p == self.project => (format!("fleet on {here} (this canvas)"), "Go to it"),
+                    Some(p) => (format!("fleet on {}", self.project_name(p.as_ref())), "Place on this canvas"),
+                    None => ("no fleet yet".to_string(), ""),
+                };
+                let place_name = name.clone();
+                body.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .pl(px(15.))
+                        .pb(px(4.))
+                        .text_size(px(11.5))
+                        .child(div().flex_1().min_w_0().truncate().text_color(c(pal::DIM)).child(line))
+                        .when(!act.is_empty(), |d| {
+                            d.child(button(act).text_size(px(11.)).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.place_fleet_here(&place_name, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })))
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+        body.push(section(format!("FLEET HUD · {}", here.to_uppercase())).into_any_element());
+        let (hud, collapsed) = (self.hud_here(), self.fleet.hud_collapsed);
+        let explicit = self.fleet.hud_on.contains_key(&super::projects::camera_key(self.project.as_ref()));
+        let pref_row = |label: String, note: &'static str, on: bool| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(4.))
+                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::TEXT)).child(label))
+                .child(div().flex_none().text_size(px(11.)).text_color(c(pal::FAINT)).child(note))
+                .child(switch(on))
+        };
+        body.push(
+            pref_row("Show on this canvas".into(), if explicit { "⌘⇧F" } else { "auto: where widgets are · ⌘⇧F" }, hud)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.set_hud_here(!hud, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+        body.push(
+            pref_row("Collapsed to a bar".into(), "everywhere", collapsed)
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.set_hud_collapsed(!collapsed, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        );
+        body.push(
+            div()
+                .pt(px(8.))
+                .mt(px(4.))
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .text_size(px(11.))
+                .text_color(c(pal::FAINT))
+                .child("Sources come from config.kdl. On, off and the HUD are saved on this computer.")
+                .into_any_element(),
+        );
+        let rows = self.fleet.makers.len() as f32;
+        self.fleet.settings_rect = Some((point(left, 70.), size(PANEL_W, 190. + rows * 52.)));
+        Some(
+            div()
+                .absolute()
+                .top(px(70.))
+                .left(px(left))
+                .w(px(PANEL_W))
+                .max_w(px((vw - 16.).max(240.)))
+                .px(px(14.))
+                .py(px(12.))
+                .rounded(px(8.))
+                .bg(c(theme::PANEL))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .text_size(px(12.5))
+                .text_color(c(pal::TEXT))
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(body)
+                .into_any_element(),
+        )
+    }
+}
