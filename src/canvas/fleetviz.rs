@@ -8,7 +8,7 @@
 use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, FleetViz, State};
 use battleground_source::{NodeAddr, text};
 use gpui::{
-    AnyElement, BorderStyle, Bounds, BoxShadow, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill,
+    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill,
     point, prelude::*, px, quad, rgb, size,
 };
 
@@ -17,22 +17,24 @@ use super::{CanvasView, STATUS_H};
 
 pub const MONO: &str = "Menlo";
 
-/// The mockups' palette.
+/// The fleet's names for the app's colour tokens (`theme.rs`).
 pub mod pal {
-    pub const CANVAS: u32 = 0x111419;
-    pub const PANEL: u32 = 0x161a21;
-    pub const PANEL2: u32 = 0x1c212a;
-    pub const LINE: u32 = 0x2a313c;
-    pub const TEXT: u32 = 0xe6e9ee;
-    pub const DIM: u32 = 0x8d96a5;
-    pub const FAINT: u32 = 0x565e6b;
-    pub const OK: u32 = 0x3fb950;
-    pub const FAIL: u32 = 0xf85149;
-    pub const TIMEOUT: u32 = 0xd29922;
-    pub const INTR: u32 = 0x7d8590;
-    pub const RUN: u32 = 0x4aa8ff;
-    pub const ACCENT: u32 = 0xa78bfa;
-    pub const TERM: u32 = 0x07090c;
+    use crate::theme;
+    pub const CANVAS: u32 = theme::BG;
+    pub const PANEL: u32 = theme::SURFACE;
+    pub const PANEL2: u32 = theme::SURFACE_HI;
+    pub const LINE: u32 = theme::BORDER;
+    pub const TEXT: u32 = theme::TEXT;
+    pub const DIM: u32 = theme::TEXT_DIM;
+    pub const FAINT: u32 = theme::TEXT_FAINT;
+    pub const OK: u32 = theme::OK;
+    pub const FAIL: u32 = theme::ERR;
+    pub const TIMEOUT: u32 = theme::WARN;
+    pub const INTR: u32 = theme::TEXT_DIM;
+    pub const RUN: u32 = theme::INFO;
+    pub const ACCENT: u32 = theme::ACCENT;
+    /// A run's trace, darker than the canvas.
+    pub const TERM: u32 = 0x111117;
 }
 
 fn c(hex: u32) -> Hsla {
@@ -76,19 +78,9 @@ pub fn card_scale(zoom: f32) -> f32 {
     (zoom / NEAR).clamp(1.0, 1.8)
 }
 
-fn glow(color: Hsla, blur: f32, spread: f32) -> Vec<BoxShadow> {
-    vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(blur), spread_radius: px(spread), inset: false }]
-}
-
-/// A state dot; live ones get a blue halo, ones that need you a red one.
+/// A state dot (flat: its colour says it all).
 fn dot(s: State, d: f32) -> gpui::Div {
-    let col = state_color(s);
-    let d0 = div().flex_none().size(px(d)).rounded_full().bg(col);
-    match s {
-        State::Live => d0.shadow(glow(col.opacity(0.55), d * 0.6, d * 0.25)),
-        State::NeedsYou => d0.shadow(glow(col.opacity(0.6), d * 0.7, d * 0.3)),
-        _ => d0,
-    }
+    div().flex_none().size(px(d)).rounded_full().bg(state_color(s))
 }
 
 /// Run bars along a baseline: colour by outcome, height by duration over
@@ -220,11 +212,8 @@ impl CanvasView {
             Level::Far => {
                 let col = state_color(a.state);
                 let mut d = div().size_full().rounded_full().bg(col).border_2().border_color(c(pal::CANVAS));
-                if a.state == State::Live {
-                    d = d.shadow(glow(col.opacity(0.55), 10., 4.));
-                }
                 if attn {
-                    d = d.shadow(glow(c(pal::FAIL).opacity(0.65), 14., 5.));
+                    d = d.border_color(c(pal::FAIL).opacity(0.6));
                 }
                 if focused {
                     d = d.border_color(c(pal::ACCENT));
@@ -238,7 +227,7 @@ impl CanvasView {
                             .px(px(4.))
                             .rounded(px(8.))
                             .bg(c(pal::FAIL))
-                            .text_color(c(0xffffff))
+                            .text_color(c(crate::theme::ON_COLOR))
                             .font_family(MONO)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(9.5))
@@ -278,26 +267,25 @@ impl CanvasView {
             .into_any_element()
     }
 
-    fn agent_border(a: &AgentViz, attn: bool, focused: bool) -> (Hsla, Vec<BoxShadow>) {
+    fn agent_border(a: &AgentViz, attn: bool, focused: bool) -> Hsla {
         if focused {
-            (c(pal::ACCENT), Vec::new())
+            c(pal::ACCENT)
         } else if attn {
-            (c(pal::FAIL).opacity(0.7), glow(c(pal::FAIL).opacity(0.45), 22., 0.))
+            c(pal::FAIL).opacity(0.7)
         } else if a.state == State::Live {
-            (c(pal::RUN).opacity(0.55), Vec::new())
+            c(pal::RUN).opacity(0.55)
         } else {
-            (c(pal::LINE), Vec::new())
+            c(pal::LINE)
         }
     }
 
     fn agent_chip(&self, a: &AgentViz, attn: bool, focused: bool) -> gpui::Div {
-        let (border, shadow) = Self::agent_border(a, attn, focused);
+        let border = Self::agent_border(a, attn, focused);
         div()
             .size_full()
             .bg(c(pal::PANEL))
             .border_1()
             .border_color(border)
-            .shadow(shadow)
             .rounded(px(8.))
             .px(px(8.))
             .py(px(6.))
@@ -318,7 +306,7 @@ impl CanvasView {
     }
 
     fn agent_card(&self, addr: &NodeAddr, a: &AgentViz, attn: bool, focused: bool, k: f32, cx: &mut Context<Self>) -> gpui::Div {
-        let (border, shadow) = Self::agent_border(a, attn, focused);
+        let border = Self::agent_border(a, attn, focused);
         let s = |v: f32| px(v * k);
         let mono = |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * k)).text_color(c(col)).whitespace_nowrap();
         let inner = 238. * k;
@@ -367,7 +355,6 @@ impl CanvasView {
             .bg(c(pal::PANEL))
             .border_1()
             .border_color(border)
-            .shadow(shadow)
             .rounded(s(10.))
             .pt(s(11.))
             .pb(s(10.))
@@ -617,7 +604,7 @@ impl CanvasView {
             .py(u(7.))
             .child(mono(10.5, pal::DIM).child(format!("elapsed / timeout {}", viz::fmt_dur(timeout))))
             .child(big(viz::fmt_dur(elapsed), if running { c(pal::RUN) } else { c(pal::TEXT) }))
-            .child(div().mt(u(5.)).h(u(4.)).w_full().rounded(u(3.)).bg(c(0x0f1217)).child(div().h_full().w(gpui::relative(pct)).rounded(u(3.)).bg(c(bar_col))));
+            .child(div().mt(u(5.)).h(u(4.)).w_full().rounded(u(3.)).bg(c(pal::CANVAS)).child(div().h_full().w(gpui::relative(pct)).rounded(u(3.)).bg(c(bar_col))));
         let tools = if trace.tool_errors > 0 { format!("{} · {}✗", trace.tools, trace.tool_errors) } else { trace.tools.to_string() };
         let tokens = div().flex().gap(u(6.)).child(big(viz::kilo(tin), c(pal::TEXT))).child(big(format!("/ {}", viz::kilo(tout)), c(pal::DIM)));
         let has_step_in = agent.is_some_and(|a| a.actions.iter().any(|x| x == "step_in"));
@@ -633,7 +620,7 @@ impl CanvasView {
                 .border_color(c(if primary { pal::RUN } else { pal::LINE }))
                 .bg(c(if primary { pal::RUN } else { pal::PANEL2 }))
                 .text_size(px(12. * z))
-                .text_color(c(if primary { 0x061223 } else { pal::TEXT }))
+                .text_color(c(if primary { crate::theme::ON_COLOR } else { pal::TEXT }))
                 .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .when(!enabled, |d| d.opacity(0.45))
                 .when(enabled, |d| d.cursor_pointer())
@@ -690,7 +677,7 @@ impl CanvasView {
         }
         let cmd = format!("bgr action {}:run/{} step_in --open", addr.source, r.id.trim_start_matches("run/"));
         let spawn = self.fleet.last_spawn.get(&id).cloned();
-        let mut term_lines: Vec<AnyElement> = vec![div().flex().gap(u(7.)).child(mono(11.5, pal::OK).child("$")).child(mono(11.5, 0xc9d1d9).whitespace_normal().flex_1().min_w_0().child(cmd)).into_any_element()];
+        let mut term_lines: Vec<AnyElement> = vec![div().flex().gap(u(7.)).child(mono(11.5, pal::OK).child("$")).child(mono(11.5, pal::TEXT).whitespace_normal().flex_1().min_w_0().child(cmd)).into_any_element()];
         match (&held, &spawn) {
             // In full, wrapped: it is what "Run here" runs.
             (Some(argv), _) => term_lines.push(mono(11.5, pal::TIMEOUT).whitespace_normal().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element()),
@@ -922,7 +909,7 @@ impl CanvasView {
                 .border_color(c(if primary { pal::RUN } else { pal::LINE }))
                 .bg(c(if primary { pal::RUN } else { pal::PANEL2 }))
                 .text_size(px(12.))
-                .text_color(c(if primary { 0x061223 } else { pal::TEXT }))
+                .text_color(c(if primary { crate::theme::ON_COLOR } else { pal::TEXT }))
                 .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .cursor_pointer()
                 .child(label.to_string())
@@ -943,7 +930,6 @@ impl CanvasView {
                     .rounded(px(10.))
                     .px(px(12.))
                     .py(px(10.))
-                    .shadow(vec![BoxShadow { color: Hsla::from(rgb(0x000000)).opacity(0.5), offset: point(px(0.), px(10.)), blur_radius: px(30.), spread_radius: px(0.), inset: false }])
                     .flex()
                     .flex_col()
                     .child(

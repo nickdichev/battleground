@@ -644,7 +644,7 @@ impl CanvasView {
             n.kind = NodeKind::Source { node: addr.clone() };
             n.title = label.map(crate::remote::clean).filter(|l| !l.is_empty()).unwrap_or_else(|| crate::remote::clean(path));
             n.badge = Some(crate::remote::clean(source));
-            n.accent = rgb(0x7d8590).into();
+            n.accent = rgb(super::fleetviz::pal::INTR).into();
         }
         if addr.kind() == "agent" {
             if is_new || !held {
@@ -1117,7 +1117,7 @@ impl CanvasView {
         let id = self.next_id;
         self.next_id += 1;
         let title = format!("{agent} · run {}", short_run(&run.path));
-        let accent = m.runs.get(&run.path).map(run_color).unwrap_or_else(|| rgb(0x7d8590).into());
+        let accent = m.runs.get(&run.path).map(run_color).unwrap_or_else(|| rgb(super::fleetviz::pal::INTR).into());
         let mut n = Node::new(id, title, NodeKind::Source { node: run.clone() }, at, size(RUN_W, RUN_H), accent);
         n.badge = Some(run.source.clone());
         // On its agent's canvas.

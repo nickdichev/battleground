@@ -2157,7 +2157,7 @@ impl CanvasView {
             ("widgets", 11) => {
                 self.fleet.settings_open = false;
                 self.toggle_palette();
-                for k in ["w", "i", "d", "g", "e", "t"] {
+                for k in ["g", "o", "t", "o", "w", "i", "d", "g", "e", "t"] {
                     let ks = gpui::Keystroke { key: k.into(), key_char: Some(k.into()), modifiers: Default::default() };
                     self.handle_palette_key(&ks, cx);
                 }

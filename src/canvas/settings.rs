@@ -9,6 +9,7 @@ use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, point, p
 
 use super::CanvasView;
 use super::fleetviz::{MONO, pal};
+use crate::theme;
 
 const PANEL_W: f32 = 440.;
 
@@ -140,10 +141,10 @@ impl CanvasView {
         if self.fleet.makers.is_empty() {
             return Vec::new();
         }
-        let dim: Hsla = rgb(0x6c7086).into();
-        let text: Hsla = rgb(0xcdd6f4).into();
-        let mut out = vec![div().pt_3().pb_1().px_3().text_size(px(11.)).text_color(rgb(0x89b4fa)).child("WIDGETS").into_any_element()];
-        let row = || div().flex().items_center().gap_2().px_3().py_1().cursor_pointer().hover(|d| d.bg(rgb(0x313244)));
+        let dim = theme::c(theme::TEXT_FAINT);
+        let text = theme::c(theme::TEXT);
+        let mut out = vec![div().pt(px(16.)).pb(px(4.)).px(px(16.)).text_size(px(10.5)).text_color(dim).child("WIDGETS").into_any_element()];
+        let row = || div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::SURFACE_HI)));
         for w in self.widgets(false) {
             let project = w.node.and_then(|id| self.node_index(id)).map(|i| self.nodes[i].project.clone());
             let elsewhere = project.filter(|p| *p != self.project).map(|p| self.project_name(p.as_ref()));
@@ -158,7 +159,7 @@ impl CanvasView {
             out.push(
                 row()
                     .when(!block, |d| d.pl(px(24.)))
-                    .when(focused, |d| d.bg(rgb(0x313244)))
+                    .when(focused, |d| d.bg(rgb(theme::SURFACE_HI)))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.go_to(&go, cx);
                         cx.stop_propagation();
@@ -332,7 +333,7 @@ impl CanvasView {
                 .px(px(14.))
                 .py(px(12.))
                 .rounded(px(8.))
-                .bg(c(pal::PANEL))
+                .bg(c(theme::PANEL))
                 .border_1()
                 .border_color(c(pal::LINE))
                 .text_size(px(12.5))
