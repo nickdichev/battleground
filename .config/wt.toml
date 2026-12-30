@@ -1,0 +1,10 @@
+# Worktrunk Project Configuration
+# https://worktrunk.dev/config/
+
+# Seed each new worktree with the primary checkout's gitignored build output
+# (see .worktreeinclude). On APFS the copy is a clone, so the 10G target/ costs
+# little disk, and cargo reuses the compiled dependencies (gpui, the zig-built
+# libghostty) instead of starting cold. Workspace crates still rebuild once,
+# since their fingerprints hold the checkout path.
+[[pre-start]]
+copy-ignored = "wt step copy-ignored"

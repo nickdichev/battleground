@@ -1,0 +1,9 @@
+# Files to copy between worktrees via `wt step copy-ignored`
+# Only gitignored files matching these patterns will be transferred.
+# See: https://worktrunk.dev/step/#wt-step-copy-ignored
+
+# Cargo build cache.
+target/
+
+# Not .devenv/: its cached shell and gc roots hold the primary checkout's
+# absolute path, and devenv rebuilds it on first entry.
