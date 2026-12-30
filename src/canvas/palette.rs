@@ -2,10 +2,11 @@
 //! one of the numbered rows straight away. Commands that need text (a card's
 //! text, a workspace's name, an agent's first prompt) ask for it inline.
 
-use gpui::{AnyElement, Context, Hsla, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
 use super::CanvasView;
 use super::arrange::Arrangement;
+use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
@@ -247,8 +248,8 @@ impl CanvasView {
 
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.palette.as_ref()?;
-        let accent: Hsla = rgb(0xb4befe).into();
-        let dim: Hsla = rgb(0x6c7086).into();
+        let accent = theme::c(theme::ACCENT);
+        let dim = theme::c(theme::TEXT_FAINT);
         let input = match p.asking {
             Some((_, prompt)) => div()
                 .flex()
@@ -277,9 +278,9 @@ impl CanvasView {
                             .px_2()
                             .py_1()
                             .rounded(px(5.))
-                            .when(selected, |d| d.bg(rgb(0x313244)))
+                            .when(selected, |d| d.bg(rgb(theme::SURFACE_HI)))
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(0x313244)))
+                            .hover(|d| d.bg(rgb(theme::SURFACE_HI)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                 v.choose(entry, cx);
                                 cx.stop_propagation();
@@ -313,16 +314,16 @@ impl CanvasView {
                         .max_w(px((self.last_viewport.0 - 32.).max(240.)))
                         .p_2()
                         .rounded(px(8.))
-                        .bg(rgb(0x181825))
+                        .bg(rgb(theme::PANEL))
                         .border_1()
-                        .border_color(rgb(0x313244))
+                        .border_color(rgb(theme::BORDER))
                         .text_size(px(13.))
-                        .text_color(rgb(0xcdd6f4))
+                        .text_color(rgb(theme::TEXT))
                         .flex()
                         .flex_col()
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().px_2().py_2().border_b_1().border_color(rgb(0x313244)).overflow_hidden().whitespace_nowrap().child(input))
+                        .child(div().px_2().py_2().border_b_1().border_color(rgb(theme::BORDER)).overflow_hidden().whitespace_nowrap().child(input))
                         .child(
                             div()
                                 .id("palette-rows")

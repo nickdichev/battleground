@@ -14,6 +14,7 @@ use gpui::{Context, Hsla, rgb};
 
 use super::{CanvasView, NodeKind};
 use crate::camera::CameraFlight;
+use crate::theme;
 
 pub struct Entry {
     pub node: usize,
@@ -42,12 +43,12 @@ pub fn next_after(queue: &[usize], current: Option<usize>) -> Option<usize> {
 pub fn state_color(a: &Attention) -> Option<Hsla> {
     Some(
         rgb(match a.state {
-            Shown::Blocked => 0xf38ba8,
+            Shown::Blocked => theme::ERR,
             // Someone else has it: not the user's.
-            Shown::Done if a.reports_to.is_some() => 0x7f849c,
-            Shown::Done => 0x89b4fa,
-            Shown::Working => 0xa6e3a1,
-            Shown::Waiting => 0xfab387,
+            Shown::Done if a.reports_to.is_some() => theme::TEXT_FAINT,
+            Shown::Done => theme::INFO,
+            Shown::Working => theme::OK,
+            Shown::Waiting => theme::WARN,
             _ => return None,
         })
         .into(),

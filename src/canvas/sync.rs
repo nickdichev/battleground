@@ -199,7 +199,7 @@ impl CanvasView {
                 label: if name.is_empty() { "(no name)".into() } else { name },
                 pos,
                 size: sz,
-                color: parse_color(r.color.as_deref()).unwrap_or_else(|| rgb(0x89b4fa).into()),
+                color: parse_color(r.color.as_deref()).unwrap_or_else(|| crate::theme::c(crate::theme::INFO)),
                 access: r.access.clone(),
                 hold_until: old.and_then(|o| o.hold_until).filter(|t| *t > now),
             });
