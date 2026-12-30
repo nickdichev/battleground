@@ -131,7 +131,7 @@ enum Cmd {
         human: bool,
     },
     /// Print a terminal's screen as plain text, or a source node's text view
-    /// (`portal:agent/o11y-triage`, `portal:run/<id>`).
+    /// (`portal:agent/o11y-triage`, `portal:run/<id>`, `desk:item/<id>`).
     Read {
         /// Terminal: id (t7, box/t7), name, or "self"; or a source node.
         target: String,
@@ -146,14 +146,17 @@ enum Cmd {
         json: bool,
     },
     /// Send a message to a node: a terminal gets mail (`bgr mail send`), a
-    /// source's agent gets a job (its `enqueue_job` action).
+    /// source's agent gets a job (its `enqueue_job` action), an item sent
+    /// back to its agent gets that agent's reply.
     Send {
-        /// A terminal (id, name, role:R, tag:T, all) or <source>:agent/<name>.
+        /// A terminal (id, name, role:R, tag:T, all), <source>:agent/<name>
+        /// or <source>:item/<id>.
         target: String,
         /// Message text ("-" = stdin).
         text: String,
         /// For a source agent: then wait until the run the job started has
-        /// finished (a run that began after the send). Exit 1 on timeout.
+        /// finished (a run that began after the send); for an item, until
+        /// it is decided or sent back again. Exit 1 on timeout.
         #[arg(long)]
         wait: bool,
         /// With --wait: give up after this many seconds.
@@ -163,12 +166,13 @@ enum Cmd {
         json: bool,
     },
     /// Show a source node in the app on this computer: a run opens its run
-    /// node (trace, meters, Step in), an agent's card is flown to.
+    /// node (trace, meters, Step in), an agent's card or an item's is flown to.
     Open {
-        /// <source>:run/<id> or <source>:agent/<name>.
+        /// <source>:run/<id>, <source>:agent/<name> or <source>:item/<id>.
         target: String,
     },
-    /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`).
+    /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`;
+    /// an item's `answer --arg form=…`, `reply`, `withdraw`).
     /// Prints the reply; exit 1 when refused, 75 when no reply came.
     Action {
         /// <source>:<kind>/<id>, e.g. portal:agent/o11y-triage.
@@ -292,9 +296,10 @@ enum Cmd {
         print_settings: bool,
     },
     /// Wait until a terminal reaches one of the given states (prints its
-    /// info), or until a source's run finishes / agent has no live run.
+    /// info), until a source's run finishes / agent has no live run, or
+    /// until an item is decided or changes state (sent back: reply to it).
     Wait {
-        /// Terminal, or <source>:run/<id>, <source>:agent/<name>.
+        /// Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>.
         target: String,
         /// States to wait for (default: blocked, done). `waiting` isn't done.
         #[arg(long = "until", value_delimiter = ',')]
@@ -953,8 +958,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Open { target } => {
             let Some((_, n)) = source::target(&target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
-            if !matches!(n.kind(), "run" | "agent") {
-                bail!("bgr open shows a run or an agent (got {n})");
+            if !matches!(n.kind(), "run" | "agent" | "item") {
+                bail!("bgr open shows a run, an agent or an item (got {n})");
             }
             if !c.machine.is_local() {
                 bail!("bgr open asks the app on this computer; drop --host");

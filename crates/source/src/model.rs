@@ -402,6 +402,182 @@ impl ActionReply {
     }
 }
 
+/// One of an [`Item`]'s options.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemOption {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// An item's link: `href` only for an `http(s)` URL the source vouches for;
+/// anything else is shown as text.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemLink {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// A send-back question from the owner, or an asking agent's reply.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemMessage {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Number>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// How an item was decided.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemAnswer {
+    #[serde(default)]
+    pub form: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Number>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// `Item`: a decision an agent filed into a person's queue (agent-desk's
+/// Desk source protocol v1). `id` is `item/<item_id>`. All its text is the
+/// agent's: shown as text, never acted on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(default)]
+    pub title: String,
+    /// `open`, `sent_back`; terminal: `answered`, `expired`, `withdrawn`, `closed`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub queue_owner: String,
+    #[serde(default)]
+    pub acting_for: String,
+    #[serde(default)]
+    pub filer: String,
+    #[serde(default)]
+    pub origin: String,
+    /// `low`, `normal`, `urgent`.
+    #[serde(default)]
+    pub urgency: String,
+    #[serde(default)]
+    pub blocks_orchestrator: bool,
+    /// Unix seconds, while open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Number>,
+    /// While sent back: the paused deadline's time left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_remaining_s: Option<Number>,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<ItemOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<String>,
+    #[serde(default)]
+    pub recommendation_reason: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub blocks: String,
+    #[serde(default)]
+    pub keeps_running: String,
+    #[serde(default)]
+    pub links: Vec<ItemLink>,
+    #[serde(default)]
+    pub askers: Vec<Value>,
+    #[serde(default)]
+    pub messages: Vec<ItemMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<ItemAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Number>,
+    /// What the connected actor may do now: `answer` (the queue owner),
+    /// `reply`/`enqueue_job` (an asking agent, sent back), `withdraw` (the filer).
+    #[serde(default)]
+    pub actions: Vec<String>,
+    /// Set on an open or sent-back item that is urgent, blocks an
+    /// orchestrator or has a deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionInfo>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl Item {
+    /// Still waiting on someone: `open` or `sent_back`.
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "open" | "sent_back")
+    }
+
+    /// Waiting on the queue owner, and this actor may answer it.
+    pub fn needs_answer(&self) -> bool {
+        self.state == "open" && self.has_action("answer")
+    }
+
+    pub fn has_action(&self, a: &str) -> bool {
+        self.actions.iter().any(|x| x == a)
+    }
+
+    pub fn created(&self) -> f64 {
+        self.created_at.as_ref().and_then(Number::as_f64).unwrap_or(0.0)
+    }
+
+    pub fn deadline(&self) -> Option<f64> {
+        self.deadline.as_ref().and_then(Number::as_f64)
+    }
+
+    /// The option the agent recommends.
+    pub fn recommended_option(&self) -> Option<&ItemOption> {
+        self.options.iter().find(|o| o.recommended).or_else(|| self.recommended.as_deref().and_then(|r| self.options.iter().find(|o| o.label == r)))
+    }
+
+    /// 0 urgent, 1 normal, 2 low (and anything else).
+    pub fn urgency_rank(&self) -> u8 {
+        match self.urgency.as_str() {
+            "urgent" => 0,
+            "normal" => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// Decided items kept (for `bgr wait` and a card's last word); past it the
+/// oldest go.
+pub const DECIDED_ITEMS: usize = 100;
+
+/// The item node path for a raw item id.
+pub fn item_path(item_id: &str) -> String {
+    if item_id.starts_with("item/") { item_id.to_string() } else { format!("item/{item_id}") }
+}
+
 /// A record of a kind Battleground doesn't know, or one that didn't parse.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unknown {
@@ -430,6 +606,10 @@ pub struct Model {
     pub traces: BTreeMap<String, Trace>,
     /// A counter for [`Trace::touched`].
     pub touches: u64,
+    /// By `id` (`item/<id>`): a Desk source's items. The snapshot lists the
+    /// active ones; an `item` push that makes one terminal keeps it here
+    /// (at most [`DECIDED_ITEMS`] of those), so a wait sees how it ended.
+    pub items: BTreeMap<String, Item>,
 }
 
 /// The run node path for a raw run id.
@@ -463,6 +643,9 @@ impl Model {
             m.history.insert(r.id.clone(), HistoryRun::from_run(&r));
             m.runs.insert(r.id.clone(), r);
         }
+        for i in parse_list::<Item>(v.get("items"), &mut skipped) {
+            m.items.insert(i.id.clone(), i);
+        }
         m.skipped = skipped;
         m
     }
@@ -486,6 +669,13 @@ impl Model {
         }
         for (k, t) in old.traces {
             self.traces.entry(k).or_insert(t);
+        }
+        // Decided items stay (a wait across a reconnect still sees how one
+        // ended); an active one the new snapshot lacks ended unseen: it goes.
+        for (k, i) in old.items {
+            if !i.is_active() {
+                self.items.entry(k).or_insert(i);
+            }
         }
     }
 
@@ -585,11 +775,41 @@ impl Model {
 
     /// The snapshot again, as the protocol shapes it.
     pub fn to_snapshot(&self) -> Value {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "source": self.source,
             "agents": self.agents.values().collect::<Vec<_>>(),
             "runs": self.runs.values().collect::<Vec<_>>(),
-        })
+        });
+        if !self.items.is_empty() {
+            v["items"] = serde_json::json!(self.items.values().filter(|i| i.is_active()).collect::<Vec<_>>());
+        }
+        v
+    }
+
+    /// An `item` push: an upsert, terminal ones included (kept, at most
+    /// [`DECIDED_ITEMS`] of them, the least recently changed going first).
+    pub fn upsert_item(&mut self, i: Item) {
+        self.items.insert(i.id.clone(), i);
+        let mut decided: Vec<(f64, String)> = self.items.values().filter(|i| !i.is_active()).map(|i| (i.updated_at.as_ref().and_then(Number::as_f64).unwrap_or(0.0), i.id.clone())).collect();
+        if decided.len() > DECIDED_ITEMS {
+            decided.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let extra = decided.len() - DECIDED_ITEMS;
+            for (_, id) in decided.into_iter().take(extra) {
+                self.items.remove(&id);
+            }
+        }
+    }
+
+    /// The active items (open, sent back): urgent first, then the oldest.
+    pub fn active_items(&self) -> Vec<&Item> {
+        let mut v: Vec<&Item> = self.items.values().filter(|i| i.is_active()).collect();
+        v.sort_by(|a, b| a.urgency_rank().cmp(&b.urgency_rank()).then_with(|| a.created().total_cmp(&b.created())).then_with(|| a.id.cmp(&b.id)));
+        v
+    }
+
+    /// Items waiting on this actor's answer.
+    pub fn items_to_answer(&self) -> Vec<&Item> {
+        self.active_items().into_iter().filter(|i| i.needs_answer()).collect()
     }
 
     pub fn upsert_agent(&mut self, a: Agent) {
@@ -671,6 +891,9 @@ impl Model {
 
     /// The record at a node path, as JSON (`None`: not known).
     pub fn node_json(&self, path: &str) -> Option<Value> {
+        if let Some(i) = self.items.get(path) {
+            return serde_json::to_value(i).ok();
+        }
         if let Some(a) = self.agents.get(path) {
             return serde_json::to_value(a).ok();
         }

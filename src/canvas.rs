@@ -25,6 +25,7 @@ mod appearance;
 mod arrange;
 mod cardedit;
 mod cards;
+mod desk;
 mod fleet;
 mod fleetviz;
 mod attention;
@@ -355,6 +356,8 @@ pub struct CanvasView {
     naming_project: Option<String>,
     /// Terminals made here for a project, until their entry says where they are.
     pending_project: HashMap<Addr, Option<RegionKey>>,
+    /// Desk sources' decision cards (`desk.rs`).
+    desk: desk::Desk,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -532,6 +535,7 @@ impl CanvasView {
             cameras: HashMap::new(),
             naming_project: None,
             pending_project: HashMap::new(),
+            desk: desk::Desk::default(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
@@ -1182,6 +1186,11 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        // A focused decision card takes its keys (a, 1–9, w, r, s, d, u).
+        if typing_target.is_none() && plain && self.handle_desk_key(ks.key.as_str(), cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Typing into a node means you've seen it.
         if let Some(id) = self.focused_node {
             self.mark_seen(id, cx);
@@ -1782,7 +1791,11 @@ impl Render for CanvasView {
             }
             node_elements.push(self.render_node(i, cx));
         }
-        let fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
+        let mut fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
+        // The cards live on the Home canvas, and so does their region.
+        if maximized.is_none() && self.project.is_none() {
+            fleet_regions.extend(self.render_desk_regions());
+        }
         let hud = self.render_hud(cx);
         let toasts = self.render_toasts(cx);
         self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
@@ -1981,6 +1994,13 @@ impl CanvasView {
         self.size_fleet_nodes();
     }
 
+    /// Point the camera at the first Desk region at `zoom`.
+    fn desk_shot_camera(&mut self, zoom: f32) {
+        self.flight = None;
+        let Some(r) = self.desk.regions.first() else { return };
+        self.camera = Camera { pos: point(r.pos.x - 30. / zoom - self.sidebar_width() / zoom, r.pos.y - 70. / zoom), zoom };
+    }
+
     pub fn status_line(&self) -> String {
         self.status.clone()
     }
@@ -2103,6 +2123,44 @@ impl CanvasView {
             ("fleetviz", 9) => {
                 self.fleet_shot_camera(fleet::FAR - 0.25, None);
                 Some(("far-after", 800))
+            }
+            // BG_SHOT_SCENE=desk: a fake agent-desk (in-process, the owner):
+            // the cards, an answer held with Undo, sent, ⌘J, the ask line.
+            ("desk", 0) => {
+                self.show_sidebar = false;
+                Some(("connect", 1500))
+            }
+            ("desk", 1) => {
+                self.sync_fleet();
+                self.demo_fit_all(viewport);
+                Some(("overview", 600))
+            }
+            ("desk", 2) => {
+                // The sidebar's desk row, from far away: the camera flies there.
+                self.camera = Camera { pos: point(-9000., -9000.), zoom: 1.0 };
+                if let Some(src) = self.desk.regions.first().map(|r| r.source.clone()) {
+                    self.go_to_block(&src, cx);
+                }
+                Some(("flight", 1000))
+            }
+            ("desk", 3) => Some(("cards", 600)),
+            ("desk", 4) => {
+                // ⌘J: the urgent item first; `a` holds its recommendation.
+                self.jump_to_next_attention_now(cx);
+                self.flight = None;
+                self.desk_shot_camera(1.0);
+                self.handle_desk_key("a", cx);
+                Some(("held", 700))
+            }
+            ("desk", 5) => Some(("answered", (desk::HOLD.as_millis() as u64) + 1500)),
+            ("desk", 6) => {
+                self.sync_fleet();
+                self.desk_shot_camera(1.0);
+                self.jump_to_next_attention_now(cx);
+                self.flight = None;
+                self.desk_shot_camera(1.0);
+                self.handle_desk_key("w", cx);
+                Some(("own-words", 600))
             }
             // BG_SHOT_SCENE=fleetvizlive: the fleet visuals of the configured
             // sources (the real console's demo).

@@ -257,6 +257,19 @@ impl CanvasView {
                 self.fleet.scene = Some(src.clone());
                 self.fleet.makers.push(("portal".into(), Arc::new(move || src.clone() as Arc<dyn Source>)));
             }
+            Ok("desk") => {
+                // A fake agent-desk in-process, playing (an item filed every
+                // 20 s), reached over a websocket as the owner.
+                use battleground_source::fake::{FakeFleet, FakeState};
+                use battleground_source::fakedesk::{DeskActor, desk_items, play_desk};
+                let state = FakeState::desk(desk_items(), DeskActor::Person);
+                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
+                    play_desk(state, Duration::from_secs(20));
+                    let url = f.url();
+                    self.fleet.fake = Some(f);
+                    self.fleet.sources.push(Arc::new(source::Client::start_on("desk", source::Endpoint::Url { url, token: None }, "queue", None)));
+                }
+            }
             Ok("fleetviz" | "widgets" | "widgets2") => {
                 // The roster fake, in-process, playing; reached as a real
                 // source over a websocket (history request and all).
@@ -485,6 +498,13 @@ impl CanvasView {
                 Update::RunRemoved(path) => {
                     self.fleet.live.remove(&NodeAddr::new(src, path));
                 }
+                Update::Item(it) => {
+                    // The model as of the last sync: what it was before.
+                    let before = self.fleet.models.get(src).and_then(|m| m.items.get(&it.id)).map(|p| p.state.clone());
+                    if before.as_deref() != Some("open") {
+                        self.desk_update(src, it, before.is_some());
+                    }
+                }
                 Update::Snapshot => {
                     // Reconcile what we saw running with the new snapshot: a
                     // run that ended while we were away (failed: a toast), or
@@ -572,7 +592,9 @@ impl CanvasView {
             self.fleet.viz_dirty = true;
         }
         let live = self.fleet.models.values().any(|m| m.runs.values().any(|r| r.is_running()));
-        live || self.fleet.viz_dirty || before != self.fleet.toasts.len() || !self.fleet.toasts.is_empty()
+        // Deadlines count down on the decision cards.
+        let due = self.fleet.models.values().any(|m| m.items.values().any(|i| i.is_active() && i.deadline.is_some()));
+        live || due || self.fleet.viz_dirty || before != self.fleet.toasts.len() || !self.fleet.toasts.is_empty()
     }
 
     pub(super) fn fleet_source(&self, name: &str) -> Option<Arc<dyn Source>> {
@@ -595,7 +617,12 @@ impl CanvasView {
         }
         self.fleet.viz_dirty = false;
         let now = now_secs();
+        let desks: HashSet<String> = self.fleet.sources.iter().filter(|s| s.topic() == "queue").map(|s| s.name().to_string()).collect();
         for (name, m) in &self.fleet.models {
+            // A queue has no agents: nothing for the fleet visuals.
+            if desks.contains(name) {
+                continue;
+            }
             let seen = &self.fleet.seen;
             let v = viz::compute(m, now, self.fleet.tz_offset, |p| seen.contains(&NodeAddr::new(name.as_str(), p)));
             self.fleet.viz.insert(name.clone(), Arc::new(v));
@@ -720,6 +747,9 @@ impl CanvasView {
         self.fleet.offsets.clear();
         for src in self.fleet.sources.clone() {
             let name = src.name().to_string();
+            if src.topic() == "queue" {
+                continue;
+            }
             let Some(v) = self.fleet_viz(&name) else { continue };
             // The block's header.
             let aref = NodeRef::source(&name, FLEET_PATH);
@@ -783,6 +813,8 @@ impl CanvasView {
                 want.insert(NodeAddr::new(source.as_str(), path.as_str()));
             }
         }
+        // Decision cards: under the Fleet regions.
+        self.sync_desk(point(origin.x, y), &mut want);
         self.refresh_run_timeouts();
         // Open run nodes: kept until closed; title and colour follow the run.
         for o in self.fleet.open_runs.clone() {
@@ -1030,8 +1062,11 @@ impl CanvasView {
         self.size_fleet_nodes();
     }
 
-    /// Fly to a source's block (on its canvas).
+    /// Fly to a source's block (on its canvas), or a desk's region.
     pub(super) fn go_to_block(&mut self, source: &str, cx: &mut Context<Self>) {
+        if self.go_to_desk(source, cx) {
+            return;
+        }
         let Some(ai) = self.block_index(source) else { return };
         let project = self.nodes[ai].project.clone();
         if project != self.project {
@@ -1050,6 +1085,7 @@ impl CanvasView {
     pub(super) fn source_attention(&self, n: &Node) -> Option<(String, u64)> {
         let a = self.source_node_of(n)?;
         let run_path = match a.kind() {
+            "item" => return self.item_attention(n),
             "run" => a.path.clone(),
             "agent" => {
                 let p = self.fleet.viz.get(&a.source)?.agent(&a.path)?.needs.clone()?;
@@ -1227,7 +1263,8 @@ impl CanvasView {
         match addr.kind() {
             "run" => self.open_run_and_fly(&addr, cx),
             "agent" => self.fly_to_agent(&addr, cx),
-            _ => self.status = format!("bgr open: {} isn't a run or an agent", crate::remote::clean(node)),
+            "item" => self.fly_to_item(&addr, cx),
+            _ => self.status = format!("bgr open: {} isn't a run, an agent or an item", crate::remote::clean(node)),
         }
         cx.notify();
     }

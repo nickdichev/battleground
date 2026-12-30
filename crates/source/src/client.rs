@@ -1,4 +1,5 @@
-//! The client engine: one thread per source that connects, joins `fleet`,
+//! The client engine: one thread per source that connects, joins its topic
+//! (`fleet`, or agent-desk's `queue`),
 //! keeps the [`Model`], tells [`Update`]s, sends heartbeats, and reconnects
 //! with backoff. The same engine serves the websocket and the command
 //! transport; only the [`Wire`] differs.
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::frame::Frame;
-use crate::model::{ActionReply, Agent, Event, HistoryState, Model, Run, run_path};
+use crate::model::{ActionReply, Agent, Event, HistoryState, Item, Model, Run, run_path};
 use crate::wire::{Endpoint, Tls, Wire};
 use crate::{Error, Pending, Source, Status, Update};
 
@@ -104,6 +105,8 @@ fn now_secs() -> f64 {
 struct Shared {
     name: String,
     endpoint: Endpoint,
+    /// The channel topic joined: `fleet` or `queue`.
+    topic: String,
     /// How a `wss://` certificate is checked; `None`: the system's roots.
     tls: Option<Tls>,
     /// Copy on write: readers get an `Arc` (no copy on the caller's
@@ -170,9 +173,16 @@ impl Client {
     /// rather than the system's roots (tests use a CA of their own; see
     /// [`Tls::with_roots`]). `None` is the system's roots.
     pub fn start_with_tls(name: impl Into<String>, endpoint: Endpoint, tls: Option<Tls>) -> Client {
+        Client::start_on(name, endpoint, "fleet", tls)
+    }
+
+    /// Join `topic` rather than `fleet`: `queue` is agent-desk's decision
+    /// queue (items, no runs; no `history` request).
+    pub fn start_on(name: impl Into<String>, endpoint: Endpoint, topic: &str, tls: Option<Tls>) -> Client {
         let shared = Arc::new(Shared {
             name: name.into(),
             endpoint,
+            topic: topic.to_string(),
             tls,
             model: Mutex::new(Arc::new(Model::default())),
             status: Mutex::new(Status::Connecting),
@@ -233,6 +243,10 @@ impl Source for Client {
 
     fn describe(&self) -> String {
         self.shared.endpoint.describe()
+    }
+
+    fn topic(&self) -> &str {
+        &self.shared.topic
     }
 
     fn status(&self) -> Status {
@@ -331,8 +345,9 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
         next_ref.to_string()
     };
     let mut pending: HashMap<String, Want> = HashMap::new();
+    let topic = shared.topic.as_str();
     let fleet_ref = mk_ref();
-    if let Err(e) = wire.send(&Frame::new(Some(&fleet_ref), Some(&fleet_ref), "fleet", "phx_join", json!({})).encode()) {
+    if let Err(e) = wire.send(&Frame::new(Some(&fleet_ref), Some(&fleet_ref), topic, "phx_join", json!({})).encode()) {
         return Some(e);
     }
     pending.insert(fleet_ref.clone(), Want::Join);
@@ -363,7 +378,8 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                     let why = || resp.get("reason").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("{status}: {resp}"));
                     match want {
                         Want::Join if ok => {
-                            let ask = !shared.history_off.load(Ordering::SeqCst) && shared.history_closes.load(Ordering::SeqCst) < HISTORY_CLOSES;
+                            // `history` is the Fleet feed's; a queue has no runs.
+                            let ask = topic == "fleet" && !shared.history_off.load(Ordering::SeqCst) && shared.history_closes.load(Ordering::SeqCst) < HISTORY_CLOSES;
                             {
                                 let mut g = shared.model.lock().unwrap();
                                 let m = Arc::make_mut(&mut g);
@@ -373,7 +389,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                                 m.prune_history(now_secs() - HISTORY_SPAN);
                                 if ask {
                                     m.history_state = HistoryState::Asked;
-                                } else if !matches!(m.history_state, HistoryState::Unsupported(_)) {
+                                } else if topic == "fleet" && !matches!(m.history_state, HistoryState::Unsupported(_)) {
                                     m.history_state = HistoryState::Unsupported("the channel closed on a history request".into());
                                 }
                             }
@@ -383,7 +399,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                             if ask {
                                 // The week's runs, to draw history with (protocol addition).
                                 let r = mk_ref();
-                                if let Err(e) = wire.send(&Frame::new(Some(&fleet_ref), Some(&r), "fleet", "history", json!({"since": (now_secs() - HISTORY_SPAN).floor() as u64})).encode()) {
+                                if let Err(e) = wire.send(&Frame::new(Some(&fleet_ref), Some(&r), topic, "history", json!({"since": (now_secs() - HISTORY_SPAN).floor() as u64})).encode()) {
                                     break 'conn Some(e);
                                 }
                                 pending.insert(r, Want::History);
@@ -445,13 +461,13 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                     }
                     continue;
                 }
-                if f.topic == "fleet" && matches!(f.event.as_str(), "phx_error" | "phx_close") {
+                if f.topic == topic && matches!(f.event.as_str(), "phx_error" | "phx_close") {
                     if pending.values().any(|w| matches!(w, Want::History)) {
                         shared.history_closes.fetch_add(1, Ordering::SeqCst);
                     }
                     break 'conn Some(format!("the source closed the channel ({})", f.event));
                 }
-                if f.topic == "fleet" || f.topic.starts_with("run:") || f.topic.starts_with("agent:") {
+                if f.topic == topic || f.topic.starts_with("run:") || f.topic.starts_with("agent:") {
                     push(shared, &f);
                 }
             }
@@ -474,8 +490,8 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
             {
                 let r = mk_ref();
                 let (frame, want) = match c {
-                    Cmd::Action { path, action, args, tx } => (Frame::new(Some(&fleet_ref), Some(&r), "fleet", "action", json!({"node": path, "action": action, "args": args})), Want::Action(tx)),
-                    Cmd::Read { path, tx } => (Frame::new(Some(&fleet_ref), Some(&r), "fleet", "read", json!({"node": path})), Want::Read(tx)),
+                    Cmd::Action { path, action, args, tx } => (Frame::new(Some(&fleet_ref), Some(&r), topic, "action", json!({"node": path, "action": action, "args": args})), Want::Action(tx)),
+                    Cmd::Read { path, tx } => (Frame::new(Some(&fleet_ref), Some(&r), topic, "read", json!({"node": path})), Want::Read(tx)),
                     Cmd::RunJoin { run_id, tx } => {
                         let topic = format!("run:{run_id}");
                         (Frame::new(Some(&r), Some(&r), &topic, "phx_join", json!({})), Want::RunJoin { topic, join_ref: r.clone(), tx })
@@ -525,10 +541,16 @@ fn fail(w: Want, e: Error) {
     }
 }
 
-/// A server push on `fleet` or `run:<id>`.
+/// A server push on the source's topic or `run:<id>`.
 fn push(shared: &Shared, f: &Frame) {
     let p = &f.payload;
     match f.event.as_str() {
+        "item" => {
+            if let Ok(i) = serde_json::from_value::<Item>(p.get("item").cloned().unwrap_or_default()) {
+                shared.edit(|m| m.upsert_item(i.clone()));
+                shared.tell(Update::Item(Box::new(i)));
+            }
+        }
         "agent" => {
             if let Ok(a) = serde_json::from_value::<Agent>(p.get("agent").cloned().unwrap_or_default()) {
                 shared.edit(|m| m.upsert_agent(a.clone()));

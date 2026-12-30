@@ -61,3 +61,8 @@ Declared agents and other sources
   bgr action portal:run/<id> step_in --open        a terminal with the same rig, resumed,
                                              on the spec's host (one of hc's machines);
                                              prints the argv; --allow-local to run it here
+  Decision items (agent-desk, a source with topic "queue"; file them with its desk_file MCP tool):
+  bgr read desk:item/<id>                    the question, options, answer, messages
+  bgr wait desk:item/<id> --timeout 900      until it is decided or sent back to you (prints which)
+  bgr send desk:item/<id> "the runs: 4411"   reply to an item sent back to you; --wait: then until decided
+  bgr open desk:item/<id>                    show it to the user in the app
