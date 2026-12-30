@@ -40,6 +40,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
             ("⌘L then V · H · G · 1–9", "arrange the selection: column · row · tidy grid · N columns"),
             ("⌘T", "new terminal"),
             ("⌘W", "close (ends the program); on a card, archive it"),
+            ("⋯ in a header", "rename · move to a workspace · close"),
             ("📥 · 🗑 in a card's header", "archive (restore from the agents panel) · delete"),
             ("click a todo item's box", "tick it (⌘K → Add item adds one)"),
             ("⌘B", "park: red \"don't touch\" card"),
@@ -217,6 +218,7 @@ impl CanvasView {
         if self.source_node_of(n).is_some_and(|a| a.kind() == "run") {
             add("×".into(), false, |v, id, _| v.close_run_node(id));
         }
+        out.extend(self.menu_buttons(i, cx));
         out
     }
 

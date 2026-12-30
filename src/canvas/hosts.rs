@@ -1318,18 +1318,8 @@ impl CanvasView {
             }
             "w" => {
                 let Some(ni) = focused else { return true };
-                let nid = self.nodes[ni].id;
-                if self.nodes[ni].card.is_some() {
-                    // Cards are archived, not deleted (restore them from the agents panel).
-                    self.archive_cards(vec![nid], cx);
-                    cx.notify();
-                    return true;
-                }
-                match self.nodes[ni].addr.clone() {
-                    Some(a) => self.close_terminal(a, cx),
-                    None if self.nodes[ni].key.is_none() => self.remove_node(nid),
-                    None => self.status = "Nothing to close here (a member this computer can't reach)".into(),
-                }
+                self.node_menu = None;
+                self.close_node(self.nodes[ni].id, cx);
             }
             "j" => self.jump_to_next_attention(cx),
             "b" => {

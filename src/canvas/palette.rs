@@ -30,6 +30,8 @@ pub enum Cmd {
     ArchiveCards,
     DeleteCards,
     ShowKeys,
+    RenameNode,
+    MoveNode,
 }
 
 pub struct Entry {
@@ -63,6 +65,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::LockWorkers, "Lock / unlock workers to focused node", "", None),
     e(Cmd::MinimizeWorkers, "Minimize / show focused node's workers", "⌘⇧M", None),
     e(Cmd::ArrangeTidy, "Arrange selection or workers in a grid", "⌘L G", None),
+    e(Cmd::RenameNode, "Rename focused terminal", "", Some("New name (empty clears it)")),
+    e(Cmd::MoveNode, "Move focused node to workspace", "", None),
     e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
     e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
     e(Cmd::DeleteWorkspace, "Delete workspace in the middle of the view", "", None),
@@ -202,6 +206,14 @@ impl CanvasView {
             Cmd::ArchiveCards => self.archive_cards(self.card_targets(), cx),
             Cmd::DeleteCards => self.delete_cards(self.card_targets(), cx),
             Cmd::ShowKeys => self.show_help = true,
+            Cmd::RenameNode => match focused {
+                Some(id) => self.rename_terminal(id, text, cx),
+                None => self.status = "Focus a terminal first".into(),
+            },
+            Cmd::MoveNode => match focused {
+                Some(id) => self.open_move_menu(id),
+                None => self.status = "Focus a node first".into(),
+            },
         }
     }
 
