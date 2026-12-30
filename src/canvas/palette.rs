@@ -30,6 +30,8 @@ pub enum Cmd {
     ArchiveCards,
     DeleteCards,
     ShowKeys,
+    RenameNode,
+    MoveNode,
     SwitchProject,
     NewProject,
     RenameProject,
@@ -67,6 +69,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::LockWorkers, "Lock / unlock workers to focused node", "", None),
     e(Cmd::MinimizeWorkers, "Minimize / show focused node's workers", "⌘⇧M", None),
     e(Cmd::ArrangeTidy, "Arrange selection or workers in a grid", "⌘L G", None),
+    e(Cmd::RenameNode, "Rename focused terminal", "", Some("New name (empty clears it)")),
+    e(Cmd::MoveNode, "Move focused node to workspace", "", None),
     e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
     e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
     e(Cmd::DeleteWorkspace, "Delete workspace in the middle of the view", "", None),
@@ -91,6 +95,8 @@ pub struct Palette {
     /// Waiting for text for this command.
     asking: Option<(Cmd, &'static str)>,
     text: String,
+    /// Keeps the cursor's row in view when the list scrolls.
+    scroll: gpui::ScrollHandle,
 }
 
 impl Palette {
@@ -118,8 +124,14 @@ impl CanvasView {
                 p.text.clear();
             }
             "escape" => self.palette = None,
-            "up" => p.cursor = p.cursor.saturating_sub(1),
-            "down" => p.cursor = (p.cursor + 1).min(p.matches().len().saturating_sub(1)),
+            "up" => {
+                p.cursor = p.cursor.saturating_sub(1);
+                p.scroll.scroll_to_item(p.cursor);
+            }
+            "down" => {
+                p.cursor = (p.cursor + 1).min(p.matches().len().saturating_sub(1));
+                p.scroll.scroll_to_item(p.cursor);
+            }
             "backspace" if p.asking.is_some() => {
                 p.text.pop();
             }
@@ -149,6 +161,7 @@ impl CanvasView {
                 } else {
                     p.query.push_str(ch);
                     p.cursor = 0;
+                    p.scroll.scroll_to_item(0);
                 }
             }
         }
@@ -210,6 +223,14 @@ impl CanvasView {
             Cmd::ArchiveCards => self.archive_cards(self.card_targets(), cx),
             Cmd::DeleteCards => self.delete_cards(self.card_targets(), cx),
             Cmd::ShowKeys => self.show_help = true,
+            Cmd::RenameNode => match focused {
+                Some(id) => self.rename_terminal(id, text, cx),
+                None => self.status = "Focus a terminal first".into(),
+            },
+            Cmd::MoveNode => match focused {
+                Some(id) => self.open_move_menu(id),
+                None => self.status = "Focus a node first".into(),
+            },
             Cmd::SwitchProject => match self.find_project(&text) {
                 Ok(p) => self.switch_project(p, cx),
                 Err(e) => self.status = e,
@@ -271,8 +292,8 @@ impl CanvasView {
                                     .text_color(if k < 9 { accent } else { dim })
                                     .child(if k < 9 { format!("{}", k + 1) } else { String::new() }),
                             )
-                            .child(div().flex_1().child(entry.title))
-                            .child(div().text_color(dim).child(entry.keys))
+                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(entry.title))
+                            .child(div().flex_none().flex().gap_1().children(entry.keys.split_whitespace().map(super::windows::key_chip)))
                             .into_any_element()
                     })
                     .collect()
@@ -289,20 +310,29 @@ impl CanvasView {
                 .child(
                     div()
                         .w(px(520.))
+                        .max_w(px((self.last_viewport.0 - 32.).max(240.)))
                         .p_2()
-                        .rounded(px(10.))
+                        .rounded(px(8.))
                         .bg(rgb(0x181825))
                         .border_1()
-                        .border_color(rgb(0x45475a))
-                        .shadow_lg()
+                        .border_color(rgb(0x313244))
                         .text_size(px(13.))
                         .text_color(rgb(0xcdd6f4))
                         .flex()
                         .flex_col()
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(div().px_2().py_2().border_b_1().border_color(rgb(0x313244)).child(input))
-                        .children(rows),
+                        .child(div().px_2().py_2().border_b_1().border_color(rgb(0x313244)).overflow_hidden().whitespace_nowrap().child(input))
+                        .child(
+                            div()
+                                .id("palette-rows")
+                                .flex()
+                                .flex_col()
+                                .max_h(px((self.last_viewport.1 - 70. - super::STATUS_H - 80.).max(120.)))
+                                .overflow_y_scroll()
+                                .track_scroll(&p.scroll)
+                                .children(rows),
+                        ),
                 )
                 .into_any_element(),
         )

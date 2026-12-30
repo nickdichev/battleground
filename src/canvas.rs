@@ -26,6 +26,7 @@ mod fleet;
 mod fleetviz;
 mod attention;
 mod hosts;
+mod nodemenu;
 mod palette;
 mod panels;
 mod projects;
@@ -321,6 +322,8 @@ pub struct CanvasView {
     layout_keys: bool,
     /// The ⌘K command palette, when open.
     palette: Option<palette::Palette>,
+    /// A node's ⋯ menu, when open.
+    node_menu: Option<nodemenu::NodeMenu>,
     show_sidebar: bool,
     show_minimap: bool,
     /// Where the minimap was drawn last frame (for clicks on it).
@@ -502,6 +505,7 @@ impl CanvasView {
             glides: Vec::new(),
             layout_keys: false,
             palette: None,
+            node_menu: None,
             show_sidebar: true,
             show_minimap: true,
             minimap_xf: None,
@@ -689,10 +693,11 @@ impl CanvasView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        if self.show_help || self.palette.is_some() {
+        if self.show_help || self.palette.is_some() || self.node_menu.is_some() {
             // A click outside an overlay closes it.
             self.show_help = false;
             self.palette = None;
+            self.node_menu = None;
             cx.notify();
             return;
         }
@@ -1078,6 +1083,12 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        if self.node_menu.is_some() {
+            self.handle_menu_key(ks, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.layout_keys {
             self.handle_layout_key(ks.key.as_str());
             self.layout_keys = false;
@@ -1236,7 +1247,7 @@ impl CanvasView {
                 let paint_acc = self.frame_stats.paint_acc.clone();
                 let preedit = if focused { self.marked_text.clone() } else { None };
                 // Text goes to the palette, not the terminal, while an overlay is open.
-                let input = (focused && self.palette.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
+                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
                     .flex_1()
@@ -1768,6 +1779,7 @@ impl Render for CanvasView {
             .children(toasts)
             .children(self.render_note(cx))
             .when(self.show_help, |d| d.child(self.render_help()))
+            .children(self.render_node_menu(cx))
             .children(self.render_palette(cx))
     }
 }
@@ -2084,6 +2096,45 @@ impl CanvasView {
                 Some(("flight", 60))
             }
             ("mail", 2..=8) => Some(("flight", 60)),
+            // BG_SHOT_SCENE=keys: the keys overlay, then the palette.
+            ("keys", 0) => {
+                self.demo_fit_all(viewport);
+                self.show_help = true;
+                Some(("help", 400))
+            }
+            ("keys", 1) => {
+                self.show_help = false;
+                self.toggle_palette();
+                Some(("palette", 300))
+            }
+            ("keys", 2) => {
+                let ks = gpui::Keystroke { key: "c".into(), key_char: Some("c".into()), modifiers: Default::default() };
+                self.handle_palette_key(&ks, cx);
+                Some(("palette-filtered", 300))
+            }
+            // BG_SHOT_SCENE=glyphs: a terminal printing Nerd Font icons,
+            // powerline separators, emoji and CJK over a column ruler.
+            ("glyphs", 0) => {
+                let text = concat!(
+                    "0123456789012345678901234567890123456789\n",
+                    "\u{f115}\u{e0b0}\u{e0b2}\u{e725}\u{e7a8}\u{f179}\u{f00c}\u{f07b}\u{f1d3}\u{e5ff}|<- 10 icons\n",
+                    "\u{f115} src   \u{e7a8} main.rs   \u{f07b} docs   \u{e60b} package.json\n",
+                    "\x1b[30;44m \u{f115} ~/battleground \x1b[34;42m\u{e0b0}\x1b[30m \u{e725} main \x1b[0;32m\u{e0b0}\x1b[0m $\n",
+                    "emoji \u{1f980}\u{1f980}| CJK \u{6f22}\u{5b57}| box \u{2500}\u{2502}\u{256d}\u{256e}| end\n",
+                );
+                let argv = vec!["/bin/sh".into(), "-c".into(), format!("printf '%s' '{text}'; exec cat")];
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                let spec = battleground_hcclient::Spec { machine: battleground_hcclient::Machine::Local, argv, ..Default::default() };
+                self.create(Some(point(c.x - 300., c.y - 200.)), spec, cx);
+                Some(("created", 2500))
+            }
+            ("glyphs", 1) => {
+                self.show_sidebar = false;
+                let n = self.nodes.iter().rev().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                self.camera = Camera { pos: point(n.pos.x - 20., n.pos.y - 20.), zoom: 1.6 };
+                Some(("closeup", 600))
+            }
             ("windows", 0) => {
                 self.demo_fit_all(viewport);
                 self.show_help = true;
@@ -2334,6 +2385,15 @@ impl CanvasView {
             }
             ("projects", 7) => {
                 eprintln!("projects: {}", self.projects_report());
+                // The node menu's "Move to project ▸" on alpha's newest terminal.
+                let id = self.nodes.iter().rev().find(|n| self.shown(n) && n.addr.is_some())?.id;
+                let i = self.node_index(id)?;
+                self.camera = Camera { pos: point(self.nodes[i].pos.x - 500., self.nodes[i].pos.y - 120.), zoom: 0.8 };
+                self.open_project_menu(id);
+                Some(("node-menu", 600))
+            }
+            ("projects", 8) => {
+                self.node_menu = None;
                 None
             }
             // The next start against the same core: what came back.
@@ -2755,6 +2815,79 @@ impl CanvasView {
                     eprintln!("watch: typed into a local terminal; status={:?}", self.status);
                 }
                 Some(("watch", 1000))
+            }
+            // The node menu: rename a terminal, move it into a workspace, close it.
+            ("nodemenu", 0) => {
+                self.show_sidebar = false;
+                self.show_minimap = false;
+                self.demo_fit_all(viewport);
+                Some(("start", 2500))
+            }
+            ("nodemenu", 1) => {
+                self.camera.pos = point(1400., 0.);
+                self.create_workspace("Inbox".into(), cx);
+                self.camera.pos = point(0., 0.);
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y + 420.)), cx);
+                Some(("made", 2500))
+            }
+            ("nodemenu", 2) => {
+                self.demo_fit_all(viewport);
+                let i = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.toggle_node_menu(id);
+                eprintln!("nodemenu start: {}", self.scene_report());
+                Some(("menu", 600))
+            }
+            ("nodemenu", 3) => {
+                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                for ch in "api-server".chars() {
+                    let c = ch.to_string();
+                    self.handle_menu_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                }
+                Some(("rename-typing", 400))
+            }
+            ("nodemenu", 4) => {
+                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                Some(("renamed", 1500))
+            }
+            ("nodemenu", 5) => {
+                let i = self.node_named("api-server");
+                eprintln!("nodemenu renamed: node_named(api-server)={i:?} status={:?}", self.status);
+                let a = self.nodes.iter().find_map(|n| n.addr.clone().filter(|_| self.term_name(n).as_deref() == Some("api-server")));
+                if let (Some(c), Some(a)) = (self.hc.clone(), a) {
+                    self.run(cx, async move { c.get(&a).await.map(|t| t.labels) }, |_, r, _| eprintln!("nodemenu core labels: {r:?}"));
+                }
+                self.run_command(palette::Cmd::MoveNode, String::new(), cx);
+                Some(("move-menu", 500))
+            }
+            ("nodemenu", 6) => {
+                self.handle_menu_key(&Self::synth_key("up", None, false).keystroke, cx);
+                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                Some(("moved", 2500))
+            }
+            ("nodemenu", 7) => {
+                eprintln!("nodemenu moved: status={:?} {}", self.status, self.scene_report());
+                if let (Some(s), Some(r)) = (self.state.clone(), self.regions.iter().find(|r| r.label == "Inbox").map(|r| r.key.clone())) {
+                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| d.value["nodes"].clone()) }, |_, r, _| eprintln!("nodemenu Inbox document nodes: {r:?}"));
+                }
+                self.demo_fit_all(viewport);
+                let i = self.node_named("api-server")?;
+                let id = self.nodes[i].id;
+                self.close_button(id, cx);
+                Some(("close-confirm", 600))
+            }
+            ("nodemenu", 8) => {
+                let i = self.node_named("api-server")?;
+                let id = self.nodes[i].id;
+                self.close_button(id, cx);
+                Some(("closed", 2000))
+            }
+            ("nodemenu", 9) => {
+                eprintln!("nodemenu closed: status={:?} {}", self.status, self.scene_report());
+                None
             }
             // Watch the canvas while a machine's line goes and comes back.
             ("link", k) if k < 40 => {
