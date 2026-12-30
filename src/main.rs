@@ -6,6 +6,7 @@ mod pty;
 mod remote;
 mod settings;
 mod terminal;
+mod theme;
 
 use gpui::{
     App, Bounds, Focusable, KeyBinding, WindowBounds, WindowOptions, actions, prelude::*, px, size,
