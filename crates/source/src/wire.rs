@@ -28,9 +28,11 @@ pub trait Wire: Send {
 /// Where a source is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
-    /// `ws://host:port/path` or `wss://…` (TLS); `token` goes in the query
-    /// as `token=`.
-    Url { url: String, token: Option<String> },
+    /// `ws://host:port/path` or `wss://…` (TLS). `token` goes in the query
+    /// as `token=`, or with `bearer` in the handshake's
+    /// `Authorization: Bearer` header instead (deploy-control refuses a
+    /// credential in a URL).
+    Url { url: String, token: Option<String>, bearer: bool },
     /// A program speaking the frames on stdin/stdout.
     Command { argv: Vec<String> },
 }
@@ -52,7 +54,7 @@ impl Endpoint {
     /// Connect, a `wss://` URL checked against `tls` when given.
     pub fn open_with(&self, tls: Option<&Tls>) -> Result<Box<dyn Wire>, String> {
         match self {
-            Endpoint::Url { url, token } => Ok(Box::new(Ws::connect(url, token.as_deref(), tls)?)),
+            Endpoint::Url { url, token, bearer } => Ok(Box::new(Ws::connect(url, token.as_deref(), *bearer, tls)?)),
             Endpoint::Command { argv } => Ok(Box::new(Stdio_::spawn(argv)?)),
         }
     }
@@ -118,6 +120,18 @@ pub fn socket_url(url: &str, token: Option<&str>) -> String {
         u.push_str(&percent(t));
     }
     u
+}
+
+/// The upgrade request: the token in the query, or with `bearer` in an
+/// `Authorization: Bearer` header (never both).
+pub fn handshake_request(url: &str, token: Option<&str>, bearer: bool) -> Result<tungstenite::handshake::client::Request, String> {
+    use tungstenite::client::IntoClientRequest as _;
+    let mut req = socket_url(url, token.filter(|_| !bearer)).into_client_request().map_err(|e| format!("{url:?}: {e}"))?;
+    if let Some(t) = token.filter(|_| bearer) {
+        let v = tungstenite::http::HeaderValue::from_str(&format!("Bearer {t}")).map_err(|_| "the token isn't a valid header value".to_string())?;
+        req.headers_mut().insert(tungstenite::http::header::AUTHORIZATION, v);
+    }
+    Ok(req)
 }
 
 /// (host, port) of a `ws://` or `wss://` URL; the port defaults to 80 or 443.
@@ -210,7 +224,7 @@ struct Ws {
 }
 
 impl Ws {
-    fn connect(url: &str, token: Option<&str>, tls: Option<&Tls>) -> Result<Ws, String> {
+    fn connect(url: &str, token: Option<&str>, bearer: bool, tls: Option<&Tls>) -> Result<Ws, String> {
         let (host, port) = host_port(url)?;
         let addr = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?.next().ok_or_else(|| format!("{host}: no address"))?;
         let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| format!("connect {host}:{port}: {e}"))?;
@@ -229,7 +243,8 @@ impl Ws {
         } else {
             Stream::Plain(tcp)
         };
-        let (socket, _) = tungstenite::client::client(socket_url(url, token), stream).map_err(|e| match e {
+        let request = handshake_request(url, token, bearer)?;
+        let (socket, _) = tungstenite::client::client(request, stream).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => {
                 let body = r.body().as_ref().map(|b| String::from_utf8_lossy(b).trim().chars().take(120).collect::<String>()).unwrap_or_default();
                 format!("refused: HTTP {}{}", r.status().as_u16(), if body.is_empty() { String::new() } else { format!(" ({body})") })

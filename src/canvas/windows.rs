@@ -237,6 +237,9 @@ impl CanvasView {
         if self.source_node_of(n).is_some_and(|a| a.kind() == "run") {
             add("×".into(), false, |v, id, _| v.close_run_node(id));
         }
+        if self.is_opened_deploy(n) {
+            add("×".into(), false, |v, id, _| v.close_deploy_node(id));
+        }
         out.extend(self.menu_buttons(i, cx));
         out
     }

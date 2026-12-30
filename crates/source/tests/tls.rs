@@ -58,7 +58,7 @@ fn wss_joins_and_gets_the_snapshot_and_history() {
     let p = pki("test CA", &["127.0.0.1", "localhost"]);
     let f = fake_tls(&p);
     assert!(f.url().starts_with("wss://127.0.0.1:"), "{}", f.url());
-    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: Some("s3cret".into()) }, Some(trusting(&p.ca)));
+    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: Some("s3cret".into()), bearer: false }, Some(trusting(&p.ca)));
     c.wait_connected(T).unwrap();
     let m = c.model();
     assert_eq!(m.source.name, "portal");
@@ -80,7 +80,7 @@ fn wss_carries_a_large_frame() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let model = battleground_source::fake::fleet_model(now, 7);
     let f = FakeFleet::serve_tls("127.0.0.1:0", FakeState::new(model), p.server.clone()).unwrap();
-    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: None }, Some(trusting(&p.ca)));
+    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: None, bearer: false }, Some(trusting(&p.ca)));
     c.wait_connected(T).unwrap();
     wait_history(&c);
     let m = c.model();
@@ -102,7 +102,7 @@ fn an_untrusted_certificate_is_refused() {
     let other = pki("another CA", &["127.0.0.1"]);
     let f = fake_tls(&p);
     // Trusting another CA: the server's chain doesn't reach it.
-    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: Some("s3cret".into()) }, Some(trusting(&other.ca)));
+    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: Some("s3cret".into()), bearer: false }, Some(trusting(&other.ca)));
     let reason = refused(&c);
     assert!(reason.starts_with("tls 127.0.0.1: invalid peer certificate: UnknownIssuer"), "{reason}");
     assert_eq!(f.state.joins(), 0);
@@ -113,7 +113,7 @@ fn a_certificate_for_another_name_is_refused() {
     // Trusted CA, but the certificate names another host than the URL's.
     let p = pki("test CA", &["console.example.test"]);
     let f = fake_tls(&p);
-    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: Some("s3cret".into()) }, Some(trusting(&p.ca)));
+    let c = Client::start_with_tls("portal", Endpoint::Url { url: f.url(), token: Some("s3cret".into()), bearer: false }, Some(trusting(&p.ca)));
     let reason = refused(&c);
     assert!(reason.contains("tls 127.0.0.1: invalid peer certificate: certificate not valid for name"), "{reason}");
     assert_eq!(f.state.joins(), 0);
@@ -125,7 +125,7 @@ fn wss_to_a_plain_server_is_refused() {
     let plain = FakeFleet::serve("127.0.0.1:0", FakeState::new(demo_model())).unwrap();
     let wss_url = plain.url().replacen("ws://", "wss://", 1);
     let p = pki("test CA", &["127.0.0.1"]);
-    let c = Client::start_with_tls("portal", Endpoint::Url { url: wss_url, token: None }, Some(trusting(&p.ca)));
+    let c = Client::start_with_tls("portal", Endpoint::Url { url: wss_url, token: None, bearer: false }, Some(trusting(&p.ca)));
     let reason = refused(&c);
     assert!(reason.starts_with("tls 127.0.0.1"), "{reason}");
     assert_eq!(plain.state.joins(), 0);

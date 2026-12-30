@@ -540,6 +540,9 @@ impl CanvasView {
         if addr.kind() == "item" {
             return self.item_body(i, cx);
         }
+        if matches!(addr.kind(), "target" | "deployment") {
+            return self.deploy_body(i, cx);
+        }
         let Some(m) = self.fleet_model(&addr.source) else { return div().into_any_element() };
         let Some(r) = m.runs.get(&addr.path) else {
             return div().flex_1().p(u(14.)).child(mono(12., pal::dim()).child("loading the run (run:<id> join)…")).into_any_element();
@@ -927,7 +930,9 @@ impl CanvasView {
     /// Step in · Open run · Dismiss.
     pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.fleet.toast_rect = None;
-        if self.fleet.toasts.is_empty() || self.maximized.is_some() || !self.hud_here() {
+        // Run toasts go with the fleet HUD; a deploy flag's show on any canvas.
+        let deploy_toast = self.fleet.toasts.iter().any(|t| t.run.kind() != "run");
+        if self.fleet.toasts.is_empty() || self.maximized.is_some() || !(self.hud_here() || deploy_toast) {
             return None;
         }
         let (vw, vh) = self.last_viewport;
@@ -977,11 +982,35 @@ impl CanvasView {
                             .font_family(MONO)
                             .text_size(px(12.))
                             .child(dot(State::NeedsYou, 9.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::text())).truncate().child(format!("{} {}", t.agent, t.class.word())))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::text())).truncate().child(t.head.clone().unwrap_or_else(|| format!("{} {}", t.agent, t.class.word()))))
                             .child(div().flex_none().text_color(c(pal::faint())).child(if ago < 5 { "just now".to_string() } else { format!("{ago}s ago") })),
                     )
                     .child(div().mt(px(3.)).mb(px(8.)).font_family(MONO).text_size(px(11.)).text_color(c(pal::dim())).truncate().child(crate::remote::clean(&t.line)))
-                    .child(
+                    .when(t.run.kind() != "run", |el| {
+                        let (o, d) = (t.run.clone(), t.run.clone());
+                        el.child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(btn("Open", true).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.open_deploy(&o, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(btn("Dismiss", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.dismiss_toast(&d);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(t.run.kind() == "run", |el| el.child(
                         div()
                             .flex()
                             .gap(px(8.))
@@ -1009,7 +1038,7 @@ impl CanvasView {
                                     cx.notify();
                                 }),
                             )),
-                    )
+                    ))
                     .into_any_element()
             })
             .collect();

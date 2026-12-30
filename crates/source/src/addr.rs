@@ -5,7 +5,7 @@ use std::fmt;
 pub use battleground_config::{RESERVED_SOURCE_NAMES as RESERVED, check_source_name as check_name};
 
 /// The node kinds Battleground has views for.
-pub const KINDS: &[&str] = &["agent", "run", "item"];
+pub const KINDS: &[&str] = &["agent", "run", "item", "target", "deployment", "promotion", "request"];
 
 /// `portal:agent/o11y-triage`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

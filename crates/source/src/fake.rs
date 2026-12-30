@@ -81,6 +81,32 @@ impl FakeState {
         self.0.lock().unwrap().topic.clone()
     }
 
+    /// A fake deploy-control: topic `deploys`, this model. Its token (if
+    /// any) must come as `Authorization: Bearer`; one in the URL is refused.
+    pub fn deploys(model: Model) -> FakeState {
+        let s = FakeState::new(model);
+        s.0.lock().unwrap().topic = "deploys".into();
+        s
+    }
+
+    /// The model as it is now.
+    pub fn model(&self) -> Model {
+        self.0.lock().unwrap().model.clone()
+    }
+
+    /// A Deploys record changed: into the model, pushed as its kind.
+    pub fn push_deploy(&self, r: crate::DeployRecord) {
+        let (event, payload) = crate::fakedeploys::push_of(&r);
+        r.apply(&mut self.0.lock().unwrap().model);
+        self.broadcast(event, payload);
+    }
+
+    /// The restore fence changed: pushed as `fence`.
+    pub fn set_fence(&self, fenced: bool) {
+        self.0.lock().unwrap().model.fenced = fenced;
+        self.broadcast("fence", json!({ "fenced": fenced }));
+    }
+
     /// A Desk item changed (filed, answered elsewhere, replied to): pushed
     /// as `item`, its `actions` and `attention` worked out for the actor.
     pub fn push_item(&self, mut i: crate::model::Item) {
@@ -165,6 +191,34 @@ impl FakeState {
     pub fn handle(&self, f: &Frame) -> Vec<Frame> {
         let mut g = self.0.lock().unwrap();
         let reply = |status: &str, v: Value| vec![Frame::reply_to(f, status, v)];
+        if g.topic == "deploys" {
+            return match (f.topic.as_str(), f.event.as_str()) {
+                ("phoenix", "heartbeat") | (_, "phx_leave") => reply("ok", json!({})),
+                ("deploys", "phx_join") => {
+                    g.joins += 1;
+                    reply("ok", crate::fakedeploys::join_reply(&g.model))
+                }
+                ("deploys", "read") => {
+                    let node = f.payload.get("node").and_then(Value::as_str).unwrap_or("");
+                    match crate::fakedeploys::read(&g.model, node) {
+                        Ok(t) if g.read => reply("ok", json!({ "text": t })),
+                        Ok(_) => reply("error", json!({"reason": "unknown_event"})),
+                        Err(reason) => reply("error", json!({ "reason": reason })),
+                    }
+                }
+                ("deploys", "action") => {
+                    g.actions.push(f.payload.clone());
+                    let node = f.payload.get("node").and_then(Value::as_str).unwrap_or("");
+                    let action = f.payload.get("action").and_then(Value::as_str).unwrap_or("");
+                    let args = f.payload.get("args").cloned().unwrap_or(json!({}));
+                    match crate::fakedeploys::act(&g.model, node, action, &args) {
+                        Ok(r) => reply("ok", json!({ "result": r })),
+                        Err(reason) => reply("error", json!({ "reason": reason })),
+                    }
+                }
+                _ => reply("error", json!({"reason": "unknown_event"})),
+            };
+        }
         if g.topic == "queue" {
             return match (f.topic.as_str(), f.event.as_str()) {
                 ("phoenix", "heartbeat") | (_, "phx_leave") => reply("ok", json!({})),
@@ -429,7 +483,11 @@ impl FakeFleet {
     }
 
     pub fn url(&self) -> String {
-        let path = if self.state.topic() == "queue" { "desk" } else { "fleet" };
+        let path = match self.state.topic().as_str() {
+            "queue" => "desk",
+            "deploys" => "deploy",
+            _ => "fleet",
+        };
         format!("{}://{}/{path}/socket/websocket", if self.tls { "wss" } else { "ws" }, self.addr)
     }
 }
@@ -501,8 +559,20 @@ fn unpercent(s: &str) -> String {
 #[allow(clippy::result_large_err)] // tungstenite's callback signature
 fn connection(state: FakeState, stream: impl Conn) {
     let want = state.0.lock().unwrap().token.clone();
+    let deploys = state.topic() == "deploys";
     let check = |req: &server::Request, resp: server::Response| -> Result<server::Response, server::ErrorResponse> {
         let uri = req.uri().to_string();
+        let refuse = |status: u16, why: &str| Err(tungstenite::http::Response::builder().status(status).body(Some(why.into())).unwrap());
+        if deploys {
+            // As deploy-control: a credential only in the header, never a URL.
+            let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(String::from);
+            return match (&want, query_param(&uri, "token"), req.headers().contains_key("origin")) {
+                (_, Some(_), _) => refuse(400, "credential_in_url"),
+                (_, _, true) => refuse(403, "forbidden"),
+                (Some(t), _, _) if bearer.as_deref() != Some(t.as_str()) => refuse(401, "invalid_credential"),
+                _ => Ok(resp),
+            };
+        }
         match &want {
             Some(t) if query_param(&uri, "token").as_deref() != Some(t.as_str()) => {
                 Err(tungstenite::http::Response::builder().status(403).body(Some("bad token".into())).unwrap())

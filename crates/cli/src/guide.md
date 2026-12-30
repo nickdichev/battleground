@@ -66,3 +66,8 @@ Declared agents and other sources
   bgr wait desk:item/<id> --timeout 900      until it is decided or sent back to you (prints which)
   bgr send desk:item/<id> "the runs: 4411"   reply to an item sent back to you; --wait: then until decided
   bgr open desk:item/<id>                    show it to the user in the app
+  Deploys (deploy-control, a source with topic "deploys"; read-only):
+  bgr read deploy:target/cms-staging        what it runs, what is deploying, the train's requests
+  bgr wait deploy:deployment/<id> --ok      until it is final; exit 1 unless it succeeded
+  bgr wait deploy:request/staging/<id>      until the staging request is admitted or refused
+  bgr wait deploy:promotion/<id> --ok       until approved (a passkey, in the browser) or closed

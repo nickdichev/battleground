@@ -1,11 +1,13 @@
 //! Sources: programs that own a namespace of nodes, such as the agent
 //! console's Fleet feed (`portal:agent/o11y-triage`, `portal:run/<id>`) and
-//! agent-desk's decision queue (`desk:item/<id>`, topic `queue`).
+//! agent-desk's decision queue (`desk:item/<id>`, topic `queue`) and
+//! deploy-control's deploys (`deploy:target/<name>`, `deploy:deployment/<id>`,
+//! …, topic `deploys`).
 //! `docs/design/sources.md` is the design; this is the client.
 //!
 //! ```no_run
 //! use battleground_source::{Client, Endpoint, Source};
-//! let portal = Client::start("portal", Endpoint::Url { url: "ws://127.0.0.1:4000/fleet/socket/websocket".into(), token: None });
+//! let portal = Client::start("portal", Endpoint::Url { url: "ws://127.0.0.1:4000/fleet/socket/websocket".into(), token: None, bearer: false });
 //! portal.wait_connected(std::time::Duration::from_secs(5)).unwrap();
 //! let model = portal.model();               // agents, runs, events
 //! let updates = portal.subscribe();         // Snapshot, Agent, Run, Event, Status
@@ -32,7 +34,9 @@
 
 pub mod addr;
 pub mod client;
+pub mod deploys;
 pub mod fake;
+pub mod fakedeploys;
 pub mod fakedesk;
 pub mod frame;
 pub mod model;
@@ -47,6 +51,7 @@ use serde_json::Value;
 
 pub use addr::{NodeAddr, Parsed};
 pub use client::Client;
+pub use deploys::{Deployment, Promotion, Request, Step, Target};
 pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Item, ItemAnswer, ItemLink, ItemMessage, ItemOption, Model, Run, Spawn, Trace};
 pub use wire::{Endpoint, Tls};
 
@@ -54,7 +59,7 @@ pub use wire::{Endpoint, Tls};
 /// a missing variable means no token (the source refuses, and says so).
 pub fn endpoint(e: &battleground_config::SourceEntry) -> Endpoint {
     match &e.url {
-        Some(url) => Endpoint::Url { url: url.clone(), token: e.token_env.as_deref().and_then(|v| std::env::var(v).ok()).filter(|t| !t.is_empty()) },
+        Some(url) => Endpoint::Url { url: url.clone(), token: e.token_env.as_deref().and_then(|v| std::env::var(v).ok()).filter(|t| !t.is_empty()), bearer: e.token_header },
         None => Endpoint::Command { argv: e.command.clone() },
     }
 }
@@ -93,6 +98,11 @@ pub enum Update {
     Run(Run),
     /// An item changed (`item`), its terminal state included.
     Item(Box<Item>),
+    /// A Deploys record changed (`target`, `deployment`, `promotion`,
+    /// `request`), its final state included.
+    Deploy(Box<DeployRecord>),
+    /// A Deploys source's restore fence changed (`fence`).
+    Fence(bool),
     /// The source deleted a run (`run_removed`: a ledger row for a run that
     /// took no job): its path, `run/<id>`.
     RunRemoved(String),
@@ -100,6 +110,51 @@ pub enum Update {
     Event { run: String, event: Event },
     /// The `history` reply came (or was refused): see `Model::history_state`.
     History,
+}
+
+/// One pushed Deploys record.
+// Sizes differ by kind; it travels boxed (`Update::Deploy`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeployRecord {
+    Target(Target),
+    Deployment(Deployment),
+    Promotion(Promotion),
+    Request(Request),
+}
+
+impl DeployRecord {
+    /// Its node path.
+    pub fn id(&self) -> &str {
+        match self {
+            DeployRecord::Target(t) => &t.id,
+            DeployRecord::Deployment(d) => &d.id,
+            DeployRecord::Promotion(p) => &p.id,
+            DeployRecord::Request(r) => &r.id,
+        }
+    }
+
+    /// A push's record: `event` is its kind, `payload` `{"<kind>": record}`.
+    pub fn from_push(event: &str, payload: &Value) -> Option<DeployRecord> {
+        let v = payload.get(event).cloned()?;
+        match event {
+            "target" => serde_json::from_value(v).ok().map(DeployRecord::Target),
+            "deployment" => serde_json::from_value(v).ok().map(DeployRecord::Deployment),
+            "promotion" => serde_json::from_value(v).ok().map(DeployRecord::Promotion),
+            "request" => serde_json::from_value(v).ok().map(DeployRecord::Request),
+            _ => None,
+        }
+    }
+
+    /// Into the model, as an upsert.
+    pub fn apply(self, m: &mut Model) {
+        match self {
+            DeployRecord::Target(t) => m.upsert_target(t),
+            DeployRecord::Deployment(d) => m.upsert_deployment(d),
+            DeployRecord::Promotion(p) => m.upsert_promotion(p),
+            DeployRecord::Request(r) => m.upsert_request(r),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,6 +336,8 @@ impl StaticSource {
                 Update::Agent(a) => m.upsert_agent(a.clone()),
                 Update::Run(r) => m.upsert_run(r.clone()),
                 Update::Item(i) => m.upsert_item((**i).clone()),
+                Update::Deploy(r) => (**r).clone().apply(&mut m),
+                Update::Fence(f) => m.fenced = *f,
                 Update::RunRemoved(path) => drop(m.remove_run(path)),
                 Update::Event { run, event } => {
                     m.add_event(run, event.clone());

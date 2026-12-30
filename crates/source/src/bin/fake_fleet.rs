@@ -5,7 +5,14 @@
 //! bg-fake-fleet [--listen 127.0.0.1:4000] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play]
 //! bg-fake-fleet --stdio [--play]          (the command= transport)
 //! bg-fake-fleet --desk [--as-agent] [--play] [--listen …] [--token T] [--stdio]
+//! bg-fake-fleet --deploys [--play] [--listen …] [--token T]
 //! ```
+//!
+//! `--deploys`: deploy-control's deploys instead (topic `deploys`, at
+//! `/deploy/socket/websocket`): the mockups' four targets, a staging
+//! deployment mid-migrate, a held one and an open promotion. A `--token`
+//! must come as `Authorization: Bearer` (`token-header=true`); one in the URL
+//! is refused. `--play` moves the staging deployment a step every 10 s.
 //!
 //! `--desk`: agent-desk's decision queue instead (topic `queue`, at
 //! `/desk/socket/websocket`): four items, one urgent with a deadline, one
@@ -29,13 +36,14 @@
 use std::time::Duration;
 
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, fleet_model, play_fleet, play_removed_run, play_run};
+use battleground_source::fakedeploys::{deploys_model, play_deploys};
 use battleground_source::fakedesk::{DeskActor, desk_items, play_desk};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut listen, mut token, mut stdio, mut accept, mut read, mut play) = ("127.0.0.1:4000".to_string(), None, false, false, true, false);
     let (mut history, mut fleet, mut seed) = (true, false, 20261225u64);
-    let (mut desk, mut as_agent) = (false, false);
+    let (mut desk, mut as_agent, mut deploys) = (false, false, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--listen" => listen = args.next().expect("--listen ADDR"),
@@ -48,9 +56,10 @@ fn main() {
             "--fleet" => fleet = true,
             "--desk" => desk = true,
             "--as-agent" => as_agent = true,
+            "--deploys" => deploys = true,
             "--seed" => seed = args.next().and_then(|s| s.parse().ok()).expect("--seed N"),
             "-h" | "--help" => {
-                eprintln!("bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play]");
+                eprintln!("bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play]");
                 return;
             }
             other => {
@@ -60,7 +69,9 @@ fn main() {
         }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut state = if desk {
+    let mut state = if deploys {
+        FakeState::deploys(deploys_model(now as f64))
+    } else if desk {
         FakeState::desk(desk_items(), if as_agent { DeskActor::Agent } else { DeskActor::Person })
     } else {
         FakeState::new(if fleet { fleet_model(now, seed) } else { demo_model() })
@@ -71,7 +82,9 @@ fn main() {
     state.set_control(if accept { Control::Accept } else { Control::Refuse });
     state.set_read(read);
     state.set_history(history);
-    if play && desk {
+    if play && deploys {
+        play_deploys(state.clone(), Duration::from_secs(10));
+    } else if play && desk {
         play_desk(state.clone(), Duration::from_secs(20));
     } else if play && fleet {
         play_fleet(state.clone(), seed);
