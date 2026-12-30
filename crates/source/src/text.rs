@@ -4,7 +4,7 @@
 
 use serde_json::{Number, Value};
 
-use crate::model::{Agent, Event, Model, Run};
+use crate::model::{Agent, Event, Item, Model, Run};
 
 /// `2026-12-24 07:00:03Z` from unix seconds.
 pub fn time(secs: f64) -> String {
@@ -196,8 +196,70 @@ pub fn run_text(m: &Model, source: &str, r: &Run) -> String {
     s
 }
 
+/// `answered: choose_option "B"`, `open · urgent · due in 12m`.
+pub fn item_status(i: &Item, now: f64) -> String {
+    if let Some(a) = &i.answer {
+        let mut s = format!("{}: {}", i.state, a.form);
+        if let Some(o) = &a.option {
+            s.push_str(&format!(" {o:?}"));
+        }
+        return s;
+    }
+    let mut parts = vec![i.state.clone()];
+    if !i.urgency.is_empty() && i.urgency != "normal" {
+        parts.push(i.urgency.clone());
+    }
+    if i.blocks_orchestrator {
+        parts.push("blocks its orchestrator".into());
+    }
+    match (i.deadline(), num(&i.deadline_remaining_s)) {
+        (Some(d), _) if d > now => parts.push(format!("due in {}", duration(d - now))),
+        (Some(_), _) => parts.push("past its deadline".into()),
+        (None, Some(left)) => parts.push(format!("deadline paused, {} left", duration(left))),
+        _ => {}
+    }
+    parts.join(" · ")
+}
+
+/// Every field of an item, as lines: our view when the source has no
+/// `read` (agent-desk has one). The text is the agent's.
+pub fn item_text(source: &str, i: &Item, now: f64) -> String {
+    let mut s = format!("{source}:{} {}\n", i.id, i.title);
+    s.push_str(&format!("state: {}\n", item_status(i, now)));
+    s.push_str(&format!("queue: {} · filed by {}{}\n", i.queue_owner, i.filer, if i.origin.is_empty() { String::new() } else { format!(" ({})", i.origin) }));
+    if let Some(t) = num(&i.created_at) {
+        s.push_str(&format!("filed: {}\n", time(t)));
+    }
+    s.push_str(&format!("\n{}\n", i.question));
+    for o in &i.options {
+        s.push_str(&format!("  {} {}{}\n", if o.recommended { "*" } else { "-" }, o.label, o.detail.as_ref().map(|d| format!(": {d}")).unwrap_or_default()));
+    }
+    for (k, v) in [("recommended because", &i.recommendation_reason), ("why", &i.why), ("blocks", &i.blocks), ("keeps running", &i.keeps_running)] {
+        if !v.is_empty() {
+            s.push_str(&format!("{k}: {v}\n"));
+        }
+    }
+    for l in &i.links {
+        s.push_str(&format!("link {}: {}\n", l.key, l.value));
+    }
+    for msg in &i.messages {
+        s.push_str(&format!("{} from {}: {}\n", msg.kind, msg.author, msg.body));
+    }
+    if let Some(a) = &i.answer {
+        s.push_str(&format!("answer: {}{}{}\n", a.form, a.option.as_ref().map(|o| format!(" {o:?}")).unwrap_or_default(), a.text.as_ref().map(|t| format!(": {t}")).unwrap_or_default()));
+    }
+    if !i.actions.is_empty() {
+        s.push_str(&format!("actions: {}\n", i.actions.join(", ")));
+    }
+    s
+}
+
 /// The text view of any node the model has.
 pub fn node_text(m: &Model, source: &str, path: &str) -> Option<String> {
+    if let Some(i) = m.items.get(path) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        return Some(item_text(source, i, now));
+    }
     if let Some(a) = m.agent(path).filter(|_| path.starts_with("agent/")) {
         return Some(agent_text(m, source, a));
     }

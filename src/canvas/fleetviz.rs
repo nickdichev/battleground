@@ -537,6 +537,9 @@ impl CanvasView {
         let u = |v: f32| px(v * z);
         let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col)).whitespace_nowrap();
         let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
+        if addr.kind() == "item" {
+            return self.item_body(i, cx);
+        }
         let Some(m) = self.fleet_model(&addr.source) else { return div().into_any_element() };
         let Some(r) = m.runs.get(&addr.path) else {
             return div().flex_1().p(u(14.)).child(mono(12., pal::dim()).child("loading the run (run:<id> join)…")).into_any_element();

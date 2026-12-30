@@ -5,7 +5,7 @@ use std::fmt;
 pub use battleground_config::{RESERVED_SOURCE_NAMES as RESERVED, check_source_name as check_name};
 
 /// The node kinds Battleground has views for.
-pub const KINDS: &[&str] = &["agent", "run"];
+pub const KINDS: &[&str] = &["agent", "run", "item"];
 
 /// `portal:agent/o11y-triage`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -62,7 +62,7 @@ pub fn parse(s: &str, sources: &[&str]) -> Result<Parsed, String> {
         return Ok(Parsed::NotSource);
     }
     let Some((kind, id)) = path.split_once('/') else {
-        return Err(format!("{s:?}: say which kind of node, e.g. {src}:agent/{path} or {src}:run/<id>"));
+        return Err(format!("{s:?}: say which kind of node, e.g. {src}:agent/{path}, {src}:run/<id> or {src}:item/<id>"));
     };
     if kind.is_empty() || id.is_empty() {
         return Err(format!("{s:?} isn't <source>:<kind>/<id>"));

@@ -49,6 +49,19 @@ pub struct SourceEntry {
     pub token_env: Option<String>,
     /// A program speaking the frames on stdio, split on whitespace.
     pub command: Vec<String>,
+    /// The channel topic joined: `fleet` (the agent console's Fleet feed,
+    /// the default) or `queue` (agent-desk's decision queue).
+    pub topic: Option<String>,
+}
+
+/// The topics a source may name with `topic=`.
+pub const SOURCE_TOPICS: &[&str] = &["fleet", "queue"];
+
+impl SourceEntry {
+    /// The channel topic joined (`topic=`, else `fleet`).
+    pub fn topic(&self) -> &str {
+        self.topic.as_deref().unwrap_or("fleet")
+    }
 }
 
 /// Names that already mean something before a `:` in `bgr` arguments
@@ -201,6 +214,9 @@ browser home="https://example.com" size="120x38"
 // source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 // A program speaking the same frames on stdio:
 // source "fake" command="bg-fake-fleet --stdio --play"
+// agent-desk's decision queue (topic "queue"). No token: through Tailscale
+// Serve the app is you, and answers; with a token it is that agent.
+// source "desk" url="wss://<agent-desk host>/desk/socket/websocket" topic="queue"
 
 // Colors. Built-in schemes: battleground-dark (the default), catppuccin-mocha,
 // catppuccin-latte, tokyo-night, gruvbox-dark. ⌘K → Color scheme… (or
@@ -365,7 +381,8 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 let url = p.prop_str(node, "url").map(String::from);
                 let token_env = p.prop_str(node, "token-env").map(String::from);
                 let command: Vec<String> = p.prop_str(node, "command").map(|c| c.split_whitespace().map(String::from).collect()).unwrap_or_default();
-                p.only(node, &["url", "token-env", "command"], 1);
+                let topic = p.prop_str(node, "topic").map(String::from);
+                p.only(node, &["url", "token-env", "command", "topic"], 1);
                 if let Err(e) = check_source_name(&name) {
                     p.at(node, e);
                     continue;
@@ -375,6 +392,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                     (None, true) => Some("source needs url=\"ws://…\" or command=\"…\""),
                     (None, false) if token_env.is_some() => Some("token-env= goes with url="),
                     (Some(u), true) if !u.starts_with("ws://") && !u.starts_with("wss://") => Some("url= should start with ws:// (or wss://)"),
+                    _ if topic.as_deref().is_some_and(|t| !SOURCE_TOPICS.contains(&t)) => Some("topic= is \"fleet\" (the default) or \"queue\" (agent-desk)"),
                     _ => None,
                 };
                 if let Some(msg) = problem {
@@ -382,7 +400,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 } else if c.sources.iter().any(|s| s.name == name) {
                     p.at(node, format!("source {name:?} is listed twice"));
                 } else {
-                    c.sources.push(SourceEntry { name, url, token_env, command });
+                    c.sources.push(SourceEntry { name, url, token_env, command, topic });
                 }
             }
             "theme" => {
@@ -675,13 +693,15 @@ host "dev" command="fly ssh console -C 'hc connect'"
             r#"
 source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 source "fake" command="bg-fake-fleet --stdio --play"
+source "desk" url="wss://desk.example/desk/socket/websocket" topic="queue"
 "#,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new() });
+        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new(), topic: None });
         assert_eq!(c.sources[1].command, ["bg-fake-fleet", "--stdio", "--play"]);
+        assert_eq!((c.sources[0].topic(), c.sources[2].topic()), ("fleet", "queue"));
         let (c, problems) = parse(
-            "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\n",
+            "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\nsource \"f\" url=\"ws://x\" topic=\"items\"\n",
         );
         assert_eq!(c.sources.len(), 1);
         assert_eq!(
@@ -694,6 +714,7 @@ source "fake" command="bg-fake-fleet --stdio --play"
                 "line 5: url= should start with ws:// (or wss://)",
                 "line 6: source has no setting \"bogus\"",
                 "line 7: source \"e\" is listed twice",
+                "line 8: topic= is \"fleet\" (the default) or \"queue\" (agent-desk)",
             ]
         );
     }

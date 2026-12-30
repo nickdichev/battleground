@@ -362,3 +362,74 @@ fn a_close_during_history_retries_on_rejoin_then_gives_up() {
     assert!(matches!(c.model().history_state, HistoryState::Unsupported(_)));
     assert_eq!(c.status(), Status::Connected);
 }
+
+// --- A Desk source (agent-desk's decision queue, topic `queue`) ---
+
+fn desk(actor: battleground_source::fakedesk::DeskActor) -> FakeFleet {
+    let s = FakeState::desk(battleground_source::fakedesk::desk_items(), actor);
+    FakeFleet::serve("127.0.0.1:0", s).unwrap()
+}
+
+fn desk_client(f: &FakeFleet) -> Client {
+    Client::start_on("desk", Endpoint::Url { url: f.url(), token: None }, "queue", None)
+}
+
+#[test]
+fn a_desk_joins_queue_and_holds_its_items() {
+    use battleground_source::fakedesk::DeskActor;
+    let f = desk(DeskActor::Person);
+    assert!(f.url().ends_with("/desk/socket/websocket"), "{}", f.url());
+    let c = desk_client(&f);
+    c.wait_connected(T).unwrap();
+    assert_eq!(c.topic(), "queue");
+    let m = c.model();
+    assert_eq!((m.source.name.as_str(), m.items.len(), m.agents.len()), ("desk", 4, 0));
+    assert_eq!(m.items_to_answer().len(), 3, "the sent-back one waits on its agent");
+    assert_eq!(m.active_items()[0].urgency, "urgent");
+    // No `history` on a queue.
+    assert!(f.state.history_asks().is_empty());
+    assert_eq!(m.history_state, HistoryState::Unasked);
+    let t = read_text(&c, "item/01JD8M3Q7Z", T).unwrap();
+    assert!(t.contains("Drop the legacy invoices table?") && t.contains("* Keep read-only"), "{t}");
+}
+
+#[test]
+fn an_answer_is_pushed_back_and_kept_as_decided() {
+    use battleground_source::fakedesk::DeskActor;
+    let f = desk(DeskActor::Person);
+    let c = desk_client(&f);
+    c.wait_connected(T).unwrap();
+    let updates = c.subscribe();
+    let r = c.action("item/01JD8N0K2A", "answer", json!({"form": "choose_option", "option": "3 × 30 s, then dead-letter"})).wait(T).unwrap();
+    assert!(r.accepted(), "{r:?}");
+    let Update::Item(i) = next(&updates, |u| matches!(u, Update::Item(_))) else { unreachable!() };
+    assert_eq!((i.state.as_str(), i.answer.as_ref().and_then(|a| a.option.as_deref())), ("answered", Some("3 × 30 s, then dead-letter")));
+    let m = c.model();
+    assert!(!m.items["item/01JD8N0K2A"].is_active());
+    assert_eq!(m.active_items().len(), 3);
+    // A refusal is a reply; an unknown node an error.
+    let r = c.action("item/01JD8Q1B7E", "answer", json!({"form": "accept_recommendation"})).wait(T).unwrap();
+    assert_eq!(r.status, "refused");
+    assert!(matches!(c.action("item/nope", "answer", json!({})).wait(T), Err(Error::Reply(_))));
+    // A new item filed elsewhere arrives as a push.
+    f.state.push_item(battleground_source::fakedesk::filed_item(1));
+    next(&updates, |u| matches!(u, Update::Item(i) if i.id == "item/01JDPLAY0001"));
+    assert!(c.model().items["item/01JDPLAY0001"].needs_answer());
+}
+
+#[test]
+fn an_agent_replies_to_its_sent_back_item() {
+    use battleground_source::fakedesk::DeskActor;
+    let f = desk(DeskActor::Agent);
+    let c = desk_client(&f);
+    c.wait_connected(T).unwrap();
+    let m = c.model();
+    assert!(m.items_to_answer().is_empty(), "an agent answers nothing");
+    assert_eq!(m.items["item/01JD8Q1B7E"].actions, ["reply", "enqueue_job", "withdraw"]);
+    let updates = c.subscribe();
+    let r = c.action("item/01JD8Q1B7E", "enqueue_job", json!({"message": "runs 4411 and 4419"})).wait(T).unwrap();
+    assert!(r.accepted(), "{r:?}");
+    let Update::Item(i) = next(&updates, |u| matches!(u, Update::Item(_))) else { unreachable!() };
+    assert_eq!((i.state.as_str(), i.actions.as_slice()), ("open", &["withdraw".to_string()][..]));
+    assert_eq!(c.model().items["item/01JD8Q1B7E"].state, "open");
+}

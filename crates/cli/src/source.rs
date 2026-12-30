@@ -1,6 +1,8 @@
 //! Source nodes in `bgr`: `bgr source list`, and `read`, `wait`, `send`,
-//! `action` on `<source>:<kind>/<id>` (`docs/design/sources.md`). None of
-//! these need a herdr-core, except `action --open`, which makes a terminal.
+//! `action` on `<source>:<kind>/<id>` (`docs/design/sources.md`): a Fleet
+//! feed's agents and runs, and a Desk queue's items (`desk:item/<id>`,
+//! `docs/design/desk.md`). None of these need a herdr-core, except
+//! `action --open`, which makes a terminal.
 
 use std::time::{Duration, Instant};
 
@@ -114,6 +116,13 @@ pub fn list(json: bool) -> Result<()> {
             "token": token,
         });
         match r {
+            Ok(()) if c.topic() == "queue" => {
+                row["source"] = json!(m.source);
+                row["topic"] = json!("queue");
+                row["items"] = json!(m.active_items().len());
+                row["to_answer"] = json!(m.items_to_answer().len());
+                row["attention"] = json!(m.active_items().iter().filter(|i| i.attention.is_some()).map(|i| format!("{}:{}", e.name, i.id)).collect::<Vec<_>>());
+            }
             Ok(()) => {
                 row["source"] = json!(m.source);
                 row["agents"] = json!(m.agents.len());
@@ -132,7 +141,11 @@ pub fn list(json: bool) -> Result<()> {
     for r in &rows {
         let counts = if r["status"] == "connected" {
             let att = r["attention"].as_array().map_or(0, Vec::len);
-            format!("{} agents, {} live runs, {} need attention", r["agents"], r["live_runs"], att)
+            if r["topic"] == "queue" {
+                format!("{} open items, {} to answer, {} need attention", r["items"], r["to_answer"], att)
+            } else {
+                format!("{} agents, {} live runs, {} need attention", r["agents"], r["live_runs"], att)
+            }
         } else {
             r["reason"].as_str().unwrap_or("").to_string()
         };
@@ -173,7 +186,8 @@ fn no_node(n: &NodeAddr, m: &source::Model) -> anyhow::Error {
             anyhow!("no agent {n} (agents: {})", if names.is_empty() { "none".into() } else { names.join(", ") })
         }
         "run" => anyhow!("no run {n}"),
-        k => anyhow!("{n}: {} has no node kind {k:?} that bgr knows (agent, run)", n.source),
+        "item" => anyhow!("no open item {n} (a decided one: `bgr read {n}`)"),
+        k => anyhow!("{n}: {} has no node kind {k:?} that bgr knows (agent, run, item)", n.source),
     }
 }
 
@@ -205,6 +219,49 @@ fn settled(m: &source::Model, n: &NodeAddr) -> Option<bool> {
         "agent" => m.agent(&n.path).map(|a| a.live_runs == 0 && !m.runs_of(&a.name).iter().any(|r| r.is_running())),
         _ => None,
     }
+}
+
+/// An item's wait is over once it is decided, or has left the state it
+/// was in when the wait began (`open` → `sent_back`: the agent must reply).
+fn item_settled(m: &source::Model, n: &NodeAddr, from: &str) -> Option<bool> {
+    m.items.get(&n.path).map(|i| !i.is_active() || i.state != from)
+}
+
+fn item_line(m: &source::Model, n: &NodeAddr) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let Some(i) = m.items.get(&n.path) else { return format!("{n} gone") };
+    let mut s = format!("{n} {}", text::item_status(i, now));
+    if let Some(t) = i.answer.as_ref().and_then(|a| a.text.as_ref()) {
+        s.push_str(&format!(": {t}"));
+    }
+    if i.state == "sent_back"
+        && let Some(q) = i.messages.iter().rev().find(|m| m.kind == "question")
+    {
+        s.push_str(&format!("; asks: {} (reply: bgr send {n} \"…\")", q.body));
+    }
+    s
+}
+
+/// `bgr wait <source>:item/<id>`: until it is decided or changes state.
+fn wait_item(c: &Client, n: &NodeAddr, end: Instant, json: bool) -> Result<()> {
+    let updates = c.subscribe();
+    let Some(from) = c.model().items.get(&n.path).map(|i| i.state.clone()) else {
+        // Not on the canvas: decided already (the source can still read
+        // it), or not there at all.
+        return match c.read(&n.path).wait(REPLY) {
+            Ok(_) => {
+                println!("{n} is not open (`bgr read {n}` for how it ended)");
+                Ok(())
+            }
+            Err(_) => Err(no_node(n, &c.model())),
+        };
+    };
+    match until(c, &updates, end, |m| item_settled(m, n, &from).filter(|d| *d)) {
+        Some(_) if json => print_json(&node_json(c, n)?),
+        Some(_) => println!("{}", battleground_state::clean(&item_line(&c.model(), n))),
+        None => bail!("timed out; {n} is still {from}{}", down_note(c)),
+    }
+    Ok(())
 }
 
 fn wait_line(m: &source::Model, n: &NodeAddr) -> String {
@@ -244,11 +301,14 @@ fn down_note(c: &Client) -> String {
 /// `bgr wait <source>:run/<id>` (until it isn't running) or
 /// `<source>:agent/<name>` (until it has no live run).
 pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool) -> Result<()> {
-    if !matches!(n.kind(), "run" | "agent") {
-        bail!("{n}: bgr waits on runs and agents");
+    if !matches!(n.kind(), "run" | "agent" | "item") {
+        bail!("{n}: bgr waits on runs, agents and items");
     }
     let end = Instant::now() + timeout;
     let c = connect(e)?;
+    if n.kind() == "item" {
+        return wait_item(&c, n, end, json);
+    }
     let updates = c.subscribe();
     // A run older than the snapshot: ask for it (also: it exists at all).
     if n.kind() == "run" && !c.model().runs.contains_key(&n.path) {
@@ -289,7 +349,12 @@ pub fn action(e: &SourceEntry, n: &NodeAddr, action: &str, args: Value) -> Resul
 
 fn action_on(c: &Client, n: &NodeAddr, action: &str, args: Value) -> Result<ActionReply> {
     let m = c.model();
-    let listed = m.agents.get(&n.path).map(|a| a.actions.clone()).or_else(|| m.runs.get(&n.path).and_then(|r| m.agents.get(&r.agent_path())).map(|a| a.actions.clone()));
+    let listed = m
+        .items
+        .get(&n.path)
+        .map(|i| i.actions.clone())
+        .or_else(|| m.agents.get(&n.path).map(|a| a.actions.clone()))
+        .or_else(|| m.runs.get(&n.path).and_then(|r| m.agents.get(&r.agent_path())).map(|a| a.actions.clone()));
     if let Some(actions) = &listed
         && !actions.iter().any(|a| a == action)
     {
@@ -323,8 +388,11 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
 /// With `wait`: then until a run of the agent that started after the send
 /// has finished (the job's run, as far as the source tells: it has no job id).
 pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, json: bool) -> Result<()> {
+    if n.kind() == "item" {
+        return send_item(e, n, text, wait, json);
+    }
     if n.kind() != "agent" {
-        bail!("{n}: send goes to an agent (<source>:agent/<name>); a run takes no messages");
+        bail!("{n}: send goes to an agent (<source>:agent/<name>) or an item sent back to you (<source>:item/<id>); a run takes no messages");
     }
     let end = wait.map(|w| Instant::now() + w);
     let c = connect(e)?;
@@ -357,6 +425,26 @@ pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, j
         println!("{}", battleground_state::clean(&wait_line(&c.model(), &rn)));
     }
     Ok(())
+}
+
+/// `bgr send <source>:item/<id> "text"`: the reply to an item sent back
+/// (`enqueue_job`, which a Desk treats as `reply`). With `wait`: then until
+/// the owner decides it or sends it back again.
+fn send_item(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, json: bool) -> Result<()> {
+    let end = wait.map(|w| Instant::now() + w);
+    let c = connect(e)?;
+    let r = action_on(&c, n, "enqueue_job", json!({ "message": text }))?;
+    let Some(end) = end.filter(|_| r.accepted()) else { return print_reply(n, "enqueue_job", &r, json) };
+    if !json {
+        print_reply(n, "enqueue_job", &r, false)?;
+    }
+    // The reply makes it `open` again (the push may come after the reply).
+    let updates = c.subscribe();
+    let reopened = until(&c, &updates, Instant::now() + REPLY.min(end.saturating_duration_since(Instant::now())), |m| m.items.get(&n.path).filter(|i| i.state != "sent_back").map(|_| ()));
+    if reopened.is_none() {
+        bail!("timed out; {n} is still sent back{}", down_note(&c));
+    }
+    wait_item(&c, n, end, json)
 }
 
 /// `--arg k=v` pairs as an object of strings.
