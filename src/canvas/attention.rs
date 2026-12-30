@@ -98,8 +98,10 @@ impl CanvasView {
                 .iter()
                 .filter_map(|n| {
                     // A source's failed run: after blocked terminals, by when it ended.
+                    // A decision waiting on you: urgent ones (or with a deadline, or
+                    // blocking an orchestrator) with the blocked terminals.
                     if let Some((_, since_ms)) = self.source_attention(n) {
-                        return Some(Entry { node: n.id, needs_user: true, blocked: false, since_ms, user_blocked: user_blocked.contains(&n.id) });
+                        return Some(Entry { node: n.id, needs_user: true, blocked: self.item_pressing(n), since_ms, user_blocked: user_blocked.contains(&n.id) });
                     }
                     let a = self.attention_of(n)?;
                     Some(Entry { node: n.id, needs_user: a.needs_user, blocked: a.state == Shown::Blocked, since_ms: a.since_ms, user_blocked: user_blocked.contains(&n.id) })

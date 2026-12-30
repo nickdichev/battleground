@@ -1,5 +1,6 @@
 //! Sources: programs that own a namespace of nodes, such as the agent
-//! console's Fleet feed (`portal:agent/o11y-triage`, `portal:run/<id>`).
+//! console's Fleet feed (`portal:agent/o11y-triage`, `portal:run/<id>`) and
+//! agent-desk's decision queue (`desk:item/<id>`, topic `queue`).
 //! `docs/design/sources.md` is the design; this is the client.
 //!
 //! ```no_run
@@ -32,6 +33,7 @@
 pub mod addr;
 pub mod client;
 pub mod fake;
+pub mod fakedesk;
 pub mod frame;
 pub mod model;
 pub mod text;
@@ -45,7 +47,7 @@ use serde_json::Value;
 
 pub use addr::{NodeAddr, Parsed};
 pub use client::Client;
-pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Model, Run, Spawn, Trace};
+pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Item, ItemAnswer, ItemLink, ItemMessage, ItemOption, Model, Run, Spawn, Trace};
 pub use wire::{Endpoint, Tls};
 
 /// Where a configured source is. The token is read from `token-env` now;
@@ -59,7 +61,7 @@ pub fn endpoint(e: &battleground_config::SourceEntry) -> Endpoint {
 
 /// Start a client for a configured source.
 pub fn start(e: &battleground_config::SourceEntry) -> Client {
-    Client::start(e.name.clone(), endpoint(e))
+    Client::start_on(e.name.clone(), endpoint(e), e.topic(), None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +91,8 @@ pub enum Update {
     Snapshot,
     Agent(Agent),
     Run(Run),
+    /// An item changed (`item`), its terminal state included.
+    Item(Box<Item>),
     /// The source deleted a run (`run_removed`: a ledger row for a run that
     /// took no job): its path, `run/<id>`.
     RunRemoved(String),
@@ -158,6 +162,10 @@ pub trait Source: Send + Sync {
     fn name(&self) -> &str;
     /// Where it is, for status lines (never a token).
     fn describe(&self) -> String;
+    /// The channel topic: `fleet` (agents and runs) or `queue` (items).
+    fn topic(&self) -> &str {
+        "fleet"
+    }
     fn status(&self) -> Status;
     /// Why the line last went down, kept while it reconnects (`Connecting`).
     fn last_down(&self) -> Option<String> {
@@ -234,6 +242,7 @@ type ActionFn = dyn Fn(&Model, &str, &str, &Value) -> Result<ActionReply, Error>
 /// answered by a function. For tests and screenshot scenes.
 pub struct StaticSource {
     name: String,
+    topic: String,
     model: Mutex<Model>,
     status: Mutex<Status>,
     subs: Mutex<Vec<async_channel::Sender<Update>>>,
@@ -245,11 +254,18 @@ impl StaticSource {
     pub fn new(name: impl Into<String>, model: Model) -> StaticSource {
         StaticSource {
             name: name.into(),
+            topic: "fleet".into(),
             model: Mutex::new(model),
             status: Mutex::new(Status::Connected),
             subs: Mutex::new(Vec::new()),
             actions: Arc::new(|_, path, action, _| Ok(ActionReply { status: "refused".into(), message: format!("{action} on {path}: control disabled"), ..ActionReply::default() })),
         }
+    }
+
+    /// Speak as a `queue` (Desk) source.
+    pub fn with_topic(mut self, topic: &str) -> Self {
+        self.topic = topic.into();
+        self
     }
 
     pub fn with_actions(mut self, f: impl Fn(&Model, &str, &str, &Value) -> Result<ActionReply, Error> + Send + Sync + 'static) -> Self {
@@ -264,6 +280,7 @@ impl StaticSource {
             match &u {
                 Update::Agent(a) => m.upsert_agent(a.clone()),
                 Update::Run(r) => m.upsert_run(r.clone()),
+                Update::Item(i) => m.upsert_item((**i).clone()),
                 Update::RunRemoved(path) => drop(m.remove_run(path)),
                 Update::Event { run, event } => {
                     m.add_event(run, event.clone());
@@ -283,6 +300,10 @@ impl Source for StaticSource {
 
     fn describe(&self) -> String {
         "in memory".into()
+    }
+
+    fn topic(&self) -> &str {
+        &self.topic
     }
 
     fn status(&self) -> Status {

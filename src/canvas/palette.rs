@@ -29,6 +29,10 @@ pub enum Cmd {
     ArrangeTidy,
     AddTodoItem,
     ArchiveCards,
+    /// The focused (or asking) decision card: answer in your words.
+    DeskOwnWords,
+    /// The focused (or asking) decision card: send it back with a question.
+    DeskSendBack,
     DeleteCards,
     ShowKeys,
     RenameNode,
@@ -87,6 +91,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::ColorScheme, "Color scheme…", "", None),
     e(Cmd::RemoveExited, "Remove exited terminals", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
+    e(Cmd::DeskOwnWords, "Answer focused decision in your own words", "w", Some("Your answer, in your words")),
+    e(Cmd::DeskSendBack, "Send focused decision back to its agent", "r", Some("Send back: what the agent should answer first")),
 ];
 
 /// Every query character appears in the title, in order (case-insensitive).
@@ -126,6 +132,11 @@ impl Palette {
 impl CanvasView {
     pub(super) fn toggle_palette(&mut self) {
         self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
+    }
+
+    /// Open the palette straight at a command's ask line.
+    pub(super) fn open_palette_asking(&mut self, cmd: Cmd, prompt: &'static str) {
+        self.palette = Some(Palette { asking: Some((cmd, prompt)), ..Palette::default() });
     }
 
     /// Keys while the palette is open. It takes them all.
@@ -285,6 +296,8 @@ impl CanvasView {
     }
 
     fn choose(&mut self, entry: &'static Entry, cx: &mut Context<Self>) {
+        // Picked from the list: a decision command acts on the focused card.
+        self.desk.asking = None;
         match (entry.ask, &mut self.palette) {
             (Some(prompt), Some(p)) => {
                 p.asking = Some((entry.cmd, prompt));
@@ -367,6 +380,7 @@ impl CanvasView {
                 p.scroll.scroll_to_item(p.cursor);
                 self.palette = Some(p);
             }
+            Cmd::DeskOwnWords | Cmd::DeskSendBack => self.desk_typed(cmd, text, cx),
         }
     }
 

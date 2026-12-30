@@ -7,7 +7,8 @@
 //! It answers as the console is specified to (plan "Fleet Channel protocol
 //! v1"): a snapshot on join, `action` replies with Control refusing by
 //! default, `step_in` with a spawn spec, `read` with a text view, and
-//! `run:<id>` joins.
+//! `run:<id>` joins. [`FakeState::desk`] makes it agent-desk's decision
+//! queue instead (topic `queue`; see [`crate::fakedesk`]).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -18,6 +19,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tungstenite::{Message, handshake::server};
 
+use crate::fakedesk::{self, DeskActor};
 use crate::frame::Frame;
 use crate::model::{ActionReply, Agent, AttentionInfo, Event, HistoryRun, LastRun, Live, Model, Run, Spawn, SourceInfo, Tokens, Trigger, run_path};
 use crate::text;
@@ -47,6 +49,10 @@ pub struct Inner {
     /// Every `action` payload received.
     pub actions: Vec<Value>,
     pub joins: u64,
+    /// The topic served: `fleet`, or `queue` (a Desk).
+    pub topic: String,
+    /// A Desk's connected actor.
+    pub desk_actor: DeskActor,
     conns: Vec<mpsc::Sender<Frame>>,
 }
 
@@ -56,7 +62,32 @@ pub struct FakeState(pub Arc<Mutex<Inner>>);
 
 impl FakeState {
     pub fn new(model: Model) -> FakeState {
-        FakeState(Arc::new(Mutex::new(Inner { model, token: None, control: Control::Refuse, read: true, history: true, history_asks: Vec::new(), history_close: 0, actions: Vec::new(), joins: 0, conns: Vec::new() })))
+        FakeState(Arc::new(Mutex::new(Inner { model, token: None, control: Control::Refuse, read: true, history: true, history_asks: Vec::new(), history_close: 0, actions: Vec::new(), joins: 0, topic: "fleet".into(), desk_actor: DeskActor::Person, conns: Vec::new() })))
+    }
+
+    /// A fake agent-desk: topic `queue`, these items, seen by `actor`.
+    pub fn desk(items: Vec<crate::model::Item>, actor: DeskActor) -> FakeState {
+        let s = FakeState::new(fakedesk::desk_model(items, actor));
+        {
+            let mut g = s.0.lock().unwrap();
+            g.topic = "queue".into();
+            g.desk_actor = actor;
+        }
+        s
+    }
+
+    /// The topic served.
+    pub fn topic(&self) -> String {
+        self.0.lock().unwrap().topic.clone()
+    }
+
+    /// A Desk item changed (filed, answered elsewhere, replied to): pushed
+    /// as `item`, its `actions` and `attention` worked out for the actor.
+    pub fn push_item(&self, mut i: crate::model::Item) {
+        let actor = self.0.lock().unwrap().desk_actor;
+        fakedesk::refresh(&mut i, actor);
+        self.0.lock().unwrap().model.upsert_item(i.clone());
+        self.broadcast("item", json!({ "item": i }));
     }
 
     pub fn with_token(self, t: &str) -> Self {
@@ -93,8 +124,9 @@ impl FakeState {
     }
 
     fn broadcast(&self, event: &str, payload: Value) {
-        let f = Frame::new(None, None, "fleet", event, payload);
-        self.0.lock().unwrap().conns.retain(|c| c.send(f.clone()).is_ok());
+        let mut g = self.0.lock().unwrap();
+        let f = Frame::new(None, None, &g.topic, event, payload);
+        g.conns.retain(|c| c.send(f.clone()).is_ok());
     }
 
     pub fn push_agent(&self, a: Agent) {
@@ -133,6 +165,41 @@ impl FakeState {
     pub fn handle(&self, f: &Frame) -> Vec<Frame> {
         let mut g = self.0.lock().unwrap();
         let reply = |status: &str, v: Value| vec![Frame::reply_to(f, status, v)];
+        if g.topic == "queue" {
+            return match (f.topic.as_str(), f.event.as_str()) {
+                ("phoenix", "heartbeat") | (_, "phx_leave") => reply("ok", json!({})),
+                ("queue", "phx_join") => {
+                    g.joins += 1;
+                    reply("ok", json!({"source": g.model.source, "items": g.model.active_items()}))
+                }
+                ("queue", "read") => {
+                    let node = f.payload.get("node").and_then(Value::as_str).unwrap_or("");
+                    match g.model.items.get(node).filter(|_| g.read) {
+                        Some(_) => reply("ok", json!({ "text": text::node_text(&g.model, "desk", node) })),
+                        None if !g.read => reply("error", json!({"reason": "unknown event \"read\""})),
+                        None => reply("error", json!({"reason": format!("unknown node {node:?}")})),
+                    }
+                }
+                ("queue", "action") => {
+                    g.actions.push(f.payload.clone());
+                    let node = f.payload.get("node").and_then(Value::as_str).unwrap_or("");
+                    let action = f.payload.get("action").and_then(Value::as_str).unwrap_or("");
+                    let args = f.payload.get("args").cloned().unwrap_or(json!({}));
+                    match fakedesk::act(&g.model, g.desk_actor, node, action, &args) {
+                        Ok((r, changed)) => {
+                            if let Some(i) = changed {
+                                g.model.upsert_item(i.clone());
+                                let push = Frame::new(None, None, "queue", "item", json!({ "item": i }));
+                                g.conns.retain(|c| c.send(push.clone()).is_ok());
+                            }
+                            reply("ok", json!({ "result": r }))
+                        }
+                        Err(reason) => reply("error", json!({ "reason": reason })),
+                    }
+                }
+                _ => reply("error", json!({"reason": format!("unknown event {:?}", f.event)})),
+            };
+        }
         match (f.topic.as_str(), f.event.as_str()) {
             ("phoenix", "heartbeat") => reply("ok", json!({})),
             ("fleet", "phx_join") => {
@@ -362,7 +429,8 @@ impl FakeFleet {
     }
 
     pub fn url(&self) -> String {
-        format!("{}://{}/fleet/socket/websocket", if self.tls { "wss" } else { "ws" }, self.addr)
+        let path = if self.state.topic() == "queue" { "desk" } else { "fleet" };
+        format!("{}://{}/{path}/socket/websocket", if self.tls { "wss" } else { "ws" }, self.addr)
     }
 }
 
@@ -445,12 +513,13 @@ fn connection(state: FakeState, stream: impl Conn) {
     let Ok(mut ws) = tungstenite::accept_hdr(stream, check) else { return };
     let _ = ws.get_ref().tcp().set_read_timeout(Some(Duration::from_millis(20)));
     let pushes = state.register();
+    let topic = state.topic();
     let mut joined = false;
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
                 let Ok(f) = Frame::decode(&t) else { continue };
-                if f.topic == "fleet" && f.event == "phx_join" {
+                if f.topic == topic && f.event == "phx_join" {
                     joined = true;
                 }
                 for r in state.handle(&f) {
@@ -504,7 +573,7 @@ pub fn serve_stdio(state: FakeState) {
             let _ = writeln!(o, "{}", r.encode());
         }
         let _ = o.flush();
-        if f.topic == "fleet" && f.event == "phx_join" {
+        if f.topic == state.topic() && f.event == "phx_join" {
             joined.store(true, Ordering::SeqCst);
         }
     }
