@@ -1166,7 +1166,9 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         machine: c.machine.clone(),
         argv: launch.argv,
         cwd,
-        env: launch.env.into_iter().chain(s.env).collect(),
+        // terminal-browser asks the terminal whether it can show Kitty images.
+        // herdr-core answers for the app and says no, but the app draws them.
+        env: [("PIXEL_SKIP_GRAPHICS_CHECK".to_string(), "1".to_string())].into_iter().chain(launch.env).chain(s.env).collect(),
         labels,
         size: Some(s.size),
         // Agents come back after a loss (OSC 7577, else a shell); plain
