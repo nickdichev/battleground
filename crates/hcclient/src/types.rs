@@ -410,3 +410,13 @@ mod tests {
         assert_eq!((t.parent, t.die_with_parent, t.turn, t.reported), (None, false, 0, false));
     }
 }
+
+/// What `machine.exec` reports ([`crate::Client::exec`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExecOutput {
+    /// `None` when a signal ended it.
+    pub code: Option<i64>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}

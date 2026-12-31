@@ -249,4 +249,4 @@ pub use error::{Error, RpcError};
 pub use events::{Change, Event, Filter, Resync};
 pub use sub::Subscription;
 pub use terminal::{AttachOptions, Output, Terminal};
-pub use types::{Compat, CoreInfo, Doc, Ensured, Exit, Foreground, Link, Listing, MachineInfo, Parent, Reach, Screen, Spec, Status, TerminalInfo, Version};
+pub use types::{Compat, CoreInfo, Doc, Ensured, ExecOutput, Exit, Foreground, Link, Listing, MachineInfo, Parent, Reach, Screen, Spec, Status, TerminalInfo, Version};

@@ -11,7 +11,7 @@ use crate::conn::{self, Core, Hook};
 use crate::sub::SubShared;
 use crate::terminal::TermShared;
 use crate::{
-    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, Filter, Listing, Machine, MachineInfo, Parent, Reach, Resync, RpcError, Screen, Spec, Subscription, Terminal,
+    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, ExecOutput, Filter, Listing, Machine, MachineInfo, Parent, Reach, Resync, RpcError, Screen, Spec, Subscription, Terminal,
     TerminalInfo, Version,
 };
 
@@ -498,6 +498,32 @@ impl Client {
     /// The machine as of the last poll (at most `poll_interval` old).
     pub fn machine(&self, name: &str) -> Option<MachineInfo> {
         self.core.lock().machines.get(name).cloned()
+    }
+
+    /// Run a program on a machine without a terminal (`machine.exec` with
+    /// `argv`, run as given: no shell, so a script that needs one passes
+    /// `["sh", "-c", script]` and works whatever that machine's login shell
+    /// is): its exit code and exactly what it wrote. Everything it started
+    /// ends at `timeout_s`; a nonzero exit or a timeout is a result.
+    pub async fn exec(&self, machine: &Machine, argv: &[&str], timeout_s: u64) -> Result<ExecOutput, Error> {
+        use base64::Engine as _;
+        self.check(machine)?;
+        let mut p = json!({"argv": argv, "timeout": timeout_s});
+        if let Some(on) = machine.on() {
+            p["on"] = on.into();
+        }
+        let v = self.call("machine.exec", p, machine.on()).await?;
+        let bytes = |k: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(v.get(k).and_then(Value::as_str).unwrap_or(""))
+                .map_err(|e| Error::Protocol(format!("machine.exec: {k} isn't base64: {e}")))
+        };
+        Ok(ExecOutput {
+            code: v.get("code").and_then(Value::as_i64),
+            stdout: bytes("stdout")?,
+            stderr: bytes("stderr")?,
+            timed_out: v.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
+        })
     }
 
     /// Add a machine unless one by that name is there already (then it is

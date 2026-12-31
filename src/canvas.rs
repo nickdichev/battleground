@@ -32,6 +32,7 @@ mod fleet;
 mod fleetviz;
 mod attention;
 mod hosts;
+mod machines;
 mod nav;
 mod nodemenu;
 mod palette;
@@ -318,6 +319,8 @@ pub struct CanvasView {
     /// The machine picked in the sidebar: ⌘T and new agents go there
     /// (until a node is clicked).
     target_machine: Option<battleground_hcclient::Machine>,
+    /// The machine canvas on screen, and every machine's resource use (`machines.rs`).
+    board: machines::Board,
     /// The canvas as last read, drawn dimmed while the connection is back
     /// being made.
     last_canvas: Option<battleground_state::Canvas>,
@@ -535,6 +538,7 @@ impl CanvasView {
             quit_settle: None,
             config_note: None,
             target_machine: None,
+            board: machines::Board::default(),
             last_canvas: None,
             note: None,
             place_later: HashMap::new(),
@@ -1095,6 +1099,9 @@ impl CanvasView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.over_board(ev.position.x.into()) {
+            return;
+        }
         if self.scroll_terminal(ev) {
             cx.notify();
             return;
@@ -1120,7 +1127,7 @@ impl CanvasView {
     }
 
     fn on_pinch(&mut self, ev: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.maximized.is_some() {
+        if self.maximized.is_some() || self.over_board(ev.position.x.into()) {
             return;
         }
         self.flight = None;
@@ -1222,6 +1229,24 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        // The machine canvas hides the focused node and the selection, so only
+        // keys that go somewhere else get through: ⌘T (a terminal on this
+        // machine, shown at once), ⌘K, ⌘J, ⌘1–⌘9, ⌘\, ⌘/, ⌘, and ⌘Q. ⌘W, ⌘V,
+        // ⌘M, ⌘↩, ⌘=, ⌘L and typing would act on what can't be seen. Esc goes back.
+        let closes_overlay = plain && ks.key == "escape" && (self.fleet.settings_open || self.show_help);
+        if self.board.open.is_some() && !closes_overlay {
+            if !machines::passes_board(ks) {
+                if plain && ks.key == "escape" {
+                    self.close_machine();
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if ks.key == "t" {
+                self.close_machine();
+            }
+        }
         if self.layout_keys {
             self.handle_layout_key(ks.key.as_str());
             self.layout_keys = false;
@@ -1290,7 +1315,8 @@ impl CanvasView {
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked_text = None;
         let ks = self.pending_keystroke.take();
-        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized()) {
+        // Not into a terminal the machine canvas hides.
+        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized() && self.board.open.is_none()) {
             self.terminals[s].clear_selection();
             self.terminals[s].commit_text(text, ks.as_ref());
             self.after_input();
@@ -1934,6 +1960,7 @@ impl Render for CanvasView {
             })
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
             .children(hud)
+            .children(self.render_board(cx))
             .children(self.render_sidebar(cx))
             .children(minimap)
             .children(toasts)
@@ -2345,6 +2372,54 @@ impl CanvasView {
             }
             ("sizes", 8) => {
                 eprintln!("sizes reflowed: {}", self.sizes_report());
+                None
+            }
+            // BG_SHOT_SCENE=machine: terminals on two canvases, then this
+            // machine's canvas with what runs there and its resource use.
+            ("machine", 0) => {
+                self.show_minimap = false;
+                self.create_project("alpha".into(), cx);
+                Some(("start", 2500))
+            }
+            ("machine", 1) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y - 100.)), cx);
+                Some(("alpha-term", 2500))
+            }
+            ("machine", 2) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.switch_project(None, cx);
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x + 100., c.y)), cx);
+                Some(("inbox-term", 2500))
+            }
+            ("machine", 3) => {
+                self.open_machine(battleground_hcclient::Machine::Local);
+                Some(("board", 7500))
+            }
+            ("machine", 4) => {
+                let st = self.board.stats.get(&battleground_hcclient::Machine::Local);
+                eprintln!(
+                    "machine board: open {:?} · cpu samples {} · mem {:?} · procs {} · error {:?}",
+                    self.board.open,
+                    st.map_or(0, |s| s.cpu.len()),
+                    st.and_then(|s| s.mem),
+                    st.map_or(0, |s| s.procs.len()),
+                    st.and_then(|s| s.error.clone())
+                );
+                self.close_machine();
+                Some(("closed", 600))
+            }
+            ("machine", 5) => {
+                // A configured machine hc can't reach: its board says why, not "sampling…".
+                self.machines.insert("gone".into(), hosts::MachineRow { configured: true, ..Default::default() });
+                self.open_machine(battleground_hcclient::Machine::named("gone"));
+                Some(("unreachable", 3500))
+            }
+            ("machine", 6) => {
+                let gone = battleground_hcclient::Machine::named("gone");
+                eprintln!("machine unreachable: sampled {} · reason {:?}", self.board.stats.contains_key(&gone), self.unsampled_reason(&gone));
                 None
             }
             ("desk", 0) => {

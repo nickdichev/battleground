@@ -9,6 +9,7 @@ battleground-transport = { path = "../transport" }
 # Runtime-neutral, like the transport: works on gpui's executor and under
 # `futures_lite::future::block_on` in `bgr`. No tokio.
 async-channel = "2"
+base64 = "0.22"
 async-io = "2"
 event-listener = "5"
 futures-lite = "2"
