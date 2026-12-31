@@ -1,6 +1,8 @@
 //! A machine's canvas: what runs on it, across every project, and how busy
 //! it is. Clicking a MACHINES row opens it (and sends ⌘T and new agents
-//! there, as before); Esc, a project row or a card closes it.
+//! there, as before); Esc, a project row or a card closes it. While it is
+//! open only ⌘ keys that go elsewhere work ([`passes_board`]): ⌘W, ⌘V,
+//! typing and the rest would act on the node hidden under it.
 //!
 //! - **The board**: every live terminal on the machine, grouped by the
 //!   project whose canvas shows it, with its foreground program, folder,
@@ -386,6 +388,18 @@ pub fn sparkline(values: Vec<f32>, max: f32, slots: usize, color: Hsla) -> impl 
     .size_full()
 }
 
+/// Keys that work while the machine canvas covers the focused node and the
+/// selection: only ⌘ keys that go somewhere else (⌘T, ⌘K, ⌘J, ⌘1–⌘9, ⌘\, ⌘/,
+/// ⌘, and ⌘Q), without ⌃ or ⌥. The rest (⌘W, ⌘V, ⌘M, ⌘↩, ⌘=, ⌘L, typing)
+/// would act on what can't be seen.
+pub fn passes_board(ks: &gpui::Keystroke) -> bool {
+    let m = &ks.modifiers;
+    m.platform
+        && !m.control
+        && !m.alt
+        && (matches!(ks.key.as_str(), "t" | "k" | "j" | "\\" | "/" | "," | "q") || matches!(ks.key.as_bytes(), [b'1'..=b'9']))
+}
+
 /// One terminal on the board.
 struct Card {
     node: Option<usize>,
@@ -458,8 +472,11 @@ impl CanvasView {
         self.pick_machine(m.clone());
         self.status = format!("{}: what runs there · ⌘T opens a terminal there · Esc goes back", self.machine_label(&m));
         self.board.open = Some(m);
+        // A ⌘L waiting for its second key would size the hidden selection.
+        self.layout_keys = false;
     }
 
+    /// Close the machine canvas; whether it was open.
     pub(super) fn close_machine(&mut self) -> bool {
         self.board.open.take().is_some()
     }
@@ -887,6 +904,26 @@ utun3      1280  <Link#20>                          10     0       999       10 
         // macOS has a level for CPU at once: the ps percents over all cores.
         assert_eq!(st.cpu_now(), Some(81.5 / 800.));
         assert_eq!(st.tree(354), Some((80., (56656 + 5600) * 1024)));
+    }
+
+    #[test]
+    fn only_keys_that_go_elsewhere_pass_the_board() {
+        let k = |key: &str, platform: bool, shift: bool, alt: bool| gpui::Keystroke {
+            key: key.into(),
+            key_char: None,
+            modifiers: gpui::Modifiers { platform, shift, alt, ..Default::default() },
+        };
+        for key in ["t", "k", "j", "1", "9", "\\", "/", ",", "q"] {
+            assert!(passes_board(&k(key, true, false, false)), "⌘{key}");
+        }
+        // ⌘W closes, ⌘V pastes, ⌘M/⌘↩/⌘= /⌘L act on the hidden node or selection.
+        for key in ["w", "v", "c", "m", "enter", "=", "-", "0", "l", "a"] {
+            assert!(!passes_board(&k(key, true, false, false)), "⌘{key}");
+        }
+        assert!(!passes_board(&k("t", false, false, false)), "typing");
+        assert!(!passes_board(&k("h", false, false, true)), "⌥h moves the hidden focus");
+        assert!(!passes_board(&k("1", true, false, true)), "⌘⌥1");
+        assert!(passes_board(&k("/", true, true, false)), "⌘? is ⌘⇧/");
     }
 
     #[test]

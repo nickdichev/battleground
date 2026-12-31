@@ -1229,19 +1229,27 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        // The machine canvas hides the focused node and the selection, so only
+        // keys that go somewhere else get through: ⌘T (a terminal on this
+        // machine, shown at once), ⌘K, ⌘J, ⌘1–⌘9, ⌘\, ⌘/, ⌘, and ⌘Q. ⌘W, ⌘V,
+        // ⌘M, ⌘↩, ⌘=, ⌘L and typing would act on what can't be seen. Esc goes back.
+        let closes_overlay = plain && ks.key == "escape" && (self.fleet.settings_open || self.show_help);
+        if self.board.open.is_some() && !closes_overlay {
+            if !machines::passes_board(ks) {
+                if plain && ks.key == "escape" {
+                    self.close_machine();
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if ks.key == "t" {
+                self.close_machine();
+            }
+        }
         if self.layout_keys {
             self.handle_layout_key(ks.key.as_str());
             self.layout_keys = false;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        // The machine canvas: Esc goes back; ⌘ keys (⌘T, ⌘K, ⌘J) work; typing
-        // doesn't reach the terminal hidden under it.
-        if self.board.open.is_some() && !self.fleet.settings_open && !self.show_help && !ks.modifiers.platform {
-            if plain && ks.key == "escape" {
-                self.close_machine();
-            }
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1307,7 +1315,8 @@ impl CanvasView {
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked_text = None;
         let ks = self.pending_keystroke.take();
-        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized()) {
+        // Not into a terminal the machine canvas hides.
+        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized() && self.board.open.is_none()) {
             self.terminals[s].clear_selection();
             self.terminals[s].commit_text(text, ks.as_ref());
             self.after_input();
