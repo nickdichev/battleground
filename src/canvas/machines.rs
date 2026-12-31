@@ -135,7 +135,13 @@ fn virtual_link(name: &str) -> bool {
         .any(|p| name.starts_with(p))
 }
 
-/// Read what [`SCRIPT`] printed.
+/// KiB as bytes, saturating: every number here comes from another machine.
+fn kib(k: u64) -> u64 {
+    k.saturating_mul(1024)
+}
+
+/// Read what [`SCRIPT`] printed. Its numbers come from another machine, so
+/// the arithmetic saturates instead of overflowing.
 pub fn parse(out: &str) -> Sample {
     let mut s = Sample::default();
     let mut section = "";
@@ -147,7 +153,7 @@ pub fn parse(out: &str) -> Sample {
     let mut net: Option<(u64, u64)> = None;
     let mut add_net = |rx: u64, tx: u64| {
         let (a, b) = net.unwrap_or((0, 0));
-        net = Some((a + rx, b + tx));
+        net = Some((a.saturating_add(rx), b.saturating_add(tx)));
     };
     let num = |t: &str| t.trim_end_matches('.').parse::<u64>().ok();
     for line in out.lines() {
@@ -172,14 +178,14 @@ pub fn parse(out: &str) -> Sample {
             "stat" if f.first() == Some(&"cpu") => {
                 let v: Vec<u64> = f[1..].iter().take(8).filter_map(|x| x.parse().ok()).collect();
                 if v.len() >= 4 {
-                    let total: u64 = v.iter().sum();
-                    let idle = v[3] + v.get(4).copied().unwrap_or(0);
-                    s.jiffies = Some((total - idle, total));
+                    let total = v.iter().fold(0u64, |a, &x| a.saturating_add(x));
+                    let idle = v[3].saturating_add(v.get(4).copied().unwrap_or(0));
+                    s.jiffies = Some((total.saturating_sub(idle), total));
                 }
             }
             "mem" if f.len() >= 2 => match f[0] {
-                "MemTotal:" => mem_total = num(f[1]).map(|k| k * 1024),
-                "MemAvailable:" => mem_avail = num(f[1]).map(|k| k * 1024),
+                "MemTotal:" => mem_total = num(f[1]).map(kib),
+                "MemAvailable:" => mem_avail = num(f[1]).map(kib),
                 _ => {}
             },
             "net" => {
@@ -204,7 +210,7 @@ pub fn parse(out: &str) -> Sample {
             }
             "disk" if f.len() >= 4 => {
                 if let (Some(used), Some(avail)) = (num(f[2]), num(f[3])) {
-                    s.disk = Some((used * 1024, (used + avail) * 1024));
+                    s.disk = Some((kib(used), kib(used.saturating_add(avail))));
                 }
             }
             "vm" => {
@@ -213,17 +219,17 @@ pub fn parse(out: &str) -> Sample {
                 }
                 let Some((k, v)) = line.split_once(':') else { continue };
                 if matches!(k, "Pages active" | "Pages wired down" | "Pages occupied by compressor") {
-                    vm_used += num(v.trim()).unwrap_or(0);
+                    vm_used = vm_used.saturating_add(num(v.trim()).unwrap_or(0));
                 }
             }
             "procs" if f.len() >= 4 => {
                 if let (Some(pid), Some(ppid), Some(t), Some(rss)) = (num(f[0]), num(f[1]), num(f[2]), num(f[3])) {
-                    s.procs.push((pid, ppid, RawCpu::Ticks(t), rss * page));
+                    s.procs.push((pid, ppid, RawCpu::Ticks(t), rss.saturating_mul(page)));
                 }
             }
             "ps" if f.len() >= 4 => {
                 if let (Some(pid), Some(ppid), Ok(c), Some(rss)) = (num(f[0]), num(f[1]), f[2].parse::<f32>(), num(f[3])) {
-                    s.procs.push((pid, ppid, RawCpu::Pct(c), rss * 1024));
+                    s.procs.push((pid, ppid, RawCpu::Pct(c), kib(rss)));
                 }
             }
             _ => {}
@@ -232,7 +238,7 @@ pub fn parse(out: &str) -> Sample {
     s.net = net;
     s.mem = match (mem_total, mem_avail, memsize) {
         (Some(t), Some(a), _) => Some((t.saturating_sub(a), t)),
-        (_, _, Some(t)) if vm_used > 0 => Some(((vm_used * vm_page).min(t), t)),
+        (_, _, Some(t)) if vm_used > 0 => Some((vm_used.saturating_mul(vm_page).min(t), t)),
         _ => None,
     };
     s
@@ -308,7 +314,7 @@ impl Stats {
         for (&pid, p) in &self.procs {
             kids.entry(p.ppid).or_default().push(pid);
         }
-        let (mut cpu, mut rss) = (0., 0);
+        let (mut cpu, mut rss) = (0., 0u64);
         let mut seen = HashSet::new();
         let mut stack = vec![root];
         while let Some(pid) = stack.pop() {
@@ -317,7 +323,7 @@ impl Stats {
             }
             if let Some(p) = self.procs.get(&pid) {
                 cpu += p.cpu;
-                rss += p.rss;
+                rss = rss.saturating_add(p.rss);
             }
             stack.extend(kids.get(&pid).into_iter().flatten().copied());
         }
@@ -917,6 +923,21 @@ utun3      1280  <Link#20>                          10     0       999       10 
         // macOS has a level for CPU at once: the ps percents over all cores.
         assert_eq!(st.cpu_now(), Some(81.5 / 800.));
         assert_eq!(st.tree(354), Some((80., (56656 + 5600) * 1024)));
+    }
+
+    #[test]
+    fn absurd_numbers_saturate() {
+        let max = u64::MAX;
+        let out = format!(
+            "@os Linux\n@ncpu 4\n@page {max}\n@stat\ncpu  {max} {max} {max} {max} {max} 0 0 0\n@mem\nMemTotal: {max} kB\nMemAvailable: 1 kB\n@net\neth0: {max} 0 0 0 0 0 0 0 {max} 0\neth1: {max} 0 0 0 0 0 0 0 {max} 0\n@disk\n/dev/x {max} {max} {max} 50% /\n@procs\n1 0 {max} {max}\n2 1 {max} {max}\n"
+        );
+        let mut st = Stats::default();
+        st.apply(parse(&out), Instant::now());
+        st.apply(parse(&out), Instant::now() + Duration::from_secs(3));
+        assert_eq!(st.mem, Some((max - 1024, max)), "total less the 1 KiB available");
+        assert_eq!(st.tree(1).map(|t| t.1), Some(max));
+        let mac = format!("@os Darwin\n@ncpu 8\n@memsize {max}\n@vm\nMach Virtual Memory Statistics: (page size of {max} bytes)\nPages active: {max}.\nPages wired down: {max}.\n@ps\n1 0 1.0 {max}\n");
+        assert_eq!(parse(&mac).mem, Some((max, max)));
     }
 
     #[test]
