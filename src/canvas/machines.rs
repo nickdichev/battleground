@@ -437,6 +437,18 @@ impl CanvasView {
             .collect()
     }
 
+    /// Why a machine isn't sampled at all (it would say "sampling…" forever).
+    pub(super) fn unsampled_reason(&self, m: &Machine) -> Option<String> {
+        if self.hc.is_none() {
+            return Some("not connected to herdr-core".into());
+        }
+        if self.sampled_machines().contains(m) {
+            return None;
+        }
+        let info = m.on().and_then(|n| self.machines.get(n)).and_then(|r| r.info.as_ref());
+        Some(format!("not sampled: {}", remote::link_word(info).unwrap_or("unreachable")))
+    }
+
     fn sample_machines(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else { return };
         let want = self.sampled_machines();
@@ -576,7 +588,7 @@ impl CanvasView {
                 .into_any_element()
         };
         let Some(st) = st.filter(|s| s.mem.is_some() || !s.cpu.is_empty()) else {
-            let why = st.and_then(|s| s.error.clone()).unwrap_or_else(|| if self.hc.is_some() { "sampling…".into() } else { "not connected to herdr-core".into() });
+            let why = self.unsampled_reason(m).or_else(|| st.and_then(|s| s.error.clone())).unwrap_or_else(|| "sampling…".into());
             return div().text_size(px(12.)).text_color(rgb(t.text_faint)).child(why).into_any_element();
         };
         let cpu_now = st.cpu_now();

@@ -2411,7 +2411,17 @@ impl CanvasView {
                 self.close_machine();
                 Some(("closed", 600))
             }
-            ("machine", 5) => None,
+            ("machine", 5) => {
+                // A configured machine hc can't reach: its board says why, not "sampling…".
+                self.machines.insert("gone".into(), hosts::MachineRow { configured: true, ..Default::default() });
+                self.open_machine(battleground_hcclient::Machine::named("gone"));
+                Some(("unreachable", 3500))
+            }
+            ("machine", 6) => {
+                let gone = battleground_hcclient::Machine::named("gone");
+                eprintln!("machine unreachable: sampled {} · reason {:?}", self.board.stats.contains_key(&gone), self.unsampled_reason(&gone));
+                None
+            }
             ("desk", 0) => {
                 self.show_sidebar = false;
                 Some(("connect", 1500))
