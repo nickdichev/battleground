@@ -139,6 +139,23 @@ impl Palette {
     fn len(&self) -> usize {
         if self.schemes.is_some() { self.scheme_matches().len() } else { self.matches().len() }
     }
+
+    /// Put the cursor on row `k` and scroll it into view.
+    fn move_to(&mut self, k: usize) {
+        self.cursor = k;
+        self.scroll.scroll_to_item(k);
+    }
+
+    /// The row digit `d` (1–9) picks: 1 is the cursor's row, 2–9 the ones
+    /// below it, so the numbers move with the cursor.
+    fn row_for(&self, d: usize) -> usize {
+        self.cursor + d - 1
+    }
+
+    /// Row `k`'s digit, when it has one.
+    fn digit(&self, k: usize) -> Option<usize> {
+        (self.cursor..self.cursor + 9).contains(&k).then(|| k - self.cursor + 1)
+    }
 }
 
 impl CanvasView {
@@ -169,20 +186,14 @@ impl CanvasView {
                 p.text.clear();
             }
             "escape" => self.palette = None,
-            "up" => {
-                p.cursor = p.cursor.saturating_sub(1);
-                p.scroll.scroll_to_item(p.cursor);
-            }
-            "down" => {
-                p.cursor = (p.cursor + 1).min(p.len().saturating_sub(1));
-                p.scroll.scroll_to_item(p.cursor);
-            }
+            "up" => p.move_to(p.cursor.saturating_sub(1)),
+            "down" => p.move_to((p.cursor + 1).min(p.len().saturating_sub(1))),
             "backspace" if p.asking.is_some() => {
                 p.text.pop();
             }
             "backspace" => {
                 p.query.pop();
-                p.cursor = 0;
+                p.move_to(0);
             }
             "enter" => {
                 if let Some((cmd, _)) = p.asking {
@@ -200,13 +211,12 @@ impl CanvasView {
                     p.text.push_str(ch);
                 } else if let Some(d) = ch.parse::<usize>().ok().filter(|d| (1..=9).contains(d)) {
                     // Command names have no digits, so 1–9 always picks a row.
-                    if let Some(entry) = p.matches().get(d - 1).copied() {
+                    if let Some(entry) = p.matches().get(p.row_for(d)).copied() {
                         self.choose(entry, cx);
                     }
                 } else {
                     p.query.push_str(ch);
-                    p.cursor = 0;
-                    p.scroll.scroll_to_item(0);
+                    p.move_to(0);
                 }
             }
         }
@@ -234,13 +244,12 @@ impl CanvasView {
             }
             "up" | "down" => {
                 let n = p.scheme_matches().len();
-                p.cursor = if ks.key == "up" { p.cursor.saturating_sub(1) } else { (p.cursor + 1).min(n.saturating_sub(1)) };
-                p.scroll.scroll_to_item(p.cursor);
+                p.move_to(if ks.key == "up" { p.cursor.saturating_sub(1) } else { (p.cursor + 1).min(n.saturating_sub(1)) });
                 show = p.scheme_matches().get(p.cursor).cloned();
             }
             "backspace" => {
                 p.query.pop();
-                p.cursor = 0;
+                p.move_to(0);
                 show = p.scheme_matches().first().cloned();
             }
             "enter" => keep = p.scheme_matches().get(p.cursor).cloned(),
@@ -248,11 +257,10 @@ impl CanvasView {
             _ => {
                 let Some(ch) = ks.key_char.as_deref().filter(|c| !c.chars().any(char::is_control)) else { return };
                 match ch.parse::<usize>().ok().filter(|d| (1..=9).contains(d)) {
-                    Some(d) => keep = p.scheme_matches().get(d - 1).cloned(),
+                    Some(d) => keep = p.scheme_matches().get(p.row_for(d)).cloned(),
                     None => {
                         p.query.push_str(ch);
-                        p.cursor = 0;
-                        p.scroll.scroll_to_item(0);
+                        p.move_to(0);
                         show = p.scheme_matches().first().cloned();
                     }
                 }
@@ -296,7 +304,7 @@ impl CanvasView {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(div().w(px(18.)).flex_none().text_color(if k < 9 { accent } else { dim }).child(if k < 9 { format!("{}", k + 1) } else { String::new() }))
+                    .child(div().w(px(18.)).flex_none().text_color(accent).child(p.digit(k).map(|d| d.to_string()).unwrap_or_default()))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
                     .when(name == saved, |d| d.child(div().flex_none().text_size(px(11.)).text_color(dim).child("current")))
                     .child(super::appearance::swatch(&name))
@@ -398,8 +406,9 @@ impl CanvasView {
             Cmd::Settings => self.toggle_settings(),
             Cmd::ColorScheme => {
                 let now = crate::theme::current();
-                let p = Palette { cursor: crate::theme::names().iter().position(|n| *n == now).unwrap_or(0), schemes: Some(now), ..Default::default() };
-                p.scroll.scroll_to_item(p.cursor);
+                let at = crate::theme::names().iter().position(|n| *n == now).unwrap_or(0);
+                let mut p = Palette { schemes: Some(now), ..Default::default() };
+                p.move_to(at);
                 self.palette = Some(p);
             }
             Cmd::DeskOwnWords | Cmd::DeskSendBack => self.desk_typed(cmd, text, cx),
@@ -454,8 +463,8 @@ impl CanvasView {
                                 div()
                                     .w(px(18.))
                                     .flex_none()
-                                    .text_color(if k < 9 { accent } else { dim })
-                                    .child(if k < 9 { format!("{}", k + 1) } else { String::new() }),
+                                    .text_color(accent)
+                                    .child(p.digit(k).map(|d| d.to_string()).unwrap_or_default()),
                             )
                             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(entry.title))
                             .child(div().flex_none().flex().gap_1().children(entry.keys.split_whitespace().map(super::windows::key_chip)))
@@ -517,5 +526,15 @@ mod tests {
         assert!(!fuzzy("agent start", "Start agent"));
         // 1–9 always pick rows, so no command may have a digit in its name.
         assert!(ENTRIES.iter().all(|e| !e.title.chars().any(|c| c.is_ascii_digit())));
+    }
+
+    #[test]
+    fn digits_follow_the_cursor() {
+        let mut p = Palette::default();
+        assert_eq!((p.digit(0), p.digit(8), p.digit(9)), (Some(1), Some(9), None));
+        // The cursor's row is always 1, the eight below it 2–9.
+        p.move_to(5);
+        assert_eq!((p.row_for(1), p.row_for(9)), (5, 13));
+        assert_eq!((p.digit(4), p.digit(5), p.digit(13), p.digit(14)), (None, Some(1), Some(9), None));
     }
 }
