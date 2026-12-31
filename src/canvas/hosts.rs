@@ -680,6 +680,10 @@ impl CanvasView {
             Ok(t) => Arc::new(t),
             Err(e) => {
                 self.attach_failed.insert(addr.clone(), Instant::now());
+                // A retry seconds later doesn't take the focus.
+                if self.focus_new.as_ref().is_some_and(|f| f.0 == addr) {
+                    self.focus_new = None;
+                }
                 if !matches!(e, hc::Error::NotFound { .. }) && !e.is_unreachable() {
                     self.status = format!("attach {addr}: {}", remote::clean(&e.to_string()));
                 }
@@ -716,7 +720,7 @@ impl CanvasView {
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
-        if self.focused_node.is_none() && self.focus_new.as_ref() != Some(&addr) {
+        if self.focused_node.is_none() && self.focus_new.as_ref().is_none_or(|f| f.0 != addr) {
             let id = self.nodes[ni].id;
             self.set_focused_node(Some(id));
         }
@@ -955,13 +959,15 @@ impl CanvasView {
                 spec.env.entry("PATH".into()).or_insert_with(|| format!("{}:{path}", dir.display()));
             }
         }
+        // The focus it was asked for from: if that changes first, it stays.
+        let from = self.focused_node;
         self.run(cx, async move { c.create(&spec).await }, move |v, r, cx| match r {
             Ok(t) => {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
                 // It takes the focus once it is attached and placed (the
                 // attach may have won the race; the placing comes later).
-                v.focus_new = Some(a.clone());
+                v.focus_new = Some((a.clone(), from));
                 if let Some(p) = pos {
                     v.pending_project.insert(a.clone(), v.project.clone());
                     v.pending_pos.insert(a.clone(), p);
@@ -978,11 +984,13 @@ impl CanvasView {
     /// once it is attached and placed: not before its position and project
     /// are applied, or the camera would go to where it was first drawn.
     /// One that can't take the keys then (on another canvas, minimized,
-    /// behind a maximized node) doesn't, and the focus stays where it is.
+    /// behind a maximized node) doesn't, and the focus stays where it is;
+    /// so does a focus moved since (a click, the palette, a key).
     pub(super) fn try_focus_new(&mut self) {
-        let Some(a) = self.focus_new.clone() else { return };
+        let Some((a, from)) = self.focus_new.clone() else { return };
         let node = self.terminal_node(&a).and_then(|id| self.node_index(id));
         let seen = NewFocusSeen {
+            focus_moved: self.focused_node != from,
             node: node.is_some(),
             attached: self.links.contains_key(&a),
             placed: !self.pending_pos.contains_key(&a) && !self.pending_project.contains_key(&a),
@@ -1538,6 +1546,8 @@ pub(super) enum NewFocus {
 /// What `try_focus_new` sees of the new terminal.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct NewFocusSeen {
+    /// The focus is no longer where it was when the terminal was asked for.
+    pub focus_moved: bool,
     pub node: bool,
     pub attached: bool,
     pub placed: bool,
@@ -1547,7 +1557,9 @@ pub(super) struct NewFocusSeen {
 }
 
 pub(super) fn new_focus(s: &NewFocusSeen) -> NewFocus {
-    if !(s.node && s.attached && s.placed) {
+    if s.focus_moved {
+        NewFocus::Drop
+    } else if !(s.node && s.attached && s.placed) {
         NewFocus::Wait
     } else if !s.shown || s.minimized || s.behind_maximized {
         NewFocus::Drop

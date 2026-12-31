@@ -291,9 +291,10 @@ pub struct CanvasView {
     killed: HashSet<Addr>,
     /// Where new terminals made here go, until the documents say.
     pending_pos: HashMap<Addr, Point<f32>>,
-    /// The terminal made here last: it takes the focus once it is attached,
-    /// unless a click comes first.
-    focus_new: Option<Addr>,
+    /// The terminal made here last, and the focused node when it was asked
+    /// for: it takes the focus once attached and placed, unless the focus
+    /// moved or a click came first (`try_focus_new`).
+    focus_new: Option<(Addr, Option<usize>)>,
     /// State key → node id.
     node_keys: HashMap<Key, usize>,
     /// Every machine hc has added, plus configured hosts it couldn't add.
