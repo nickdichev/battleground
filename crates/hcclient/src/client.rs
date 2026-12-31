@@ -500,13 +500,15 @@ impl Client {
         self.core.lock().machines.get(name).cloned()
     }
 
-    /// Run a shell line on a machine without a terminal (`machine.exec`
-    /// with `line`): its exit code and exactly what it wrote. Everything it
-    /// started ends at `timeout_s`; a nonzero exit or a timeout is a result.
-    pub async fn exec_line(&self, machine: &Machine, line: &str, timeout_s: u64) -> Result<ExecOutput, Error> {
+    /// Run a program on a machine without a terminal (`machine.exec` with
+    /// `argv`, run as given: no shell, so a script that needs one passes
+    /// `["sh", "-c", script]` and works whatever that machine's login shell
+    /// is): its exit code and exactly what it wrote. Everything it started
+    /// ends at `timeout_s`; a nonzero exit or a timeout is a result.
+    pub async fn exec(&self, machine: &Machine, argv: &[&str], timeout_s: u64) -> Result<ExecOutput, Error> {
         use base64::Engine as _;
         self.check(machine)?;
-        let mut p = json!({"line": line, "timeout": timeout_s});
+        let mut p = json!({"argv": argv, "timeout": timeout_s});
         if let Some(on) = machine.on() {
             p["on"] = on.into();
         }

@@ -411,7 +411,7 @@ mod tests {
     }
 }
 
-/// What `machine.exec` reports ([`crate::Client::exec_line`]).
+/// What `machine.exec` reports ([`crate::Client::exec`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExecOutput {
     /// `None` when a signal ended it.

@@ -10,7 +10,8 @@
 //!   the terminal on its own canvas. Nothing is moved or resized: the
 //!   board only reads.
 //! - **Resource use** comes over hc's `machine.exec` (no agent installed):
-//!   every [`EVERY`], one shell line per usable machine reads `/proc` on
+//!   every [`EVERY`], one `sh -c` script per usable machine (not its login
+//!   shell, which may be fish or nu) reads `/proc` on
 //!   Linux, `vm_stat`/`netstat`/`ps` on macOS, and `df` for the home
 //!   folder's disk. CPU and network are rates, so they need two samples.
 //!   The sidebar shows a CPU sparkline and memory percent per machine.
@@ -32,7 +33,7 @@ pub const HISTORY: usize = 40;
 /// A sample that takes longer is given up (and its machine sampled again next round).
 const EXEC_TIMEOUT_S: u64 = 10;
 
-/// The shell line each machine runs: `@section` headers, then raw numbers
+/// The POSIX `sh` script each machine runs: `@section` headers, then raw numbers
 /// (parsed by [`parse`]). Linux's per-process lines are `pid ppid ticks
 /// rss_pages`, with the command name (which may hold spaces) cut out.
 const SCRIPT: &str = r#"export LC_ALL=C
@@ -448,7 +449,7 @@ impl CanvasView {
             st.busy = true;
             let c = c.clone();
             let on = m.clone();
-            self.run(cx, async move { c.exec_line(&on, SCRIPT, EXEC_TIMEOUT_S).await }, move |v, r, _| {
+            self.run(cx, async move { c.exec(&on, &["sh", "-c", SCRIPT], EXEC_TIMEOUT_S).await }, move |v, r, _| {
                 let Some(st) = v.board.stats.get_mut(&m) else { return };
                 st.busy = false;
                 match r {
