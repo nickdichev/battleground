@@ -260,13 +260,32 @@ impl CanvasView {
             let inside = self.nodes_in_region(k);
             let agents = rows.iter().filter(|row| inside.contains(&row.node)).count();
             let blocked = rows.iter().filter(|row| inside.contains(&row.node) && row.group == Group::Blocked).count();
+            // Rename and delete it from its row (⋯, ×, right-click); renamed in place.
+            let item = super::sidemenu::SideItem::Workspace(r.key.clone());
+            let group: gpui::SharedString = format!("side-ws-{k}").into();
+            let field = self.side_rename_field(&item);
+            let renaming = field.is_some();
+            let editable = r.editable();
+            let menu_item = item.clone();
             let row = side_row()
+                .group(group.clone())
                 .items_center()
                 .gap_2()
                 .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(r.color.opacity(0.8)))
-                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(soft).child(r.label.clone()))
-                .when(blocked > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("{blocked} blocked"))))
-                .child(div().text_color(dim).child(format!("{agents}")));
+                .children(field)
+                .when(!renaming, |d| {
+                    d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(soft).child(r.label.clone()))
+                        .when(blocked > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("{blocked} blocked"))))
+                        .child(div().text_color(dim).child(format!("{agents}")))
+                        .when(editable, |d| d.child(self.side_row_actions(item.clone(), group.clone(), cx)))
+                })
+                .when(editable, |d| {
+                    d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                });
             self.sortable(row, SideDrag::new("workspaces", "workspaces", r.key.to_string(), &r.label), &shown_ws, cx).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                 v.fly_to_region(k);
                 cx.notify();
