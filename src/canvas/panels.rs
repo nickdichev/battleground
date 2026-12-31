@@ -1,5 +1,7 @@
-//! Screen-space panels over the canvas: the agents sidebar (workspaces, and
-//! agents grouped by what they need) and the minimap.
+//! Screen-space panels over the canvas: the sidebar (sections of projects,
+//! machines, workspaces, widgets, agents grouped by what they need, and
+//! archived cards; each section folds and drags, see `sidefold.rs`) and
+//! the minimap.
 
 use battleground_hcclient::Machine;
 use battleground_state::Shown;
@@ -10,7 +12,9 @@ use gpui::{
     px, rgb, size,
 };
 
-use super::sideorder::{self, SideDrag};
+use super::sidefold::{self, Head, SECTIONS};
+use super::sidemenu::SideItem;
+use super::sideorder::{self, Carry, SideDrag};
 use super::{CanvasView, STATUS_H, attention, hosts};
 use crate::camera::{Camera, CameraFlight};
 use crate::theme;
@@ -190,9 +194,23 @@ impl CanvasView {
             let picked = self.target_machine.as_ref() == Some(&m) || self.board.open.as_ref() == Some(&m);
             let pick = m.clone();
             let new_on = m.clone();
-            let row = side_row().flex_col().when(picked, |d| d.bg(rgb(theme::t().surface_hi)));
+            let mut place = SideDrag::new("machines", "machines", key(&m), &name);
+            place.shown = shown.clone();
+            let item = SideItem::Machine(name.clone());
+            let group: gpui::SharedString = format!("side-machine-{}", key(&m)).into();
+            let (menu_item, menu_place) = (item.clone(), place.clone());
+            let actions = self.side_row_actions(item, group.clone(), Some(place.clone()), cx);
+            let row = side_row()
+                .group(group)
+                .flex_col()
+                .when(picked, |d| d.bg(rgb(theme::t().surface_hi)))
+                .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                    v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev), Some(menu_place.clone()));
+                    cx.stop_propagation();
+                    cx.notify();
+                }));
             out.push(
-                self.sortable(row, SideDrag::new("machines", "machines", key(&m), &name), &shown, cx)
+                self.sortable(row, place, &shown, cx)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         v.open_machine(pick.clone());
                         cx.notify();
@@ -226,7 +244,8 @@ impl CanvasView {
                                         cx.notify();
                                     }),
                                 ))
-                            }),
+                            })
+                            .child(actions),
                     )
                     .children(problem.map(|p| div().pl(px(14.)).text_size(px(11.)).text_color(dim).child(p)))
                     .into_any_element(),
@@ -244,75 +263,242 @@ impl CanvasView {
             return None;
         }
         let dim = theme::c(theme::t().text_faint);
-        let text = theme::c(theme::t().text);
-        let soft = theme::c(theme::t().text_dim);
         let rows = self.agent_rows();
-        let header = |title: String, color: Hsla| {
-            div().pt(px(16.)).pb(px(4.)).px(px(16.)).text_size(px(10.5)).text_color(color).child(title)
-        };
+        let archived = self.archived_cards().len();
+        // The sections there are now, in the order dragged; each folds.
+        let mut sections: Vec<(&'static str, &'static str, Option<usize>)> = SECTIONS
+            .iter()
+            .filter(|(k, _)| match *k {
+                "widgets" => !self.fleet.makers.is_empty(),
+                "archived" => archived > 0,
+                _ => true,
+            })
+            .map(|&(k, title)| {
+                let count = match k {
+                    "projects" => Some(self.projects.len() + 1),
+                    "machines" => Some(self.machines.len() + 1),
+                    "workspaces" => Some(self.regions.len()),
+                    "agents" => Some(rows.len()),
+                    "archived" => Some(archived),
+                    _ => None,
+                };
+                (k, title, count)
+            })
+            .collect();
+        self.side_order.sort("sections", &mut sections, |s| s.0.to_string());
+        let shown: sideorder::Shown = Rc::new(sections.iter().map(|s| s.0.to_string()).collect());
+        let mut out: Vec<AnyElement> = Vec::new();
+        for (key, title, count) in sections {
+            let fold = sidefold::section_fold(key);
+            let folded = self.is_folded(&fold);
+            let extra = (key == "projects").then(|| div().flex().flex_none().items_center().gap_2().child("⌘K · ⌘\\").child(self.settings_gear(cx)).into_any_element());
+            let head = Head {
+                fold,
+                title: title.to_string(),
+                count,
+                color: dim,
+                item: SideItem::Section(key),
+                drag: SideDrag::new("sections", "sections", key.to_string(), title),
+                shown: shown.clone(),
+                sub: false,
+            };
+            out.push(self.side_head(head, extra, cx));
+            if folded {
+                continue;
+            }
+            match key {
+                "projects" => out.extend(self.render_projects(cx)),
+                "machines" => out.extend(self.render_machines(cx)),
+                "workspaces" => out.extend(self.render_workspaces(&rows, cx)),
+                "widgets" => out.extend(self.render_widgets(cx)),
+                "agents" => out.extend(self.render_agents(&rows, cx)),
+                "archived" => out.extend(self.render_archived(cx)),
+                _ => {}
+            }
+        }
 
-        let machines = self.render_machines(cx);
-        // Workspaces, with what's in them, in the order dragged.
+        Some(
+            div()
+                .id("sidebar")
+                .absolute()
+                .top_0()
+                .left_0()
+                .bottom(px(STATUS_H))
+                .w(px(SIDEBAR_W))
+                .overflow_y_scroll()
+                .bg(rgb(theme::t().panel))
+                .border_r_1()
+                .border_color(rgb(theme::t().border))
+                .text_size(px(12.))
+                .pb(px(12.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .children(out)
+                .into_any_element(),
+        )
+    }
+
+    /// WORKSPACES: each with how many agents are in it, in the order
+    /// dragged; ▸ shows what is in it (dragged among themselves, or onto
+    /// another workspace or a project). A terminal dropped on a workspace
+    /// goes in it; a workspace dropped on a project moves there.
+    fn render_workspaces(&self, rows: &[Row], cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let dim = theme::c(theme::t().text_faint);
+        let soft = theme::c(theme::t().text_dim);
+        let text = theme::c(theme::t().text);
         let mut order: Vec<usize> = (0..self.regions.len()).collect();
         self.side_order.sort("workspaces", &mut order, |&k| self.regions[k].key.to_string());
         let shown_ws: sideorder::Shown = Rc::new(order.iter().map(|&k| self.regions[k].key.to_string()).collect());
-        let workspaces: Vec<_> = order.into_iter().map(|k| {
+        let mut out = Vec::new();
+        if order.is_empty() {
+            out.push(div().px(px(16.)).py_1().text_color(dim).child("None here · ⌘K → New workspace").into_any_element());
+        }
+        for k in order {
             let r = &self.regions[k];
             let inside = self.nodes_in_region(k);
             let agents = rows.iter().filter(|row| inside.contains(&row.node)).count();
             let blocked = rows.iter().filter(|row| inside.contains(&row.node) && row.group == Group::Blocked).count();
             // Rename and delete it from its row (⋯, ×, right-click); renamed in place.
-            let item = super::sidemenu::SideItem::Workspace(r.key.clone());
+            let item = SideItem::Workspace(r.key.clone());
             let group: gpui::SharedString = format!("side-ws-{k}").into();
             let field = self.side_rename_field(&item);
             let renaming = field.is_some();
-            let editable = r.editable();
-            let menu_item = item.clone();
+            let fold = sidefold::workspace_fold(&r.key);
+            let open = !self.is_folded(&fold);
+            let drag = SideDrag::new("workspaces", "workspaces", r.key.to_string(), &r.label).carry(Carry::Workspace(r.key.clone()));
+            let mut place = drag.clone();
+            place.shown = shown_ws.clone();
+            let (menu_item, menu_place) = (item.clone(), place.clone());
             let row = side_row()
                 .group(group.clone())
                 .items_center()
                 .gap_2()
+                .pl(px(2.))
+                .child(self.fold_chevron(fold, cx))
                 .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(r.color.opacity(0.8)))
                 .children(field)
                 .when(!renaming, |d| {
                     d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(soft).child(r.label.clone()))
                         .when(blocked > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("{blocked} blocked"))))
                         .child(div().text_color(dim).child(format!("{agents}")))
-                        .when(editable, |d| d.child(self.side_row_actions(item.clone(), group.clone(), cx)))
+                        .child(self.side_row_actions(item.clone(), group.clone(), Some(place), cx))
                 })
-                .when(editable, |d| {
-                    d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev));
-                        cx.stop_propagation();
+                .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                    v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev), Some(menu_place.clone()));
+                    cx.stop_propagation();
+                    cx.notify();
+                }));
+            out.push(
+                self.sortable(row, drag, &shown_ws, cx)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        v.fly_to_region(k);
                         cx.notify();
                     }))
-                });
-            self.sortable(row, SideDrag::new("workspaces", "workspaces", r.key.to_string(), &r.label), &shown_ws, cx).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                v.fly_to_region(k);
-                cx.notify();
-            }))
-        }).collect();
-
-        let group = |title: &str, g: Group, color: Hsla| {
-            let mut items: Vec<&Row> = rows.iter().filter(|r| r.group == g).collect();
-            self.side_order.sort("agents", &mut items, |r| r.key.clone());
-            (title.to_string(), color, items)
-        };
-        let groups = [
-            group("BLOCKED", Group::Blocked, dim),
-            group("DONE", Group::Done, dim),
-            group("WAITING", Group::Waiting, dim),
-            group("WORKING", Group::Working, dim),
-            group("DONE · REPORTED TO THEIR AGENT", Group::Reported, dim),
-            group("IDLE", Group::Idle, dim),
-            group("NO STATUS", Group::Unknown, dim),
-        ];
-        let mut agent_els: Vec<AnyElement> = Vec::new();
-        for (title, color, items) in groups {
-            if items.is_empty() {
+                    .into_any_element(),
+            );
+            if !open {
                 continue;
             }
-            agent_els.push(header(format!("{title} · {}", items.len()), color).into_any_element());
+            // What is in it: terminals by name, cards by their first line.
+            let mut members: Vec<(usize, String, String, Hsla)> = inside
+                .iter()
+                .filter_map(|&id| self.node_index(id))
+                .map(|i| &self.nodes[i])
+                .map(|n| {
+                    let key = n.addr.as_ref().map(|a| a.to_string()).or_else(|| match &n.key {
+                        Some(super::Key::Node(r)) => Some(r.key()),
+                        _ => None,
+                    });
+                    let name = match (&n.addr, &n.card) {
+                        // As the agent rows name it.
+                        (Some(a), _) => self.term_name(n).unwrap_or_else(|| a.to_string()),
+                        (None, Some(_)) => n.title.lines().next().map(crate::remote::clean).filter(|t| !t.is_empty()).unwrap_or_else(|| "card".into()),
+                        _ => crate::remote::clean(&n.title),
+                    };
+                    let color = self.attention_of(n).and_then(attention::state_color).unwrap_or(if n.card.is_some() { n.accent.hsla().opacity(0.7) } else { dim });
+                    (n.id, key.unwrap_or_else(|| format!("node{}", n.id)), name, color)
+                })
+                .collect();
+            let list_scope: gpui::SharedString = format!("ws:{}", r.key).into();
+            self.side_order.sort("ws_members", &mut members, |m| m.1.clone());
+            let shown: sideorder::Shown = Rc::new(members.iter().map(|m| m.1.clone()).collect());
+            if members.is_empty() {
+                out.push(div().pl(px(46.)).py(px(2.)).text_size(px(11.)).text_color(dim).child("Empty · drop a terminal here").into_any_element());
+            }
+            for (node, key, name, color) in members {
+                let focused = self.focused_node == Some(node);
+                let menu_at = |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - 12.);
+                let el = side_row()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(38.))
+                    .text_size(px(11.5))
+                    .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
+                    .child(div().size(px(5.)).flex_none().rounded_full().bg(color))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if focused { text } else { soft }).child(name.clone()))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.toggle_node_menu_at(node, menu_at(ev));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }));
+                out.push(
+                    self.sortable(el, SideDrag::new("ws_members", list_scope.clone(), key, &name).carry(Carry::Node(node)), &shown, cx)
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                            v.fly_to_node(node, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    /// AGENTS: grouped by what they need; each group folds and drags among
+    /// the groups, each agent drags within its group, or onto a workspace
+    /// or a project to move it there.
+    fn render_agents(&self, rows: &[Row], cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let dim = theme::c(theme::t().text_faint);
+        let text = theme::c(theme::t().text);
+        let soft = theme::c(theme::t().text_dim);
+        let group = |title: &'static str, g: Group| {
+            let mut items: Vec<&Row> = rows.iter().filter(|r| r.group == g).collect();
+            self.side_order.sort("agents", &mut items, |r| r.key.clone());
+            (title, items)
+        };
+        let mut groups: Vec<(&'static str, Vec<&Row>)> = [
+            group("BLOCKED", Group::Blocked),
+            group("DONE", Group::Done),
+            group("WAITING", Group::Waiting),
+            group("WORKING", Group::Working),
+            group("DONE · REPORTED TO THEIR AGENT", Group::Reported),
+            group("IDLE", Group::Idle),
+            group("NO STATUS", Group::Unknown),
+        ]
+        .into_iter()
+        .filter(|(_, items)| !items.is_empty())
+        .collect();
+        self.side_order.sort("agent_groups", &mut groups, |g| g.0.to_string());
+        let shown_groups: sideorder::Shown = Rc::new(groups.iter().map(|g| g.0.to_string()).collect());
+        let mut agent_els: Vec<AnyElement> = Vec::new();
+        for (title, items) in groups {
+            let fold = sidefold::group_fold(title);
+            let folded = self.is_folded(&fold);
+            let head = Head {
+                fold,
+                title: title.to_string(),
+                count: Some(items.len()),
+                color: dim,
+                item: SideItem::Group(title.to_string()),
+                drag: SideDrag::new("agent_groups", "agent_groups", title.to_string(), title),
+                shown: shown_groups.clone(),
+                sub: true,
+            };
+            agent_els.push(self.side_head(head, None, cx));
+            if folded {
+                continue;
+            }
             // Dragged within its group (each group keeps its own order).
             let shown: sideorder::Shown = Rc::new(items.iter().map(|r| r.key.clone()).collect());
             let scope: gpui::SharedString = format!("agents:{title}").into();
@@ -344,7 +530,7 @@ impl CanvasView {
                     .flex_col()
                     .when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)));
                 agent_els.push(
-                    self.sortable(el, SideDrag::new("agents", scope.clone(), row.key.clone(), &row.name), &shown, cx)
+                    self.sortable(el, SideDrag::new("agents", scope.clone(), row.key.clone(), &row.name).carry(Carry::Node(node)), &shown, cx)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                             v.fly_to_node(node, cx);
                             cx.notify();
@@ -407,33 +593,7 @@ impl CanvasView {
         if rows.is_empty() {
             agent_els.push(div().px(px(16.)).py_2().text_color(dim).child(if self.project.is_some() { "No terminals in this project yet · ⌘T" } else { "No terminals yet · ⌘T, or ⌘K → Start agent" }).into_any_element());
         }
-
-        Some(
-            div()
-                .id("sidebar")
-                .absolute()
-                .top_0()
-                .left_0()
-                .bottom(px(STATUS_H))
-                .w(px(SIDEBAR_W))
-                .overflow_y_scroll()
-                .bg(rgb(theme::t().panel))
-                .border_r_1()
-                .border_color(rgb(theme::t().border))
-                .text_size(px(12.))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .children(self.render_projects(cx))
-                .child(header("MACHINES".into(), dim))
-                .children(machines)
-                .child(header("WORKSPACES".into(), dim))
-                .children(workspaces)
-                .children(self.render_widgets(cx))
-                .children(agent_els)
-                .children(self.render_archived(cx))
-                .into_any_element(),
-        )
+        agent_els
     }
 
     /// Bottom-right overview of the whole canvas: workspaces, nodes colored by

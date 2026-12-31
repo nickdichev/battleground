@@ -297,6 +297,7 @@ impl CanvasView {
         }
         self.apply_project_view(view);
         self.apply_side_order(view);
+        self.apply_side_fold(view);
     }
 
     /// The camera into `bg-view`, at most once a second.

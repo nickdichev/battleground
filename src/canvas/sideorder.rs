@@ -1,5 +1,7 @@
-//! Dragging sidebar rows to reorder them: projects, machines, workspaces,
-//! widgets and agents. The order is `bg-view`'s `sidebar_order`, one list
+//! Dragging sidebar rows to reorder them: sections, projects, machines,
+//! workspaces and what is in them, widgets, agent groups and agents; and
+//! onto a row of another level (a terminal onto a workspace or project, a
+//! workspace onto a project) to move it there. The order is `bg-view`'s `sidebar_order`, one list
 //! of keys per section; rows it doesn't name keep their usual order after
 //! the ones it does.
 //!
@@ -13,6 +15,8 @@ use std::rc::Rc;
 
 use gpui::{App, Context, Div, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb};
 use serde_json::{Map, Value};
+
+use battleground_state::RegionKey;
 
 use super::{CanvasView, writes};
 use crate::{remote, theme};
@@ -60,6 +64,19 @@ impl SideOrder {
         self.0.get(list).and_then(|s| s.iter().position(|k| k == key)).unwrap_or(usize::MAX)
     }
 
+    /// Forget a list's order (its rows go back to their usual order).
+    pub fn clear(&mut self, list: &str) -> bool {
+        self.0.remove(list).is_some_and(|v| !v.is_empty())
+    }
+
+    /// Move `key` by `by` places among `shown` (clamped: `isize::MIN` is
+    /// the top, `isize::MAX` the bottom). False when nothing moved.
+    pub fn nudged(&mut self, list: &str, shown: &[String], key: &str, by: isize) -> bool {
+        let Some(i) = shown.iter().position(|k| k == key) else { return false };
+        let j = (i as isize).saturating_add(by).clamp(0, shown.len() as isize - 1) as usize;
+        self.moved(list, shown, key, &shown[j])
+    }
+
     /// `from` dropped on `to`, among the rows `shown` (in their order on
     /// screen): `from` takes `to`'s place. False when nothing moved.
     pub fn moved(&mut self, list: &str, shown: &[String], from: &str, to: &str) -> bool {
@@ -103,22 +120,50 @@ fn merge(saved: &mut Vec<String>, new: &[String]) {
     }
 }
 
-/// What a sidebar row carries while it's dragged.
+/// What a sidebar row stands for, so it can be dropped on a row of
+/// another level: a terminal on a workspace or a project, a workspace on
+/// a project.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum Carry {
+    #[default]
+    Nothing,
+    /// A node on the canvas (its id).
+    Node(usize),
+    Workspace(RegionKey),
+    /// A project (`None`: the Inbox).
+    Project(Option<RegionKey>),
+}
+
+/// What a sidebar row carries while it's dragged, and where it is: the
+/// row menu's Move up / Move down use it too.
 #[derive(Clone)]
 pub struct SideDrag {
     /// The saved list it is in.
-    list: &'static str,
+    pub list: &'static str,
     /// Where it may be dropped (rows with the same scope).
-    scope: SharedString,
-    key: String,
+    pub scope: SharedString,
+    pub key: String,
     label: String,
+    /// Its scope's rows as they are on screen (set by `sortable`).
+    pub shown: Shown,
+    pub carry: Carry,
 }
 
 impl SideDrag {
     /// Row `key` (shown as `label`) of saved list `list`, dropped among the rows of `scope`.
     pub fn new(list: &'static str, scope: impl Into<SharedString>, key: String, label: &str) -> Self {
-        Self { list, scope: scope.into(), key, label: remote::clean(label) }
+        Self { list, scope: scope.into(), key, label: remote::clean(label), shown: Rc::default(), carry: Carry::Nothing }
     }
+
+    pub fn carry(mut self, carry: Carry) -> Self {
+        self.carry = carry;
+        self
+    }
+}
+
+/// Whether `d` may be dropped on a row standing for `on` (of another scope).
+pub fn lands_on(d: &Carry, on: &Carry) -> bool {
+    matches!((d, on), (Carry::Node(_), Carry::Workspace(_) | Carry::Project(_)) | (Carry::Workspace(_), Carry::Project(_)))
 }
 
 /// The row under the pointer while dragging.
@@ -147,18 +192,59 @@ impl CanvasView {
     /// Make a sidebar row draggable within `scope`, and a place to drop
     /// the rows of that scope. Its click must be an `on_click` (a mouse
     /// down would fire before the drag starts).
-    pub(super) fn sortable(&self, row: Div, drag: SideDrag, shown: &Shown, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (scope, key) = (drag.scope.clone(), drag.key.clone());
-        let (over, drop_scope, shown) = (scope.clone(), scope.clone(), shown.clone());
-        row.id(SharedString::from(format!("side:{scope}:{key}")))
-            .on_drag(drag, |d: &SideDrag, _, _, cx: &mut App| cx.new(|_| SideGhost(d.label.clone())))
-            .drag_over::<SideDrag>(move |s, d, _, _| if d.scope == over { s.bg(rgb(theme::t().border)) } else { s })
+    pub(super) fn sortable(&self, row: Div, mut drag: SideDrag, shown: &Shown, cx: &mut Context<Self>) -> Stateful<Div> {
+        drag.shown = shown.clone();
+        let id = SharedString::from(format!("side:{}:{}", drag.scope, drag.key));
+        let target = drag.clone();
+        self.side_drop_target(row.id(id).on_drag(drag, |d: &SideDrag, _, _, cx: &mut App| cx.new(|_| SideGhost(d.label.clone()))), target, cx)
+    }
+
+    /// A place to drop sidebar rows on: one of the same scope takes its
+    /// place there; one of another level goes into what it stands for
+    /// (`lands_on`). The Inbox row is only this.
+    pub(super) fn side_drop_target(&self, row: Stateful<Div>, target: SideDrag, cx: &mut Context<Self>) -> Stateful<Div> {
+        let over = target.clone();
+        row.drag_over::<SideDrag>(move |s, d, _, _| if d.scope == over.scope || lands_on(&d.carry, &over.carry) { s.bg(rgb(theme::t().border)) } else { s })
             .on_drop(cx.listener(move |v, d: &SideDrag, _, cx| {
-                if d.scope == drop_scope && v.side_order.moved(d.list, &shown, &d.key, &key) {
-                    v.side_order_changed(d.list, cx);
+                if d.scope == target.scope {
+                    if v.side_order.moved(d.list, &target.shown, &d.key, &target.key) {
+                        v.side_order_changed(d.list, cx);
+                    }
+                } else if lands_on(&d.carry, &target.carry) {
+                    v.side_carry(d.carry.clone(), target.carry.clone(), cx);
                 }
                 cx.notify();
             }))
+    }
+
+    /// A row of another level dropped on `on`.
+    pub(super) fn side_carry(&mut self, what: Carry, on: Carry, cx: &mut Context<Self>) {
+        match (what, on) {
+            (Carry::Node(id), Carry::Project(p)) => self.move_node_to_project(id, p, cx),
+            (Carry::Node(id), Carry::Workspace(k)) => {
+                if self.node_index(id).is_some_and(|i| self.nodes[i].project != self.project) {
+                    self.status = "It is on another project's canvas: drop it on this project first".into();
+                } else {
+                    self.move_node_to_region(id, k, cx);
+                }
+            }
+            (Carry::Workspace(w), Carry::Project(p)) => self.move_workspace_to_project(w, p, cx),
+            _ => {}
+        }
+    }
+
+    /// Move a row by `by` places in its scope (the row menu).
+    pub(super) fn side_nudge(&mut self, place: &SideDrag, by: isize, cx: &mut Context<Self>) {
+        if self.side_order.nudged(place.list, &place.shown, &place.key, by) {
+            self.side_order_changed(place.list, cx);
+        }
+    }
+
+    /// A list back in its usual order.
+    pub(super) fn side_order_reset(&mut self, list: &str, cx: &mut Context<Self>) {
+        if self.side_order.clear(list) {
+            self.side_order_changed(list, cx);
+        }
     }
 
     /// The order changed: lists kept elsewhere follow it, and it is saved.
@@ -222,6 +308,33 @@ mod tests {
         // A row the list didn't have joins it.
         assert!(o.moved("agents", &s(&["a", "b", "c", "z"]), "z", "a"));
         assert_eq!(o.0["agents"], s(&["z", "y", "a", "x", "b", "c"]));
+    }
+
+    #[test]
+    fn nudges_move_by_places_and_stop_at_the_ends() {
+        let shown = s(&["a", "b", "c", "d"]);
+        let mut o = SideOrder::default();
+        assert!(o.nudged("l", &shown, "b", 1));
+        assert_eq!(o.0["l"], s(&["a", "c", "b", "d"]));
+        let shown = o.0["l"].clone();
+        assert!(o.nudged("l", &shown, "d", isize::MIN), "to the top");
+        assert_eq!(o.0["l"], s(&["d", "a", "c", "b"]));
+        let shown = o.0["l"].clone();
+        assert!(!o.nudged("l", &shown, "b", 1), "already last");
+        assert!(!o.nudged("l", &shown, "x", 1));
+        assert!(o.clear("l"));
+        assert!(!o.clear("l"));
+    }
+
+    #[test]
+    fn rows_land_only_on_the_levels_that_hold_them() {
+        let k = RegionKey::new(battleground_hcclient::Machine::Local, "k3f9x2qa");
+        assert!(lands_on(&Carry::Node(1), &Carry::Workspace(k.clone())));
+        assert!(lands_on(&Carry::Node(1), &Carry::Project(None)));
+        assert!(lands_on(&Carry::Workspace(k.clone()), &Carry::Project(Some(k.clone()))));
+        assert!(!lands_on(&Carry::Workspace(k.clone()), &Carry::Workspace(k.clone())));
+        assert!(!lands_on(&Carry::Project(None), &Carry::Workspace(k)));
+        assert!(!lands_on(&Carry::Nothing, &Carry::Project(None)));
     }
 
     #[test]

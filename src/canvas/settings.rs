@@ -12,6 +12,7 @@ use std::rc::Rc;
 use gpui::{AnyElement, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, div, point, prelude::*, px, rgb, size};
 
 use super::CanvasView;
+use super::sidemenu::SideItem;
 use super::sideorder::{Shown, SideDrag};
 use super::fleetviz::{MONO, pal};
 use crate::theme;
@@ -148,8 +149,9 @@ impl CanvasView {
         }
         let dim = theme::c(theme::t().text_faint);
         let text = theme::c(theme::t().text);
-        let mut out = vec![div().pt(px(16.)).pb(px(4.)).px(px(16.)).text_size(px(10.5)).text_color(dim).child("WIDGETS").into_any_element()];
-        let row = || div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)));
+        // Under the WIDGETS section's header (`render_sidebar`).
+        let mut out = Vec::new();
+        let row =|| div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)));
         // Fleets in the order dragged, each with its agents in theirs.
         let key = |w: &Widget| w.agent.as_ref().map(|a| a.to_string()).unwrap_or_else(|| w.source.clone());
         let mut ws = self.widgets(false);
@@ -168,6 +170,12 @@ impl CanvasView {
             }
         }
         for w in ws.iter() {
+            // A fleet folds its agents away.
+            let fold = super::sidefold::fleet_fold(&w.source);
+            if w.agent.is_some() && self.is_folded(&fold) {
+                continue;
+            }
+            let has_agents = w.agent.is_none() && ws.iter().any(|x| x.agent.is_some() && x.source == w.source);
             let project = w.node.and_then(|id| self.node_index(id)).map(|i| self.nodes[i].project.clone());
             let elsewhere = project.filter(|p| *p != self.project).map(|p| self.project_name(p.as_ref()));
             let block = w.agent.is_none();
@@ -179,18 +187,36 @@ impl CanvasView {
             } };
             let focused = w.node.is_some_and(|id| self.focused_node == Some(id));
             let go = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
+            let scope = scope_of(w);
+            let scope_name = scope.as_ref().map_or_else(|| "widgets".to_string(), |s| format!("widgets:{s}"));
+            let mut place = SideDrag::new("widgets", scope_name, key(w), &w.name);
+            place.shown = shown[&scope].clone();
+            let group: gpui::SharedString = format!("side-widget-{}", key(w)).into();
             let el = row()
+                .group(group.clone())
                 .when(!block, |d| d.pl(px(24.)))
+                .when(block, |d| d.pl(px(2.)))
                 .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
+                .when(block, |d| {
+                    // ▸ when it has agents of its own to fold; a gap keeps the rows lined up.
+                    if has_agents { d.child(self.fold_chevron(fold.clone(), cx)) } else { d.child(div().flex_none().w(px(12.))) }
+                })
+                .when(block, |d| {
+                    let (item, p) = (SideItem::Fleet(w.source.clone()), place.clone());
+                    d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.toggle_side_menu(item.clone(), Self::side_menu_at(ev), Some(p.clone()));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                })
                 .child(div().size(px(8.)).flex_none().when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(w.name.clone()))
                 .children(elsewhere.map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
                 .when(needs > 0, |d| d.child(div().text_color(c(pal::fail())).child(format!("● {needs}"))))
-                .when(block, |d| d.child(div().text_color(dim).child(format!("{count}"))));
-            let scope = scope_of(w);
-            let scope_name = scope.as_ref().map_or_else(|| "widgets".to_string(), |s| format!("widgets:{s}"));
+                .when(block, |d| d.child(div().text_color(dim).child(format!("{count}"))))
+                .when(block, |d| d.child(self.side_row_actions(SideItem::Fleet(w.source.clone()), group.clone(), Some(place.clone()), cx)));
             out.push(
-                self.sortable(el, SideDrag::new("widgets", scope_name, key(w), &w.name), &shown[&scope], cx)
+                self.sortable(el, place, &shown[&scope], cx)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         v.go_to(&go, cx);
                         cx.notify();
