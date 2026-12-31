@@ -478,8 +478,13 @@ impl CanvasView {
                     .gap(px(10. * z))
                     .font_family(MONO)
                     .text_size(px((13. * z).max(9.)))
-                    .child(div().text_color(if w.down { c(pal::fail()) } else { accent }).truncate().child(crate::remote::clean(&format!("{} · {}", w.label, w.status))))
-                    .children(w.summary.iter().map(|(t, col)| div().flex_none().text_color(c(*col)).child(t.clone()))),
+                    .overflow_hidden()
+                    // What it is, its filter as chips, what needs you; the
+                    // connection only when it is down.
+                    .child(div().flex_none().text_color(if w.down { c(pal::fail()) } else { accent }).child(crate::remote::clean(&w.title)))
+                    .children(super::widgets::filter_chips(&w.filter, (11. * z).max(8.)))
+                    .children(w.summary.iter().map(|(t, col)| div().flex_none().text_color(c(*col)).child(t.clone())))
+                    .when(w.down, |d| d.child(div().min_w_0().truncate().text_color(c(pal::fail())).child(crate::remote::clean(&w.status)))),
             );
             if lvl != Level::Far
                 && let Some(k) = &w.kpis

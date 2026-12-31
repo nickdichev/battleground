@@ -336,6 +336,9 @@ pub struct CanvasView {
     /// The machine picked in the sidebar: ⌘T and new agents go there
     /// (until a node is clicked).
     target_machine: Option<battleground_hcclient::Machine>,
+    /// New terminals always go here (the ⌘T pill on a MACHINES row; `bg-view`
+    /// `new_terminals`), over the focused node's machine.
+    locked_machine: Option<battleground_hcclient::Machine>,
     /// The machine canvas on screen, and every machine's resource use (`machines.rs`).
     board: machines::Board,
     /// The canvas as last read, drawn dimmed while the connection is back
@@ -562,6 +565,7 @@ impl CanvasView {
             quit_settle: None,
             config_note: None,
             target_machine: None,
+            locked_machine: None,
             board: machines::Board::default(),
             last_canvas: None,
             note: None,
@@ -2069,7 +2073,11 @@ impl CanvasView {
             format!(
                 "{}    [cam ({:.0}, {:.0}) zoom {:.2}]{}",
                 self.status, cam.pos.x, cam.pos.y, cam.zoom,
-                match &self.target_machine { Some(m) => format!(" · new terminals → {}", self.machine_label(m)), None => String::new() }
+                match (&self.target_machine, &self.locked_machine) {
+                    (Some(m), _) => format!(" · new terminals → {}", self.machine_label(m)),
+                    (None, Some(m)) => format!(" · new terminals → {} (locked)", self.machine_label(m)),
+                    (None, None) => String::new(),
+                }
             )
         } else {
             self.inactive_status()
@@ -3034,6 +3042,18 @@ impl CanvasView {
                 let w = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && w.filter.is_empty())?.addr.clone();
                 self.set_widget_filter(&w, "state:failed|needs|live");
                 Some(("filtered-state", 1500))
+            }
+            ("widgets", 18) => {
+                // Its ⋯ menu: what it shows, the filter as chips.
+                let id = self.fleet.widgets.iter().find(|w| w.filter.starts_with("state:"))?.node;
+                self.toggle_node_menu(id);
+                Some(("widget-menu", 800))
+            }
+            ("widgets", 19) => {
+                // New terminals locked to this computer: the ⌘T pill, filled.
+                self.node_menu = None;
+                self.lock_machine(Some(battleground_hcclient::Machine::Local), cx);
+                Some(("machine-locked", 800))
             }
             ("widgets2", 0) => {
                 self.size_fleet_nodes();

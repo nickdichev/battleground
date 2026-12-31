@@ -23,7 +23,18 @@ struct Term {
     key: Option<String>,
     /// Alternatives (`a|b`), lowercased.
     values: Vec<String>,
+    /// The same, as typed (for showing).
+    shown: Vec<String>,
     not: bool,
+}
+
+/// A term as the user reads it (a chip): its key (`None`: the name), its
+/// alternatives as typed, and whether it excludes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    pub key: Option<String>,
+    pub values: Vec<String>,
+    pub not: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -55,8 +66,9 @@ impl Filter {
                     Some((k, v)) if !k.is_empty() => (Some(k.to_lowercase()), v),
                     _ => (None, t),
                 };
-                let values: Vec<String> = value.split('|').filter(|v| !v.is_empty()).map(str::to_lowercase).collect();
-                (!values.is_empty()).then_some(Term { key, values, not })
+                let shown: Vec<String> = value.split('|').filter(|v| !v.is_empty()).map(String::from).collect();
+                let values: Vec<String> = shown.iter().map(|v| v.to_lowercase()).collect();
+                (!values.is_empty()).then_some(Term { key, values, shown, not })
             })
             .collect();
         Filter { terms }
@@ -64,6 +76,11 @@ impl Filter {
 
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
+    }
+
+    /// The terms as chips, in the order typed.
+    pub fn chips(&self) -> Vec<Chip> {
+        self.terms.iter().map(|t| Chip { key: t.key.clone(), values: t.shown.clone(), not: t.not }).collect()
     }
 
     /// Whether a thing with these fields passes. `field(None)` is its
@@ -193,5 +210,18 @@ mod tests {
         let kinds = f.only("kind");
         assert!(kinds.matches(|k| (k == Some("kind")).then(|| vec!["hotfix".to_string()]), &[]));
         assert!(!kinds.matches(|k| (k == Some("kind")).then(|| vec!["staging".to_string()]), &[]));
+    }
+}
+
+#[cfg(test)]
+mod chip_tests {
+    use super::*;
+
+    #[test]
+    fn chips_keep_what_was_typed() {
+        let c = Filter::parse("Host:Box|Cave -owner:legacy pr-*").chips();
+        assert_eq!(c[0], Chip { key: Some("host".into()), values: vec!["Box".into(), "Cave".into()], not: false });
+        assert_eq!(c[1], Chip { key: Some("owner".into()), values: vec!["legacy".into()], not: true });
+        assert_eq!(c[2], Chip { key: None, values: vec!["pr-*".into()], not: false });
     }
 }

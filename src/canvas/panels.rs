@@ -156,8 +156,51 @@ impl CanvasView {
             .collect()
     }
 
+    /// The ⌘T pill on a MACHINES row: on the machine new terminals and
+    /// agents go to now (outlined while that follows the focused node,
+    /// filled with a lock once locked there); on the others only under the
+    /// pointer. Clicking it locks new terminals to that machine, or unlocks.
+    fn new_terminals_pill(&self, m: &Machine, dest: &Machine, group: gpui::SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme::t();
+        let locked = self.locked_machine.as_ref() == Some(m);
+        let here = dest == m;
+        let col = if locked { t.accent } else { t.text_dim };
+        // A small lock, drawn: the shackle, then the body.
+        let lock = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(div().w(px(5.)).h(px(4.)).border_1().border_b_0().border_color(rgb(col)).rounded_t(px(2.5)))
+            .child(div().w(px(7.)).h(px(5.)).rounded(px(1.)).bg(rgb(col)));
+        let target = m.clone();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .px(px(4.))
+            .h(px(16.))
+            .rounded(px(4.))
+            .border_1()
+            .text_size(px(10.))
+            .cursor_pointer()
+            .when(locked, |d| d.border_color(rgb(t.accent)).bg(theme::c(t.accent).opacity(0.18)).text_color(rgb(t.accent)))
+            .when(!locked, |d| d.border_color(theme::c(t.text_faint).opacity(0.6)).text_color(rgb(t.text_faint)).hover(|d| d.text_color(rgb(t.text)).border_color(rgb(t.text_dim))))
+            .when(!here && !locked, |d| d.opacity(0.).group_hover(group, |s| s.opacity(0.7)))
+            .child("⌘T")
+            .when(locked, |d| d.child(lock))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                let next = if v.locked_machine.as_ref() == Some(&target) { None } else { Some(target.clone()) };
+                v.lock_machine(next, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// MACHINES: each one hc reaches, its line, what to do when it can't be
-    /// used, "+ terminal", and "resume all" when terminals there are
+    /// used, the ⌘T pill (where new terminals go), "+" (a terminal there), and "resume all" when terminals there are
     /// offered a resume. Clicking a row sends ⌘T and new agents there.
     fn render_machines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let dim = theme::c(theme::t().text_faint);
@@ -187,6 +230,8 @@ impl CanvasView {
                 .hover(|d| d.text_color(rgb(theme::t().text)).bg(rgb(theme::t().border)))
                 .child(label)
         };
+        // Where ⌘T and new agents go now (its row shows the ⌘T pill).
+        let dest = self.current_machine();
         for (m, name, word, problem) in rows {
             let offered = self.offered.iter().filter(|a| a.machine == m).count();
             let ok = word.is_none();
@@ -198,6 +243,7 @@ impl CanvasView {
             place.shown = shown.clone();
             let item = SideItem::Machine(name.clone());
             let group: gpui::SharedString = format!("side-machine-{}", key(&m)).into();
+            let group_name = group.clone();
             let (menu_item, menu_place) = (item.clone(), place.clone());
             let actions = self.side_row_actions(item, group.clone(), Some(place.clone()), cx);
             let row = side_row()
@@ -220,12 +266,14 @@ impl CanvasView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().size(px(6.)).flex_none().rounded_full().bg(if ok { rgb(theme::t().ok) } else { rgb(theme::t().err) }))
+                            .child(side_fold_gap())
+                            .child(side_glyph(div().size(px(6.)).rounded_full().bg(if ok { rgb(theme::t().ok) } else { rgb(theme::t().err) })))
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if picked { text } else { soft }).child(name))
                             .children(word.map(|w| div().text_color(rgb(theme::t().err)).child(w)))
                             .children(if word.is_none() { self.machine_meter(&m) } else { None })
+                            .when(usable, |d| d.child(self.new_terminals_pill(&m, &dest, group_name.clone(), cx)))
                             .when(usable, |d| {
-                                d.child(chip("+ terminal".into(), theme::t().text_faint).on_mouse_down(
+                                d.child(chip("+".into(), theme::t().text_faint).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                         v.new_terminal_on(new_on.clone(), cx);
@@ -247,13 +295,13 @@ impl CanvasView {
                             })
                             .child(actions),
                     )
-                    .children(problem.map(|p| div().pl(px(14.)).text_size(px(11.)).text_color(dim).child(p)))
+                    .children(problem.map(|p| div().pl(px(SIDE_ROW_TEXT)).text_size(px(11.)).text_color(dim).child(p)))
                     .into_any_element(),
             );
         }
         // A broken config file stays in view (status lines come and go).
         if let Some(note) = &self.config_note {
-            out.push(div().px(px(16.)).py_1().text_size(px(11.)).text_color(rgb(theme::t().warn)).child(format!("config: {note}")).into_any_element());
+            out.push(side_note().text_size(px(11.)).text_color(rgb(theme::t().warn)).child(format!("config: {note}")).into_any_element());
         }
         out
     }
@@ -352,7 +400,7 @@ impl CanvasView {
         let shown_ws: sideorder::Shown = Rc::new(order.iter().map(|&k| self.regions[k].key.to_string()).collect());
         let mut out = Vec::new();
         if order.is_empty() {
-            out.push(div().px(px(16.)).py_1().text_color(dim).child("None here · ⌘K → New workspace").into_any_element());
+            out.push(side_note().text_color(dim).child("None here · ⌘K → New workspace").into_any_element());
         }
         for k in order {
             let r = &self.regions[k];
@@ -376,7 +424,7 @@ impl CanvasView {
                 .gap_2()
                 .pl(px(2.))
                 .child(self.fold_chevron(fold, cx))
-                .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(r.color.opacity(0.8)))
+                .child(side_glyph(div().size(px(6.)).rounded(px(2.)).bg(r.color.opacity(0.8))))
                 .children(field)
                 .when(!renaming, |d| {
                     d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(soft).child(r.label.clone()))
@@ -424,7 +472,7 @@ impl CanvasView {
             self.side_order.sort("ws_members", &mut members, |m| m.1.clone());
             let shown: sideorder::Shown = Rc::new(members.iter().map(|m| m.1.clone()).collect());
             if members.is_empty() {
-                out.push(div().pl(px(46.)).py(px(2.)).text_size(px(11.)).text_color(dim).child("Empty · drop a terminal here").into_any_element());
+                out.push(div().pl(px(SIDE_TEXT_X + SIDE_INDENT)).py(px(2.)).text_size(px(11.)).text_color(dim).child("Empty · drop a terminal here").into_any_element());
             }
             for (node, key, name, color) in members {
                 let focused = self.focused_node == Some(node);
@@ -433,10 +481,12 @@ impl CanvasView {
                 let el = side_row()
                     .items_center()
                     .gap_2()
-                    .pl(px(38.))
+                    // One step in from its workspace.
+                    .pl(px(2. + SIDE_INDENT))
                     .text_size(px(11.5))
                     .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
-                    .child(div().size(px(5.)).flex_none().rounded_full().bg(color))
+                    .child(side_fold_gap())
+                    .child(side_glyph(div().size(px(5.)).rounded_full().bg(color)))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if focused { text } else { soft }).child(name.clone()))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                         v.toggle_node_menu_at(node, menu_at(ev));
@@ -547,7 +597,8 @@ impl CanvasView {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().size(px(6.)).flex_none().rounded_full().bg(dot))
+                                .child(side_fold_gap())
+                                .child(side_glyph(div().size(px(6.)).rounded_full().bg(dot)))
                                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if focused { text } else { soft }).child(row.name.clone()))
                                 .children(row.elsewhere.clone().map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
                                 .children(row.role.clone().map(|r| {
@@ -580,7 +631,7 @@ impl CanvasView {
                         .when(!row.detail.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .pl(px(14.))
+                                    .pl(px(SIDE_ROW_TEXT))
                                     .text_size(px(11.))
                                     .text_color(dim)
                                     .overflow_hidden()
@@ -593,7 +644,7 @@ impl CanvasView {
             }
         }
         if rows.is_empty() {
-            agent_els.push(div().px(px(16.)).py_2().text_color(dim).child(if self.project.is_some() { "No terminals in this project yet · ⌘T" } else { "No terminals yet · ⌘T, or ⌘K → Start agent" }).into_any_element());
+            agent_els.push(side_note().py_2().text_color(dim).child(if self.project.is_some() { "No terminals in this project yet · ⌘T" } else { "No terminals yet · ⌘T, or ⌘K → Start agent" }).into_any_element());
         }
         agent_els
     }
@@ -747,6 +798,34 @@ pub fn is_over(view: &CanvasView, screen: Point<f32>) -> bool {
 }
 
 /// A sidebar row: inset 8px, padded 8 × 4, rounded, lit under the pointer.
+/// The sidebar's grid, the same in every section (pixels from its left
+/// edge): a row starts at 10 with a fold column (▸, 12 wide), then after
+/// an 8 gap a glyph column (a dot or a square, 8 wide) at 30, then the
+/// text at 46. A section's title sits in the glyph column, so its rows
+/// read as under it; a nested row moves right by [`SIDE_INDENT`].
+pub const SIDE_FOLD_W: f32 = 12.;
+pub const SIDE_GLYPH_W: f32 = 8.;
+pub const SIDE_TEXT_X: f32 = 46.;
+pub const SIDE_INDENT: f32 = 16.;
+/// Inside a row: from its own left edge to the text column (second lines).
+pub const SIDE_ROW_TEXT: f32 = SIDE_TEXT_X - 10.;
+
+/// A sidebar row: content from x = 10 (8 margin, 2 padding).
 pub(super) fn side_row() -> gpui::Div {
-    div().flex().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)))
+    div().flex().mx_2().pl(px(2.)).pr_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)))
+}
+
+/// An empty fold column (a row with nothing to fold).
+pub(super) fn side_fold_gap() -> gpui::Div {
+    div().flex_none().w(px(SIDE_FOLD_W))
+}
+
+/// The glyph column, holding `glyph` centred (or nothing).
+pub(super) fn side_glyph(glyph: impl IntoElement) -> gpui::Div {
+    div().flex_none().w(px(SIDE_GLYPH_W)).flex().items_center().justify_center().child(glyph)
+}
+
+/// A line of text in the text column (empty states, notes).
+pub(super) fn side_note() -> gpui::Div {
+    div().pl(px(SIDE_TEXT_X)).pr(px(16.)).py_1()
 }

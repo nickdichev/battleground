@@ -27,7 +27,7 @@ use battleground_hcclient::Machine;
 use battleground_source::viz::{AgentViz, Class, FleetViz, Kpis, State};
 use battleground_source::{Deployment, Model, NodeAddr, Target};
 use battleground_state::{Canvas, LayoutChange, NodeRef, NodeWhat, RegionKey};
-use gpui::{Context, Point, Size, point, size};
+use gpui::{AnyElement, Context, Point, Size, div, point, prelude::*, px, rgb, size};
 
 use super::fleet::{CLABEL, CLUSTER_GAP, CPAD, FLEET_PATH, KPI_H, LABEL_H, PAD, UX, UY};
 use super::wfilter::Filter;
@@ -112,8 +112,10 @@ pub struct Inst {
     pub saved: bool,
     /// The frame, in world units (its corner is the header node's).
     pub size: Size<f32>,
-    /// `portal · fleet`, `portal · pr-review-*`.
+    /// `portal · fleet`, `portal · pr-review-*` (status lines, ⌘K).
     pub label: String,
+    /// `portal · fleet`: what it is, without its filter (drawn beside it as chips).
+    pub title: String,
     /// Connected, or why not.
     pub status: String,
     pub down: bool,
@@ -482,6 +484,7 @@ impl CanvasView {
                     filter: cfg.filter.clone(),
                     saved,
                     size: frame,
+                    title: format!("{name} · {}", kind.title()),
                     label,
                     status: status.clone(),
                     down,
@@ -839,6 +842,78 @@ impl CanvasView {
         self.fleet.placing.insert(r.clone(), Instant::now() + super::sync::HOLD);
         self.fleet.placed.insert(r.clone());
     }
+}
+
+/// A widget's filter as chips, `fs` pixels high text: the key faint, the
+/// values bright (`state failed or needs`), an excluding term led by a red
+/// `not`. Empty for no filter.
+pub(super) fn filter_chips(filter: &str, fs: f32) -> Vec<AnyElement> {
+    let t = crate::theme::t();
+    Filter::parse(filter)
+        .chips()
+        .into_iter()
+        .map(|c| {
+            let word = |s: &str, col: u32| div().text_color(rgb(col)).child(crate::remote::clean(s));
+            let mut d = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(fs * 0.35))
+                .px(px(fs * 0.5))
+                .rounded(px(fs * 0.4))
+                .border_1()
+                .border_color(rgb(t.border))
+                .bg(rgb(t.surface_hi))
+                .text_size(px(fs))
+                .line_height(px(fs * 1.5))
+                .whitespace_nowrap();
+            if c.not {
+                d = d.child(word("not", t.err));
+            }
+            if let Some(k) = &c.key {
+                d = d.child(word(k, t.text_faint));
+            }
+            for (i, v) in c.values.iter().enumerate() {
+                if i > 0 {
+                    d = d.child(word("or", t.text_faint));
+                }
+                d = d.child(word(v, t.text));
+            }
+            d.into_any_element()
+        })
+        .collect()
+}
+
+/// The same in little room (a sidebar row): the first term as one chip
+/// whose text ends in … when it doesn't fit, then `+N` for the rest.
+pub(super) fn filter_chips_compact(filter: &str, fs: f32) -> Vec<AnyElement> {
+    let t = crate::theme::t();
+    let chips = Filter::parse(filter).chips();
+    let Some(c) = chips.first() else { return Vec::new() };
+    let mut out = vec![
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(fs * 0.35))
+            .px(px(fs * 0.5))
+            .rounded(px(fs * 0.4))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(rgb(t.surface_hi))
+            .text_size(px(fs))
+            .line_height(px(fs * 1.5))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .when(c.not, |d| d.child(div().flex_none().text_color(rgb(t.err)).child("not")))
+            .children(c.key.as_ref().map(|k| div().flex_none().text_color(rgb(t.text_faint)).child(crate::remote::clean(k))))
+            .child(div().min_w_0().truncate().text_color(rgb(t.text)).child(crate::remote::clean(&c.values.join(" | "))))
+            .into_any_element(),
+    ];
+    if chips.len() > 1 {
+        out.push(div().flex_none().text_size(px(fs)).text_color(rgb(t.text_faint)).child(format!("+{}", chips.len() - 1)).into_any_element());
+    }
+    out
 }
 
 /// 8 of `[a-z0-9]`, from the clock and a counter (a widget's id).

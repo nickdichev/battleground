@@ -208,7 +208,8 @@ impl CanvasView {
         let dim = theme::c(theme::t().text_faint);
         let text = theme::c(theme::t().text);
         let mut out = Vec::new();
-        let row = || div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)));
+        // On the sidebar's grid (`panels::side_row`): nothing to fold, the glyph, the text.
+        let row = || super::panels::side_row().items_center().gap_2().child(super::panels::side_fold_gap());
         let key = |w: &Widget| w.inst.as_ref().or(w.agent.as_ref()).map(|a| a.to_string()).unwrap_or_else(|| w.source.clone());
         let mut ws = self.widgets(false);
         // In the order dragged; else widgets in source order, then agents.
@@ -229,8 +230,6 @@ impl CanvasView {
             place.shown = shown.clone();
             let menu_node = w.node.filter(|_| block);
             let el = row()
-                .when(!block, |d| d.pl(px(24.)))
-                .when(block, |d| d.pl(px(14.)))
                 .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
                 .when_some(menu_node, |d, id| {
                     d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
@@ -240,8 +239,19 @@ impl CanvasView {
                         cx.notify();
                     }))
                 })
-                .child(div().size(px(8.)).flex_none().when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color))
-                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(w.name.clone()))
+                .child(super::panels::side_glyph(div().size(px(if block { 7. } else { 6. })).when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color)))
+                // A widget: what it is, then its filter as chips.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .overflow_hidden()
+                        .child(div().flex_none().whitespace_nowrap().text_color(text).child(inst.map_or_else(|| w.name.clone(), |i| i.title.clone())))
+                        .children(inst.map(|i| super::widgets::filter_chips_compact(&i.filter, 10.)).unwrap_or_default()),
+                )
                 .when(needs > 0, |d| d.child(div().text_color(c(pal::fail())).child(format!("● {needs}"))))
                 .children(count.map(|n| div().text_color(dim).child(format!("{n}"))))
                 .when_some(menu_node, |d, id| {
@@ -273,13 +283,13 @@ impl CanvasView {
         if ws.iter().all(|w| w.inst.is_none()) && !self.fleet.sources.is_empty() {
             out.push(
                 row()
-                    .pl(px(14.))
+                    .child(super::panels::side_glyph("+"))
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
                         v.open_palette_asking(super::palette::Cmd::AddWidget, "Add widget: a source, then a filter if you like");
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child("No widgets here · + Add widget"))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child("No widgets here · Add widget"))
                     .into_any_element(),
             );
         }
@@ -293,13 +303,12 @@ impl CanvasView {
             };
             out.push(
                 row()
-                    .pl(px(14.))
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
                         v.fleet.settings_open = true;
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(div().size(px(8.)).flex_none().rounded(px(2.)).border_1().border_color(dim))
+                    .child(super::panels::side_glyph(div().size(px(7.)).rounded(px(2.)).border_1().border_color(dim)))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(crate::remote::clean(name)))
                     .child(div().text_color(dim).child(state))
                     .into_any_element(),

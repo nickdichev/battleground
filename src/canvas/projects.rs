@@ -441,12 +441,16 @@ impl CanvasView {
                 .items_center()
                 .gap_2()
                 .mx_2()
-                .px_2()
+                .pl(px(2.))
+                .pr_2()
                 .py_1()
                 .rounded(px(4.))
                 .cursor_pointer()
                 .when(here, |d| d.bg(rgb(theme::t().surface_hi)))
                 .hover(|d| d.bg(rgb(theme::t().surface_hi)))
+                // On the sidebar's grid: nothing to fold, no glyph, the name in the text column.
+                .child(super::panels::side_fold_gap())
+                .child(super::panels::side_glyph(div()))
                 .children(field)
                 .when(!renaming, |d| {
                     d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name.clone()))
@@ -476,11 +480,10 @@ impl CanvasView {
                 .into_any_element(),
             );
         }
-        let new_row = div().mx_2().px_2().py_1().rounded(px(4.)).text_color(dim);
+        let new_row = div().flex().items_center().gap_2().mx_2().pl(px(2.)).pr_2().py_1().rounded(px(4.)).text_color(dim).child(super::panels::side_fold_gap());
         out.push(match &self.naming_project {
             Some(text) => new_row
-                .flex()
-                .gap_2()
+                .child(super::panels::side_glyph(div()))
                 .bg(rgb(theme::t().surface_hi))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(bright).child(format!("{text}▏")))
                 .child(div().text_size(px(10.)).child("↩ · esc"))
@@ -494,7 +497,8 @@ impl CanvasView {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .child("+ New project")
+                .child(super::panels::side_glyph("+"))
+                .child("New project")
                 .into_any_element(),
         });
         out

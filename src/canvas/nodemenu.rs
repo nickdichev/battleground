@@ -387,8 +387,7 @@ impl CanvasView {
                     out.push(row(Item::EditCard, if *todo { "Add item" } else { "Edit text" }, ""));
                 }
                 if let Some(w) = self.widget_of_node(n.id) {
-                    let f = if w.filter.is_empty() { "everything".to_string() } else { remote::clean(&w.filter) };
-                    out.push(row(Item::WidgetFilter, "Filter…", &f));
+                    out.push(row(Item::WidgetFilter, if w.filter.is_empty() { "Filter…" } else { "Edit filter…" }, ""));
                     out.push(row(Item::WidgetAdd, "Add another here", ""));
                 }
                 if matches!(n.key, Some(Key::Node(_))) && self.state.is_some() {
@@ -618,7 +617,7 @@ impl CanvasView {
         };
         let x = x.clamp(8., (vw - MENU_W - 8.).max(8.));
         // Room for its rows below it, else it opens upward from there.
-        let room = 30. + 24. * self.menu_rows(m).len() as f32;
+        let room = 30. + 24. * self.menu_rows(m).len() as f32 + if self.widget_of_node(m.node).is_some() { 64. } else { 0. };
         let y = if y + room > vh - STATUS_H { (y - room).max(8.) } else { y }.clamp(8., (vh - STATUS_H - 60.).max(8.));
         let text = theme::c(theme::t().text);
         let dim = theme::c(theme::t().text_faint);
@@ -648,6 +647,40 @@ impl CanvasView {
                     .text_color(dim)
                     .child(h)
                     .child(match m.view { View::Move | View::Project | View::Text => "← Esc", View::Main => "Esc", View::Rename(_) => "Enter · Esc" })
+                    .into_any_element(),
+            );
+        }
+        // A widget: what it shows, its filter as chips.
+        if matches!(m.view, View::Main)
+            && m.extra.is_empty()
+            && let Some(w) = self.widget_of_node(m.node)
+        {
+            let chips = super::widgets::filter_chips(&w.filter, 11.);
+            body.push(
+                div()
+                    .mx(px(4.))
+                    .mt(px(2.))
+                    .mb(px(4.))
+                    .px(px(6.))
+                    .py(px(6.))
+                    .rounded(px(4.))
+                    .bg(rgb(theme::t().bg))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .child(div().text_color(text).child(w.title.clone()))
+                            .child(div().text_color(dim).child(format!("{} shown", w.count))),
+                    )
+                    .child(if chips.is_empty() {
+                        div().text_size(px(11.)).text_color(dim).child("Showing everything").into_any_element()
+                    } else {
+                        div().flex().flex_wrap().gap(px(4.)).children(chips).into_any_element()
+                    })
                     .into_any_element(),
             );
         }
