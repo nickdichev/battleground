@@ -316,14 +316,16 @@ impl CanvasView {
         // This split's camera, whichever split has the keyboard by then.
         let second = self.second_active();
         self.later(cx, wait, move |v, cx| {
-            v.on_pane(second, |v| v.save_camera_now(cx));
+            // A split closed meanwhile: the one left (which may be this one).
+            if v.on_pane(second, |v| v.save_camera_now(cx)).is_none() {
+                v.save_camera_now(cx);
+            }
         });
     }
 
     fn save_camera_now(&mut self, cx: &mut Context<Self>) {
         self.camera_pending = false;
-        let Some(s) = self.state.clone() else { return };
-        if self.maximized.is_some() || self.view_saved.0 == self.camera {
+        if self.state.is_none() || self.maximized.is_some() || self.view_saved.0 == self.camera {
             return;
         }
         // The second split's camera is in `split`.
@@ -331,6 +333,12 @@ impl CanvasView {
             self.save_split(cx);
             return;
         }
+        self.write_camera(cx);
+    }
+
+    /// The first split's camera into `bg-view`, now.
+    pub(super) fn write_camera(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
         self.view_saved = (self.camera, Instant::now());
         let cam = self.camera;
         self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {

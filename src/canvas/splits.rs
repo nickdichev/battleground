@@ -323,11 +323,16 @@ impl CanvasView {
         self.drag = None;
         self.restore_canvas_focus_if_hidden();
         self.status = format!("Split closed · {}", self.project_name(self.project.as_ref()));
+        // A camera save the closed split's timer would have made for this one.
+        self.camera_pending = false;
         // The one left is now the first: its project, camera and panels are
         // the window's.
         if closing_first {
             self.save_prefs(cx);
             self.save_project_view(cx);
+            if self.maximized.is_none() {
+                self.write_camera(cx);
+            }
         }
         self.save_split(cx);
     }
