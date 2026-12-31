@@ -62,9 +62,6 @@ pub fn section_fold(key: &str) -> (String, bool) {
 pub fn group_fold(title: &str) -> (String, bool) {
     (format!("g:{title}"), false)
 }
-pub fn fleet_fold(source: &str) -> (String, bool) {
-    (format!("f:{source}"), false)
-}
 pub fn workspace_fold(key: &battleground_state::RegionKey) -> (String, bool) {
     (format!("w:{key}"), true)
 }

@@ -45,6 +45,8 @@ mod sizes;
 mod sideorder;
 mod splits;
 mod sync;
+mod wfilter;
+mod widgets;
 mod windows;
 mod workspaces;
 mod writes;
@@ -136,6 +138,9 @@ pub struct Node {
     pub lock_workers: bool,
     /// A terminal's own text size in points (`None`: the configured size).
     pub font: Option<f32>,
+    /// The source widget it is drawn in (its header's address): an agent,
+    /// a decision or a deploy card laid out by that widget (`widgets.rs`).
+    pub in_widget: Option<battleground_source::NodeAddr>,
 }
 
 impl Node {
@@ -162,6 +167,7 @@ impl Node {
             minimize_workers: false,
             lock_workers: false,
             font: None,
+            in_widget: None,
         }
     }
 
@@ -235,6 +241,8 @@ enum Drag {
     Region { index: usize, last: Point<f32>, nodes: Vec<usize> },
     /// Resizing a workspace by its corner.
     RegionResize { index: usize },
+    /// Resizing a source widget by its corner (its header node id).
+    WidgetResize { node: usize },
     /// Moving the camera by dragging on the minimap.
     Minimap,
     /// Moving the line between the splits.
@@ -457,7 +465,7 @@ impl FrameStats {
 }
 
 /// The three-dot resize grip in a bottom-right corner.
-fn grip(z: f32) -> gpui::Div {
+pub(super) fn grip(z: f32) -> gpui::Div {
     div()
         .absolute()
         .right_0()
@@ -854,6 +862,16 @@ impl CanvasView {
         }
         let world = self.camera.screen_to_world(screen);
         let Some(i) = self.node_at(world) else {
+            // A source widget's corner: resize it (its contents reflow).
+            if self.maximized.is_none()
+                && ev.button == MouseButton::Left
+                && let Some(node) = self.widget_grip_at(world)
+            {
+                self.clear_selection();
+                self.drag = Some(Drag::WidgetResize { node });
+                cx.notify();
+                return;
+            }
             let handle = if self.maximized.is_none() && ev.button == MouseButton::Left { self.region_handle_at(world) } else { None };
             if let Some((index, zone)) = handle {
                 let selected = self.selected_regions.contains(&index);
@@ -1010,6 +1028,10 @@ impl CanvasView {
                 self.fit_region(index, &[], false);
                 cx.notify();
             }
+            Some(Drag::WidgetResize { node }) => {
+                self.resize_widget_to(node, world);
+                cx.notify();
+            }
             Some(Drag::Minimap) => {
                 self.minimap_drag(screen);
                 cx.notify();
@@ -1114,6 +1136,10 @@ impl CanvasView {
             Some(Drag::RegionResize { index }) => {
                 self.drag = None;
                 self.save_region_frame(index);
+            }
+            Some(Drag::WidgetResize { node }) => {
+                self.drag = None;
+                self.save_widget_extent(node);
             }
             Some(Drag::Divider) => {
                 self.drag = None;
@@ -2032,11 +2058,9 @@ impl CanvasView {
             }
             node_elements.push(self.render_node(i, cx));
         }
+        // Every source widget on this canvas: its frame, header and grip.
         let mut fleet_regions = if maximized.is_some() { Vec::new() } else { self.render_fleet_regions() };
-        // The cards live on the Home canvas, and so does their region.
-        if maximized.is_none() && self.project.is_none() {
-            fleet_regions.extend(self.render_desk_regions());
-            fleet_regions.extend(self.render_deploys_regions());
+        if maximized.is_none() {
             fleet_regions.extend(self.render_release_links());
         }
         let hud = self.render_hud(cx);
@@ -2227,33 +2251,52 @@ impl CanvasView {
         self.camera = Camera { pos, zoom };
     }
 
-    /// Point the camera at the first fleet region (or its cluster `k`) at `zoom`, below the HUD.
+    /// The first widget of a kind: its frame (world units).
+    fn first_widget_rect(&self, kind: widgets::WKind) -> Option<(Point<f32>, gpui::Size<f32>)> {
+        let w = self.fleet.widgets.iter().find(|w| w.kind == kind)?;
+        self.widget_rect(w).map(|(p, s, _)| (p, s))
+    }
+
+    /// Point the camera at the first fleet widget (or its cluster `k`) at `zoom`, below the HUD.
     fn fleet_shot_camera(&mut self, zoom: f32, cluster: Option<usize>) {
         self.flight = None;
         self.size_fleet_nodes();
         self.layout_fleet_boxes();
-        let Some(r) = self.fleet.regions.first() else { return };
-        let at = match cluster.and_then(|k| r.clusters.get(k)) {
+        let Some(w) = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && self.widget_rect(w).is_some_and(|r| r.2 == self.project)) else { return };
+        let Some((pos, _, _)) = self.widget_rect(w) else { return };
+        let boxes = self.fleet.cluster_boxes.get(&w.addr);
+        let at = match cluster.and_then(|k| boxes.and_then(|b| b.get(k))) {
             Some(c) => point(c.pos.x - 20. / zoom, c.pos.y - 80. / zoom),
-            None => point(r.pos.x - 30. / zoom, r.pos.y - 70. / zoom),
+            None => point(pos.x - 30. / zoom, pos.y - 70. / zoom),
         };
         let at = point(at.x - self.sidebar_width() / zoom, at.y);
         self.camera = Camera { pos: at, zoom };
         self.size_fleet_nodes();
     }
 
-    /// Point the camera at the first Desk region at `zoom`.
-    /// Point the camera at the first Deploys region at `zoom`.
+    /// Point the camera at the first Deploys widget at `zoom`.
     fn deploys_shot_camera(&mut self, zoom: f32) {
         self.flight = None;
-        let Some(r) = self.deploys.regions.first() else { return };
-        self.camera = Camera { pos: point(r.pos.x - 30. / zoom - self.sidebar_width() / zoom, r.pos.y - 70. / zoom), zoom };
+        let Some((pos, _)) = self.first_widget_rect(widgets::WKind::Deploys) else { return };
+        self.camera = Camera { pos: point(pos.x - 30. / zoom - self.sidebar_width() / zoom, pos.y - 70. / zoom), zoom };
     }
 
+    /// Point the camera at the first Desk widget at `zoom`.
     fn desk_shot_camera(&mut self, zoom: f32) {
         self.flight = None;
-        let Some(r) = self.desk.regions.first() else { return };
-        self.camera = Camera { pos: point(r.pos.x - 30. / zoom - self.sidebar_width() / zoom, r.pos.y - 70. / zoom), zoom };
+        let Some((pos, _)) = self.first_widget_rect(widgets::WKind::Desk) else { return };
+        self.camera = Camera { pos: point(pos.x - 30. / zoom - self.sidebar_width() / zoom, pos.y - 70. / zoom), zoom };
+    }
+
+    /// A source's first widget, moved to the canvas on screen (top left of
+    /// the view), as dragging it there or ⋯ → Move to project does.
+    fn place_first_widget_here(&mut self, source: &str, cx: &mut Context<Self>) -> Option<()> {
+        let id = self.fleet.widgets.iter().find(|w| w.addr.source == source)?.node;
+        let i = self.node_index(id)?;
+        self.nodes[i].pos = self.camera.screen_to_world(point(self.sidebar_width() + 60., 90.));
+        self.move_node_to_project(id, self.project.clone(), cx);
+        self.size_fleet_nodes();
+        Some(())
     }
 
     pub fn status_line(&self) -> String {
@@ -2744,7 +2787,7 @@ impl CanvasView {
             ("desk", 2) => {
                 // The sidebar's desk row, from far away: the camera flies there.
                 self.camera = Camera { pos: point(-9000., -9000.), zoom: 1.0 };
-                if let Some(src) = self.desk.regions.first().map(|r| r.source.clone()) {
+                if let Some(src) = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Desk).map(|w| w.addr.source.clone()) {
                     self.go_to_block(&src, cx);
                 }
                 Some(("flight", 1000))
@@ -2892,7 +2935,7 @@ impl CanvasView {
                 Some(("dashboard-empty", 1500))
             }
             ("widgets", 2) => {
-                self.place_fleet_here("portal", cx);
+                self.place_first_widget_here("portal", cx)?;
                 Some(("dashboard-placing", 1500))
             }
             ("widgets", 3) => {
@@ -2907,12 +2950,10 @@ impl CanvasView {
                 let p = self.projects.iter().find(|(_, n)| n == "Dashboard")?.0.clone();
                 self.switch_project(Some(p), cx);
                 // An agent dragged out of the block: placed on its own.
-                let ai = self.block_index("portal")?;
-                let b = self.fleet.regions.iter().find(|r| r.source == "portal")?.clone();
-                let i = self.nodes.iter().position(|n| matches!(&n.kind, NodeKind::Source { node } if node.path == "agent/o11y-triage"))?;
-                let _ = ai;
+                let (bpos, bsize) = self.first_widget_rect(widgets::WKind::Fleet)?;
+                let i = self.nodes.iter().position(|n| n.in_widget.is_some() && matches!(&n.kind, NodeKind::Source { node } if node.path == "agent/o11y-triage"))?;
                 let n = &mut self.nodes[i];
-                n.pos = point(b.pos.x + b.size.width + 160., b.pos.y + 120.);
+                n.pos = point(bpos.x + bsize.width + 160., bpos.y + 120.);
                 self.save_layout(i);
                 Some(("agent-out", 1500))
             }
@@ -2964,8 +3005,42 @@ impl CanvasView {
                 self.go_to_block("portal", cx);
                 Some(("sidebar-jump", 1500))
             }
+            ("widgets", 14) => {
+                // A second portal widget on the Dashboard, filtered to a host.
+                let host = self.fleet.viz.get("portal")?.agents.first()?.host.clone();
+                self.add_widget("portal", &format!("host:{host}"), cx);
+                Some(("second-widget", 1500))
+            }
+            ("widgets", 15) => {
+                let id = self.fleet.widgets.iter().find(|w| !w.filter.is_empty())?.node;
+                self.go_to_widget_node(id, cx);
+                Some(("second-widget-filtered", 1500))
+            }
+            ("widgets", 16) => {
+                // The first widget made narrow by its corner: its clusters wrap.
+                let w = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && w.filter.is_empty())?.clone();
+                let (pos, _, _) = self.widget_rect(&w)?;
+                self.go_to_widget_node(w.node, cx);
+                self.flight = None;
+                self.drag = Some(Drag::WidgetResize { node: w.node });
+                self.resize_widget_to(w.node, point(pos.x + 900., pos.y + 400.));
+                self.drag = None;
+                self.save_widget_extent(w.node);
+                self.go_to_widget_node(w.node, cx);
+                Some(("resized-narrow", 1500))
+            }
+            ("widgets", 17) => {
+                // ⋯ → Filter… on the narrow one: only failures.
+                let w = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && w.filter.is_empty())?.addr.clone();
+                self.set_widget_filter(&w, "state:failed|needs|live");
+                Some(("filtered-state", 1500))
+            }
             ("widgets2", 0) => {
                 self.size_fleet_nodes();
+                eprintln!(
+                    "widgets2: {}",
+                    self.fleet.widgets.iter().map(|w| format!("{} [{}] {:.0}×{:.0} on {}", w.addr, w.filter, w.size.width, w.size.height, self.widget_rect(w).map(|r| self.project_name(r.2.as_ref())).unwrap_or_default())).collect::<Vec<_>>().join("; ")
+                );
                 Some(("restarted", 1500))
             }
             ("widgets2", 1) => {

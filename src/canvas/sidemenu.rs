@@ -26,8 +26,6 @@ pub enum SideItem {
     Group(String),
     /// A machine (its name).
     Machine(String),
-    /// A source's fleet (the source).
-    Fleet(String),
 }
 
 /// What a menu row does.
@@ -60,7 +58,6 @@ impl SideItem {
             SideItem::Section(_) => "section",
             SideItem::Group(_) => "group",
             SideItem::Machine(_) => "machine",
-            SideItem::Fleet(_) => "fleet",
         }
     }
 
@@ -69,7 +66,6 @@ impl SideItem {
         match self {
             SideItem::Section(k) => Some(sidefold::section_fold(k)),
             SideItem::Group(t) => Some(sidefold::group_fold(t)),
-            SideItem::Fleet(s) => Some(sidefold::fleet_fold(s)),
             SideItem::Workspace(k) => Some(sidefold::workspace_fold(k)),
             _ => None,
         }
@@ -100,7 +96,7 @@ impl CanvasView {
             SideItem::Workspace(k) => self.regions.iter().find(|r| &r.key == k).map(|r| r.label.clone()).unwrap_or_default(),
             SideItem::Section(k) => SECTIONS.iter().find(|s| s.0 == *k).map_or(k.to_string(), |s| s.1.to_string()),
             SideItem::Group(t) => t.clone(),
-            SideItem::Machine(m) | SideItem::Fleet(m) => m.clone(),
+            SideItem::Machine(m) => m.clone(),
         }
     }
 
@@ -151,8 +147,6 @@ impl CanvasView {
             Act::Fold => match (&m.item, folded) {
                 (SideItem::Workspace(_), true) => ("Show what is in it".into(), "", false),
                 (SideItem::Workspace(_), false) => ("Hide what is in it".into(), "", false),
-                (SideItem::Fleet(_), true) => ("Show its agents".into(), "", false),
-                (SideItem::Fleet(_), false) => ("Hide its agents".into(), "", false),
                 (_, true) => ("Unfold".into(), "click", false),
                 (_, false) => ("Fold".into(), "click", false),
             },

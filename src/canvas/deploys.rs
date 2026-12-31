@@ -1,14 +1,16 @@
 //! A Deploys source's records on the canvas (`docs/design/deploys.md`):
-//! deploy-control's targets as status cards in a "Deploys" region under the
-//! Fleet and Desk regions, each unfinished deployment as a step-list node
-//! beside its target. Nodes show buttons for the actions their record lists
+//! deploy-control's targets as status cards in deploys widgets
+//! (`widgets.rs`), each unfinished deployment as a step-list node beside its
+//! target. A widget's filter picks targets by name, `env:`, `owner:`,
+//! `state:` (deploying, flagged, idle) and `observed:`, and with `kind:` the
+//! deployments shown. Nodes show buttons for the actions their record lists
 //! (`deploys_act.rs`, protocol D2); a promotion's Review button opens its
 //! approval page in the browser, where the passkey ceremony is.
 //!
 //! - **One row per target**, production first: its card, then its unfinished
 //!   deployments (and any finished one `bgr open` asked for, until closed).
-//!   Recomputed from the source's model; a node the user moved keeps its
-//!   place until the app restarts.
+//!   Recomputed from the source's model; deployments wrap under one another
+//!   when the widget is narrower than the row.
 //! - **Cards say only what the records say**: the observation and its age
 //!   (stale after 15 minutes, unknown when nothing was recorded), the last
 //!   deployment and who asked, the recorded waits (an empty list promises
@@ -20,17 +22,15 @@
 //!   a failure that is still its target's latest and a refused request
 //!   after. A flag that arrives by push also raises a toast.
 
-use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use battleground_source::deploys::short;
-use battleground_source::{DeployRecord, Deployment, NodeAddr, Promotion, Request, Source, Step, Target, text};
+use battleground_source::{DeployRecord, Deployment, NodeAddr, Promotion, Request, Step, Target, text};
 use serde_json::json;
-use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, Point, Size, div, point, prelude::*, px, rgb, size};
+use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
 use super::fleetviz::{MONO, pal};
-use super::{CanvasView, Node, NodeKind};
-use crate::camera::CameraFlight;
+use super::{CanvasView, Node};
 use crate::theme::Tone;
 
 /// A target card and a deployment node, in world units.
@@ -38,9 +38,7 @@ pub const CARD_W: f32 = 470.;
 pub const CARD_H: f32 = 320.;
 pub const DEPLOY_W: f32 = 430.;
 pub const DEPLOY_H: f32 = 320.;
-const GAP: f32 = 28.;
-const PAD: f32 = 30.;
-const LABEL_H: f32 = 40.;
+pub const GAP: f32 = 28.;
 /// Requests listed on a staging card.
 const REQUESTS_SHOWN: usize = 5;
 
@@ -52,30 +50,14 @@ fn now_secs() -> f64 {
     super::fleet::now_secs()
 }
 
-/// One Deploys source's region (world units).
-#[derive(Clone, Debug)]
-pub struct DeploysRegion {
-    pub source: String,
-    pub pos: Point<f32>,
-    pub size: Size<f32>,
-    pub label: String,
-    pub down: bool,
-    pub fenced: bool,
-    pub deploying: usize,
-    pub flagged: usize,
-}
-
 #[derive(Default)]
 pub struct Deploys {
-    pub regions: Vec<DeploysRegion>,
-    /// Where each node was last put: one elsewhere was moved by the user.
-    pub placed: HashMap<NodeAddr, Point<f32>>,
     /// Finished deployments `bgr open` showed, until their node is closed.
     pub opened: Vec<NodeAddr>,
 }
 
 /// A deployment's state as a tone: final ok, final bad, in progress, held.
-fn deployment_tone(d: &Deployment) -> Tone {
+pub(super) fn deployment_tone(d: &Deployment) -> Tone {
     match d.state.as_str() {
         "succeeded" => Tone::Ok,
         "failed" | "needs_revalidation" => Tone::Err,
@@ -95,82 +77,14 @@ fn step_color(s: &Step) -> u32 {
     }
 }
 
-/// Production first, then by name.
-fn order(targets: &mut [Target]) {
-    targets.sort_by(|a, b| b.is_production().cmp(&a.is_production()).then_with(|| a.name.cmp(&b.name)));
-}
-
 impl CanvasView {
     pub(super) fn is_deploys(&self, src: &str) -> bool {
         self.fleet_source(src).is_some_and(|s| s.topic() == "deploys")
     }
 
-    /// The Deploys sources.
-    pub(super) fn deploys_sources(&self) -> Vec<std::sync::Arc<dyn Source>> {
-        self.fleet.sources.iter().filter(|s| s.topic() == "deploys").cloned().collect()
-    }
-
-    /// Lay the targets out from `origin` down and add the addresses kept to
-    /// `want`. Returns the bottom.
-    pub(super) fn sync_deploys(&mut self, origin: Point<f32>, want: &mut HashSet<NodeAddr>) -> f32 {
-        let mut y = origin.y;
-        let mut regions = Vec::new();
-        for src in self.deploys_sources() {
-            let name = src.name().to_string();
-            let Some(m) = self.fleet_model(&name) else { continue };
-            let mut targets: Vec<Target> = m.targets.values().cloned().collect();
-            order(&mut targets);
-            let top = y;
-            let row_top = top + LABEL_H + 12.;
-            let mut widest = 0usize;
-            for (k, t) in targets.iter().enumerate() {
-                let row_y = row_top + k as f32 * (CARD_H + GAP);
-                let addr = NodeAddr::new(&name, &t.id);
-                want.insert(addr.clone());
-                let tone = self.target_tone(&m, t);
-                self.upsert_deploy_node(&addr, crate::remote::clean(&t.name), tone, point(origin.x + PAD, row_y), size(CARD_W, CARD_H));
-                let shown: Vec<Deployment> = m
-                    .deployments_of(&t.name)
-                    .into_iter()
-                    .filter(|d| !d.is_final() || self.deploys.opened.iter().any(|o| o.source == name && o.path == d.id))
-                    .cloned()
-                    .collect();
-                for (j, d) in shown.iter().enumerate() {
-                    let a = NodeAddr::new(&name, &d.id);
-                    want.insert(a.clone());
-                    let at = point(origin.x + PAD + CARD_W + GAP + j as f32 * (DEPLOY_W + GAP), row_y);
-                    let title = crate::remote::clean(&format!("{} {} · {}", d.deployment_kind, t.name, d.commit.as_deref().map(short).unwrap_or("")));
-                    self.upsert_deploy_node(&a, title, deployment_tone(d), at, size(DEPLOY_W, DEPLOY_H));
-                }
-                widest = widest.max(shown.len());
-            }
-            let rows = targets.len().max(1);
-            let w = 2. * PAD + CARD_W + widest as f32 * (DEPLOY_W + GAP);
-            let h = LABEL_H + 12. + rows as f32 * (CARD_H + GAP) - GAP + PAD;
-            let down = !matches!(src.status(), battleground_source::Status::Connected);
-            let label = format!("{name} · deploys · {}", if down { src.status().describe() } else { src.describe() });
-            regions.push(DeploysRegion {
-                source: name,
-                pos: point(origin.x, top),
-                size: size(w.max(560.), h),
-                label,
-                down,
-                fenced: m.fenced,
-                deploying: m.deployments.values().filter(|d| !d.is_final()).count(),
-                flagged: m.deploy_attention().len(),
-            });
-            y = top + h + 80.;
-        }
-        self.deploys.regions = regions;
-        // An opened deployment the model no longer has (pruned, a source gone) closes.
-        self.deploys.opened.retain(|a| want.contains(a));
-        self.deploys.placed.retain(|a, _| want.contains(a));
-        y
-    }
-
     /// A target card's accent: flagged work (red), deploying (blue), a fresh
     /// coherent observation (green), else faint.
-    fn target_tone(&self, m: &battleground_source::Model, t: &Target) -> Tone {
+    pub(super) fn target_tone(&self, m: &battleground_source::Model, t: &Target) -> Tone {
         let flagged = m.deployments_of(&t.name).iter().any(|d| d.attention.is_some()) || m.promotions_of(&t.name).iter().any(|p| p.attention.is_some());
         if flagged {
             Tone::Err
@@ -181,27 +95,6 @@ impl CanvasView {
         } else {
             Tone::TextFaint
         }
-    }
-
-    fn upsert_deploy_node(&mut self, addr: &NodeAddr, title: String, accent: Tone, at: Point<f32>, sz: Size<f32>) {
-        if let Some(i) = self.fleet.nodes.get(addr).and_then(|id| self.node_index(*id)) {
-            let moved = self.deploys.placed.get(addr).is_some_and(|p| *p != self.nodes[i].pos);
-            let n = &mut self.nodes[i];
-            n.title = title;
-            n.accent = accent;
-            if !moved {
-                n.pos = at;
-                self.deploys.placed.insert(addr.clone(), at);
-            }
-            return;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut n = Node::new(id, title, NodeKind::Source { node: addr.clone() }, at, sz, accent);
-        n.badge = Some(addr.source.clone());
-        self.nodes.push(n);
-        self.fleet.nodes.insert(addr.clone(), id);
-        self.deploys.placed.insert(addr.clone(), at);
     }
 
     /// The deploy node behind a canvas node, and its source's model.
@@ -267,12 +160,12 @@ impl CanvasView {
             self.sync_fleet();
         }
         let at = if addr.kind() == "deployment" { addr.clone() } else { NodeAddr::new(&addr.source, target.as_deref().unwrap_or("")) };
-        match self.fleet.nodes.get(&at).copied().filter(|id| self.node_index(*id).is_some()) {
+        match self.source_node_index(&at).map(|i| self.nodes[i].id) {
             Some(id) => {
                 self.fly_to_node(id, cx);
                 self.status = format!("{addr}");
             }
-            None => self.status = format!("{addr}: not in the source's snapshot (`bgr read {addr}`)"),
+            None => self.status = format!("{addr}: not in the source's snapshot, or no deploys widget shows it (`bgr read {addr}`)"),
         }
     }
 
@@ -280,32 +173,12 @@ impl CanvasView {
     pub(super) fn close_deploy_node(&mut self, node_id: usize) {
         let Some(addr) = self.node_index(node_id).and_then(|i| self.source_node_of(&self.nodes[i]).cloned()) else { return };
         self.deploys.opened.retain(|a| a != &addr);
-        self.fleet.nodes.remove(&addr);
-        self.remove_node(node_id);
+        self.sync_fleet_nodes();
     }
 
     /// Whether this node is a deployment `bgr open` opened (it has a ×).
     pub(super) fn is_opened_deploy(&self, n: &Node) -> bool {
         self.source_node_of(n).is_some_and(|a| self.deploys.opened.contains(a))
-    }
-
-    /// Fly to a Deploys source's region. False when the source is no Deploys source.
-    pub(super) fn go_to_deploys(&mut self, source: &str, cx: &mut Context<Self>) -> bool {
-        if !self.is_deploys(source) {
-            return false;
-        }
-        let Some((pos, area)) = self.deploys.regions.iter().find(|r| r.source == source).map(|r| (r.pos, r.size)) else {
-            self.status = format!("{}: not connected yet", crate::remote::clean(source));
-            return true;
-        };
-        self.restore_maximized();
-        if self.project.is_some() {
-            self.switch_project(None, cx);
-        }
-        let target = self.framing(point(pos.x - 40., pos.y - 40.), (area.width + 80., area.height + 80.));
-        self.flight = Some(CameraFlight::new(self.camera, target));
-        self.status = format!("{} deploys", crate::remote::clean(source));
-        true
     }
 
     /// A pushed record: a flag it newly carries raises a toast. `before` is
@@ -342,49 +215,6 @@ impl CanvasView {
             at: Instant::now(),
             head: Some(head),
         });
-    }
-
-    /// The Deploys regions, under the nodes.
-    pub(super) fn render_deploys_regions(&self) -> Vec<AnyElement> {
-        let z = self.camera.zoom;
-        let accent = c(pal::accent());
-        let mut out = Vec::new();
-        for r in &self.deploys.regions {
-            let p = self.camera.world_to_screen(r.pos);
-            let mut summary = vec![(format!("{} deploying", r.deploying), pal::dim())];
-            if r.flagged > 0 {
-                summary.push((format!("{} need you", r.flagged), pal::fail()));
-            }
-            if r.fenced {
-                summary.push(("restore fence holds".into(), pal::timeout()));
-            }
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(p.x))
-                    .top(px(p.y))
-                    .w(px(r.size.width * z))
-                    .h(px(r.size.height * z))
-                    .rounded(px(14. * z))
-                    .bg(c(pal::canvas()).opacity(if r.down { 0.35 } else { 0.7 }))
-                    .border_1()
-                    .border_color(accent.opacity(0.3))
-                    .child(
-                        div()
-                            .h(px(LABEL_H * z))
-                            .px(px(14. * z))
-                            .flex()
-                            .items_center()
-                            .gap(px(10. * z))
-                            .font_family(MONO)
-                            .text_size(px((13. * z).max(9.)))
-                            .child(div().text_color(if r.down { c(pal::fail()) } else { accent }).truncate().child(crate::remote::clean(&r.label)))
-                            .children(summary.into_iter().map(|(t, col)| div().flex_none().text_color(c(col)).child(t))),
-                    )
-                    .into_any_element(),
-            );
-        }
-        out
     }
 
     /// A deploy node's body: a target's status card or a deployment's steps.

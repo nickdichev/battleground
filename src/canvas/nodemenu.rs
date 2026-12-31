@@ -67,6 +67,11 @@ enum Item {
     Close,
     /// A card, deleted for good (Close archives it).
     DeleteCard,
+    /// A widget's filter, typed in the palette.
+    WidgetFilter,
+    /// Another widget of the same source (and filter) on this canvas.
+    WidgetAdd,
+    WidgetRemove,
     /// `None`: no workspace (the project on screen, or the node's
     /// machine's home on the Inbox).
     Region(Option<RegionKey>),
@@ -381,6 +386,11 @@ impl CanvasView {
                 if let (Some(_), NodeKind::Card { todo, .. }) = (&n.card, &n.kind) {
                     out.push(row(Item::EditCard, if *todo { "Add item" } else { "Edit text" }, ""));
                 }
+                if let Some(w) = self.widget_of_node(n.id) {
+                    let f = if w.filter.is_empty() { "everything".to_string() } else { remote::clean(&w.filter) };
+                    out.push(row(Item::WidgetFilter, "Filter…", &f));
+                    out.push(row(Item::WidgetAdd, "Add another here", ""));
+                }
                 if matches!(n.key, Some(Key::Node(_))) && self.state.is_some() {
                     out.push(row(Item::Move, "Move to workspace", "▸"));
                     out.push(row(Item::MoveProject, "Move to project", "▸"));
@@ -394,6 +404,9 @@ impl CanvasView {
                         r.danger = true;
                     }
                     out.push(r);
+                }
+                if self.widget_of_node(n.id).is_some() {
+                    out.push(row(Item::WidgetRemove, "Remove widget", ""));
                 }
                 if n.card.is_some() {
                     out.push(Row { item: Item::DeleteCard, label: "Delete for good".into(), right: String::new(), danger: true });
@@ -501,6 +514,17 @@ impl CanvasView {
             Item::DeleteCard => {
                 self.node_menu = None;
                 self.delete_cards(vec![node], cx);
+            }
+            Item::WidgetFilter => self.ask_widget_filter(node),
+            Item::WidgetAdd => {
+                self.node_menu = None;
+                if let Some(w) = self.widget_of_node(node).cloned() {
+                    self.add_widget(&w.addr.source, &w.filter, cx);
+                }
+            }
+            Item::WidgetRemove => {
+                self.node_menu = None;
+                self.remove_widget(node);
             }
             Item::Region(key) => {
                 self.node_menu = None;

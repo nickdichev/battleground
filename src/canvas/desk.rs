@@ -1,12 +1,12 @@
 //! A Desk source's items on the canvas (`docs/design/desk.md`): agent-desk's
-//! decision queue as cards in a "Desk" region under the Fleet regions, each
-//! answerable in place. The app connects without a token, so through
+//! decision queue as cards in desk widgets (`widgets.rs`), each answerable
+//! in place. The app connects without a token, so through
 //! Tailscale Serve it is the queue's owner (agent-desk KTD13).
 //!
 //! - **One card per active item** (open or sent back), urgent first, then the
-//!   oldest, in a grid. Nothing is stored: the grid is recomputed from the
-//!   source's model, and a card the user moved keeps its place until the app
-//!   restarts.
+//!   oldest, in a grid as wide as the widget. Nothing is stored but the
+//!   widget: the grid is recomputed from the source's model and the
+//!   widget's filter.
 //! - **Answers are held for 5 s** with Undo (as the web inbox does): a click
 //!   or a key makes a hold; only when it runs out is the `answer` action
 //!   sent. Another answer on the same item replaces the hold; one on another
@@ -23,23 +23,21 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use battleground_source::{Item, NodeAddr, Source, text};
-use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, Point, Size, div, point, prelude::*, px, rgb, size};
+use battleground_source::{Item, NodeAddr, text};
+use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 
 use super::fleetviz::{MONO, pal};
 use super::palette::Cmd;
-use super::{CanvasView, Node, NodeKind};
-use crate::camera::CameraFlight;
+use super::{CanvasView, Node};
 use crate::theme::Tone;
 
 /// A card, in world units.
 pub const ITEM_W: f32 = 470.;
 pub const ITEM_H: f32 = 430.;
-const GAP: f32 = 28.;
-const COLS: usize = 3;
-const PAD: f32 = 30.;
-const LABEL_H: f32 = 40.;
+pub const GAP: f32 = 28.;
+/// Columns of cards in a desk widget with no width of its own.
+pub const COLS: usize = 3;
 /// How long an answer is held before it is sent.
 pub const HOLD: Duration = Duration::from_secs(5);
 /// How long the app waits for an action's reply.
@@ -61,27 +59,12 @@ pub struct Held {
     pub generation: u64,
 }
 
-/// One Desk source's region (world units).
-#[derive(Clone, Debug)]
-pub struct DeskRegion {
-    pub source: String,
-    pub pos: Point<f32>,
-    pub size: Size<f32>,
-    pub label: String,
-    pub down: bool,
-    pub open: usize,
-    pub to_answer: usize,
-}
-
 #[derive(Default)]
 pub struct Desk {
-    pub regions: Vec<DeskRegion>,
     pub held: Option<Held>,
     generation: u64,
     /// The item the palette's ask line is typing for.
     pub asking: Option<NodeAddr>,
-    /// Where each card was last put: a card elsewhere was moved by the user.
-    pub placed: HashMap<NodeAddr, Point<f32>>,
     /// Items with an answer on its way.
     pub busy: HashSet<NodeAddr>,
     /// The last reply per item, shown on its card.
@@ -106,7 +89,7 @@ fn form_label(args: &Value, i: Option<&Item>) -> String {
     }
 }
 
-fn urgency_tone(u: &str) -> Tone {
+pub(super) fn urgency_tone(u: &str) -> Tone {
     match u {
         "urgent" => Tone::Err,
         "low" => Tone::TextFaint,
@@ -130,74 +113,6 @@ fn now_secs() -> f64 {
 impl CanvasView {
     fn is_desk(&self, src: &str) -> bool {
         self.fleet_source(src).is_some_and(|s| s.topic() == "queue")
-    }
-
-    /// The Desk sources.
-    pub(super) fn desk_sources(&self) -> Vec<std::sync::Arc<dyn Source>> {
-        self.fleet.sources.iter().filter(|s| s.topic() == "queue").cloned().collect()
-    }
-
-    /// Lay the cards out from `origin` down (under the Fleet regions), and
-    /// add the addresses kept to `want`. Returns the bottom.
-    pub(super) fn sync_desk(&mut self, origin: Point<f32>, want: &mut HashSet<NodeAddr>) -> f32 {
-        let mut y = origin.y;
-        let mut regions = Vec::new();
-        for src in self.desk_sources() {
-            let name = src.name().to_string();
-            let Some(m) = self.fleet_model(&name) else { continue };
-            let items: Vec<Item> = m.active_items().into_iter().cloned().collect();
-            let top = y;
-            let row_top = top + LABEL_H + 12.;
-            for (k, it) in items.iter().enumerate() {
-                let addr = NodeAddr::new(&name, &it.id);
-                want.insert(addr.clone());
-                let at = point(origin.x + PAD + (k % COLS) as f32 * (ITEM_W + GAP), row_top + (k / COLS) as f32 * (ITEM_H + GAP));
-                self.upsert_item_node(&addr, it, at);
-            }
-            let rows = items.len().div_ceil(COLS).max(1);
-            let cols = items.len().clamp(1, COLS);
-            let w = 2. * PAD + cols as f32 * ITEM_W + (cols - 1) as f32 * GAP;
-            let h = LABEL_H + 12. + rows as f32 * (ITEM_H + GAP) - GAP + PAD;
-            let down = !matches!(src.status(), battleground_source::Status::Connected);
-            let label = format!("{name} · decisions · {}", if down { src.status().describe() } else { src.describe() });
-            regions.push(DeskRegion { source: name, pos: point(origin.x, top), size: size(w.max(560.), h), label, down, open: items.len(), to_answer: items.iter().filter(|i| i.needs_answer()).count() });
-            y = top + h + 80.;
-        }
-        self.desk.regions = regions;
-        // A held answer whose item went (answered elsewhere, withdrawn): dropped.
-        if let Some(h) = &self.desk.held
-            && !want.contains(&h.item)
-        {
-            self.status = format!("{}: no longer open; the held answer was not sent", h.item);
-            self.desk.held = None;
-        }
-        self.desk.placed.retain(|a, _| want.contains(a));
-        y
-    }
-
-    /// Add or update an item's card: put in its grid slot unless the user
-    /// moved it.
-    fn upsert_item_node(&mut self, addr: &NodeAddr, it: &Item, at: Point<f32>) {
-        let accent = urgency_tone(&it.urgency);
-        let title = crate::remote::clean(&it.title);
-        if let Some(i) = self.fleet.nodes.get(addr).and_then(|id| self.node_index(*id)) {
-            let moved = self.desk.placed.get(addr).is_some_and(|p| *p != self.nodes[i].pos);
-            let n = &mut self.nodes[i];
-            n.title = title;
-            n.accent = if it.state == "sent_back" { Tone::TextFaint } else { accent };
-            if !moved {
-                n.pos = at;
-                self.desk.placed.insert(addr.clone(), at);
-            }
-            return;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut n = Node::new(id, title, NodeKind::Source { node: addr.clone() }, at, size(ITEM_W, ITEM_H), accent);
-        n.badge = Some(addr.source.clone());
-        self.nodes.push(n);
-        self.fleet.nodes.insert(addr.clone(), id);
-        self.desk.placed.insert(addr.clone(), at);
     }
 
     /// The item behind a canvas node.
@@ -363,76 +278,13 @@ impl CanvasView {
 
     /// `bgr open desk:item/<id>`: fly to its card.
     pub(super) fn fly_to_item(&mut self, item: &NodeAddr, cx: &mut Context<Self>) {
-        match self.fleet.nodes.get(item).copied().filter(|id| self.node_index(*id).is_some()) {
+        match self.source_node_index(item).map(|i| self.nodes[i].id) {
             Some(id) => {
                 self.fly_to_node(id, cx);
                 self.status = format!("{item}");
             }
-            None => self.status = format!("{item}: not open on the desk (answered, or not yours)"),
+            None => self.status = format!("{item}: not in any desk widget (answered, not yours, or filtered out)"),
         }
-    }
-
-    /// Fly to a Desk source's region, on the Home canvas. False when the
-    /// source is no desk.
-    pub(super) fn go_to_desk(&mut self, source: &str, cx: &mut Context<Self>) -> bool {
-        if !self.is_desk(source) {
-            return false;
-        }
-        let Some((pos, area)) = self.desk.regions.iter().find(|r| r.source == source).map(|r| (r.pos, r.size)) else {
-            self.status = format!("{}: not connected yet", crate::remote::clean(source));
-            return true;
-        };
-        self.restore_maximized();
-        if self.project.is_some() {
-            self.switch_project(None, cx);
-        }
-        let target = self.framing(point(pos.x - 40., pos.y - 40.), (area.width + 80., area.height + 80.));
-        self.flight = Some(CameraFlight::new(self.camera, target));
-        self.status = format!("{} decisions", crate::remote::clean(source));
-        true
-    }
-
-    /// The Desk regions, under the nodes.
-    pub(super) fn render_desk_regions(&self) -> Vec<AnyElement> {
-        let z = self.camera.zoom;
-        let accent = c(pal::accent());
-        let mut out = Vec::new();
-        for r in &self.desk.regions {
-            let p = self.camera.world_to_screen(r.pos);
-            let mut summary = vec![(format!("{} open", r.open), pal::dim())];
-            if r.to_answer > 0 {
-                summary.push((format!("{} for you", r.to_answer), pal::fail()));
-            }
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(p.x))
-                    .top(px(p.y))
-                    .w(px(r.size.width * z))
-                    .h(px(r.size.height * z))
-                    .rounded(px(14. * z))
-                    .bg(c(pal::canvas()).opacity(if r.down { 0.35 } else { 0.7 }))
-                    .border_1()
-                    .border_color(accent.opacity(0.3))
-                    .child(
-                        div()
-                            .h(px(LABEL_H * z))
-                            .px(px(14. * z))
-                            .flex()
-                            .items_center()
-                            .gap(px(10. * z))
-                            .font_family(MONO)
-                            .text_size(px((13. * z).max(9.)))
-                            .child(div().text_color(if r.down { c(pal::fail()) } else { accent }).truncate().child(crate::remote::clean(&r.label)))
-                            .children(summary.into_iter().map(|(t, col)| div().flex_none().text_color(c(col)).child(t))),
-                    )
-                    .when(r.open == 0, |d| {
-                        d.child(div().px(px(14. * z)).pt(px(20. * z)).font_family(MONO).text_size(px(13. * z)).text_color(c(pal::faint())).child("Nothing is waiting on you."))
-                    })
-                    .into_any_element(),
-            );
-        }
-        out
     }
 
     /// An item card's body: what is asked, the options, the recommendation,

@@ -93,9 +93,12 @@ impl CanvasView {
 
     pub(super) fn attention_queue(&self) -> Vec<usize> {
         let user_blocked = self.parked_nodes();
+        // A source's thing shown in several widgets is queued once.
+        let primaries = self.source_primaries();
         queue(
             self.nodes
                 .iter()
+                .filter(|n| self.source_node_of(n).is_none() || primaries.contains(&n.id))
                 .filter_map(|n| {
                     // A source's failed run: after blocked terminals, by when it ended.
                     // A decision waiting on you: urgent ones (or with a deadline, or

@@ -5,7 +5,7 @@
 //! [`FleetViz`] computed once per change (`fleet.rs`) and paints; strips
 //! and heat grids are quads in a `canvas`, not elements.
 
-use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, FleetViz, State};
+use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, State};
 use battleground_source::{NodeAddr, text};
 use gpui::{
     AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill,
@@ -199,8 +199,8 @@ impl CanvasView {
         let (w, h) = (n.size.width * z, n.size.height * z);
         let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
         let id = n.id;
-        if addr.path == fleet::FLEET_PATH {
-            // A block's header: drawn by its region box; here only its ⋯.
+        if super::widgets::is_widget_path(&addr.path) {
+            // A widget's header: drawn by its frame; here only its ⋯.
             return div()
                 .absolute()
                 .left(px(p.x))
@@ -239,7 +239,7 @@ impl CanvasView {
                 .into_any_element();
         };
         let focused = self.focused_node == Some(n.id) || self.selected.contains(&n.id);
-        let down = self.fleet.regions.iter().any(|r| r.source == addr.source && r.down);
+        let down = self.fleet_source(&addr.source).is_none_or(|s| !matches!(s.status(), battleground_source::Status::Connected));
         let attn = a.needs.is_some() && self.source_attention(n).is_some();
         let root = div().absolute().left(px(p.x)).top(px(p.y)).w(px(w)).h(px(h)).when(down, |d| d.opacity(0.45));
         let el = match level(z) {
@@ -437,60 +437,62 @@ impl CanvasView {
             )
     }
 
-    /// The Fleet regions and their clusters, under the nodes.
+    /// The widgets on this canvas, under the nodes: each frame, its header
+    /// (label, summary, a fleet's KPI row), a fleet's cluster boxes, and
+    /// the resize grip in its corner.
     pub(super) fn render_fleet_regions(&mut self) -> Vec<AnyElement> {
         self.layout_fleet_boxes();
         let z = self.camera.zoom;
         let lvl = level(z);
         let accent = c(pal::accent());
         let mut out = Vec::new();
-        for r in self.fleet.regions.iter().filter(|r| r.project == self.project) {
-            let picked = self.focused_node == Some(r.anchor) || self.selected.contains(&r.anchor);
-            let p = self.camera.world_to_screen(r.pos);
-            let v = self.fleet.viz.get(&r.source).cloned();
+        let resizing = self.fleet.resizing.map(|(id, _)| id);
+        for w in &self.fleet.widgets {
+            let Some((pos, sz, project)) = self.widget_rect(w) else { continue };
+            if project != self.project {
+                continue;
+            }
+            let picked = self.focused_node == Some(w.node) || self.selected.contains(&w.node) || resizing == Some(w.node);
+            let p = self.camera.world_to_screen(pos);
             let mut region = div()
                 .absolute()
                 .left(px(p.x))
                 .top(px(p.y))
-                .w(px(r.size.width * z))
-                .h(px(r.size.height * z))
+                .w(px(sz.width * z))
+                .h(px(sz.height * z))
                 .rounded(px(14. * z))
-                .bg(c(pal::canvas()).opacity(if r.down { 0.35 } else { 0.7 }))
+                .bg(c(pal::canvas()).opacity(if w.down { 0.35 } else { 0.7 }))
                 .border_1()
                 .border_color(accent.opacity(if picked { 0.8 } else { 0.3 }))
                 .flex()
                 .flex_col()
                 .overflow_hidden();
-            let summary = v.as_ref().map(|v| {
-                let mut s = Vec::new();
-                if v.kpis.live > 0 {
-                    s.push((format!("{} live", v.kpis.live), pal::run()));
-                }
-                if v.kpis.needs > 0 {
-                    s.push((format!("{} ✗ need you", v.kpis.needs), pal::fail()));
-                }
-                s
-            });
             region = region.child(
                 div()
                     .h(px(fleet::LABEL_H * z))
                     .flex_none()
                     .px(px(14. * z))
+                    .pr(px(40. * z))
                     .flex()
                     .items_center()
                     .gap(px(10. * z))
                     .font_family(MONO)
                     .text_size(px((13. * z).max(9.)))
-                    .child(div().text_color(if r.down { c(pal::fail()) } else { accent }).truncate().child(crate::remote::clean(&r.label)))
-                    .children(summary.into_iter().flatten().map(|(t, col)| div().flex_none().text_color(c(col)).child(t))),
+                    .child(div().text_color(if w.down { c(pal::fail()) } else { accent }).truncate().child(crate::remote::clean(&format!("{} · {}", w.label, w.status))))
+                    .children(w.summary.iter().map(|(t, col)| div().flex_none().text_color(c(*col)).child(t.clone()))),
             );
             if lvl != Level::Far
-                && let Some(v) = &v
+                && let Some(k) = &w.kpis
             {
-                region = region.child(kpi_row(v, z));
+                region = region.child(kpi_row(k, z));
             }
+            if let Some(e) = &w.empty {
+                region = region.child(div().px(px(14. * z)).pt(px(20. * z)).font_family(MONO).text_size(px(13. * z)).text_color(c(pal::faint())).child(e.clone()));
+            }
+            // The corner's grip (the canvas's mouse-down starts the resize).
+            region = region.child(super::grip(z));
             out.push(region.into_any_element());
-            for cb in &r.clusters {
+            for cb in self.fleet.cluster_boxes.get(&w.addr).into_iter().flatten() {
                 let q = self.camera.world_to_screen(cb.pos);
                 let fs = (11. * z).clamp(8., 16.);
                 out.push(
@@ -1059,8 +1061,7 @@ impl CanvasView {
 }
 
 /// The region's KPI row: live now · runs 24h · success 24h · needs you · spend 24h.
-fn kpi_row(v: &FleetViz, z: f32) -> gpui::Div {
-    let k = &v.kpis;
+fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
     let rate = k.success24.map(|r| format!("{:.0}%", r * 100.)).unwrap_or_else(|| "—".into());
     let rate_col = match k.success24 {
         Some(r) if r < 0.9 => pal::timeout(),

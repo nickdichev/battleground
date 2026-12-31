@@ -1,18 +1,16 @@
 //! Settings (⌘,, ⌘K → Settings, the gear in the sidebar): the configured
-//! sources, each on or off with its connection, where its fleet is and
-//! "Place on this canvas"; the fleet HUD on this canvas and collapsed; the
+//! sources, each on or off with its connection, how many widgets it has
+//! and "Add to this canvas"; the fleet HUD on this canvas and collapsed; the
 //! color scheme (Appearance, `appearance.rs`). All of it is saved in
 //! `bg-view`, never in the config file (Nix writes that).
 //! Also the sidebar's WIDGETS list and ⌘K's "Go to widget".
 
 use battleground_source::{NodeAddr, Status};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{AnyElement, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, div, point, prelude::*, px, rgb, size};
 
 use super::CanvasView;
-use super::sidemenu::SideItem;
 use super::sideorder::{Shown, SideDrag};
 use super::fleetviz::{MONO, pal};
 use crate::theme;
@@ -56,10 +54,13 @@ fn button(label: impl Into<String>) -> gpui::Div {
         .child(label.into())
 }
 
-/// A widget the sidebar lists and ⌘K finds.
+/// A widget (or an agent placed on its own) the sidebar lists and ⌘K finds.
+#[derive(Clone)]
 struct Widget {
     source: String,
-    /// `None`: the source's block.
+    /// The widget (its header's address).
+    inst: Option<NodeAddr>,
+    /// An agent: placed on its own, or (⌘K) any agent.
     agent: Option<NodeAddr>,
     name: String,
     color: Hsla,
@@ -95,33 +96,50 @@ impl CanvasView {
             .into_any_element()
     }
 
-    /// Each source's block, then its agents placed on their own; with
-    /// `all`, every agent (⌘K).
+    /// The widgets on this canvas, then the agents placed on their own
+    /// here; with `all`, every widget and every agent, wherever (⌘K).
     fn widgets(&self, all: bool) -> Vec<Widget> {
         let mut out = Vec::new();
-        for src in &self.fleet.sources {
-            let name = src.name().to_string();
-            out.push(Widget { source: name.clone(), agent: None, name: format!("{name} fleet"), color: c(pal::accent()), node: self.block_index(&name).map(|i| self.nodes[i].id) });
-            let Some(v) = self.fleet.viz.get(&name) else { continue };
-            let mut agents: Vec<_> = v.agents.iter().filter(|a| all || self.fleet.placed.contains(&battleground_state::NodeRef::source(name.as_str(), a.path.as_str()))).collect();
-            agents.sort_by(|a, b| a.name.cmp(&b.name));
-            for a in agents {
-                let addr = NodeAddr::new(name.as_str(), a.path.as_str());
-                let node = self.fleet.nodes.get(&addr).copied();
-                out.push(Widget { source: name.clone(), agent: Some(addr), name: a.name.clone(), color: super::fleetviz::state_color(a.state), node });
+        for w in &self.fleet.widgets {
+            let project = self.widget_rect(w).map(|r| r.2);
+            if !all && project.as_ref() != Some(&self.project) {
+                continue;
+            }
+            out.push(Widget { source: w.addr.source.clone(), inst: Some(w.addr.clone()), agent: None, name: w.label.clone(), color: c(pal::accent()), node: Some(w.node) });
+        }
+        let mut seen: std::collections::HashSet<NodeAddr> = std::collections::HashSet::new();
+        let state = |a: &NodeAddr| self.fleet.viz.get(&a.source).and_then(|v| v.agent(&a.path).map(|x| x.state));
+        for n in &self.nodes {
+            let Some(a) = self.source_node_of(n).filter(|a| a.kind() == "agent") else { continue };
+            if n.in_widget.is_some() || n.key.is_none() || (!all && !self.shown(n)) || !seen.insert(a.clone()) {
+                continue;
+            }
+            let color = state(a).map_or(c(pal::faint()), super::fleetviz::state_color);
+            out.push(Widget { source: a.source.clone(), inst: None, agent: Some(a.clone()), name: n.title.clone(), color, node: Some(n.id) });
+        }
+        if all {
+            for (name, v) in &self.fleet.viz {
+                for a in &v.agents {
+                    let addr = NodeAddr::new(name.as_str(), a.path.as_str());
+                    if seen.insert(addr.clone()) {
+                        let node = self.source_node_index(&addr).map(|i| self.nodes[i].id);
+                        out.push(Widget { source: name.clone(), inst: None, agent: Some(addr), name: a.name.clone(), color: super::fleetviz::state_color(a.state), node });
+                    }
+                }
             }
         }
         out
     }
 
     fn go_to(&mut self, w: &Widget, cx: &mut Context<Self>) {
-        match &w.agent {
-            Some(a) => self.fly_to_agent(a, cx),
-            None => self.go_to_block(&w.source, cx),
+        match (&w.inst, &w.agent, w.node) {
+            (Some(_), _, Some(id)) => self.go_to_widget_node(id, cx),
+            (_, Some(a), _) => self.fly_to_agent(a, cx),
+            _ => self.go_to_block(&w.source, cx),
         }
     }
 
-    /// ⌘K → Go to widget: a fleet or an agent by name (exact, then
+    /// ⌘K → Go to widget: a widget or an agent by name (exact, then
     /// containing it, then its letters in order), on whichever canvas.
     pub(super) fn go_to_widget(&mut self, text: &str, cx: &mut Context<Self>) {
         let ws = self.widgets(true);
@@ -133,7 +151,7 @@ impl CanvasView {
             .or_else(|| ws.iter().find(|w| super::palette::fuzzy(&t, &w.name)));
         match found {
             Some(w) => {
-                let w = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
+                let w = w.clone();
                 self.go_to(&w, cx);
             }
             None if ws.is_empty() => self.status = "No widgets: no source is on (⌘, Settings)".into(),
@@ -141,86 +159,127 @@ impl CanvasView {
         }
     }
 
-    /// The sidebar's WIDGETS: each source's fleet and the agents placed on
-    /// their own, with the canvas they are on when it isn't this one.
+    /// ⌘K → Add widget: `<source> [filter…]` on the canvas on screen. With
+    /// one source configured, the source may be left out.
+    pub(super) fn add_widget_typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let names: Vec<String> = self.fleet.makers.iter().map(|(n, _)| n.clone()).collect();
+        match () {
+            _ if names.iter().any(|n| n == first) => self.add_widget(first, rest, cx),
+            _ if names.len() == 1 => {
+                let only = names[0].clone();
+                self.add_widget(&only, text, cx);
+            }
+            _ if names.is_empty() => self.status = "No sources configured (source \"portal\" url=… in config.kdl)".into(),
+            _ => self.status = format!("Add widget: start with a source ({}), then a filter if you like", names.join(", ")),
+        }
+    }
+
+    /// The palette's filter line for a widget: ⋯ → Filter…, or ⌘K with a
+    /// widget (or something in one) focused.
+    pub(super) fn ask_widget_filter(&mut self, node_id: usize) {
+        let Some(w) = self.widget_for_node(node_id).cloned() else {
+            self.status = "Focus a widget (its header) or something in one first".into();
+            return;
+        };
+        self.fleet.asking_widget = Some(w.addr.clone());
+        self.node_menu = None;
+        self.open_palette_asking_with(super::palette::Cmd::FilterWidget, "Filter (empty: everything)", w.filter.clone());
+        self.status = format!("{} filter: {}  ·  key:value, * wildcards, a|b, -to exclude", w.label, super::wfilter::keys(w.kind.word()));
+    }
+
+    /// The palette's filter line came back.
+    pub(super) fn widget_filter_typed(&mut self, text: String) {
+        let target = self.fleet.asking_widget.take().or_else(|| self.focused_node.and_then(|id| self.widget_for_node(id)).map(|w| w.addr.clone()));
+        match target {
+            Some(a) => self.set_widget_filter(&a, &text),
+            None => self.status = "Focus a widget (its header) or something in one first".into(),
+        }
+    }
+
+    /// The sidebar's WIDGETS: the widgets on this canvas (each with how
+    /// many things it shows, and how many need you), then the agents placed
+    /// on their own here. Right-click (or ⋯) a widget for its menu.
     pub(super) fn render_widgets(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.fleet.makers.is_empty() {
             return Vec::new();
         }
         let dim = theme::c(theme::t().text_faint);
         let text = theme::c(theme::t().text);
-        // Under the WIDGETS section's header (`render_sidebar`).
         let mut out = Vec::new();
-        let row =|| div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)));
-        // Fleets in the order dragged, each with its agents in theirs.
-        let key = |w: &Widget| w.agent.as_ref().map(|a| a.to_string()).unwrap_or_else(|| w.source.clone());
+        let row = || div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)));
+        let key = |w: &Widget| w.inst.as_ref().or(w.agent.as_ref()).map(|a| a.to_string()).unwrap_or_else(|| w.source.clone());
         let mut ws = self.widgets(false);
-        let natural = |s: &str| self.fleet.sources.iter().position(|x| x.name() == s);
-        ws.sort_by_cached_key(|w| {
-            let o = &self.side_order;
-            (o.rank("widgets", &w.source), natural(&w.source), w.agent.is_some(), w.agent.as_ref().map(|_| o.rank("widgets", &key(w))))
-        });
-        // Scope: the fleets (`None`), or one fleet's agents.
-        let scope_of = |w: &Widget| w.agent.as_ref().map(|_| w.source.clone());
-        let mut shown: HashMap<Option<String>, Shown> = HashMap::new();
-        for w in &ws {
-            let s = scope_of(w);
-            if !shown.contains_key(&s) {
-                shown.insert(s.clone(), Rc::new(ws.iter().filter(|x| scope_of(x) == s).map(key).collect()));
-            }
-        }
+        // In the order dragged; else widgets in source order, then agents.
+        let natural = |w: &Widget| (w.agent.is_some(), self.fleet.sources.iter().position(|x| x.name() == w.source), w.inst.as_ref().and_then(|a| self.fleet.widgets.iter().position(|x| &x.addr == a)));
+        ws.sort_by_cached_key(|w| (self.side_order.rank("widgets", &key(w)), natural(w)));
+        let shown: Shown = Rc::new(ws.iter().map(key).collect());
         for w in ws.iter() {
-            // A fleet folds its agents away.
-            let fold = super::sidefold::fleet_fold(&w.source);
-            if w.agent.is_some() && self.is_folded(&fold) {
-                continue;
-            }
-            let has_agents = w.agent.is_none() && ws.iter().any(|x| x.agent.is_some() && x.source == w.source);
-            let project = w.node.and_then(|id| self.node_index(id)).map(|i| self.nodes[i].project.clone());
-            let elsewhere = project.filter(|p| *p != self.project).map(|p| self.project_name(p.as_ref()));
-            let block = w.agent.is_none();
-            let desk = self.desk.regions.iter().find(|r| w.agent.is_none() && r.source == w.source);
-            let (needs, count) = if let Some(r) = desk { (r.to_answer, r.open) } else { match (&w.agent, self.fleet.viz.get(&w.source)) {
-                (None, Some(v)) => (v.kpis.needs, v.agents.iter().filter(|a| !self.fleet.placed.contains(&battleground_state::NodeRef::source(w.source.as_str(), a.path.as_str()))).count()),
-                (Some(a), Some(v)) => (usize::from(v.agent(&a.path).is_some_and(|x| x.needs.is_some())), 0),
-                _ => (0, 0),
-            } };
+            let inst = w.inst.as_ref().and_then(|a| self.widget_by_addr(a));
+            let (needs, count) = match (inst, &w.agent) {
+                (Some(i), _) => (i.needs, Some(i.count)),
+                (None, Some(a)) => (usize::from(self.fleet.viz.get(&a.source).and_then(|v| v.agent(&a.path)).is_some_and(|x| x.needs.is_some())), None),
+                _ => (0, None),
+            };
+            let block = w.inst.is_some();
             let focused = w.node.is_some_and(|id| self.focused_node == Some(id));
-            let go = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
-            let scope = scope_of(w);
-            let scope_name = scope.as_ref().map_or_else(|| "widgets".to_string(), |s| format!("widgets:{s}"));
-            let mut place = SideDrag::new("widgets", scope_name, key(w), &w.name);
-            place.shown = shown[&scope].clone();
-            let group: gpui::SharedString = format!("side-widget-{}", key(w)).into();
+            let go = w.clone();
+            let mut place = SideDrag::new("widgets", "widgets".to_string(), key(w), &w.name);
+            place.shown = shown.clone();
+            let menu_node = w.node.filter(|_| block);
             let el = row()
-                .group(group.clone())
                 .when(!block, |d| d.pl(px(24.)))
-                .when(block, |d| d.pl(px(2.)))
+                .when(block, |d| d.pl(px(14.)))
                 .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
-                .when(block, |d| {
-                    // ▸ when it has agents of its own to fold; a gap keeps the rows lined up.
-                    if has_agents { d.child(self.fold_chevron(fold.clone(), cx)) } else { d.child(div().flex_none().w(px(12.))) }
-                })
-                .when(block, |d| {
-                    let (item, p) = (SideItem::Fleet(w.source.clone()), place.clone());
+                .when_some(menu_node, |d, id| {
                     d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_side_menu(item.clone(), v.side_menu_at(ev), Some(p.clone()));
+                        let at = v.side_menu_at(ev);
+                        v.toggle_node_menu_at(id, at);
                         cx.stop_propagation();
                         cx.notify();
                     }))
                 })
                 .child(div().size(px(8.)).flex_none().when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(w.name.clone()))
-                .children(elsewhere.map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
                 .when(needs > 0, |d| d.child(div().text_color(c(pal::fail())).child(format!("● {needs}"))))
-                .when(block, |d| d.child(div().text_color(dim).child(format!("{count}"))))
-                .when(block, |d| d.child(self.side_row_actions(SideItem::Fleet(w.source.clone()), group.clone(), Some(place.clone()), cx)));
+                .children(count.map(|n| div().text_color(dim).child(format!("{n}"))))
+                .when_some(menu_node, |d, id| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(3.))
+                            .rounded(px(3.))
+                            .text_color(dim)
+                            .hover(|d| d.text_color(text).bg(rgb(theme::t().surface_hi)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                let at = v.side_menu_at(ev);
+                                v.toggle_node_menu_at(id, at);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child("⋯"),
+                    )
+                });
             out.push(
-                self.sortable(el, place, &shown[&scope], cx)
+                self.sortable(el, place, &shown, cx)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         v.go_to(&go, cx);
                         cx.notify();
                     }))
+                    .into_any_element(),
+            );
+        }
+        if ws.iter().all(|w| w.inst.is_none()) && !self.fleet.sources.is_empty() {
+            out.push(
+                row()
+                    .pl(px(14.))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.open_palette_asking(super::palette::Cmd::AddWidget, "Add widget: a source, then a filter if you like");
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child("No widgets here · + Add widget"))
                     .into_any_element(),
             );
         }
@@ -234,13 +293,14 @@ impl CanvasView {
             };
             out.push(
                 row()
+                    .pl(px(14.))
                     .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
                         v.fleet.settings_open = true;
                         cx.stop_propagation();
                         cx.notify();
                     }))
                     .child(div().size(px(8.)).flex_none().rounded(px(2.)).border_1().border_color(dim))
-                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(format!("{} fleet", crate::remote::clean(name))))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(crate::remote::clean(name)))
                     .child(div().text_color(dim).child(state))
                     .into_any_element(),
             );
@@ -248,7 +308,6 @@ impl CanvasView {
         out
     }
 
-    /// The Settings overlay.
     pub(super) fn render_settings(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.fleet.settings_rect = None;
         if !self.fleet.settings_open {
@@ -303,12 +362,15 @@ impl CanvasView {
                     .into_any_element(),
             );
             if on {
-                let block = self.block_index(&name).map(|i| self.nodes[i].project.clone());
-                let (line, act) = match &block {
-                    Some(p) if *p == self.project => (format!("fleet on {here} (this canvas)"), "Go to it"),
-                    Some(p) => (format!("fleet on {}", self.project_name(p.as_ref())), "Place on this canvas"),
-                    None => ("no fleet yet".to_string(), ""),
+                let mine: Vec<Option<battleground_state::RegionKey>> =
+                    self.fleet.widgets.iter().filter(|w| w.addr.source == name).filter_map(|w| self.widget_rect(w).map(|r| r.2)).collect();
+                let here_n = mine.iter().filter(|p| **p == self.project).count();
+                let line = match (mine.len(), here_n) {
+                    (0, _) => "no widget yet".to_string(),
+                    (n, 0) => format!("{n} widget{} · none on {here}", if n == 1 { "" } else { "s" }),
+                    (n, h) => format!("{n} widget{} · {h} on {here}", if n == 1 { "" } else { "s" }),
                 };
+                let act = if self.fleet_source(&name).is_some() { "Add to this canvas" } else { "" };
                 let place_name = name.clone();
                 body.push(
                     div()
@@ -321,7 +383,8 @@ impl CanvasView {
                         .child(div().flex_1().min_w_0().truncate().text_color(c(pal::dim())).child(line))
                         .when(!act.is_empty(), |d| {
                             d.child(button(act).text_size(px(11.)).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                v.place_fleet_here(&place_name, cx);
+                                v.add_widget(&place_name, "", cx);
+                                v.fleet.settings_open = false;
                                 cx.stop_propagation();
                                 cx.notify();
                             })))
