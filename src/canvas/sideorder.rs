@@ -203,14 +203,20 @@ impl CanvasView {
     /// place there; one of another level goes into what it stands for
     /// (`lands_on`). The Inbox row is only this.
     pub(super) fn side_drop_target(&self, row: Stateful<Div>, target: SideDrag, cx: &mut Context<Self>) -> Stateful<Div> {
+        // A read-only (or unreadable) workspace takes nothing, as in the
+        // node menu's "Move to workspace".
+        let takes = match &target.carry {
+            Carry::Workspace(k) => self.regions.iter().any(|r| &r.key == k && r.editable()),
+            _ => true,
+        };
         let over = target.clone();
-        row.drag_over::<SideDrag>(move |s, d, _, _| if d.scope == over.scope || lands_on(&d.carry, &over.carry) { s.bg(rgb(theme::t().border)) } else { s })
+        row.drag_over::<SideDrag>(move |s, d, _, _| if d.scope == over.scope || (takes && lands_on(&d.carry, &over.carry)) { s.bg(rgb(theme::t().border)) } else { s })
             .on_drop(cx.listener(move |v, d: &SideDrag, _, cx| {
                 if d.scope == target.scope {
                     if v.side_order.moved(d.list, &target.shown, &d.key, &target.key) {
                         v.side_order_changed(d.list, cx);
                     }
-                } else if lands_on(&d.carry, &target.carry) {
+                } else if takes && lands_on(&d.carry, &target.carry) {
                     v.side_carry(d.carry.clone(), target.carry.clone(), cx);
                 }
                 cx.notify();
@@ -222,7 +228,9 @@ impl CanvasView {
         match (what, on) {
             (Carry::Node(id), Carry::Project(p)) => self.move_node_to_project(id, p, cx),
             (Carry::Node(id), Carry::Workspace(k)) => {
-                if self.node_index(id).is_some_and(|i| self.nodes[i].project != self.project) {
+                if let Some(r) = self.regions.iter().find(|r| r.key == k).filter(|r| !r.editable()) {
+                    self.status = format!("{} is read-only here", r.label);
+                } else if self.node_index(id).is_some_and(|i| self.nodes[i].project != self.project) {
                     self.status = "It is on another project's canvas: drop it on this project first".into();
                 } else {
                     self.move_node_to_region(id, k, cx);
