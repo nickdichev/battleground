@@ -977,14 +977,29 @@ impl CanvasView {
     /// The terminal made here last takes the focus (and comes on screen)
     /// once it is attached and placed: not before its position and project
     /// are applied, or the camera would go to where it was first drawn.
+    /// One that can't take the keys then (on another canvas, minimized,
+    /// behind a maximized node) doesn't, and the focus stays where it is.
     pub(super) fn try_focus_new(&mut self) {
         let Some(a) = self.focus_new.clone() else { return };
-        let Some(id) = self.terminal_node(&a) else { return };
-        if !self.links.contains_key(&a) || self.pending_pos.contains_key(&a) || self.pending_project.contains_key(&a) {
-            return;
+        let node = self.terminal_node(&a).and_then(|id| self.node_index(id));
+        let seen = NewFocusSeen {
+            node: node.is_some(),
+            attached: self.links.contains_key(&a),
+            placed: !self.pending_pos.contains_key(&a) && !self.pending_project.contains_key(&a),
+            shown: node.is_some_and(|i| self.shown(&self.nodes[i])),
+            minimized: node.is_some_and(|i| self.nodes[i].minimized),
+            behind_maximized: node.is_some_and(|i| self.maximized.as_ref().is_some_and(|m| m.node != self.nodes[i].id)),
+        };
+        match new_focus(&seen) {
+            NewFocus::Wait => {}
+            NewFocus::Drop => self.focus_new = None,
+            NewFocus::Focus => {
+                self.focus_new = None;
+                // As if clicked: a `done` in it counts as seen.
+                let id = self.nodes[node.expect("Focus needs the node")].id;
+                self.focus_and_reveal(id);
+            }
         }
-        self.focus_new = None;
-        self.focus_and_reveal(id);
     }
 
     /// Give a terminal made here a real entry where it was put.
@@ -1508,6 +1523,37 @@ fn unsaved_note(view: &Value) -> Option<String> {
 
 fn st_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// What a new terminal's pending focus does now (`try_focus_new`).
+#[derive(Debug, PartialEq)]
+pub(super) enum NewFocus {
+    /// Not attached or not placed yet.
+    Wait,
+    Focus,
+    /// It can't take the keys: the focus stays where it is.
+    Drop,
+}
+
+/// What `try_focus_new` sees of the new terminal.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct NewFocusSeen {
+    pub node: bool,
+    pub attached: bool,
+    pub placed: bool,
+    pub shown: bool,
+    pub minimized: bool,
+    pub behind_maximized: bool,
+}
+
+pub(super) fn new_focus(s: &NewFocusSeen) -> NewFocus {
+    if !(s.node && s.attached && s.placed) {
+        NewFocus::Wait
+    } else if !s.shown || s.minimized || s.behind_maximized {
+        NewFocus::Drop
+    } else {
+        NewFocus::Focus
+    }
 }
 
 #[cfg(test)]
