@@ -403,7 +403,13 @@ impl CanvasView {
             let terms = self.nodes.iter().filter(|n| n.addr.is_some() && n.project == p).count();
             let needs = self.nodes.iter().filter(|n| n.project == p && self.attention_of(n).is_some_and(|a| a.needs_user)).count();
             let go = p.clone();
+            // A project (not the Inbox) can be renamed and deleted from its row.
+            let item = p.clone().map(super::sidemenu::SideItem::Project);
+            let group: gpui::SharedString = format!("side-project-{k}").into();
+            let field = item.as_ref().and_then(|i| self.side_rename_field(i));
+            let renaming = field.is_some();
             let row = div()
+                .group(group.clone())
                 .flex()
                 .items_center()
                 .gap_2()
@@ -414,10 +420,21 @@ impl CanvasView {
                 .cursor_pointer()
                 .when(here, |d| d.bg(rgb(theme::t().surface_hi)))
                 .hover(|d| d.bg(rgb(theme::t().surface_hi)))
-                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name.clone()))
-                .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
-                .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
-                .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))));
+                .children(field)
+                .when(!renaming, |d| {
+                    d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name.clone()))
+                        .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
+                        .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
+                        .children(item.clone().map(|i| self.side_row_actions(i, group.clone(), cx)))
+                        .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))))
+                })
+                .when_some(item.clone(), |d, i| {
+                    d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.toggle_side_menu(i.clone(), Self::side_menu_at(ev));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                });
             // The Inbox stays first (⌘1); the projects move.
             let row = match &p {
                 Some(key) => self.sortable(row, SideDrag::new("projects", "projects", key_str(key), &name), &shown, cx),

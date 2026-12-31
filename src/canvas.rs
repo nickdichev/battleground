@@ -38,6 +38,7 @@ mod palette;
 mod panels;
 mod projects;
 mod settings;
+mod sidemenu;
 mod sideorder;
 mod sync;
 mod windows;
@@ -345,6 +346,10 @@ pub struct CanvasView {
     node_menu: Option<nodemenu::NodeMenu>,
     /// A card being typed into.
     card_edit: Option<cardedit::CardEdit>,
+    /// A project's or workspace's sidebar menu, when open.
+    side_menu: Option<sidemenu::SideMenu>,
+    /// A project or workspace being renamed in its sidebar row.
+    side_rename: Option<sidemenu::SideRename>,
     /// A card made to be typed into, until it is on the canvas.
     card_edit_pending: Option<(battleground_state::CardRef, cardedit::Editing)>,
     show_sidebar: bool,
@@ -543,6 +548,8 @@ impl CanvasView {
             palette: None,
             node_menu: None,
             card_edit: None,
+            side_menu: None,
+            side_rename: None,
             card_edit_pending: None,
             show_sidebar: true,
             side_order: Default::default(),
@@ -764,11 +771,14 @@ impl CanvasView {
         window.focus(&self.focus, cx);
         // A click away from a card being typed into saves it.
         self.commit_card_edit(cx);
-        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.fleet.settings_open {
+        // And a row being renamed.
+        self.commit_side_rename(cx);
+        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.side_menu.is_some() || self.fleet.settings_open {
             // A click outside an overlay closes it.
             self.show_help = false;
             self.palette = None;
             self.node_menu = None;
+            self.side_menu = None;
             self.fleet.settings_open = false;
             cx.notify();
             return;
@@ -1188,6 +1198,18 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        if self.side_rename.is_some() {
+            self.handle_side_rename_key(ks, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.side_menu.is_some() {
+            self.handle_side_menu_key(ks, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.card_edit.is_some() && self.handle_card_edit_key(ks, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -1370,7 +1392,7 @@ impl CanvasView {
                 let paint_acc = self.frame_stats.paint_acc.clone();
                 let preedit = if focused { self.marked_text.clone() } else { None };
                 // Text goes to the palette, not the terminal, while an overlay is open.
-                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && self.card_edit.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
+                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && self.card_edit.is_none() && self.side_rename.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
                     .flex_1()
@@ -1917,6 +1939,7 @@ impl Render for CanvasView {
             .children(self.render_note(cx))
             .when(self.show_help, |d| d.child(self.render_help()))
             .children(self.render_node_menu(cx))
+            .children(self.render_side_menu(cx))
             .children(self.render_palette(cx))
             .children(self.render_settings(cx))
     }
@@ -2186,6 +2209,79 @@ impl CanvasView {
             }
             // BG_SHOT_SCENE=desk: a fake agent-desk (in-process, the owner):
             // the cards, an answer held with Undo, sent, ⌘J, the ask line.
+            // Renaming and deleting a workspace and a project from the sidebar.
+            ("sidemenu", 0) => {
+                self.show_minimap = false;
+                self.create_project("alpha".into(), cx);
+                Some(("start", 2500))
+            }
+            ("sidemenu", 1) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y - 100.)), cx);
+                self.create_workspace("api".into(), cx);
+                Some(("made", 3000))
+            }
+            ("sidemenu", 2) => {
+                let key = self.regions.first()?.key.clone();
+                self.toggle_side_menu(sidemenu::SideItem::Workspace(key), point(panels::SIDEBAR_W + 4., 300.));
+                Some(("ws-menu", 400))
+            }
+            ("sidemenu", 3) => {
+                let key = self.regions.first()?.key.clone();
+                self.start_side_rename(sidemenu::SideItem::Workspace(key));
+                for _ in 0..3 {
+                    self.handle_side_rename_key(&Self::synth_key("backspace", None, false).keystroke, cx);
+                }
+                for ch in "billing".chars() {
+                    let c = ch.to_string();
+                    self.handle_side_rename_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                }
+                Some(("ws-renaming", 400))
+            }
+            ("sidemenu", 4) => {
+                self.handle_side_rename_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                Some(("ws-renamed", 2000))
+            }
+            ("sidemenu", 5) => {
+                eprintln!("sidemenu after ws rename: {}", self.scene_report());
+                let key = self.regions.first()?.key.clone();
+                let at = point(panels::SIDEBAR_W + 4., 300.);
+                self.side_delete_click(sidemenu::SideItem::Workspace(key), at, cx);
+                Some(("ws-delete-armed", 400))
+            }
+            ("sidemenu", 6) => {
+                let key = self.regions.first()?.key.clone();
+                self.side_delete_click(sidemenu::SideItem::Workspace(key), point(panels::SIDEBAR_W + 4., 300.), cx);
+                Some(("ws-deleted", 2500))
+            }
+            ("sidemenu", 7) => {
+                eprintln!("sidemenu after ws delete: {}", self.scene_report());
+                let p = self.project.clone()?;
+                self.start_side_rename(sidemenu::SideItem::Project(p));
+                for ch in " 2".chars() {
+                    let c = ch.to_string();
+                    self.handle_side_rename_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                }
+                Some(("project-renaming", 400))
+            }
+            ("sidemenu", 8) => {
+                self.handle_side_rename_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                Some(("project-renamed", 2000))
+            }
+            ("sidemenu", 9) => {
+                eprintln!("sidemenu projects: {:?}", self.projects.iter().map(|p| p.1.clone()).collect::<Vec<_>>());
+                let p = self.project.clone()?;
+                let at = point(panels::SIDEBAR_W + 4., 140.);
+                self.side_delete_click(sidemenu::SideItem::Project(p.clone()), at, cx);
+                self.side_delete_click(sidemenu::SideItem::Project(p), at, cx);
+                Some(("project-deleted", 3000))
+            }
+            ("sidemenu", 10) => {
+                eprintln!("sidemenu after project delete: on {:?} · projects {:?} · {}", self.project_name(self.project.as_ref()), self.projects.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), self.scene_report());
+                Some(("inbox", 500))
+            }
+            ("sidemenu", 11) => None,
             ("desk", 0) => {
                 self.show_sidebar = false;
                 Some(("connect", 1500))

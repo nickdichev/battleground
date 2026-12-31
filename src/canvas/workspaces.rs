@@ -140,50 +140,57 @@ impl CanvasView {
 
     /// Delete the workspace under the view center (its members stay where they are).
     pub(super) fn delete_workspace_at_center(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
         let (vw, vh) = self.last_viewport;
         let c = self.camera.screen_to_world(point(vw / 2., vh / 2.));
         match self.regions.iter().rposition(|r| r.editable() && contains(r, c)) {
-            Some(k) => {
-                let key = self.regions[k].key.clone();
-                let label = self.regions[k].label.clone();
-                self.selected_regions.clear();
-                self.status = format!("Deleted workspace {label:?}");
-                // In a project, its members stay in the project, where they
-                // are (a delete alone sends them to their core's home: the Inbox).
-                let project = self.project.clone();
-                let members: Vec<(st::NodeRef, (f64, f64))> = match &project {
-                    Some(_) => self
-                        .nodes_in_region(k)
-                        .into_iter()
-                        .filter_map(|id| self.node_index(id))
-                        .filter_map(|i| match &self.nodes[i].key {
-                            Some(Key::Node(r)) => Some((r.clone(), (self.nodes[i].pos.x as f64, self.nodes[i].pos.y as f64))),
-                            _ => None,
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
-                // Its members move to home: not while a layout flush is out.
-                let mut lanes = vec![super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
-                lanes.extend(members.iter().map(|(r, _)| super::writes::node_lane(r)));
-                let fut = async move {
-                    if let Some(p) = &project {
-                        for (r, at) in members {
-                            s.place(&r, p, Some(at)).await?;
-                        }
-                    }
-                    s.delete_region(&key).await
-                };
-                self.run_write(cx, format!("deleting workspace {label}"), &lanes, fut, |v, r, _| {
-                    if let Err(e) = r {
-                        v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));
-                        v.stop_quitting();
-                    }
-                });
-            }
+            Some(k) => self.delete_workspace(k, cx),
             None => self.status = "No workspace in the middle of the view".into(),
         }
+    }
+
+    /// Delete workspace `k` (its members stay where they are).
+    pub(super) fn delete_workspace(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        if !self.regions.get(k).is_some_and(|r| r.editable()) {
+            self.status = "That workspace is another machine's: it can't be deleted from here".into();
+            return;
+        }
+        let key = self.regions[k].key.clone();
+        let label = self.regions[k].label.clone();
+        self.selected_regions.clear();
+        self.status = format!("Deleted workspace {label:?}");
+        // In a project, its members stay in the project, where they
+        // are (a delete alone sends them to their core's home: the Inbox).
+        let project = self.project.clone();
+        let members: Vec<(st::NodeRef, (f64, f64))> = match &project {
+            Some(_) => self
+                .nodes_in_region(k)
+                .into_iter()
+                .filter_map(|id| self.node_index(id))
+                .filter_map(|i| match &self.nodes[i].key {
+                    Some(Key::Node(r)) => Some((r.clone(), (self.nodes[i].pos.x as f64, self.nodes[i].pos.y as f64))),
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        // Its members move to home: not while a layout flush is out.
+        let mut lanes = vec![super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
+        lanes.extend(members.iter().map(|(r, _)| super::writes::node_lane(r)));
+        let fut = async move {
+            if let Some(p) = &project {
+                for (r, at) in members {
+                    s.place(&r, p, Some(at)).await?;
+                }
+            }
+            s.delete_region(&key).await
+        };
+        self.run_write(cx, format!("deleting workspace {label}"), &lanes, fut, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("delete workspace: {}", remote::clean(&e.to_string()));
+                v.stop_quitting();
+            }
+        });
     }
 
     /// The topmost workspace the user can edit whose label strip or resize corner is at `world`.
