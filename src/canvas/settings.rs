@@ -6,9 +6,13 @@
 //! Also the sidebar's WIDGETS list and ⌘K's "Go to widget".
 
 use battleground_source::{NodeAddr, Status};
-use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, point, prelude::*, px, rgb, size};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui::{AnyElement, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, div, point, prelude::*, px, rgb, size};
 
 use super::CanvasView;
+use super::sideorder::{Shown, SideDrag};
 use super::fleetviz::{MONO, pal};
 use crate::theme;
 
@@ -146,7 +150,24 @@ impl CanvasView {
         let text = theme::c(theme::t().text);
         let mut out = vec![div().pt(px(16.)).pb(px(4.)).px(px(16.)).text_size(px(10.5)).text_color(dim).child("WIDGETS").into_any_element()];
         let row = || div().flex().items_center().gap_2().mx_2().px_2().py_1().rounded(px(4.)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi)));
-        for w in self.widgets(false) {
+        // Fleets in the order dragged, each with its agents in theirs.
+        let key = |w: &Widget| w.agent.as_ref().map(|a| a.to_string()).unwrap_or_else(|| w.source.clone());
+        let mut ws = self.widgets(false);
+        let natural = |s: &str| self.fleet.sources.iter().position(|x| x.name() == s);
+        ws.sort_by_cached_key(|w| {
+            let o = &self.side_order;
+            (o.rank("widgets", &w.source), natural(&w.source), w.agent.is_some(), w.agent.as_ref().map(|_| o.rank("widgets", &key(w))))
+        });
+        // Scope: the fleets (`None`), or one fleet's agents.
+        let scope_of = |w: &Widget| w.agent.as_ref().map(|_| w.source.clone());
+        let mut shown: HashMap<Option<String>, Shown> = HashMap::new();
+        for w in &ws {
+            let s = scope_of(w);
+            if !shown.contains_key(&s) {
+                shown.insert(s.clone(), Rc::new(ws.iter().filter(|x| scope_of(x) == s).map(key).collect()));
+            }
+        }
+        for w in ws.iter() {
             let project = w.node.and_then(|id| self.node_index(id)).map(|i| self.nodes[i].project.clone());
             let elsewhere = project.filter(|p| *p != self.project).map(|p| self.project_name(p.as_ref()));
             let block = w.agent.is_none();
@@ -158,20 +179,22 @@ impl CanvasView {
             } };
             let focused = w.node.is_some_and(|id| self.focused_node == Some(id));
             let go = Widget { source: w.source.clone(), agent: w.agent.clone(), name: w.name.clone(), color: w.color, node: w.node };
+            let el = row()
+                .when(!block, |d| d.pl(px(24.)))
+                .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
+                .child(div().size(px(8.)).flex_none().when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color))
+                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(w.name.clone()))
+                .children(elsewhere.map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
+                .when(needs > 0, |d| d.child(div().text_color(c(pal::fail())).child(format!("● {needs}"))))
+                .when(block, |d| d.child(div().text_color(dim).child(format!("{count}"))));
+            let scope = scope_of(w);
+            let scope_name = scope.as_ref().map_or_else(|| "widgets".to_string(), |s| format!("widgets:{s}"));
             out.push(
-                row()
-                    .when(!block, |d| d.pl(px(24.)))
-                    .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                self.sortable(el, SideDrag::new("widgets", scope_name, key(w), &w.name), &shown[&scope], cx)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         v.go_to(&go, cx);
-                        cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child(div().size(px(8.)).flex_none().when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color))
-                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(text).child(w.name.clone()))
-                    .children(elsewhere.map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
-                    .when(needs > 0, |d| d.child(div().text_color(c(pal::fail())).child(format!("● {needs}"))))
-                    .when(block, |d| d.child(div().text_color(dim).child(format!("{count}"))))
                     .into_any_element(),
             );
         }

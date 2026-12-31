@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use battleground_hcclient::Machine;
 use battleground_state::{self as st, Canvas, NewRegion, RegionChange, RegionKey};
-use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
+use gpui::{AnyElement, ClickEvent, Context, Keystroke, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 use serde_json::Value;
 
+use super::sideorder::SideDrag;
 use super::{CanvasView, Key, Node, hosts, writes};
 use crate::camera::Camera;
 use crate::{remote, theme};
@@ -86,6 +87,7 @@ impl CanvasView {
                 (p.key.clone(), if n.is_empty() { "(no name)".into() } else { n })
             })
             .collect();
+        self.side_order.sort("projects", &mut self.projects, |(k, _)| key_str(k));
         if let Some(p) = &self.project
             && self.state.is_some()
             && self.project_set_at.elapsed() > NEW_GRACE
@@ -394,34 +396,39 @@ impl CanvasView {
                 .child(div().flex().items_center().gap_2().child("⌘K · ⌘\\").child(self.settings_gear(cx)))
                 .into_any_element(),
         ];
+        let shown: super::sideorder::Shown = std::rc::Rc::new(self.projects.iter().map(|(k, _)| key_str(k)).collect());
         let rows: Vec<(Option<RegionKey>, String)> = std::iter::once((None, INBOX.to_string())).chain(self.projects.iter().map(|(k, n)| (Some(k.clone()), n.clone()))).collect();
         for (k, (p, name)) in rows.into_iter().enumerate() {
             let here = p == self.project;
             let terms = self.nodes.iter().filter(|n| n.addr.is_some() && n.project == p).count();
             let needs = self.nodes.iter().filter(|n| n.project == p && self.attention_of(n).is_some_and(|a| a.needs_user)).count();
             let go = p.clone();
+            let row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .mx_2()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(here, |d| d.bg(rgb(theme::t().surface_hi)))
+                .hover(|d| d.bg(rgb(theme::t().surface_hi)))
+                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name.clone()))
+                .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
+                .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
+                .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))));
+            // The Inbox stays first (⌘1); the projects move.
+            let row = match &p {
+                Some(key) => self.sortable(row, SideDrag::new("projects", "projects", key_str(key), &name), &shown, cx),
+                None => row.id("side:inbox"),
+            };
             out.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .mx_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .when(here, |d| d.bg(rgb(theme::t().surface_hi)))
-                    .hover(|d| d.bg(rgb(theme::t().surface_hi)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.switch_project(go.clone(), cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name))
-                    .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
-                    .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
-                    .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))))
-                    .into_any_element(),
+                row.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                    v.switch_project(go.clone(), cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
             );
         }
         let new_row = div().mx_2().px_2().py_1().rounded(px(4.)).text_color(dim);

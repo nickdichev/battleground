@@ -3,11 +3,14 @@
 
 use battleground_hcclient::Machine;
 use battleground_state::Shown;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, Bounds, Context, Hsla, MouseButton, MouseDownEvent, Point, Window, canvas, div, fill, point, prelude::*,
+    AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, Point, Window, canvas, div, fill, point, prelude::*,
     px, rgb, size,
 };
 
+use super::sideorder::{self, SideDrag};
 use super::{CanvasView, STATUS_H, attention, hosts};
 use crate::camera::{Camera, CameraFlight};
 use crate::theme;
@@ -48,6 +51,8 @@ enum Group {
 /// One agent row in the sidebar.
 struct Row {
     node: usize,
+    /// Its terminal's address: its key in the sidebar's order.
+    key: String,
     name: String,
     role: Option<String>,
     detail: String,
@@ -142,7 +147,7 @@ impl CanvasView {
                 if elsewhere.is_some() && !matches!(group, Group::Blocked | Group::Done) {
                     return None;
                 }
-                Some(Row { node: n.id, name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color), elsewhere })
+                Some(Row { node: n.id, key: a.to_string(), name, role: self.role_of(n), detail, group, color: att.and_then(attention::state_color), elsewhere })
             })
             .collect()
     }
@@ -159,6 +164,12 @@ impl CanvasView {
             let word = crate::remote::link_word(row.info.as_ref()).filter(|_| row.info.is_some()).or(if row.info.is_none() { Some("not added") } else { None });
             rows.push((Machine::Named(name.clone()), crate::remote::clean(name), word, row.problem.clone()));
         }
+        let key = |m: &Machine| match m {
+            Machine::Local => "@local".to_string(),
+            Machine::Named(n) => n.to_string(),
+        };
+        self.side_order.sort("machines", &mut rows, |r| key(&r.0));
+        let shown: sideorder::Shown = Rc::new(rows.iter().map(|r| key(&r.0)).collect());
         let mut out = Vec::new();
         // Text buttons: dim until the pointer is on them.
         let chip = |label: String, color: u32| {
@@ -179,13 +190,11 @@ impl CanvasView {
             let picked = self.target_machine.as_ref() == Some(&m);
             let pick = m.clone();
             let new_on = m.clone();
+            let row = side_row().flex_col().when(picked, |d| d.bg(rgb(theme::t().surface_hi)));
             out.push(
-                side_row()
-                    .flex_col()
-                    .when(picked, |d| d.bg(rgb(theme::t().surface_hi)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                self.sortable(row, SideDrag::new("machines", "machines", key(&m), &name), &shown, cx)
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                         v.pick_machine(pick.clone());
-                        cx.stop_propagation();
                         cx.notify();
                     }))
                     .child(
@@ -242,27 +251,31 @@ impl CanvasView {
         };
 
         let machines = self.render_machines(cx);
-        // Workspaces, with what's in them.
-        let workspaces: Vec<_> = self.regions.iter().enumerate().map(|(k, r)| {
+        // Workspaces, with what's in them, in the order dragged.
+        let mut order: Vec<usize> = (0..self.regions.len()).collect();
+        self.side_order.sort("workspaces", &mut order, |&k| self.regions[k].key.to_string());
+        let shown_ws: sideorder::Shown = Rc::new(order.iter().map(|&k| self.regions[k].key.to_string()).collect());
+        let workspaces: Vec<_> = order.into_iter().map(|k| {
+            let r = &self.regions[k];
             let inside = self.nodes_in_region(k);
             let agents = rows.iter().filter(|row| inside.contains(&row.node)).count();
             let blocked = rows.iter().filter(|row| inside.contains(&row.node) && row.group == Group::Blocked).count();
-            side_row()
+            let row = side_row()
                 .items_center()
                 .gap_2()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.fly_to_region(k);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
                 .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(r.color.opacity(0.8)))
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(soft).child(r.label.clone()))
                 .when(blocked > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("{blocked} blocked"))))
-                .child(div().text_color(dim).child(format!("{agents}")))
+                .child(div().text_color(dim).child(format!("{agents}")));
+            self.sortable(row, SideDrag::new("workspaces", "workspaces", r.key.to_string(), &r.label), &shown_ws, cx).on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                v.fly_to_region(k);
+                cx.notify();
+            }))
         }).collect();
 
         let group = |title: &str, g: Group, color: Hsla| {
-            let items: Vec<&Row> = rows.iter().filter(|r| r.group == g).collect();
+            let mut items: Vec<&Row> = rows.iter().filter(|r| r.group == g).collect();
+            self.side_order.sort("agents", &mut items, |r| r.key.clone());
             (title.to_string(), color, items)
         };
         let groups = [
@@ -280,6 +293,9 @@ impl CanvasView {
                 continue;
             }
             agent_els.push(header(format!("{title} · {}", items.len()), color).into_any_element());
+            // Dragged within its group (each group keeps its own order).
+            let shown: sideorder::Shown = Rc::new(items.iter().map(|r| r.key.clone()).collect());
+            let scope: gpui::SharedString = format!("agents:{title}").into();
             for row in items {
                 let node = row.node;
                 let focused = self.focused_node == Some(node);
@@ -303,14 +319,14 @@ impl CanvasView {
                         .child(label)
                 };
                 let menu_at = |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - 12.);
+                let el = side_row()
+                    .group(group.clone())
+                    .flex_col()
+                    .when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)));
                 agent_els.push(
-                    side_row()
-                        .group(group.clone())
-                        .flex_col()
-                        .when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    self.sortable(el, SideDrag::new("agents", scope.clone(), row.key.clone(), &row.name), &shown, cx)
+                        .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                             v.fly_to_node(node, cx);
-                            cx.stop_propagation();
                             cx.notify();
                         }))
                         .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
