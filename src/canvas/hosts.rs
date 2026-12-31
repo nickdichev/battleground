@@ -716,8 +716,12 @@ impl CanvasView {
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
-        if self.focused_node.is_none() {
-            let id = self.nodes[ni].id;
+        let id = self.nodes[ni].id;
+        if self.focus_new.as_ref() == Some(&addr) {
+            // Made here just now: it takes the focus (and comes on screen).
+            self.focus_new = None;
+            self.focus_and_reveal(id);
+        } else if self.focused_node.is_none() {
             self.set_focused_node(Some(id));
         }
         self.link_gen += 1;
@@ -958,6 +962,11 @@ impl CanvasView {
             Ok(t) => {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
+                // It takes the focus once attached, which may have happened already.
+                match v.terminal_node(&a).filter(|_| v.links.contains_key(&a)) {
+                    Some(id) => v.focus_and_reveal(id),
+                    None => v.focus_new = Some(a.clone()),
+                }
                 if let Some(p) = pos {
                     v.pending_project.insert(a.clone(), v.project.clone());
                     v.pending_pos.insert(a.clone(), p);

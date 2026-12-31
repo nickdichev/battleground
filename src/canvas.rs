@@ -291,6 +291,9 @@ pub struct CanvasView {
     killed: HashSet<Addr>,
     /// Where new terminals made here go, until the documents say.
     pending_pos: HashMap<Addr, Point<f32>>,
+    /// The terminal made here last: it takes the focus once it is attached,
+    /// unless a click comes first.
+    focus_new: Option<Addr>,
     /// State key → node id.
     node_keys: HashMap<Key, usize>,
     /// Every machine hc has added, plus configured hosts it couldn't add.
@@ -522,6 +525,7 @@ impl CanvasView {
             refused_shown: false,
             killed: HashSet::new(),
             pending_pos: HashMap::new(),
+            focus_new: None,
             node_keys: HashMap::new(),
             machines: BTreeMap::new(),
             card_data: HashMap::new(),
@@ -770,6 +774,8 @@ impl CanvasView {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // A click before a new terminal is attached: it no longer takes the focus.
+        self.focus_new = None;
         // A click away from a card being typed into saves it.
         self.commit_card_edit(cx);
         // And a row being renamed.
@@ -3671,6 +3677,33 @@ impl CanvasView {
             }
             ("nav", 11) => {
                 self.restore_maximized();
+                None
+            }
+            // BG_SHOT_SCENE=newfocus: ⌘T with a terminal focused, and the new
+            // terminal takes the focus once it is attached.
+            ("newfocus", 0) => {
+                self.show_minimap = false;
+                self.create_project("alpha".into(), cx);
+                Some(("start", 1500))
+            }
+            ("newfocus", 1) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 700., c.y - 250.)), cx);
+                Some(("first", 3000))
+            }
+            ("newfocus", 2) => {
+                let first = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?.id;
+                self.focus_and_reveal(first);
+                eprintln!("newfocus: before ⌘T {}", self.nav_report("first"));
+                let mut ks = Self::synth_key("t", Some("t"), false).keystroke;
+                ks.modifiers.platform = true;
+                self.handle_node_key(&ks, cx);
+                Some(("cmd-t", 3000))
+            }
+            ("newfocus", 3) => {
+                let newest = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Terminal { .. })).map(|n| n.id).max();
+                eprintln!("newfocus: after ⌘T {} newest={newest:?}", self.nav_report("cmd-t"));
                 None
             }
             ("wand", 0) => {
