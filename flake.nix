@@ -8,6 +8,9 @@
       url = "github:oxalica/rust-overlay/cbb147b0c1ba528cf4cf888be59d4b236ed0c59f";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Builds the dependencies in a derivation of their own, so a change to our
+    # code doesn't rebuild gpui and libghostty.
+    crane.url = "github:ipetkov/crane";
     # The commit libghostty-vt-sys's build.rs names (GHOSTTY_COMMIT). It would
     # fetch it itself, which a sandboxed build can't.
     ghostty = {
@@ -17,7 +20,7 @@
   };
 
   outputs =
-    { self, nixpkgs, rust-overlay, ghostty }:
+    { self, nixpkgs, rust-overlay, crane, ghostty }:
     let
       inherit (nixpkgs) lib;
       eachSystem = f: lib.genAttrs [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ] (system: f (import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; }));
@@ -26,54 +29,71 @@
       packages = eachSystem (
         pkgs:
         let
-          toolchain = pkgs.rust-bin.stable."1.100.1".minimal;
-          rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
+          craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.stable."1.100.1".minimal);
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./crates ];
+          };
+          lockPackages = (lib.importTOML ./Cargo.lock).package;
+          # gpui_platform_apple's build.rs reads gpui's sources from ../gpui, then
+          # falls back to `cargo metadata`, which can't work on vendored crates.
+          # Point it at the vendored gpui instead.
+          gpuiCrate = craneLib.downloadCargoPackage (lib.findFirst (p: p.name == "gpui") null lockPackages);
+          cargoVendorDir = craneLib.vendorCargoDeps {
+            inherit src;
+            overrideVendorCargoPackage =
+              p: drv:
+              if p.name == "gpui_platform_apple" then
+                drv.overrideAttrs {
+                  postPatch = ''
+                    substituteInPlace build.rs \
+                      --replace-fail 'manifest_dir.join("../gpui")' 'PathBuf::from("${gpuiCrate}")'
+                  '';
+                }
+              else
+                drv;
+          };
+          # Shared by each package's dependency build and its own build: the
+          # same flags and environment, so cargo reuses what the first built.
           common = {
+            inherit src cargoVendorDir;
             # No commit in it: only a change to the code rebuilds the app.
             version = "0.0.1";
-            src = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./crates ];
-            };
-            cargoLock = {
-              lockFile = ./Cargo.lock;
-              allowBuiltinFetchGit = true;
-            };
+            strictDeps = true;
             # The tests start herdr-core; run them with cargo in the dev shell.
             doCheck = false;
           };
-          infoPlist = pkgs.writeText "Info.plist" (
-            lib.generators.toPlist { escape = true; } {
-              CFBundleName = "Battleground";
-              CFBundleDisplayName = "Battleground";
-              CFBundleIdentifier = "dev.battleground.app";
-              CFBundleExecutable = "Battleground";
-              CFBundlePackageType = "APPL";
-              CFBundleShortVersionString = "0.0.1";
-              CFBundleVersion = "1";
-              LSMinimumSystemVersion = "14.0";
-              LSArchitecturePriority = [ "arm64" ];
-              LSRequiresNativeExecution = true;
-              NSHighResolutionCapable = true;
-            }
-          );
-          bgr = rustPlatform.buildRustPackage (
+          # The dependencies alone (crane swaps our crates for stubs), cached
+          # until Cargo.lock or a Cargo.toml changes; then the package itself.
+          build =
+            args:
+            let
+              cargoArtifacts = craneLib.buildDepsOnly (
+                args
+                // {
+                  # Only `cargo build`: its default `cargo check` first compiles everything twice.
+                  cargoCheckCommand = "true";
+                }
+              );
+            in
+            craneLib.buildPackage (args // { inherit cargoArtifacts; });
+          bgr = build (
             common
             // {
               pname = "bgr";
               # rusqlite (the old daemon's cards, read once) links the system's.
               nativeBuildInputs = [ pkgs.pkg-config ];
               buildInputs = [ pkgs.sqlite ];
-              cargoBuildFlags = [ "-p" "battleground-cli" ];
+              cargoExtraArgs = "--locked -p battleground-cli";
               meta.mainProgram = "bgr";
             }
           );
-          app = rustPlatform.buildRustPackage (
+          app = build (
             common
             // {
               pname = "battleground-unwrapped";
               # bgr too: the app looks for it beside itself.
-              cargoBuildFlags = [ "-p" "battleground" "-p" "battleground-cli" ];
+              cargoExtraArgs = "--locked -p battleground -p battleground-cli";
               nativeBuildInputs = [
                 pkgs.pkg-config
                 pkgs.zig_0_17
@@ -93,15 +113,9 @@
               dontUseZigBuild = true;
               dontUseZigCheck = true;
               dontUseZigInstall = true;
-              # Copied: zig writes next to the source.
-              preBuild = ''
-                cp -r ${ghostty} $TMPDIR/ghostty
-                chmod -R u+w $TMPDIR/ghostty
-                export GHOSTTY_SOURCE_DIR=$TMPDIR/ghostty
-                # gpui_platform_apple's build.rs looks for ../gpui before it falls
-                # back to `cargo metadata`, which can't work on vendored crates.
-                ln -s gpui-0.3.0 $NIX_BUILD_TOP/cargo-vendor-dir/gpui
-              '';
+              # The same path in both builds: libghostty-vt-sys's build script
+              # reruns (rebuilding libghostty) when it changes.
+              env.GHOSTTY_SOURCE_DIR = "${ghostty}";
               env.GHOSTTY_ZIG_SYSTEM_DIR = pkgs.callPackage "${ghostty}/deps/packages.nix" { };
               meta = {
                 mainProgram = "battleground";
@@ -109,8 +123,27 @@
               };
             }
           );
+          infoPlist = pkgs.writeText "Info.plist" (
+            lib.generators.toPlist { escape = true; } {
+              CFBundleName = "Battleground";
+              CFBundleDisplayName = "Battleground";
+              CFBundleIdentifier = "dev.battleground.app";
+              CFBundleExecutable = "Battleground";
+              CFBundlePackageType = "APPL";
+              CFBundleShortVersionString = "0.0.1";
+              CFBundleVersion = "1";
+              LSMinimumSystemVersion = "14.0";
+              LSArchitecturePriority = [ "arm64" ];
+              LSRequiresNativeExecution = true;
+              NSHighResolutionCapable = true;
+            }
+          );
           # The app for Finder and Spotlight, apart so it builds in seconds.
-          battleground = pkgs.runCommandCC "battleground-0.0.1" { meta = app.meta; } ''
+          battleground = pkgs.runCommandCC "battleground-0.0.1" {
+            meta = app.meta;
+            # The app's dependencies, for `just publish` to push to the cache.
+            passthru = { inherit (app) cargoArtifacts; };
+          } ''
             contents=$out/Applications/Battleground.app/Contents
             mkdir -p $contents/MacOS $out/bin
             ln -s ${app}/bin/{battleground,bgr} $out/bin/
