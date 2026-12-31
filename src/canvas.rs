@@ -3680,8 +3680,9 @@ impl CanvasView {
                 self.restore_maximized();
                 None
             }
-            // BG_SHOT_SCENE=newfocus: ⌘T with a terminal focused, and the new
-            // terminal takes the focus once it is attached.
+            // BG_SHOT_SCENE=newfocus: a new terminal takes the focus once it
+            // is attached and placed (the camera stays: it is on screen);
+            // behind a maximized node it doesn't.
             ("newfocus", 0) => {
                 self.show_minimap = false;
                 self.create_project("alpha".into(), cx);
@@ -3690,21 +3691,32 @@ impl CanvasView {
             ("newfocus", 1) => {
                 let (w, h) = self.last_viewport;
                 let c = self.camera.screen_to_world(point(w / 2., h / 2.));
-                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 700., c.y - 250.)), cx);
+                eprintln!("newfocus: {} cam={:?}", self.nav_report("before-first"), self.camera.pos);
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 250., c.y - 300.)), cx);
                 Some(("first", 3000))
             }
             ("newfocus", 2) => {
-                let first = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?.id;
-                self.focus_and_reveal(first);
-                eprintln!("newfocus: before ⌘T {}", self.nav_report("first"));
+                eprintln!("newfocus: {} cam={:?}", self.nav_report("first"), self.camera.pos);
                 let mut ks = Self::synth_key("t", Some("t"), false).keystroke;
                 ks.modifiers.platform = true;
                 self.handle_node_key(&ks, cx);
                 Some(("cmd-t", 3000))
             }
             ("newfocus", 3) => {
-                let newest = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Terminal { .. })).map(|n| n.id).max();
-                eprintln!("newfocus: after ⌘T {} newest={newest:?}", self.nav_report("cmd-t"));
+                let newest = self.nodes.iter().filter(|n| self.shown(n) && matches!(n.kind, NodeKind::Terminal { .. })).map(|n| n.id).max();
+                eprintln!("newfocus: {} newest-on-canvas={newest:?} cam={:?}", self.nav_report("cmd-t"), self.camera.pos);
+                // Maximized, then a terminal made the palette's way (no restore).
+                let id = self.focused_node?;
+                self.toggle_maximize(id);
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 300., c.y - 200.)), cx);
+                Some(("maximized-new", 3000))
+            }
+            ("newfocus", 4) => {
+                let terms = self.nodes.iter().filter(|n| self.shown(n) && matches!(n.kind, NodeKind::Terminal { .. })).count();
+                eprintln!("newfocus: {} maximized={:?} terminals-on-canvas={terms}", self.nav_report("maximized-new"), self.maximized.as_ref().map(|m| m.node));
+                self.restore_maximized();
                 None
             }
             ("wand", 0) => {
