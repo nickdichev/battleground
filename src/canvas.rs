@@ -32,6 +32,7 @@ mod fleet;
 mod fleetviz;
 mod attention;
 mod hosts;
+mod machines;
 mod nav;
 mod nodemenu;
 mod palette;
@@ -318,6 +319,8 @@ pub struct CanvasView {
     /// The machine picked in the sidebar: ⌘T and new agents go there
     /// (until a node is clicked).
     target_machine: Option<battleground_hcclient::Machine>,
+    /// The machine canvas on screen, and every machine's resource use (`machines.rs`).
+    board: machines::Board,
     /// The canvas as last read, drawn dimmed while the connection is back
     /// being made.
     last_canvas: Option<battleground_state::Canvas>,
@@ -535,6 +538,7 @@ impl CanvasView {
             quit_settle: None,
             config_note: None,
             target_machine: None,
+            board: machines::Board::default(),
             last_canvas: None,
             note: None,
             place_later: HashMap::new(),
@@ -1095,6 +1099,9 @@ impl CanvasView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.over_board(ev.position.x.into()) {
+            return;
+        }
         if self.scroll_terminal(ev) {
             cx.notify();
             return;
@@ -1120,7 +1127,7 @@ impl CanvasView {
     }
 
     fn on_pinch(&mut self, ev: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.maximized.is_some() {
+        if self.maximized.is_some() || self.over_board(ev.position.x.into()) {
             return;
         }
         self.flight = None;
@@ -1225,6 +1232,16 @@ impl CanvasView {
         if self.layout_keys {
             self.handle_layout_key(ks.key.as_str());
             self.layout_keys = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // The machine canvas: Esc goes back; ⌘ keys (⌘T, ⌘K, ⌘J) work; typing
+        // doesn't reach the terminal hidden under it.
+        if self.board.open.is_some() && !self.fleet.settings_open && !self.show_help && !ks.modifiers.platform {
+            if plain && ks.key == "escape" {
+                self.close_machine();
+            }
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1934,6 +1951,7 @@ impl Render for CanvasView {
             })
             .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
             .children(hud)
+            .children(self.render_board(cx))
             .children(self.render_sidebar(cx))
             .children(minimap)
             .children(toasts)
@@ -2347,6 +2365,44 @@ impl CanvasView {
                 eprintln!("sizes reflowed: {}", self.sizes_report());
                 None
             }
+            // BG_SHOT_SCENE=machine: terminals on two canvases, then this
+            // machine's canvas with what runs there and its resource use.
+            ("machine", 0) => {
+                self.show_minimap = false;
+                self.create_project("alpha".into(), cx);
+                Some(("start", 2500))
+            }
+            ("machine", 1) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y - 100.)), cx);
+                Some(("alpha-term", 2500))
+            }
+            ("machine", 2) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.switch_project(None, cx);
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x + 100., c.y)), cx);
+                Some(("inbox-term", 2500))
+            }
+            ("machine", 3) => {
+                self.open_machine(battleground_hcclient::Machine::Local);
+                Some(("board", 7500))
+            }
+            ("machine", 4) => {
+                let st = self.board.stats.get(&battleground_hcclient::Machine::Local);
+                eprintln!(
+                    "machine board: open {:?} · cpu samples {} · mem {:?} · procs {} · error {:?}",
+                    self.board.open,
+                    st.map_or(0, |s| s.cpu.len()),
+                    st.and_then(|s| s.mem),
+                    st.map_or(0, |s| s.procs.len()),
+                    st.and_then(|s| s.error.clone())
+                );
+                self.close_machine();
+                Some(("closed", 600))
+            }
+            ("machine", 5) => None,
             ("desk", 0) => {
                 self.show_sidebar = false;
                 Some(("connect", 1500))

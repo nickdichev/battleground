@@ -148,6 +148,7 @@ impl CanvasView {
     /// Fly to a node, open it if minimized, bring it to front and focus it
     /// (which marks it seen).
     pub(super) fn fly_to_node(&mut self, nid: usize, cx: &mut Context<Self>) {
+        self.close_machine();
         self.restore_maximized();
         let Some(ni) = self.node_index(nid) else { return };
         // On another project's canvas: go there first.

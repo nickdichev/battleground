@@ -166,6 +166,7 @@ impl CanvasView {
             }
         });
         self.ensure_hosts(cx);
+        self.start_stats(cx);
         self.start_watch(c, cx);
     }
 

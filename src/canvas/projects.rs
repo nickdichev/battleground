@@ -160,6 +160,10 @@ impl CanvasView {
     /// Show another project's canvas (`None`: the Inbox), with the camera it
     /// had there.
     pub(super) fn switch_project(&mut self, p: Option<RegionKey>, cx: &mut Context<Self>) {
+        // A project row (even the one under it) closes the machine canvas.
+        if self.close_machine() {
+            cx.notify();
+        }
         if p == self.project {
             return;
         }
@@ -399,7 +403,7 @@ impl CanvasView {
         let shown: super::sideorder::Shown = std::rc::Rc::new(self.projects.iter().map(|(k, _)| key_str(k)).collect());
         let rows: Vec<(Option<RegionKey>, String)> = std::iter::once((None, INBOX.to_string())).chain(self.projects.iter().map(|(k, n)| (Some(k.clone()), n.clone()))).collect();
         for (k, (p, name)) in rows.into_iter().enumerate() {
-            let here = p == self.project;
+            let here = p == self.project && self.board.open.is_none();
             let terms = self.nodes.iter().filter(|n| n.addr.is_some() && n.project == p).count();
             let needs = self.nodes.iter().filter(|n| n.project == p && self.attention_of(n).is_some_and(|a| a.needs_user)).count();
             let go = p.clone();

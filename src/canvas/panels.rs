@@ -187,14 +187,14 @@ impl CanvasView {
             let offered = self.offered.iter().filter(|a| a.machine == m).count();
             let ok = word.is_none();
             let usable = ok && self.hc.is_some();
-            let picked = self.target_machine.as_ref() == Some(&m);
+            let picked = self.target_machine.as_ref() == Some(&m) || self.board.open.as_ref() == Some(&m);
             let pick = m.clone();
             let new_on = m.clone();
             let row = side_row().flex_col().when(picked, |d| d.bg(rgb(theme::t().surface_hi)));
             out.push(
                 self.sortable(row, SideDrag::new("machines", "machines", key(&m), &name), &shown, cx)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
-                        v.pick_machine(pick.clone());
+                        v.open_machine(pick.clone());
                         cx.notify();
                     }))
                     .child(
@@ -205,6 +205,7 @@ impl CanvasView {
                             .child(div().size(px(6.)).flex_none().rounded_full().bg(if ok { rgb(theme::t().ok) } else { rgb(theme::t().err) }))
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if picked { text } else { soft }).child(name))
                             .children(word.map(|w| div().text_color(rgb(theme::t().err)).child(w)))
+                            .children(if word.is_none() { self.machine_meter(&m) } else { None })
                             .when(usable, |d| {
                                 d.child(chip("+ terminal".into(), theme::t().text_faint).on_mouse_down(
                                     MouseButton::Left,
@@ -568,7 +569,7 @@ impl CanvasView {
 /// True if a screen point is over a panel (so canvas clicks there are ignored).
 pub fn is_over(view: &CanvasView, screen: Point<f32>) -> bool {
     let (vw, vh) = view.last_viewport;
-    if screen.x < view.sidebar_width() {
+    if screen.x < view.sidebar_width() || view.over_board(screen.x) {
         return true;
     }
     let inside = |r: Option<(Point<f32>, gpui::Size<f32>)>| r.is_some_and(|(p, s)| screen.x >= p.x && screen.x <= p.x + s.width && screen.y >= p.y && screen.y <= p.y + s.height);
