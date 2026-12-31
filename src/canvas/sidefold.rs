@@ -180,7 +180,7 @@ impl CanvasView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev), Some(place2.clone()));
+                    v.toggle_side_menu(menu_item.clone(), v.side_menu_at(ev), Some(place2.clone()));
                     cx.stop_propagation();
                     cx.notify();
                 }),

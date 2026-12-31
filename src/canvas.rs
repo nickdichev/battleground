@@ -43,6 +43,7 @@ mod sidefold;
 mod sidemenu;
 mod sizes;
 mod sideorder;
+mod splits;
 mod sync;
 mod windows;
 mod workspaces;
@@ -194,6 +195,7 @@ const ENVELOPE_FLIGHT: std::time::Duration = std::time::Duration::from_millis(90
 
 /// A region: a colored background area that groups nodes (Kinopio-style
 /// box), one document on the core it was made on.
+#[derive(Clone)]
 pub struct Region {
     pub key: RegionKey,
     /// Untrusted text (another machine may have written it), drawn as text.
@@ -235,6 +237,8 @@ enum Drag {
     RegionResize { index: usize },
     /// Moving the camera by dragging on the minimap.
     Minimap,
+    /// Moving the line between the splits.
+    Divider,
 }
 
 pub struct CanvasView {
@@ -394,6 +398,14 @@ pub struct CanvasView {
     deploys: deploys::Deploys,
     /// Their action buttons' state: armed, busy, the last replies (`deploys_act.rs`).
     deploy_acts: deploys_act::DeployActs,
+    /// The window split in two (`splits.rs`): the other split's fields.
+    split: Option<splits::Split>,
+    /// Where the view's own split starts in the window, in pixels.
+    pane_origin: Point<f32>,
+    /// The other split is being drawn: no keyboard focus, no overlays.
+    pane_inactive: bool,
+    /// The whole window's size at the last render, in pixels.
+    window_px: (f32, f32),
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -467,10 +479,6 @@ fn grip(z: f32) -> gpui::Div {
             )
             .size_full(),
         )
-}
-
-fn to_f32(p: Point<Pixels>) -> Point<f32> {
-    point(p.x.into(), p.y.into())
 }
 
 /// Where in a node a world point falls.
@@ -582,6 +590,10 @@ impl CanvasView {
             desk: desk::Desk::default(),
             deploys: deploys::Deploys::default(),
             deploy_acts: deploys_act::DeployActs::default(),
+            split: None,
+            pane_origin: point(0., 0.),
+            pane_inactive: false,
+            window_px: (0., 0.),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
@@ -720,8 +732,25 @@ impl CanvasView {
         self.node_index(self.focused_node?).and_then(|i| self.session_of(i))
     }
 
-    fn focused_node_minimized(&self) -> bool {
-        self.focused_node.and_then(|id| self.node_index(id)).is_some_and(|i| self.nodes[i].minimized)
+    /// The terminal keys and text go to: the focused one, only while it can
+    /// be seen in the split with the keyboard (`hosts::takes_keys`).
+    fn typing_terminal(&self) -> Option<usize> {
+        let i = self.node_index(self.focused_node?)?;
+        self.can_take_keys(i).then(|| self.session_of(i)).flatten()
+    }
+
+    /// Node `i` is on screen where the keys are typed: the split with the
+    /// keyboard shows its canvas, it isn't minimized or behind a maximized
+    /// node, and no machine canvas covers it.
+    pub(super) fn can_take_keys(&self, i: usize) -> bool {
+        let n = &self.nodes[i];
+        hosts::takes_keys(&hosts::KeysSeen {
+            keyboard: self.has_keyboard(),
+            shown: self.shown(n),
+            minimized: n.minimized,
+            behind_maximized: self.maximized.as_ref().is_some_and(|m| m.node != n.id),
+            board: self.board.open.is_some(),
+        })
     }
 
     /// Change keyboard focus, telling terminals that care (focus reporting, mode 1004).
@@ -781,6 +810,25 @@ impl CanvasView {
         (world.x - n.pos.x - pad, world.y - n.pos.y - HEADER_H - pad)
     }
 
+    /// Before anything under the pointer handles a click: a click in the
+    /// other split gives it the keyboard, so the click (and the rows,
+    /// buttons and nodes it lands on) act on that split. With an overlay
+    /// open the click only closes it.
+    fn on_mouse_down_capture(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.over_other_split(ev.position) {
+            return;
+        }
+        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.side_menu.is_some() || self.fleet.settings_open {
+            self.on_mouse_down(ev, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        self.commit_card_edit(cx);
+        self.commit_side_rename(cx);
+        self.activate_other_split(cx);
+        cx.notify();
+    }
+
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         // A click before a new terminal is attached: it no longer takes the focus.
@@ -800,7 +848,7 @@ impl CanvasView {
             return;
         }
         self.flight = None;
-        let screen = to_f32(ev.position);
+        let screen = self.local(ev.position);
         if panels::is_over(self, screen) {
             return;
         }
@@ -915,7 +963,12 @@ impl CanvasView {
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let screen = to_f32(ev.position);
+        if matches!(self.drag, Some(Drag::Divider)) {
+            self.drag_divider(ev.position);
+            cx.notify();
+            return;
+        }
+        let screen = self.local(ev.position);
         let world = self.camera.screen_to_world(screen);
         match self.drag {
             Some(Drag::Node { index, grab, ref followers }) => {
@@ -961,6 +1014,7 @@ impl CanvasView {
                 self.minimap_drag(screen);
                 cx.notify();
             }
+            Some(Drag::Divider) => {}
             Some(Drag::Pan { ref mut last }) => {
                 let (dx, dy) = (screen.x - last.x, screen.y - last.y);
                 *last = screen;
@@ -1022,7 +1076,7 @@ impl CanvasView {
     }
 
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let world = self.camera.screen_to_world(to_f32(ev.position));
+        let world = self.camera.screen_to_world(self.local(ev.position));
         match self.drag {
             Some(Drag::Terminal { index, button }) if button == ev.button => {
                 if let Some(s) = self.session_of(index) {
@@ -1061,6 +1115,10 @@ impl CanvasView {
                 self.drag = None;
                 self.save_region_frame(index);
             }
+            Some(Drag::Divider) => {
+                self.drag = None;
+                self.save_split(cx);
+            }
             Some(Drag::Group { ref nodes, .. }) => {
                 let nodes = nodes.clone();
                 self.drag = None;
@@ -1089,7 +1147,7 @@ impl CanvasView {
         if ev.modifiers.platform || ev.modifiers.control {
             return false;
         }
-        let world = self.camera.screen_to_world(to_f32(ev.position));
+        let world = self.camera.screen_to_world(self.local(ev.position));
         let Some(id) = self.focused_node else { return false };
         let Some(i) = self.node_index(id) else { return false };
         let Some(s) = self.session_of(i) else { return false };
@@ -1109,19 +1167,30 @@ impl CanvasView {
         true
     }
 
+    /// Scrolling over the other split moves its camera (it doesn't take
+    /// the keyboard).
     fn on_scroll(&mut self, ev: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.over_board(ev.position.x.into()) {
+        if self.over_other_split(ev.position) {
+            let other = !self.second_active();
+            self.on_pane(other, |v| v.scroll_canvas(ev, cx));
+            return;
+        }
+        if self.over_board(self.local(ev.position).x) {
             return;
         }
         if self.scroll_terminal(ev) {
             cx.notify();
             return;
         }
-        if self.maximized.is_some() {
+        self.scroll_canvas(ev, cx);
+    }
+
+    fn scroll_canvas(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.maximized.is_some() || self.over_board(self.local(ev.position).x) {
             return;
         }
         self.flight = None;
-        let anchor = to_f32(ev.position);
+        let anchor = self.local(ev.position);
         match ev.delta {
             ScrollDelta::Pixels(d) => {
                 let (dx, dy): (f32, f32) = (d.x.into(), d.y.into());
@@ -1138,11 +1207,20 @@ impl CanvasView {
     }
 
     fn on_pinch(&mut self, ev: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.maximized.is_some() || self.over_board(ev.position.x.into()) {
+        if self.over_other_split(ev.position) {
+            let other = !self.second_active();
+            self.on_pane(other, |v| v.pinch_canvas(ev, cx));
+            return;
+        }
+        self.pinch_canvas(ev, cx);
+    }
+
+    fn pinch_canvas(&mut self, ev: &PinchEvent, cx: &mut Context<Self>) {
+        if self.maximized.is_some() || self.over_board(self.local(ev.position).x) {
             return;
         }
         self.flight = None;
-        self.camera.zoom_at(to_f32(ev.position), 1.0 + ev.delta);
+        self.camera.zoom_at(self.local(ev.position), 1.0 + ev.delta);
         cx.notify();
     }
 
@@ -1281,8 +1359,9 @@ impl CanvasView {
             cx.stop_propagation();
             return;
         }
-        // A minimized terminal is hidden, so it doesn't take typing.
-        let typing_target = self.focused_terminal().filter(|_| !self.focused_node_minimized());
+        // Only a terminal that can be seen here takes typing (not minimized,
+        // not on the other split's canvas, not behind a maximized node).
+        let typing_target = self.typing_terminal();
         if typing_target.is_none() && ks.key == "escape" && self.selection_count() > 0 {
             self.clear_selection();
             cx.notify();
@@ -1326,8 +1405,8 @@ impl CanvasView {
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked_text = None;
         let ks = self.pending_keystroke.take();
-        // Not into a terminal the machine canvas hides.
-        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized() && self.board.open.is_none()) {
+        // Not into a terminal that can't be seen here (`typing_terminal`).
+        if let Some(s) = self.typing_terminal() {
             self.terminals[s].clear_selection();
             self.terminals[s].commit_text(text, ks.as_ref());
             self.after_input();
@@ -1393,7 +1472,8 @@ impl CanvasView {
 
     fn render_node(&mut self, i: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let z = self.camera.zoom;
-        let focused = self.focused_node == Some(self.nodes[i].id);
+        // The keyboard is in the split with the keyboard, even when both show this node.
+        let focused = !self.pane_inactive && self.focused_node == Some(self.nodes[i].id);
         let mut title = self.nodes[i].title.clone();
         let body = match self.nodes[i].kind {
             NodeKind::Card { ref body, todo } => {
@@ -1792,9 +1872,13 @@ impl CanvasView {
     }
 }
 
-fn paint_links(links: &[(Point<f32>, Point<f32>, Hsla)], cam: Camera, window: &mut Window) {
+fn paint_links(links: &[(Point<f32>, Point<f32>, Hsla)], cam: Camera, origin: Point<f32>, window: &mut Window) {
+    let at = |p: Point<f32>| {
+        let s = cam.world_to_screen(p);
+        point(s.x + origin.x, s.y + origin.y)
+    };
     for &(a, b, color) in links {
-        let (sa, sb) = (cam.world_to_screen(a), cam.world_to_screen(b));
+        let (sa, sb) = (at(a), at(b));
         let dx = ((sb.x - sa.x).abs() / 2.).max(40. * cam.zoom);
         let mut path = gpui::PathBuilder::stroke(px((2. * cam.zoom).max(1.)));
         path.move_to(point(px(sa.x), px(sa.y)));
@@ -1822,13 +1906,14 @@ fn paint_grid(bounds: Bounds<Pixels>, cam: Camera, window: &mut Window) {
     let start_y = (tl.y / step).floor() * step;
     let dot = (1.5 * cam.zoom.sqrt()).max(1.0);
     let color = theme::c(theme::t().grid);
+    let o = bounds.origin;
     let mut y = start_y;
     while (y - cam.pos.y) * cam.zoom < h {
         let mut x = start_x;
         while (x - cam.pos.x) * cam.zoom < w {
             let s = cam.world_to_screen(point(x, y));
             window.paint_quad(fill(
-                Bounds::new(point(px(s.x), px(s.y)), size(px(dot), px(dot))),
+                Bounds::new(point(o.x + px(s.x), o.y + px(s.y)), size(px(dot), px(dot))),
                 color,
             ));
             x += step;
@@ -1850,6 +1935,56 @@ impl Render for CanvasView {
             self.sync_from_state(cx);
         }
         self.fit_cards();
+        self.follow_pins();
+        self.refresh_fleet_viz();
+        self.parked = self.parked_nodes();
+        let vp = window.viewport_size();
+        let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
+        self.window_px = (vw, vh);
+        let (mine, other) = self.split_rects((vw, vh));
+        // The other split first, so what drawing leaves behind (agents'
+        // sizes at its zoom, the HUD's place) is this one's, for the
+        // events that follow.
+        let other = other.map(|r| {
+            self.swap_pane();
+            self.pane_inactive = true;
+            let e = self.render_pane(r, window, cx);
+            self.pane_inactive = false;
+            self.swap_pane();
+            e
+        });
+        let mine = self.render_pane(mine, window, cx);
+        self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(rgb(theme::t().bg))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .capture_any_mouse_down(cx.listener(Self::on_mouse_down_capture))
+            .on_any_mouse_down(cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .on_pinch(cx.listener(Self::on_pinch))
+            .children(other)
+            .child(mine)
+            .children(self.render_divider(cx))
+    }
+}
+
+impl CanvasView {
+    /// One split's canvas and panels, in its rectangle of the window (the
+    /// whole window when it isn't split). Overlays (menus, the palette,
+    /// settings, toasts) go in the split with the keyboard.
+    fn render_pane(&mut self, rect: splits::Rect, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let active = !self.pane_inactive;
+        self.pane_origin = rect.origin;
+        let (vw, vh) = rect.size;
+        self.last_viewport = (vw, vh);
         if let Some(flight) = &self.flight {
             let (cam, done) = flight.sample();
             self.camera = cam;
@@ -1863,21 +1998,16 @@ impl Render for CanvasView {
             window.request_animation_frame();
         }
         self.save_camera_soon(cx);
-        self.follow_pins();
-        self.refresh_fleet_viz();
         self.size_fleet_nodes();
-        let vp = window.viewport_size();
-        let (vw, vh): (f32, f32) = (vp.width.into(), vp.height.into());
-        self.last_viewport = (vw, vh);
         if self.maximized_viewport_changed() {
             self.fit_maximized();
         }
         let maximized = self.maximized.as_ref().map(|m| m.node);
         let cam = self.camera;
+        let origin = self.pane_origin;
         let mut node_elements = Vec::with_capacity(self.nodes.len());
         let links = if maximized.is_some() { Vec::new() } else { self.parent_links() };
         let waiting = self.attention_queue().len();
-        self.parked = self.parked_nodes();
         let minimap = self.render_minimap(cx);
         // Pinned cards draw above everything, so they stay visible on their node.
         let order: Vec<usize> = (0..self.nodes.len())
@@ -1910,22 +2040,27 @@ impl Render for CanvasView {
             fleet_regions.extend(self.render_release_links());
         }
         let hud = self.render_hud(cx);
-        let toasts = self.render_toasts(cx);
-        self.frame_stats.render_ms.push(render_start.elapsed().as_secs_f32() * 1000.);
+        let toasts = if active { self.render_toasts(cx) } else { None };
+        let status = if active {
+            format!(
+                "{}    [cam ({:.0}, {:.0}) zoom {:.2}]{}",
+                self.status, cam.pos.x, cam.pos.y, cam.zoom,
+                match &self.target_machine { Some(m) => format!(" · new terminals → {}", self.machine_label(m)), None => String::new() }
+            )
+        } else {
+            self.inactive_status()
+        };
+        // Its own id, so the two splits' rows and scroll areas keep their
+        // state apart.
         div()
-            .size_full()
-            .relative()
+            .id(if self.second_active() { "split-2" } else { "split-1" })
+            .absolute()
+            .left(px(rect.origin.x))
+            .top(px(rect.origin.y))
+            .w(px(vw))
+            .h(px(vh))
             .overflow_hidden()
             .bg(rgb(theme::t().bg))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_any_mouse_down(cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
-            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-            .on_scroll(cx.listener(Self::on_scroll))
-            .on_pinch(cx.listener(Self::on_pinch))
             .child(
                 canvas(|_, _, _| {}, move |bounds, _, window, _| paint_grid(bounds, cam, window))
                     .absolute()
@@ -1934,7 +2069,7 @@ impl Render for CanvasView {
             .children(self.regions.iter().enumerate().filter(|_| maximized.is_none()).map(|(k, r)| self.render_region(k, r)))
             .children(fleet_regions)
             .child(
-                canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, window))
+                canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, origin, window))
                     .absolute()
                     .size_full(),
             )
@@ -1955,32 +2090,30 @@ impl Render for CanvasView {
                     .border_color(rgb(theme::t().border))
                     .text_xs()
                     .text_color(rgb(theme::t().text_faint))
+                    .when(!active, |d| d.opacity(0.7))
                     .when(waiting > 0, |d| {
                         d.child(div().flex_none().mr(px(24.)).text_color(rgb(theme::t().err)).child(format!("● {waiting} need{} you (⌘J)", if waiting == 1 { "s" } else { "" })))
                     })
-                    .child(format!(
-                        "{}    [cam ({:.0}, {:.0}) zoom {:.2}]{}",
-                        self.status, cam.pos.x, cam.pos.y, cam.zoom,
-                        match &self.target_machine { Some(m) => format!(" · new terminals → {}", self.machine_label(m)), None => String::new() }
-                    )),
+                    .child(div().overflow_hidden().whitespace_nowrap().child(status)),
             )
             .children(match &self.drag {
-                Some(Drag::Lasso { points }) => Some(self.render_lasso(points)),
-                Some(Drag::Wand { trail }) => Some(self.render_wand(trail)),
+                Some(Drag::Lasso { points }) if active => Some(self.render_lasso(points)),
+                Some(Drag::Wand { trail }) if active => Some(self.render_wand(trail)),
                 _ => None,
             })
-            .children(if self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
+            .children(if active && self.drag.is_none() && maximized.is_none() { self.render_selection_bar(cx) } else { None })
             .children(hud)
             .children(self.render_board(cx))
             .children(self.render_sidebar(cx))
             .children(minimap)
             .children(toasts)
-            .children(self.render_note(cx))
-            .when(self.show_help, |d| d.child(self.render_help()))
-            .children(self.render_node_menu(cx))
-            .children(self.render_side_menu(cx))
-            .children(self.render_palette(cx))
-            .children(self.render_settings(cx))
+            .children(if active { self.render_note(cx) } else { None })
+            .when(active && self.show_help, |d| d.child(self.render_help()))
+            .children(if active { self.render_node_menu(cx) } else { None })
+            .children(if active { self.render_side_menu(cx) } else { None })
+            .children(if active { self.render_palette(cx) } else { None })
+            .children(if active { self.render_settings(cx) } else { None })
+            .into_any_element()
     }
 }
 
@@ -2509,6 +2642,94 @@ impl CanvasView {
             ("sidefold2", 0) => Some(("restored", 3000)),
             ("sidefold2", 1) => {
                 eprintln!("sidefold2: {} · fold {} · order {}", self.projects_report(), self.side_fold.to_json(), self.side_order.to_json());
+                None
+            }
+            // Splits: alpha (a terminal, a workspace) beside the Inbox; a
+            // real click moves the keyboard; the divider dragged; stacked;
+            // one split's sidebar hidden; closed and made again. splits2,
+            // the next start against the same core, shows it kept.
+            ("splits", 0) => {
+                self.create_project("alpha".into(), cx);
+                Some(("alpha", 2000))
+            }
+            ("splits", 1) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y - 100.)), cx);
+                self.create_workspace("api".into(), cx);
+                Some(("alpha-made", 3000))
+            }
+            ("splits", 2) => {
+                self.open_split(splits::Dir::Row, cx);
+                self.switch_project(None, cx);
+                eprintln!("splits: {}", self.splits_report());
+                Some(("side-by-side", 1500))
+            }
+            ("splits", 3) => {
+                // A click on the first split's empty canvas (right of its sidebar, above its minimap).
+                let at = point(viewport.width * 0.25 + 40., 300.);
+                self.scene_drag = Some((at, at));
+                Some(("clicked-first", 800))
+            }
+            ("splits", 4) => {
+                eprintln!("splits after click: {}", self.splits_report());
+                let x = viewport.width / 2.;
+                self.scene_drag = Some((point(x, 400.), point(viewport.width * 0.62, 400.)));
+                Some(("divider-dragged", 1500))
+            }
+            ("splits", 5) => {
+                eprintln!("splits after divider: {}", self.splits_report());
+                self.open_split(splits::Dir::Column, cx);
+                Some(("stacked", 1200))
+            }
+            ("splits", 6) => {
+                self.show_sidebar = false;
+                self.save_prefs(cx);
+                Some(("sidebar-hidden", 1200))
+            }
+            ("splits", 7) => {
+                eprintln!("splits stacked: {}", self.splits_report());
+                self.close_split(cx);
+                Some(("closed", 1200))
+            }
+            ("splits", 8) => {
+                eprintln!("splits closed: {}", self.splits_report());
+                self.open_split(splits::Dir::Row, cx);
+                self.switch_project(None, cx);
+                Some(("again", 2500))
+            }
+            ("splits", 9) => {
+                eprintln!("splits again: {}", self.splits_report());
+                // The machine canvas in the split with the keyboard only.
+                self.open_machine(battleground_hcclient::Machine::Local);
+                Some(("machine-in-split", 2500))
+            }
+            ("splits", 10) => {
+                eprintln!("splits machine: {}", self.splits_report());
+                self.close_machine();
+                // An empty project in the second split (it has the keyboard).
+                self.create_project("empty".into(), cx);
+                Some(("empty-project", 2000))
+            }
+            ("splits", 11) => {
+                // ⌘T in the first split, then ⌘] to the empty one before the
+                // terminal is attached: it must not take the keys typed there.
+                self.focus_split(false, cx);
+                let mut ks = Self::synth_key("t", Some("t"), false).keystroke;
+                ks.modifiers.platform = true;
+                self.handle_node_key(&ks, cx);
+                self.focus_split(true, cx);
+                Some(("cmd-t-then-other", 3000))
+            }
+            ("splits", 12) => {
+                let typing = self.typing_terminal().is_some();
+                let first_terms = self.on_pane(false, |v| v.nodes.iter().filter(|n| v.shown(n) && n.addr.is_some()).count()).unwrap_or_default();
+                eprintln!("splits race: {} · focus {:?} · keys reach a terminal {typing} · terminals in the first split {first_terms}", self.splits_report(), self.focused_node);
+                None
+            }
+            ("splits2", 0) => Some(("restored", 3000)),
+            ("splits2", 1) => {
+                eprintln!("splits2: {}", self.splits_report());
                 None
             }
             ("desk", 0) => {
@@ -4077,6 +4298,16 @@ impl CanvasView {
     }
 
     /// What the canvas holds, in one line (for scripted runs).
+    fn splits_report(&mut self) -> String {
+        let one = |v: &mut Self| format!("{} (sidebar {}, {} workspaces, cam ({:.0}, {:.0}) {:.2}{}{})", v.project_name(v.project.as_ref()), v.show_sidebar, v.regions.len(), v.camera.pos.x, v.camera.pos.y, v.camera.zoom, if v.flight.is_some() { " flying" } else { "" }, match &v.board.open { Some(m) => format!(", machine canvas {}", v.machine_label(m)), None => String::new() });
+        let first = self.on_pane(false, one).unwrap_or_default();
+        let second = self.on_pane(true, one);
+        match &self.split {
+            None => format!("no split · {first}"),
+            Some(s) => format!("{:?} {:.2} · first {first} · second {} · keyboard in the {}", s.dir, s.ratio, second.unwrap_or_default(), if s.second_active { "second" } else { "first" }),
+        }
+    }
+
     fn projects_report(&self) -> String {
         let shown: Vec<String> = self.nodes.iter().filter(|n| self.shown(n)).map(|n| n.addr.as_ref().map(|a| a.to_string()).unwrap_or_else(|| n.title.clone())).collect();
         let hidden = self.nodes.iter().filter(|n| !self.shown(n)).count();

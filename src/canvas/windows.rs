@@ -74,6 +74,10 @@ pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
     )],
     &[
         ("Agents", &[(&["⌘J"], "Next that needs you"), (&["⌘⇧F"], "Fleet strip"), (&["⌘\\"], "Agents panel")]),
+        (
+            "Splits",
+            &[(&["⌘D"], "Split side by side"), (&["⌘⇧D"], "Split stacked"), (&["⌘[", "⌘]"], "First · second split"), (&["⌘⇧W"], "Close this split")],
+        ),
         ("Terminal", &[(&["⌘C"], "Copy"), (&["⌘V"], "Paste"), (&["⌘A"], "Select all")]),
         ("App", &[(&["⌘K"], "Commands"), (&["⌘/", "?"], "This help"), (&["⌘Q"], "Quit")]),
     ],

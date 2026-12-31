@@ -278,6 +278,11 @@ impl CanvasView {
 
     /// The camera and panels from `bg-view`.
     fn apply_view(&mut self, view: &Value) {
+        // These are the first split's (a split made before they were read
+        // stays, on top).
+        if self.second_active() {
+            self.swap_pane();
+        }
         if let Some(b) = view.get("minimap").and_then(Value::as_bool) {
             self.show_minimap = b;
         }
@@ -296,6 +301,7 @@ impl CanvasView {
             self.view_saved = (self.camera, Instant::now());
         }
         self.apply_project_view(view);
+        self.apply_split_view(view);
         self.apply_side_order(view);
         self.apply_side_fold(view);
     }
@@ -307,20 +313,39 @@ impl CanvasView {
         }
         self.camera_pending = true;
         let wait = Duration::from_secs(1).saturating_sub(self.view_saved.1.elapsed());
-        self.later(cx, wait, |v, cx| {
-            v.camera_pending = false;
-            let Some(s) = v.state.clone() else { return };
-            if v.maximized.is_some() || v.view_saved.0 == v.camera {
-                return;
+        // This split's camera, whichever split has the keyboard by then.
+        let second = self.second_active();
+        self.later(cx, wait, move |v, cx| {
+            // A split closed meanwhile: the one left (which may be this one).
+            if v.on_pane(second, |v| v.save_camera_now(cx)).is_none() {
+                v.save_camera_now(cx);
             }
-            v.view_saved = (v.camera, Instant::now());
-            let cam = v.camera;
-            v.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {
-                if let Err(e) = r {
-                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
-                    v.stop_quitting();
-                }
-            });
+        });
+    }
+
+    fn save_camera_now(&mut self, cx: &mut Context<Self>) {
+        self.camera_pending = false;
+        if self.state.is_none() || self.maximized.is_some() || self.view_saved.0 == self.camera {
+            return;
+        }
+        // The second split's camera is in `split`.
+        if self.second_active() {
+            self.save_split(cx);
+            return;
+        }
+        self.write_camera(cx);
+    }
+
+    /// The first split's camera into `bg-view`, now.
+    pub(super) fn write_camera(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        self.view_saved = (self.camera, Instant::now());
+        let cam = self.camera;
+        self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                v.stop_quitting();
+            }
         });
     }
 
@@ -330,6 +355,11 @@ impl CanvasView {
             self.status = super::sync::STILL_READING.into();
             return;
         };
+        // The second split's panels are in `split`.
+        if self.second_active() {
+            self.save_split(cx);
+            return;
+        }
         let (m, b) = (self.show_minimap, self.show_sidebar);
         self.run_write(
             cx,
@@ -362,7 +392,9 @@ impl CanvasView {
     fn on_quit(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let s = self.state.clone();
         let what = self.writes.describe();
-        let cam = (self.camera != self.view_saved.0 && self.maximized.is_none()).then_some(self.camera);
+        let moved = |v: &mut Self| (v.camera != v.view_saved.0 && v.maximized.is_none()).then_some(v.camera);
+        let cam = self.on_pane(false, moved).flatten();
+        let split = self.on_pane(true, moved).flatten().map(|_| self.split_json());
         cx.background_executor().spawn(async move {
             if let Some(s) = s {
                 if !what.is_empty() {
@@ -377,6 +409,9 @@ impl CanvasView {
                 let _ = s.flush().await;
                 if let Some(cam) = cam {
                     let _ = s.set_view("camera", camera_json(cam)).await;
+                }
+                if let Some(split) = split {
+                    let _ = s.set_view("split", split).await;
                 }
             }
         })
@@ -722,7 +757,15 @@ impl CanvasView {
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
-        if self.focused_node.is_none() && self.focus_new.as_ref().is_none_or(|f| f.0 != addr) {
+        // Nothing has the focus: this terminal takes it, if it can be seen
+        // where the keys are typed (not one shown only in the other split).
+        let seen = IdleFocusSeen {
+            focus_empty: self.focused_node.is_none(),
+            pending_here: self.focus_new.as_ref().is_some_and(|f| f.0 == addr),
+            placed: !self.pending_pos.contains_key(&addr) && !self.pending_project.contains_key(&addr),
+            can_take_keys: self.can_take_keys(ni),
+        };
+        if takes_idle_focus(&seen) {
             let id = self.nodes[ni].id;
             self.set_focused_node(Some(id));
         }
@@ -925,15 +968,24 @@ impl CanvasView {
             return;
         };
         let (addr, known) = (t.addr.clone(), cwd_of(t));
+        // Onto the canvas on screen now (the keyboard may move to the other split meanwhile).
+        let project = self.project.clone();
         self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
             let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
-            v.create(pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+            v.create_on(project, pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
         });
     }
 
     /// Start a terminal. `pos` None: place it like an agent's spawn (next
     /// to its parent, if it has one).
-    pub(super) fn create(&mut self, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
+    pub(super) fn create(&mut self, pos: Option<Point<f32>>, spec: Spec, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        self.create_on(project, pos, spec, cx);
+    }
+
+    /// Start a terminal; one placed at `pos` goes on `project`'s canvas (the
+    /// one on screen when it was asked for).
+    fn create_on(&mut self, project: Option<st::RegionKey>, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
@@ -971,7 +1023,7 @@ impl CanvasView {
                 // attach may have won the race; the placing comes later).
                 v.focus_new = Some((a.clone(), from));
                 if let Some(p) = pos {
-                    v.pending_project.insert(a.clone(), v.project.clone());
+                    v.pending_project.insert(a.clone(), project);
                     v.pending_pos.insert(a.clone(), p);
                     v.place_new(a, p, cx);
                 }
@@ -989,6 +1041,11 @@ impl CanvasView {
     /// behind a maximized node) doesn't, and the focus stays where it is;
     /// so does a focus moved since (a click, the palette, a key).
     pub(super) fn try_focus_new(&mut self) {
+        // Judged in the split with the keyboard (a sync can run while the
+        // other split's fields are swapped in).
+        if !self.has_keyboard() {
+            return;
+        }
         let Some((a, from)) = self.focus_new.clone() else { return };
         let node = self.terminal_node(&a).and_then(|id| self.node_index(id));
         let seen = NewFocusSeen {
@@ -1318,6 +1375,8 @@ impl CanvasView {
     /// ⌘J: jump to the next node that needs you.
     /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
     /// ⌘= / ⌘− / ⌘0: the focused terminal's text size.
+    /// ⌘D / ⌘⇧D / ⌘⇧W / ⌘[ ⌘]: split side by side, stacked, close a split,
+    /// move between them.
     /// ⌘/: keybindings.
     pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
@@ -1359,6 +1418,11 @@ impl CanvasView {
                 let on = !self.hud_here();
                 self.set_hud_here(on, cx);
             }
+            ("d", false) => self.open_split(super::splits::Dir::Row, cx),
+            ("d", true) => self.open_split(super::splits::Dir::Column, cx),
+            ("w", true) => self.close_split(cx),
+            ("[", false) => self.focus_split(false, cx),
+            ("]", false) => self.focus_split(true, cx),
             (",", false) => self.toggle_settings(),
             ("=" | "+", _) | ("-", false) | ("0", false) => {
                 let step = match ks.key.as_str() {
@@ -1570,9 +1634,81 @@ pub(super) fn new_focus(s: &NewFocusSeen) -> NewFocus {
     }
 }
 
+/// What decides whether a node takes keys typed now (`can_take_keys`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct KeysSeen {
+    /// The view's own fields are the split with the keyboard's.
+    pub keyboard: bool,
+    /// On the canvas that split shows.
+    pub shown: bool,
+    pub minimized: bool,
+    pub behind_maximized: bool,
+    /// A machine canvas covers that split.
+    pub board: bool,
+}
+
+/// Keys go only to a node that can be seen where they're typed.
+pub(super) fn takes_keys(s: &KeysSeen) -> bool {
+    s.keyboard && s.shown && !s.minimized && !s.behind_maximized && !s.board
+}
+
+/// What an attached terminal sees when it might take an empty focus.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct IdleFocusSeen {
+    /// Nothing has the focus.
+    pub focus_empty: bool,
+    /// It is the terminal made here last, whose focus `try_focus_new` decides.
+    pub pending_here: bool,
+    /// Its place and project are applied (`shown` means something).
+    pub placed: bool,
+    pub can_take_keys: bool,
+}
+
+/// An attached terminal takes an empty focus only if it can take the keys there.
+pub(super) fn takes_idle_focus(s: &IdleFocusSeen) -> bool {
+    s.focus_empty && !s.pending_here && s.placed && s.can_take_keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys reach only a node seen where they're typed: not one on the other
+    /// split's canvas, minimized, behind a maximized node or under a machine canvas.
+    #[test]
+    fn keys_reach_only_a_node_seen_in_the_keyboard_split() {
+        let here = KeysSeen { keyboard: true, shown: true, ..Default::default() };
+        assert!(takes_keys(&here));
+        for s in [
+            KeysSeen { shown: false, ..here },
+            KeysSeen { keyboard: false, ..here },
+            KeysSeen { minimized: true, ..here },
+            KeysSeen { behind_maximized: true, ..here },
+            KeysSeen { board: true, ..here },
+        ] {
+            assert!(!takes_keys(&s), "{s:?}");
+        }
+    }
+
+    /// ⌘T in split A, then ⌘] to an empty split B before the attach: the new
+    /// terminal (shown only in A) doesn't take B's empty focus.
+    #[test]
+    fn an_attach_takes_an_empty_focus_only_where_it_can_be_seen() {
+        let ok = IdleFocusSeen { focus_empty: true, pending_here: false, placed: true, can_take_keys: true };
+        assert!(takes_idle_focus(&ok));
+        for s in [
+            // Shown only in the split without the keyboard (or minimized, …).
+            IdleFocusSeen { can_take_keys: false, ..ok },
+            // Its project isn't applied yet.
+            IdleFocusSeen { placed: false, ..ok },
+            // Something has the focus.
+            IdleFocusSeen { focus_empty: false, ..ok },
+            // `try_focus_new` decides for the terminal made here last.
+            IdleFocusSeen { pending_here: true, ..ok },
+        ] {
+            assert!(!takes_idle_focus(&s), "{s:?}");
+        }
+    }
 
     /// A new terminal waits for its attach and its placing, in either order,
     /// and then takes the focus.

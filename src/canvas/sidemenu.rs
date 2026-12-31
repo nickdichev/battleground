@@ -455,8 +455,8 @@ impl CanvasView {
     }
 
     /// Where a row's menu opens: beside the sidebar, level with the click.
-    pub(super) fn side_menu_at(ev: &MouseDownEvent) -> Point<f32> {
-        point(super::panels::SIDEBAR_W + 4., f32::from(ev.position.y) - 12.)
+    pub(super) fn side_menu_at(&self, ev: &MouseDownEvent) -> Point<f32> {
+        point(super::panels::SIDEBAR_W + 4., self.local(ev.position).y - 12.)
     }
 
     /// ⋯ (and × for what can be deleted) for a row, shown while the
@@ -490,7 +490,7 @@ impl CanvasView {
             .child(button("⋯", t.text).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.toggle_side_menu(a.clone(), Self::side_menu_at(ev), pa.clone());
+                    v.toggle_side_menu(a.clone(), v.side_menu_at(ev), pa.clone());
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -499,7 +499,7 @@ impl CanvasView {
                 d.child(button("×", t.err).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.side_delete_click(b.clone(), Self::side_menu_at(ev), pb.clone(), cx);
+                        v.side_delete_click(b.clone(), v.side_menu_at(ev), pb.clone(), cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),

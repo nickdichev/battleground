@@ -204,7 +204,7 @@ impl CanvasView {
                 .when(block, |d| {
                     let (item, p) = (SideItem::Fleet(w.source.clone()), place.clone());
                     d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_side_menu(item.clone(), Self::side_menu_at(ev), Some(p.clone()));
+                        v.toggle_side_menu(item.clone(), v.side_menu_at(ev), Some(p.clone()));
                         cx.stop_propagation();
                         cx.notify();
                     }))

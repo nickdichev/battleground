@@ -54,6 +54,35 @@ fn to_point(p: (f64, f64)) -> Point<f32> {
     point(p.0 as f32, p.1 as f32)
 }
 
+/// The workspaces on a canvas (`None`: the Inbox), from the documents;
+/// projects are canvases, not boxes. One being moved (`moving`) or just
+/// changed by us keeps the frame it has in `old`.
+fn regions_of(canvas: &Canvas, project: Option<&RegionKey>, old: &[Region], moving: impl Fn(&RegionKey) -> bool, now: Instant) -> Vec<Region> {
+    canvas
+        .regions
+        .iter()
+        .filter(|r| !r.home && !r.is_project() && canvas.project_of(&r.key).as_ref() == project)
+        .map(|r| {
+            let old = old.iter().find(|o| o.key == r.key);
+            let held = moving(&r.key) || old.is_some_and(|o| o.hold_until.is_some_and(|t| t > now));
+            let (pos, sz) = match old {
+                Some(o) if held => (o.pos, o.size),
+                _ => (point(r.rect.x as f32, r.rect.y as f32), size(r.rect.w as f32, r.rect.h as f32)),
+            };
+            let name = remote::clean(&r.name);
+            Region {
+                key: r.key.clone(),
+                label: if name.is_empty() { "(no name)".into() } else { name },
+                pos,
+                size: sz,
+                color: parse_color(r.color.as_deref()).unwrap_or_else(|| crate::theme::c(crate::theme::t().info)),
+                access: r.access.clone(),
+                hold_until: old.and_then(|o| o.hold_until).filter(|t| *t > now),
+            }
+        })
+        .collect()
+}
+
 impl CanvasView {
     /// Rebuild now if the documents changed. Called after every event, so
     /// the canvas (and attaching) doesn't wait for a frame to be drawn.
@@ -184,43 +213,46 @@ impl CanvasView {
     }
 
     fn sync_regions(&mut self, canvas: &Canvas, now: Instant) {
-        // Indices into `regions` are kept by key across the rebuild.
-        let key_at = |v: &Self, k: usize| v.regions.get(k).map(|r| r.key.clone());
-        let selected: Vec<RegionKey> = self.selected_regions.iter().filter_map(|&k| key_at(self, k)).collect();
+        // Each split's indices into its `regions` are kept by key across the rebuild.
+        let first = self.on_pane(false, |v| v.region_keys());
+        let second = self.on_pane(true, |v| v.region_keys());
+        self.sync_projects(canvas);
+        if let Some(keys) = first {
+            self.on_pane(false, |v| v.rebuild_regions(canvas, now, keys));
+        }
+        if let Some(keys) = second {
+            self.on_pane(true, |v| v.rebuild_regions(canvas, now, keys));
+        }
+    }
+
+    /// The view's own split's selected, dragged and gliding workspaces, by key.
+    fn region_keys(&self) -> RegionKeys {
+        let key_at = |k: usize| self.regions.get(k).map(|r| r.key.clone());
+        // The drag is the split with the keyboard's.
         let dragging = match &self.drag {
-            Some(Drag::Region { index, .. } | Drag::RegionResize { index }) => key_at(self, *index),
+            Some(Drag::Region { index, .. } | Drag::RegionResize { index }) if self.has_keyboard() => key_at(*index),
             _ => None,
         };
-        let gliding: Vec<(usize, Option<RegionKey>)> = self.glides.iter().enumerate().filter_map(|(g, gl)| gl.region().map(|k| (g, key_at(self, k)))).collect();
-        self.sync_projects(canvas);
-        let mut out = Vec::new();
-        // Only the workspaces of the project on screen; projects are canvases, not boxes.
-        for r in canvas.regions.iter().filter(|r| !r.home && !r.is_project() && canvas.project_of(&r.key) == self.project) {
-            let old = self.regions.iter().find(|o| o.key == r.key);
-            let held = dragging.as_ref() == Some(&r.key) || gliding.iter().any(|(_, k)| k.as_ref() == Some(&r.key)) || old.is_some_and(|o| o.hold_until.is_some_and(|t| t > now));
-            let (pos, sz) = match old {
-                Some(o) if held => (o.pos, o.size),
-                _ => (point(r.rect.x as f32, r.rect.y as f32), size(r.rect.w as f32, r.rect.h as f32)),
-            };
-            let name = remote::clean(&r.name);
-            out.push(Region {
-                key: r.key.clone(),
-                label: if name.is_empty() { "(no name)".into() } else { name },
-                pos,
-                size: sz,
-                color: parse_color(r.color.as_deref()).unwrap_or_else(|| crate::theme::c(crate::theme::t().info)),
-                access: r.access.clone(),
-                hold_until: old.and_then(|o| o.hold_until).filter(|t| *t > now),
-            });
+        RegionKeys {
+            selected: self.selected_regions.iter().filter_map(|&k| key_at(k)).collect(),
+            dragging,
+            gliding: self.glides.iter().enumerate().filter_map(|(g, gl)| gl.region().map(|k| (g, key_at(k)))).collect(),
         }
-        self.regions = out;
+    }
+
+    /// The view's own split's workspaces from the canvas, its indices re-keyed.
+    fn rebuild_regions(&mut self, canvas: &Canvas, now: Instant, keys: RegionKeys) {
+        let RegionKeys { selected, dragging, gliding } = keys;
+        let moving = |k: &RegionKey| dragging.as_ref() == Some(k) || gliding.iter().any(|(_, g)| g.as_ref() == Some(k));
+        self.regions = regions_of(canvas, self.project.as_ref(), &self.regions, moving, now);
         let index_of = |k: &RegionKey| self.regions.iter().position(|r| &r.key == k);
         self.selected_regions = selected.iter().filter_map(index_of).collect();
-        let new_drag = dragging.as_ref().map(&index_of);
-        match (&mut self.drag, new_drag) {
-            (Some(Drag::Region { index, .. } | Drag::RegionResize { index }), Some(Some(k))) => *index = k,
-            (Some(Drag::Region { .. } | Drag::RegionResize { .. }), Some(None)) => self.drag = None,
-            _ => {}
+        if dragging.is_some() {
+            match (&mut self.drag, dragging.as_ref().and_then(index_of)) {
+                (Some(Drag::Region { index, .. } | Drag::RegionResize { index }), Some(k)) => *index = k,
+                (Some(Drag::Region { .. } | Drag::RegionResize { .. }), None) => self.drag = None,
+                _ => {}
+            }
         }
         for (g, k) in gliding {
             match k.as_ref().and_then(index_of) {
@@ -244,6 +276,8 @@ impl CanvasView {
             _ => {}
         }
         out.extend(self.glides.iter().flat_map(|g| g.node_ids()));
+        // And what glides in the other split.
+        out.extend(self.split.iter().flat_map(|s| s.other.glides.iter().flat_map(|g| g.node_ids())));
         out
     }
 
@@ -821,4 +855,11 @@ pub(super) async fn move_to(s: &st::State, r: &st::NodeRef, target: &RegionKey, 
     // Queued layout goes into the source first, so the move carries it.
     let _ = s.flush().await;
     s.place(r, target, Some(at)).await
+}
+
+/// A split's workspace indices as keys, while its workspaces are rebuilt.
+struct RegionKeys {
+    selected: Vec<RegionKey>,
+    dragging: Option<RegionKey>,
+    gliding: Vec<(usize, Option<RegionKey>)>,
 }
