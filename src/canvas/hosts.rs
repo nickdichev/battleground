@@ -716,18 +716,15 @@ impl CanvasView {
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
-        let id = self.nodes[ni].id;
-        if self.focus_new.as_ref() == Some(&addr) {
-            // Made here just now: it takes the focus (and comes on screen).
-            self.focus_new = None;
-            self.focus_and_reveal(id);
-        } else if self.focused_node.is_none() {
+        if self.focused_node.is_none() && self.focus_new.as_ref() != Some(&addr) {
+            let id = self.nodes[ni].id;
             self.set_focused_node(Some(id));
         }
         self.link_gen += 1;
         let epoch = self.link_gen;
         let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
         self.links.insert(addr.clone(), TermLink { pty, epoch, _stop: stop_tx });
+        self.try_focus_new();
         self.down_terms.remove(&addr);
         // Output on the main thread, batching what has queued up so a
         // burst becomes one redraw.
@@ -962,20 +959,32 @@ impl CanvasView {
             Ok(t) => {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
-                // It takes the focus once attached, which may have happened already.
-                match v.terminal_node(&a).filter(|_| v.links.contains_key(&a)) {
-                    Some(id) => v.focus_and_reveal(id),
-                    None => v.focus_new = Some(a.clone()),
-                }
+                // It takes the focus once it is attached and placed (the
+                // attach may have won the race; the placing comes later).
+                v.focus_new = Some(a.clone());
                 if let Some(p) = pos {
                     v.pending_project.insert(a.clone(), v.project.clone());
                     v.pending_pos.insert(a.clone(), p);
                     v.place_new(a, p, cx);
                 }
+                v.try_focus_new();
                 v.canvas_dirty = true;
             }
             Err(e) => v.status = format!("start: {}", remote::clean(&e.to_string())),
         });
+    }
+
+    /// The terminal made here last takes the focus (and comes on screen)
+    /// once it is attached and placed: not before its position and project
+    /// are applied, or the camera would go to where it was first drawn.
+    pub(super) fn try_focus_new(&mut self) {
+        let Some(a) = self.focus_new.clone() else { return };
+        let Some(id) = self.terminal_node(&a) else { return };
+        if !self.links.contains_key(&a) || self.pending_pos.contains_key(&a) || self.pending_project.contains_key(&a) {
+            return;
+        }
+        self.focus_new = None;
+        self.focus_and_reveal(id);
     }
 
     /// Give a terminal made here a real entry where it was put.
