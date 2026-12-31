@@ -1572,6 +1572,35 @@ pub(super) fn new_focus(s: &NewFocusSeen) -> NewFocus {
 mod tests {
     use super::*;
 
+    /// A new terminal waits for its attach and its placing, in either order,
+    /// and then takes the focus.
+    #[test]
+    fn new_focus_waits_for_attach_and_place_in_either_order() {
+        let ready = NewFocusSeen { node: true, attached: true, placed: true, shown: true, ..Default::default() };
+        // The attach first (it usually wins): the node is still unplaced.
+        assert_eq!(new_focus(&NewFocusSeen { placed: false, shown: false, ..ready }), NewFocus::Wait);
+        // `create`'s answer first: no node yet, then a node not attached.
+        assert_eq!(new_focus(&NewFocusSeen { node: false, attached: false, placed: false, shown: false, ..ready }), NewFocus::Wait);
+        assert_eq!(new_focus(&NewFocusSeen { attached: false, ..ready }), NewFocus::Wait);
+        assert_eq!(new_focus(&ready), NewFocus::Focus);
+    }
+
+    /// One that can't take the keys, or a focus moved since, leaves the focus alone.
+    #[test]
+    fn new_focus_drops_when_it_cant_take_the_keys() {
+        let ready = NewFocusSeen { node: true, attached: true, placed: true, shown: true, ..Default::default() };
+        for s in [
+            NewFocusSeen { shown: false, ..ready },
+            NewFocusSeen { minimized: true, ..ready },
+            NewFocusSeen { behind_maximized: true, ..ready },
+            NewFocusSeen { focus_moved: true, ..ready },
+            // Moved while it still waits: dropped, not held.
+            NewFocusSeen { focus_moved: true, attached: false, placed: false, ..ready },
+        ] {
+            assert_eq!(new_focus(&s), NewFocus::Drop, "{s:?}");
+        }
+    }
+
     /// The note for the next start: what was open, or nothing once cleared.
     #[test]
     fn unsaved_note_reads_back() {
