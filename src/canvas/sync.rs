@@ -174,6 +174,7 @@ impl CanvasView {
         self.place_auto(&fresh);
         self.link_pins();
         self.inherit_projects();
+        self.try_focus_new();
         self.attach_missing(cx);
         self.fleet_placed_from(canvas);
         self.sync_fleet();

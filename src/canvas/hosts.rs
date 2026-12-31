@@ -681,6 +681,10 @@ impl CanvasView {
             Ok(t) => Arc::new(t),
             Err(e) => {
                 self.attach_failed.insert(addr.clone(), Instant::now());
+                // A retry seconds later doesn't take the focus.
+                if self.focus_new.as_ref().is_some_and(|f| f.0 == addr) {
+                    self.focus_new = None;
+                }
                 if !matches!(e, hc::Error::NotFound { .. }) && !e.is_unreachable() {
                     self.status = format!("attach {addr}: {}", remote::clean(&e.to_string()));
                 }
@@ -717,7 +721,7 @@ impl CanvasView {
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
-        if self.focused_node.is_none() {
+        if self.focused_node.is_none() && self.focus_new.as_ref().is_none_or(|f| f.0 != addr) {
             let id = self.nodes[ni].id;
             self.set_focused_node(Some(id));
         }
@@ -725,6 +729,7 @@ impl CanvasView {
         let epoch = self.link_gen;
         let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
         self.links.insert(addr.clone(), TermLink { pty, epoch, _stop: stop_tx });
+        self.try_focus_new();
         self.down_terms.remove(&addr);
         // Output on the main thread, batching what has queued up so a
         // burst becomes one redraw.
@@ -955,19 +960,55 @@ impl CanvasView {
                 spec.env.entry("PATH".into()).or_insert_with(|| format!("{}:{path}", dir.display()));
             }
         }
+        // The focus it was asked for from: if that changes first, it stays.
+        let from = self.focused_node;
         self.run(cx, async move { c.create(&spec).await }, move |v, r, cx| match r {
             Ok(t) => {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
+                // It takes the focus once it is attached and placed (the
+                // attach may have won the race; the placing comes later).
+                v.focus_new = Some((a.clone(), from));
                 if let Some(p) = pos {
                     v.pending_project.insert(a.clone(), v.project.clone());
                     v.pending_pos.insert(a.clone(), p);
                     v.place_new(a, p, cx);
                 }
+                v.try_focus_new();
                 v.canvas_dirty = true;
             }
             Err(e) => v.status = format!("start: {}", remote::clean(&e.to_string())),
         });
+    }
+
+    /// The terminal made here last takes the focus (and comes on screen)
+    /// once it is attached and placed: not before its position and project
+    /// are applied, or the camera would go to where it was first drawn.
+    /// One that can't take the keys then (on another canvas, minimized,
+    /// behind a maximized node) doesn't, and the focus stays where it is;
+    /// so does a focus moved since (a click, the palette, a key).
+    pub(super) fn try_focus_new(&mut self) {
+        let Some((a, from)) = self.focus_new.clone() else { return };
+        let node = self.terminal_node(&a).and_then(|id| self.node_index(id));
+        let seen = NewFocusSeen {
+            focus_moved: self.focused_node != from,
+            node: node.is_some(),
+            attached: self.links.contains_key(&a),
+            placed: !self.pending_pos.contains_key(&a) && !self.pending_project.contains_key(&a),
+            shown: node.is_some_and(|i| self.shown(&self.nodes[i])),
+            minimized: node.is_some_and(|i| self.nodes[i].minimized),
+            behind_maximized: node.is_some_and(|i| self.maximized.as_ref().is_some_and(|m| m.node != self.nodes[i].id)),
+        };
+        match new_focus(&seen) {
+            NewFocus::Wait => {}
+            NewFocus::Drop => self.focus_new = None,
+            NewFocus::Focus => {
+                self.focus_new = None;
+                // As if clicked: a `done` in it counts as seen.
+                let id = self.nodes[node.expect("Focus needs the node")].id;
+                self.focus_and_reveal(id);
+            }
+        }
     }
 
     /// Give a terminal made here a real entry where it was put.
@@ -1493,9 +1534,73 @@ fn st_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// What a new terminal's pending focus does now (`try_focus_new`).
+#[derive(Debug, PartialEq)]
+pub(super) enum NewFocus {
+    /// Not attached or not placed yet.
+    Wait,
+    Focus,
+    /// It can't take the keys: the focus stays where it is.
+    Drop,
+}
+
+/// What `try_focus_new` sees of the new terminal.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct NewFocusSeen {
+    /// The focus is no longer where it was when the terminal was asked for.
+    pub focus_moved: bool,
+    pub node: bool,
+    pub attached: bool,
+    pub placed: bool,
+    pub shown: bool,
+    pub minimized: bool,
+    pub behind_maximized: bool,
+}
+
+pub(super) fn new_focus(s: &NewFocusSeen) -> NewFocus {
+    if s.focus_moved {
+        NewFocus::Drop
+    } else if !(s.node && s.attached && s.placed) {
+        NewFocus::Wait
+    } else if !s.shown || s.minimized || s.behind_maximized {
+        NewFocus::Drop
+    } else {
+        NewFocus::Focus
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new terminal waits for its attach and its placing, in either order,
+    /// and then takes the focus.
+    #[test]
+    fn new_focus_waits_for_attach_and_place_in_either_order() {
+        let ready = NewFocusSeen { node: true, attached: true, placed: true, shown: true, ..Default::default() };
+        // The attach first (it usually wins): the node is still unplaced.
+        assert_eq!(new_focus(&NewFocusSeen { placed: false, shown: false, ..ready }), NewFocus::Wait);
+        // `create`'s answer first: no node yet, then a node not attached.
+        assert_eq!(new_focus(&NewFocusSeen { node: false, attached: false, placed: false, shown: false, ..ready }), NewFocus::Wait);
+        assert_eq!(new_focus(&NewFocusSeen { attached: false, ..ready }), NewFocus::Wait);
+        assert_eq!(new_focus(&ready), NewFocus::Focus);
+    }
+
+    /// One that can't take the keys, or a focus moved since, leaves the focus alone.
+    #[test]
+    fn new_focus_drops_when_it_cant_take_the_keys() {
+        let ready = NewFocusSeen { node: true, attached: true, placed: true, shown: true, ..Default::default() };
+        for s in [
+            NewFocusSeen { shown: false, ..ready },
+            NewFocusSeen { minimized: true, ..ready },
+            NewFocusSeen { behind_maximized: true, ..ready },
+            NewFocusSeen { focus_moved: true, ..ready },
+            // Moved while it still waits: dropped, not held.
+            NewFocusSeen { focus_moved: true, attached: false, placed: false, ..ready },
+        ] {
+            assert_eq!(new_focus(&s), NewFocus::Drop, "{s:?}");
+        }
+    }
 
     /// The note for the next start: what was open, or nothing once cleared.
     #[test]
