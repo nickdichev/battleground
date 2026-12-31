@@ -5,7 +5,7 @@
 
 use battleground_harness::Source;
 use battleground_hcclient::{Addr, Machine, TerminalInfo};
-use battleground_state::{Access, Attention, CardView, Mail, NodeView, NodeWhat, RegionView, WaitingOn, Why, clean, invisible};
+use battleground_state::{Access, Attention, Canvas, CardView, Mail, NodeView, NodeWhat, RegionKey, RegionView, WaitingOn, Why, clean, invisible};
 use serde_json::{Value, json};
 
 /// Multi-line untrusted text: control characters out, but newline and tab.
@@ -203,9 +203,20 @@ pub fn node_json(n: &NodeView) -> Value {
     })
 }
 
-pub fn region_json(r: &RegionView) -> Value {
+/// A region in a word: `{id, machine, name, home}` (`null`: none).
+pub fn region_ref(canvas: &Canvas, k: Option<&RegionKey>) -> Value {
+    match k.and_then(|k| canvas.region(k)) {
+        Some(r) => json!({"id": clean(&r.key.id), "machine": machine_name(&r.key.machine), "name": clean(&r.name), "home": r.home}),
+        None => Value::Null,
+    }
+}
+
+/// `region list`: a region, its members, and the project it is in (`null`:
+/// the Inbox; a project is in itself).
+pub fn region_json(r: &RegionView, canvas: &Canvas) -> Value {
     json!({
         "id": clean(&r.key.id),
+        "project": region_ref(canvas, canvas.project_of(&r.key).as_ref()),
         "machine": machine_name(&r.key.machine),
         "home": r.home,
         "name": clean(&r.name),

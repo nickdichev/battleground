@@ -319,7 +319,9 @@ enum Cmd {
     },
     /// Mark a terminal as seen (a counted done becomes idle).
     Seen { target: String },
-    /// Print this terminal's info as JSON.
+    /// Print this terminal's info as JSON, with where the canvas shows it:
+    /// `region` (null: in none) and `project` (null: the Inbox), read from
+    /// every machine's regions.
     Whoami,
     /// How agents work with Battleground: workers, waiting, mail.
     Guide,
@@ -330,7 +332,7 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum RegionCmd {
-    /// Make a region. Prints {"id": ..., "name": ...}.
+    /// Make a region. Prints {"id": ..., "name": ..., "project": ...}.
     Create {
         name: String,
         /// #rrggbb.
@@ -342,10 +344,20 @@ enum RegionCmd {
         /// KEY=VALUE (repeatable).
         #[arg(long = "meta")]
         meta: Vec<String>,
+        /// The project it belongs to: a project's name or id (on any
+        /// machine), "self" (yours), or "inbox" (none). Default inside a
+        /// terminal: yours; outside one: the Inbox.
+        #[arg(long)]
+        project: Option<String>,
     },
-    /// List regions and their members as JSON (home included). Members this
-    /// machine can't reach are placeholders with their label.
-    List,
+    /// List regions and their members as JSON (home included), each with
+    /// the project it is in (null: the Inbox). Members this machine can't
+    /// reach are placeholders with their label.
+    List {
+        /// Every machine's regions, not only this one's.
+        #[arg(long)]
+        all: bool,
+    },
     /// Change a region.
     Set {
         /// Region name or id.
@@ -983,7 +995,20 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Whoami => {
             let me = need_me()?;
-            print_terminal(&c, &me)
+            block(c.state.refresh())?;
+            let t = c.get(&me)?;
+            let unread = block(c.state.read_mail(&me, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0);
+            let mut v = out::terminal_json(&t, &c.state.attention_of(&t, now_ms()), unread);
+            block(c.state.load_all());
+            let canvas = c.state.canvas();
+            let node = c.state.node_of(&me);
+            let region = node.as_ref().and_then(|n| canvas.node(n)).and_then(|n| n.region.clone());
+            let project = node.as_ref().and_then(|n| canvas.project_of_node(n));
+            v["region"] = out::region_ref(&canvas, region.as_ref());
+            v["project"] = out::region_ref(&canvas, project.as_ref());
+            c.warn_unlisted();
+            print_json(&v);
+            Ok(())
         }
         Cmd::State(StateCmd::Import { canvas, db }) => {
             if !c.machine.is_local() {
@@ -1280,16 +1305,31 @@ fn machine_of_node(c: &Ctx, n: &NodeRef) -> Result<Machine> {
 
 fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
     match cmd {
-        RegionCmd::Create { name, color, rect, meta } => {
+        RegionCmd::Create { name, color, rect, meta, project } => {
             let by = ctx::me().filter(|_| c.machine.is_local()).map(|m| m.id);
-            let new = NewRegion { name: name.clone(), color, rect: rect_of(&rect)?, meta: meta.iter().map(|kv| key_value(kv)).collect::<Result<_>>()?, by, ..NewRegion::default() };
+            let mut meta: BTreeMap<String, String> = meta.iter().map(|kv| key_value(kv)).collect::<Result<_>>()?;
+            let given = meta.contains_key(state::META_PROJECT);
+            if given && project.is_some() {
+                bail!("--project and --meta project=… both name its project; give one");
+            }
+            if !given && let Some(p) = project_for_new(c, project.as_deref())? {
+                meta.insert(state::META_PROJECT.into(), p.id);
+            }
+            let new = NewRegion { name: name.clone(), color, rect: rect_of(&rect)?, meta, by, ..NewRegion::default() };
             let k = block(c.state.create_region(&c.machine, new))?;
-            print_json(&json!({"id": k.id, "name": clean(&name)}));
+            let canvas = c.state.canvas();
+            print_json(&json!({"id": k.id, "name": clean(&name), "project": out::region_ref(&canvas, canvas.project_of(&k).as_ref())}));
             Ok(())
         }
-        RegionCmd::List => {
-            let rs = block(c.state.regions(&c.machine))?;
-            print_json(&Value::Array(rs.iter().map(out::region_json).collect()));
+        RegionCmd::List { all } => {
+            let rs = if all {
+                block(c.state.load_all());
+                c.state.canvas().regions
+            } else {
+                block(c.state.regions(&c.machine))?
+            };
+            let canvas = c.state.canvas();
+            print_json(&Value::Array(rs.iter().map(|r| out::region_json(r, &canvas)).collect()));
             Ok(())
         }
         RegionCmd::Set { region, name, color, rect, meta, unmeta } => {
@@ -1323,7 +1363,7 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
         RegionCmd::Move { node, into, at } => {
             let n = node_arg(c, &node)?;
             let at = at.as_deref().map(point_of).transpose()?;
-            let into = if into == "home" { RegionKey::home(machine_of_node(c, &n)?) } else { block(c.state.find_region(&c.machine, &into))? };
+            let into = if into == "home" { RegionKey::home(machine_of_node(c, &n)?) } else { region_anywhere(c, &into)? };
             Ok(block(c.state.place(&n, &into, at))?)
         }
         RegionCmd::Remove { node, from } => {
@@ -1335,6 +1375,56 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
             let r = block(c.state.find_region(&c.machine, &region))?;
             Ok(block(c.state.delete_region(&r))?)
         }
+    }
+}
+
+/// The project a new region goes in (`None`: the Inbox), as `--project`
+/// says: "self" (the caller's, read from every machine's regions),
+/// "inbox", or a project's name or id on any machine. Not given: the
+/// caller's inside a terminal, the Inbox outside one.
+fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<RegionKey>> {
+    let asked = match asked.map(str::trim) {
+        None => match ctx::me() {
+            Some(_) => "self",
+            None => return Ok(None),
+        },
+        Some(a) => a,
+    };
+    if asked.is_empty() || asked.eq_ignore_ascii_case("inbox") {
+        return Ok(None);
+    }
+    block(c.state.load_all());
+    let canvas = c.state.canvas();
+    if asked == "self" {
+        let me = need_me()?;
+        return Ok(c.state.node_of(&me).and_then(|n| canvas.project_of_node(&n)));
+    }
+    let by_id: Vec<_> = canvas.projects().filter(|p| p.key.id == asked).collect();
+    let by_name: Vec<_> = canvas.projects().filter(|p| p.name == asked).collect();
+    match (by_id.as_slice(), by_name.as_slice()) {
+        ([one], _) | ([], [one]) => Ok(Some(one.key.clone())),
+        ([], []) => bail!("no project {asked:?} (`bgr region list --all` lists them: meta.kind = \"project\")"),
+        (ids, names) => {
+            let many = if ids.len() > 1 { ids } else { names };
+            bail!("more than one project is {asked:?} ({}); give its id", many.iter().map(|p| clean(&p.key.to_string())).collect::<Vec<_>>().join(", "))
+        }
+    }
+}
+
+/// A region by name or id on `--host`'s machine; failing that, one with
+/// that id on any machine, or the one project with that name (a project
+/// often lives on another machine than the terminals in it).
+fn region_anywhere(c: &Ctx, s: &str) -> Result<RegionKey> {
+    let e = match block(c.state.find_region(&c.machine, s)) {
+        Err(e @ state::Error::NotFound { .. }) => e,
+        r => return Ok(r?),
+    };
+    let canvas = c.state.canvas();
+    let by_id: Vec<_> = canvas.regions.iter().filter(|r| !r.home && r.key.id == s).collect();
+    let by_name: Vec<_> = canvas.projects().filter(|p| p.name == s).collect();
+    match (by_id.as_slice(), by_name.as_slice()) {
+        ([one], _) | ([], [one]) => Ok(one.key.clone()),
+        _ => Err(e.into()),
     }
 }
 
