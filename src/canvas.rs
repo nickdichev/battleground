@@ -39,6 +39,7 @@ mod panels;
 mod projects;
 mod settings;
 mod sidemenu;
+mod sizes;
 mod sideorder;
 mod sync;
 mod windows;
@@ -2282,6 +2283,70 @@ impl CanvasView {
                 Some(("inbox", 500))
             }
             ("sidemenu", 11) => None,
+            // Sizing a selection: same size, larger, smaller, fit to view, reflow.
+            ("sizes", 0) => {
+                self.show_minimap = false;
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                for (dx, dy) in [(-300., -500.), (900., 200.)] {
+                    self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x + dx, c.y + dy)), cx);
+                }
+                Some(("start", 3000))
+            }
+            ("sizes", 1) => {
+                // Different sizes, scattered and overlapping.
+                let terms: Vec<usize> = self.nodes.iter().enumerate().filter(|(_, n)| matches!(n.kind, NodeKind::Terminal { .. })).map(|(i, _)| i).collect();
+                for (k, &i) in terms.iter().enumerate() {
+                    let (cols, rows) = [(60, 18), (130, 40), (90, 26)][k % 3];
+                    let s = self.session_of(i)?;
+                    self.terminals[s].resize(cols, rows);
+                    self.nodes[i].size = self.grid_node_size(i, cols, rows);
+                }
+                self.selected = self.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Terminal { .. })).map(|n| n.id).collect();
+                self.set_focused_node(None);
+                self.demo_fit_all(viewport);
+                eprintln!("sizes start: {}", self.sizes_report());
+                Some(("selected", 600))
+            }
+            ("sizes", 2) => {
+                self.size_selection(sizes::Sizing::Same);
+                Some(("same", 900))
+            }
+            ("sizes", 3) => {
+                eprintln!("sizes same: {}", self.sizes_report());
+                self.size_selection(sizes::Sizing::Smaller);
+                Some(("smaller", 900))
+            }
+            ("sizes", 4) => {
+                eprintln!("sizes smaller: {}", self.sizes_report());
+                self.size_selection(sizes::Sizing::Larger);
+                self.size_selection(sizes::Sizing::Larger);
+                self.demo_fit_all(viewport);
+                Some(("larger", 900))
+            }
+            ("sizes", 5) => {
+                eprintln!("sizes larger x2: {}", self.sizes_report());
+                self.camera = Camera { pos: self.camera.pos, zoom: 0.5 };
+                self.size_selection(sizes::Sizing::Fit);
+                Some(("fit", 1200))
+            }
+            ("sizes", 6) => {
+                eprintln!("sizes fit: {}", self.sizes_report());
+                // Grow one, then reflow: the row opens up for it.
+                let i = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let s = self.session_of(i)?;
+                self.terminals[s].resize(150, 30);
+                self.nodes[i].size = self.grid_node_size(i, 150, 30);
+                Some(("one-grown", 400))
+            }
+            ("sizes", 7) => {
+                self.size_selection(sizes::Sizing::Reflow);
+                Some(("reflowed", 1200))
+            }
+            ("sizes", 8) => {
+                eprintln!("sizes reflowed: {}", self.sizes_report());
+                None
+            }
             ("desk", 0) => {
                 self.show_sidebar = false;
                 Some(("connect", 1500))

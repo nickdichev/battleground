@@ -1291,7 +1291,7 @@ impl CanvasView {
             }
             ("l", false) => {
                 self.layout_keys = true;
-                self.status = "Layout: V column · H row · G tidy grid · 1–9 that many columns · Esc cancel".into();
+                self.status = "Layout: V column · H row · G grid · 1–9 columns · S same size · = − larger, smaller · F fit to view · O reflow · Esc cancel".into();
             }
             ("m", false) => {
                 if let Some(id) = fid {
