@@ -258,6 +258,12 @@ impl CanvasView {
     /// The order changed: lists kept elsewhere follow it, and it is saved.
     fn side_order_changed(&mut self, list: &str, cx: &mut Context<Self>) {
         if list == "projects" {
+            // Their usual order first (the documents'), for a reset: `sort`
+            // leaves them as they are when nothing is saved.
+            if let Some(c) = &self.last_canvas {
+                let usual: Vec<&RegionKey> = c.projects().map(|p| &p.key).collect();
+                self.projects.sort_by_cached_key(|(k, _)| usual.iter().position(|q| *q == k).unwrap_or(usize::MAX));
+            }
             self.side_order.sort("projects", &mut self.projects, |(k, _)| super::projects::key_str(k));
         }
         let Some(s) = self.state.clone() else {
