@@ -37,6 +37,7 @@ mod palette;
 mod panels;
 mod projects;
 mod settings;
+mod sideorder;
 mod sync;
 mod windows;
 mod workspaces;
@@ -346,6 +347,11 @@ pub struct CanvasView {
     /// A card made to be typed into, until it is on the canvas.
     card_edit_pending: Option<(battleground_state::CardRef, cardedit::Editing)>,
     show_sidebar: bool,
+    /// The sidebar rows' order, as dragged (`bg-view` `sidebar_order`).
+    side_order: sideorder::SideOrder,
+    /// Screenshot scenes: a drag (from, to, in window pixels) for the
+    /// runner to make with mouse events.
+    pub scene_drag: Option<(Point<f32>, Point<f32>)>,
     show_minimap: bool,
     /// Where the minimap was drawn last frame (for clicks on it).
     minimap_xf: Option<panels::MinimapXf>,
@@ -536,6 +542,8 @@ impl CanvasView {
             card_edit: None,
             card_edit_pending: None,
             show_sidebar: true,
+            side_order: Default::default(),
+            scene_drag: None,
             show_minimap: true,
             minimap_xf: None,
             frame_stats: FrameStats::default(),
@@ -2849,6 +2857,37 @@ impl CanvasView {
             }
             ("projects", 8) => {
                 self.node_menu = None;
+                None
+            }
+            // Dragging sidebar rows: three projects, gamma dragged onto alpha
+            // (real mouse events, see `scene_drag`); sideorder2, the next
+            // start against the same core, shows the order kept.
+            ("sideorder", 0) => {
+                self.create_project("alpha".into(), cx);
+                Some(("alpha", 1200))
+            }
+            ("sideorder", 1) => {
+                self.create_project("beta".into(), cx);
+                Some(("beta", 1200))
+            }
+            ("sideorder", 2) => {
+                self.create_project("gamma".into(), cx);
+                Some(("before", 1500))
+            }
+            ("sideorder", 3) => {
+                eprintln!("projects: {}", self.projects_report());
+                // Rows: Inbox, alpha, beta, gamma (see the "before" frame).
+                let row = |k: f32| point(80., sideorder::INBOX_ROW_Y + k * sideorder::PROJECT_ROW_H);
+                self.scene_drag = Some((row(3.), row(1.)));
+                Some(("dragged", 1500))
+            }
+            ("sideorder", 4) => {
+                eprintln!("projects: {}", self.projects_report());
+                None
+            }
+            ("sideorder2", 0) => Some(("restored", 3000)),
+            ("sideorder2", 1) => {
+                eprintln!("projects: {}", self.projects_report());
                 None
             }
             // The next start against the same core: what came back.

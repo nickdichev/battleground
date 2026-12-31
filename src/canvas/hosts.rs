@@ -295,6 +295,7 @@ impl CanvasView {
             self.view_saved = (self.camera, Instant::now());
         }
         self.apply_project_view(view);
+        self.apply_side_order(view);
     }
 
     /// The camera into `bg-view`, at most once a second.

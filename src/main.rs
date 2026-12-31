@@ -83,7 +83,7 @@ fn main() {
 mod screenshot {
     use std::{path::PathBuf, time::Duration};
 
-    use gpui::{App, AppContext, WindowHandle, size};
+    use gpui::{App, AppContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowHandle, point, px, size};
 
     use crate::canvas::CanvasView;
 
@@ -131,6 +131,20 @@ mod screenshot {
                         view.scene_step(&scene, step, size(vp.width.into(), vp.height.into()), cx)
                     })
                     .unwrap();
+                // A drag the scene asked for: down, a few moves, up.
+                if let Ok(Some((from, to))) = window.update(cx, |v, _, _| v.scene_drag.take()) {
+                    let at = |t: f32| point(px(from.x + (to.x - from.x) * t), px(from.y + (to.y - from.y) * t));
+                    let mut events = vec![PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at(0.), modifiers: Modifiers::default(), click_count: 1, first_mouse: false })];
+                    events.extend((1..=8).map(|i| PlatformInput::MouseMove(MouseMoveEvent { position: at(i as f32 / 8.), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() })));
+                    events.push(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at(1.), modifiers: Modifiers::default(), click_count: 1 }));
+                    for e in events {
+                        let _ = cx.update_window(window.into(), |_, window, cx| {
+                            window.dispatch_event(e, cx);
+                            window.draw(cx).clear(cx);
+                        });
+                        executor.timer(Duration::from_millis(30)).await;
+                    }
+                }
                 let Some((name, wait_ms)) = shot else {
                     // Quit as ⌘Q does: after the last writes.
                     let _ = window.update(cx, |v, _, cx| {
