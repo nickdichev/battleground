@@ -404,8 +404,9 @@ pub fn passes_board(ks: &gpui::Keystroke) -> bool {
     m.platform
         && !m.control
         && !m.alt
-        && (matches!(ks.key.as_str(), "t" | "k" | "j" | "\\" | "/" | "," | "q" | "d" | "[" | "]")
+        && (matches!(ks.key.as_str(), "t" | "k" | "j" | "\\" | "/" | "," | "q" | "d")
             || matches!(ks.key.as_bytes(), [b'1'..=b'9'])
+            || (matches!(ks.key.as_str(), "[" | "]") && !m.shift)
             || (ks.key == "w" && m.shift))
 }
 
@@ -964,6 +965,10 @@ utun3      1280  <Link#20>                          10     0       999       10 
             assert!(passes_board(&k(key, true, false, false)), "⌘{key} (splits)");
         }
         assert!(passes_board(&k("w", true, true, false)), "⌘⇧W closes a split");
+        // ⌘⇧[ and ⌘⇧] do nothing, so they don't pass.
+        for key in ["[", "]"] {
+            assert!(!passes_board(&k(key, true, true, false)), "⌘⇧{key}");
+        }
     }
 
     #[test]

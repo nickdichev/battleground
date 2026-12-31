@@ -757,7 +757,15 @@ impl CanvasView {
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
-        if self.focused_node.is_none() && self.focus_new.as_ref().is_none_or(|f| f.0 != addr) {
+        // Nothing has the focus: this terminal takes it, if it can be seen
+        // where the keys are typed (not one shown only in the other split).
+        let seen = IdleFocusSeen {
+            focus_empty: self.focused_node.is_none(),
+            pending_here: self.focus_new.as_ref().is_some_and(|f| f.0 == addr),
+            placed: !self.pending_pos.contains_key(&addr) && !self.pending_project.contains_key(&addr),
+            can_take_keys: self.can_take_keys(ni),
+        };
+        if takes_idle_focus(&seen) {
             let id = self.nodes[ni].id;
             self.set_focused_node(Some(id));
         }
@@ -964,7 +972,7 @@ impl CanvasView {
         let project = self.project.clone();
         self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
             let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
-            v.create_on(project, pos,Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+            v.create_on(project, pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
         });
     }
 
@@ -1033,6 +1041,11 @@ impl CanvasView {
     /// behind a maximized node) doesn't, and the focus stays where it is;
     /// so does a focus moved since (a click, the palette, a key).
     pub(super) fn try_focus_new(&mut self) {
+        // Judged in the split with the keyboard (a sync can run while the
+        // other split's fields are swapped in).
+        if !self.has_keyboard() {
+            return;
+        }
         let Some((a, from)) = self.focus_new.clone() else { return };
         let node = self.terminal_node(&a).and_then(|id| self.node_index(id));
         let seen = NewFocusSeen {
@@ -1621,9 +1634,81 @@ pub(super) fn new_focus(s: &NewFocusSeen) -> NewFocus {
     }
 }
 
+/// What decides whether a node takes keys typed now (`can_take_keys`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct KeysSeen {
+    /// The view's own fields are the split with the keyboard's.
+    pub keyboard: bool,
+    /// On the canvas that split shows.
+    pub shown: bool,
+    pub minimized: bool,
+    pub behind_maximized: bool,
+    /// A machine canvas covers that split.
+    pub board: bool,
+}
+
+/// Keys go only to a node that can be seen where they're typed.
+pub(super) fn takes_keys(s: &KeysSeen) -> bool {
+    s.keyboard && s.shown && !s.minimized && !s.behind_maximized && !s.board
+}
+
+/// What an attached terminal sees when it might take an empty focus.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct IdleFocusSeen {
+    /// Nothing has the focus.
+    pub focus_empty: bool,
+    /// It is the terminal made here last, whose focus `try_focus_new` decides.
+    pub pending_here: bool,
+    /// Its place and project are applied (`shown` means something).
+    pub placed: bool,
+    pub can_take_keys: bool,
+}
+
+/// An attached terminal takes an empty focus only if it can take the keys there.
+pub(super) fn takes_idle_focus(s: &IdleFocusSeen) -> bool {
+    s.focus_empty && !s.pending_here && s.placed && s.can_take_keys
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys reach only a node seen where they're typed: not one on the other
+    /// split's canvas, minimized, behind a maximized node or under a machine canvas.
+    #[test]
+    fn keys_reach_only_a_node_seen_in_the_keyboard_split() {
+        let here = KeysSeen { keyboard: true, shown: true, ..Default::default() };
+        assert!(takes_keys(&here));
+        for s in [
+            KeysSeen { shown: false, ..here },
+            KeysSeen { keyboard: false, ..here },
+            KeysSeen { minimized: true, ..here },
+            KeysSeen { behind_maximized: true, ..here },
+            KeysSeen { board: true, ..here },
+        ] {
+            assert!(!takes_keys(&s), "{s:?}");
+        }
+    }
+
+    /// ⌘T in split A, then ⌘] to an empty split B before the attach: the new
+    /// terminal (shown only in A) doesn't take B's empty focus.
+    #[test]
+    fn an_attach_takes_an_empty_focus_only_where_it_can_be_seen() {
+        let ok = IdleFocusSeen { focus_empty: true, pending_here: false, placed: true, can_take_keys: true };
+        assert!(takes_idle_focus(&ok));
+        for s in [
+            // Shown only in the split without the keyboard (or minimized, …).
+            IdleFocusSeen { can_take_keys: false, ..ok },
+            // Its project isn't applied yet.
+            IdleFocusSeen { placed: false, ..ok },
+            // Something has the focus.
+            IdleFocusSeen { focus_empty: false, ..ok },
+            // `try_focus_new` decides for the terminal made here last.
+            IdleFocusSeen { pending_here: true, ..ok },
+        ] {
+            assert!(!takes_idle_focus(&s), "{s:?}");
+        }
+    }
 
     /// A new terminal waits for its attach and its placing, in either order,
     /// and then takes the focus.

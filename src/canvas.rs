@@ -732,8 +732,25 @@ impl CanvasView {
         self.node_index(self.focused_node?).and_then(|i| self.session_of(i))
     }
 
-    fn focused_node_minimized(&self) -> bool {
-        self.focused_node.and_then(|id| self.node_index(id)).is_some_and(|i| self.nodes[i].minimized)
+    /// The terminal keys and text go to: the focused one, only while it can
+    /// be seen in the split with the keyboard (`hosts::takes_keys`).
+    fn typing_terminal(&self) -> Option<usize> {
+        let i = self.node_index(self.focused_node?)?;
+        self.can_take_keys(i).then(|| self.session_of(i)).flatten()
+    }
+
+    /// Node `i` is on screen where the keys are typed: the split with the
+    /// keyboard shows its canvas, it isn't minimized or behind a maximized
+    /// node, and no machine canvas covers it.
+    pub(super) fn can_take_keys(&self, i: usize) -> bool {
+        let n = &self.nodes[i];
+        hosts::takes_keys(&hosts::KeysSeen {
+            keyboard: self.has_keyboard(),
+            shown: self.shown(n),
+            minimized: n.minimized,
+            behind_maximized: self.maximized.as_ref().is_some_and(|m| m.node != n.id),
+            board: self.board.open.is_some(),
+        })
     }
 
     /// Change keyboard focus, telling terminals that care (focus reporting, mode 1004).
@@ -1342,8 +1359,9 @@ impl CanvasView {
             cx.stop_propagation();
             return;
         }
-        // A minimized terminal is hidden, so it doesn't take typing.
-        let typing_target = self.focused_terminal().filter(|_| !self.focused_node_minimized());
+        // Only a terminal that can be seen here takes typing (not minimized,
+        // not on the other split's canvas, not behind a maximized node).
+        let typing_target = self.typing_terminal();
         if typing_target.is_none() && ks.key == "escape" && self.selection_count() > 0 {
             self.clear_selection();
             cx.notify();
@@ -1387,8 +1405,8 @@ impl CanvasView {
     fn commit_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.marked_text = None;
         let ks = self.pending_keystroke.take();
-        // Not into a terminal the machine canvas hides.
-        if let Some(s) = self.focused_terminal().filter(|_| !self.focused_node_minimized() && self.board.open.is_none()) {
+        // Not into a terminal that can't be seen here (`typing_terminal`).
+        if let Some(s) = self.typing_terminal() {
             self.terminals[s].clear_selection();
             self.terminals[s].commit_text(text, ks.as_ref());
             self.after_input();
@@ -2689,6 +2707,24 @@ impl CanvasView {
             ("splits", 10) => {
                 eprintln!("splits machine: {}", self.splits_report());
                 self.close_machine();
+                // An empty project in the second split (it has the keyboard).
+                self.create_project("empty".into(), cx);
+                Some(("empty-project", 2000))
+            }
+            ("splits", 11) => {
+                // ⌘T in the first split, then ⌘] to the empty one before the
+                // terminal is attached: it must not take the keys typed there.
+                self.focus_split(false, cx);
+                let mut ks = Self::synth_key("t", Some("t"), false).keystroke;
+                ks.modifiers.platform = true;
+                self.handle_node_key(&ks, cx);
+                self.focus_split(true, cx);
+                Some(("cmd-t-then-other", 3000))
+            }
+            ("splits", 12) => {
+                let typing = self.typing_terminal().is_some();
+                let first_terms = self.on_pane(false, |v| v.nodes.iter().filter(|n| v.shown(n) && n.addr.is_some()).count()).unwrap_or_default();
+                eprintln!("splits race: {} · focus {:?} · keys reach a terminal {typing} · terminals in the first split {first_terms}", self.splits_report(), self.focused_node);
                 None
             }
             ("splits2", 0) => Some(("restored", 3000)),
