@@ -736,6 +736,52 @@ fn regions_create_list_set_move() {
     assert!(!c.run(&["region", "move", "b", "nowhere"]).status.success());
 }
 
+/// The app keeps projects on one machine's core while a terminal in one
+/// may run on another: `bgr` finds the project wherever it is, and a
+/// region made from inside a project terminal is in that project.
+#[test]
+fn a_terminal_finds_its_project_on_another_machine() {
+    let hc = need_hc!();
+    let (a, b) = joined("proj", hc);
+    let pid = serde_json::from_str::<Value>(&b.bgr(&["region", "create", "alpha", "--meta", "kind=project"])).unwrap()["id"].as_str().unwrap().to_string();
+    let me = a.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let whoami = |id: &str| serde_json::from_str::<Value>(&a.bgr_as(id, &["whoami"])).unwrap();
+    assert_eq!((whoami(&me)["region"].clone(), whoami(&me)["project"].clone()), (Value::Null, Value::Null), "unplaced: the Inbox");
+
+    // Moved into the project on b, by its name, from a.
+    a.bgr(&["region", "move", &me, "alpha"]);
+    let w = whoami(&me);
+    assert_eq!((w["project"]["id"].as_str(), w["project"]["machine"].as_str(), w["project"]["name"].as_str()), (Some(pid.as_str()), Some("b"), Some("alpha")), "{w:#}");
+    assert_eq!(w["region"]["id"], pid.as_str());
+
+    // A region made from inside it is in it; outside a terminal, in the Inbox.
+    let run = serde_json::from_str::<Value>(&a.bgr_as(&me, &["region", "create", "run"])).unwrap();
+    assert_eq!((run["project"]["id"].as_str(), run["project"]["machine"].as_str()), (Some(pid.as_str()), Some("b")), "{run:#}");
+    let loose = a.json(&["region", "create", "loose"]);
+    assert_eq!(loose["project"], Value::Null);
+    let out = serde_json::from_str::<Value>(&a.bgr_as(&me, &["region", "create", "out", "--project", "inbox"])).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    let named = a.json(&["region", "create", "named", "--project", "alpha"]);
+    assert_eq!(named["project"]["id"], pid.as_str());
+    assert!(!a.run(&["region", "create", "x", "--project", "nope"]).status.success());
+    assert!(!a.run(&["region", "create", "y", "--project", "alpha", "--meta", "project=alpha"]).status.success());
+
+    // A worker in the run's region is in the project too, and the listing says so.
+    a.bgr(&["region", "move", &me, "run"]);
+    assert_eq!(whoami(&me)["project"]["id"], pid.as_str());
+    assert_eq!(whoami(&me)["region"]["name"], "run");
+    let list = a.json(&["region", "list"]);
+    let of = |name: &str| list.as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["project"].clone();
+    assert_eq!((of("run")["id"].as_str(), of("loose")), (Some(pid.as_str()), Value::Null));
+    assert!(!list.as_array().unwrap().iter().any(|r| r["id"] == pid.as_str()), "b's regions only with --all");
+    let all = a.json(&["region", "list", "--all"]);
+    assert!(all.as_array().unwrap().iter().any(|r| r["id"] == pid.as_str() && r["machine"] == "b" && r["project"]["id"] == pid.as_str()), "{all:#}");
+
+    // And back into the project by its id.
+    a.bgr(&["region", "move", "orch", &pid]);
+    assert_eq!(whoami(&me)["region"]["id"], pid.as_str());
+}
+
 /// `bgr hook claude` with Claude-shaped payloads, from inside a terminal.
 #[test]
 fn hooks_report_status_turns_mail_and_resume() {
