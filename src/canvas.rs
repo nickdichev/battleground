@@ -2461,7 +2461,10 @@ impl CanvasView {
             ("sidefold", 4) => {
                 let key = self.regions.first()?.key.clone();
                 self.toggle_fold(&sidefold::workspace_fold(&key), cx);
-                Some(("ws-open", 800))
+                // A terminal into it, to go along when it moves.
+                let last = self.nodes.iter().rev().find(|n| n.addr.is_some() && n.project == self.project)?.id;
+                self.move_node_to_region(last, key, cx);
+                Some(("ws-open", 3000))
             }
             ("sidefold", 5) => {
                 let folds = [(sidefold::section_fold("machines").0, true), (sidefold::section_fold("projects").0, true)];
@@ -2486,12 +2489,21 @@ impl CanvasView {
                 let term = self.nodes.iter().find(|n| n.addr.is_some() && n.project == self.project)?.id;
                 self.side_carry(sideorder::Carry::Node(term), sideorder::Carry::Project(None), cx);
                 let ws = self.regions.first()?.key.clone();
+                // A member focused, selected and maximized: none of it stays here.
+                let members: Vec<usize> = self.nodes_in_region(0).into_iter().filter(|&m| m != term).collect();
+                eprintln!("sidefold: api holds {} · focus on one", members.len());
+                if let Some(&m) = members.first() {
+                    self.set_focused_node(Some(m));
+                    self.selected = members.clone();
+                    self.toggle_maximize(m);
+                }
                 let beta = self.projects.iter().find(|p| p.1 == "beta")?.0.clone();
                 self.side_carry(sideorder::Carry::Workspace(ws), sideorder::Carry::Project(Some(beta)), cx);
                 Some(("dropped", 3000))
             }
             ("sidefold", 8) => {
                 eprintln!("sidefold: on {:?} · {} · regions here {} · fold {} · order {}", self.project_name(self.project.as_ref()), self.projects_report(), self.regions.len(), self.side_fold.to_json(), self.side_order.to_json());
+                eprintln!("sidefold: after the move · focus {:?} · selected {} · maximized {}", self.focused_node, self.selected.len(), self.maximized.is_some());
                 None
             }
             ("sidefold2", 0) => Some(("restored", 3000)),
