@@ -397,14 +397,16 @@ pub fn sparkline(values: Vec<f32>, max: f32, slots: usize, color: Hsla) -> impl 
 
 /// Keys that work while the machine canvas covers the focused node and the
 /// selection: only ⌘ keys that go somewhere else (⌘T, ⌘K, ⌘J, ⌘1–⌘9, ⌘\, ⌘/,
-/// ⌘, and ⌘Q), without ⌃ or ⌥. The rest (⌘W, ⌘V, ⌘M, ⌘↩, ⌘=, ⌘L, typing)
-/// would act on what can't be seen.
+/// ⌘, ⌘Q, and the split keys ⌘D, ⌘⇧D, ⌘[, ⌘] and ⌘⇧W), without ⌃ or ⌥. The
+/// rest (⌘W, ⌘V, ⌘M, ⌘↩, ⌘=, ⌘L, typing) would act on what can't be seen.
 pub fn passes_board(ks: &gpui::Keystroke) -> bool {
     let m = &ks.modifiers;
     m.platform
         && !m.control
         && !m.alt
-        && (matches!(ks.key.as_str(), "t" | "k" | "j" | "\\" | "/" | "," | "q") || matches!(ks.key.as_bytes(), [b'1'..=b'9']))
+        && (matches!(ks.key.as_str(), "t" | "k" | "j" | "\\" | "/" | "," | "q" | "d" | "[" | "]")
+            || matches!(ks.key.as_bytes(), [b'1'..=b'9'])
+            || (ks.key == "w" && m.shift))
 }
 
 /// One terminal on the board.
@@ -958,6 +960,10 @@ utun3      1280  <Link#20>                          10     0       999       10 
         assert!(!passes_board(&k("h", false, false, true)), "⌥h moves the hidden focus");
         assert!(!passes_board(&k("1", true, false, true)), "⌘⌥1");
         assert!(passes_board(&k("/", true, true, false)), "⌘? is ⌘⇧/");
+        for key in ["d", "[", "]"] {
+            assert!(passes_board(&k(key, true, false, false)), "⌘{key} (splits)");
+        }
+        assert!(passes_board(&k("w", true, true, false)), "⌘⇧W closes a split");
     }
 
     #[test]

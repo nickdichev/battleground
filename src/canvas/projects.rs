@@ -40,7 +40,7 @@ pub fn camera_key(p: Option<&RegionKey>) -> String {
     p.map(key_str).unwrap_or_else(|| INBOX_CAMERA.into())
 }
 
-fn parse_camera(c: &Value) -> Option<Camera> {
+pub(super) fn parse_camera(c: &Value) -> Option<Camera> {
     let (x, y, z) = (c["x"].as_f64()?, c["y"].as_f64()?, c["zoom"].as_f64()?);
     (x.is_finite() && y.is_finite() && z.is_finite() && z > 0.).then(|| Camera { pos: gpui::point(x as f32, y as f32), zoom: (z as f32).clamp(0.05, 8.0) })
 }
@@ -88,15 +88,20 @@ impl CanvasView {
             })
             .collect();
         self.side_order.sort("projects", &mut self.projects, |(k, _)| key_str(k));
-        if let Some(p) = &self.project
-            && self.state.is_some()
-            && self.project_set_at.elapsed() > NEW_GRACE
-            && !self.projects.iter().any(|(k, _)| k == p)
-        {
-            self.project = None;
-            self.camera = self.cameras.get(INBOX_CAMERA).copied().unwrap_or_default();
-            self.status = format!("That project is gone: showing the {INBOX}");
-        }
+        // In either split.
+        let drop_gone = |v: &mut Self| {
+            if let Some(p) = &v.project
+                && v.state.is_some()
+                && v.project_set_at.elapsed() > NEW_GRACE
+                && !v.projects.iter().any(|(k, _)| k == p)
+            {
+                v.project = None;
+                v.camera = v.cameras.get(INBOX_CAMERA).copied().unwrap_or_default();
+                v.status = format!("That project is gone: showing the {INBOX}");
+            }
+        };
+        self.on_pane(false, drop_gone);
+        self.on_pane(true, drop_gone);
     }
 
     /// Nodes in no region take their parent's project (an agent's worker
@@ -199,10 +204,21 @@ impl CanvasView {
         }
     }
 
-    fn save_project_view(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_project_view(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
-        let project = self.project.as_ref().map(|k| Value::from(key_str(k))).unwrap_or(Value::Null);
         let cams: serde_json::Map<String, Value> = self.cameras.iter().map(|(k, c)| (k.clone(), hosts::camera_json(*c))).collect();
+        // The second split's project and camera are in `split`.
+        if self.second_active() {
+            self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("cameras", Value::Object(cams)).await }, |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                    v.stop_quitting();
+                }
+            });
+            self.save_split(cx);
+            return;
+        }
+        let project = self.project.as_ref().map(|k| Value::from(key_str(k))).unwrap_or(Value::Null);
         let cam = self.camera;
         self.view_saved = (cam, Instant::now());
         self.run_write(
@@ -428,7 +444,7 @@ impl CanvasView {
                 .when_some(item.clone(), |d, i| {
                     let place = place.clone();
                     d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_side_menu(i.clone(), Self::side_menu_at(ev), Some(place.clone()));
+                        v.toggle_side_menu(i.clone(), v.side_menu_at(ev), Some(place.clone()));
                         cx.stop_propagation();
                         cx.notify();
                     }))

@@ -205,7 +205,7 @@ impl CanvasView {
                 .flex_col()
                 .when(picked, |d| d.bg(rgb(theme::t().surface_hi)))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev), Some(menu_place.clone()));
+                    v.toggle_side_menu(menu_item.clone(), v.side_menu_at(ev), Some(menu_place.clone()));
                     cx.stop_propagation();
                     cx.notify();
                 }));
@@ -385,7 +385,7 @@ impl CanvasView {
                         .child(self.side_row_actions(item.clone(), group.clone(), Some(place), cx))
                 })
                 .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.toggle_side_menu(menu_item.clone(), Self::side_menu_at(ev), Some(menu_place.clone()));
+                    v.toggle_side_menu(menu_item.clone(), v.side_menu_at(ev), Some(menu_place.clone()));
                     cx.stop_propagation();
                     cx.notify();
                 }));
@@ -428,7 +428,8 @@ impl CanvasView {
             }
             for (node, key, name, color) in members {
                 let focused = self.focused_node == Some(node);
-                let menu_at = |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - 12.);
+                let origin_y = self.pane_origin.y;
+                let menu_at = move |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - origin_y - 12.);
                 let el = side_row()
                     .items_center()
                     .gap_2()
@@ -524,7 +525,8 @@ impl CanvasView {
                         .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::t().border)))
                         .child(label)
                 };
-                let menu_at = |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - 12.);
+                let origin_y = self.pane_origin.y;
+                let menu_at = move |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - origin_y - 12.);
                 let el = side_row()
                     .group(group.clone())
                     .flex_col()
@@ -636,8 +638,9 @@ impl CanvasView {
         let inner = point(origin.x + (MINIMAP.0 - used.0) / 2., origin.y + (MINIMAP.1 - used.1) / 2.);
         let xf = MinimapXf { origin: inner, world: a, scale };
         self.minimap_xf = Some(xf);
+        let po = self.pane_origin;
         let paint = move |_: Bounds<gpui::Pixels>, _: (), window: &mut Window, _: &mut gpui::App| {
-            let to = |p: Point<f32>| point(px(xf.origin.x + (p.x - xf.world.x) * xf.scale), px(xf.origin.y + (p.y - xf.world.y) * xf.scale));
+            let to = |p: Point<f32>| point(px(po.x + xf.origin.x + (p.x - xf.world.x) * xf.scale), px(po.y + xf.origin.y + (p.y - xf.world.y) * xf.scale));
             let rect = |p: Point<f32>, s: gpui::Size<f32>| Bounds::new(to(p), size(px((s.width * xf.scale).max(2.)), px((s.height * xf.scale).max(2.))));
             for &(p, s, c) in &regions {
                 window.paint_quad(fill(rect(p, s), c.opacity(0.08)));
@@ -667,7 +670,7 @@ impl CanvasView {
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
-                    v.minimap_drag(point(ev.position.x.into(), ev.position.y.into()));
+                    v.minimap_drag(v.local(ev.position));
                     v.drag = Some(super::Drag::Minimap);
                     cx.stop_propagation();
                     cx.notify();

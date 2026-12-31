@@ -389,7 +389,8 @@ impl CanvasView {
     /// the brush itself at its tip.
     pub(super) fn render_wand(&self, trail: &[Point<f32>]) -> AnyElement {
         let cam = self.camera;
-        let pts: Vec<Point<f32>> = trail.iter().map(|&p| cam.world_to_screen(p)).collect();
+        let o = self.pane_origin;
+        let pts: Vec<Point<f32>> = trail.iter().map(|&p| cam.world_to_screen(p)).map(|s| point(s.x + o.x, s.y + o.y)).collect();
         gpui::canvas(
             |_, _, _| {},
             move |_, _, window, _| {
@@ -553,7 +554,7 @@ impl CanvasView {
                         tool("Move", "▸")
                             .when(menu_open, |d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                                v.toggle_selection_menu(point(f32::from(ev.position.x) - 20., menu_y));
+                                v.toggle_selection_menu(point(v.local(ev.position).x - 20., menu_y));
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
@@ -561,7 +562,7 @@ impl CanvasView {
             })
             .when(nodes > 0, |d| {
                 d.child(tool_in("Close", "", t.err).on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.close_selection(point(f32::from(ev.position.x) - 20., menu_y), cx);
+                    v.close_selection(point(v.local(ev.position).x - 20., menu_y), cx);
                     cx.stop_propagation();
                     cx.notify();
                 })))
@@ -608,7 +609,8 @@ impl CanvasView {
     /// The lasso being drawn with ⌥-drag.
     pub(super) fn render_lasso(&self, lasso: &[Point<f32>]) -> AnyElement {
         let cam = self.camera;
-        let pts: Vec<Point<f32>> = lasso.iter().map(|&p| cam.world_to_screen(p)).collect();
+        let o = self.pane_origin;
+        let pts: Vec<Point<f32>> = lasso.iter().map(|&p| cam.world_to_screen(p)).map(|s| point(s.x + o.x, s.y + o.y)).collect();
         gpui::canvas(
             |_, _, _| {},
             move |_, _, window, _| {

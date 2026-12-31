@@ -46,6 +46,10 @@ pub enum Cmd {
     MoveToProject,
     GoToWidget,
     Settings,
+    SplitRow,
+    SplitColumn,
+    CloseSplit,
+    OtherSplit,
     ColorScheme,
 }
 
@@ -77,6 +81,10 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::NoteCard, "Create note card", "", Some("Note")),
     e(Cmd::AddTodoItem, "Add item to focused todo card", "", Some("New item")),
     e(Cmd::FitAll, "Zoom to fit everything", "", None),
+    e(Cmd::SplitRow, "Split side by side", "⌘D", None),
+    e(Cmd::SplitColumn, "Split stacked", "⌘⇧D", None),
+    e(Cmd::OtherSplit, "Go to the other split", "⌘[ ⌘]", None),
+    e(Cmd::CloseSplit, "Close this split", "⌘⇧W", None),
     e(Cmd::LockWorkers, "Lock / unlock workers to focused node", "", None),
     e(Cmd::MinimizeWorkers, "Minimize / show focused node's workers", "⌘⇧M", None),
     e(Cmd::ArrangeTidy, "Arrange selection or workers in a grid", "⌘L G", None),
@@ -347,6 +355,13 @@ impl CanvasView {
             }
             Cmd::NextNeedsYou => self.jump_to_next_attention_now(cx),
             Cmd::FitAll => self.fly_to_fit_all(),
+            Cmd::SplitRow => self.open_split(super::splits::Dir::Row, cx),
+            Cmd::SplitColumn => self.open_split(super::splits::Dir::Column, cx),
+            Cmd::CloseSplit => self.close_split(cx),
+            Cmd::OtherSplit => {
+                let second = !self.second_active();
+                self.focus_split(second);
+            }
             Cmd::LockWorkers => match focused {
                 Some(id) => self.toggle_lock_workers(id),
                 None => self.status = "Focus an orchestrator first".into(),

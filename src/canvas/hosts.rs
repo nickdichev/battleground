@@ -278,6 +278,11 @@ impl CanvasView {
 
     /// The camera and panels from `bg-view`.
     fn apply_view(&mut self, view: &Value) {
+        // These are the first split's (a split made before they were read
+        // stays, on top).
+        if self.second_active() {
+            self.swap_pane();
+        }
         if let Some(b) = view.get("minimap").and_then(Value::as_bool) {
             self.show_minimap = b;
         }
@@ -296,6 +301,7 @@ impl CanvasView {
             self.view_saved = (self.camera, Instant::now());
         }
         self.apply_project_view(view);
+        self.apply_split_view(view);
         self.apply_side_order(view);
         self.apply_side_fold(view);
     }
@@ -307,20 +313,31 @@ impl CanvasView {
         }
         self.camera_pending = true;
         let wait = Duration::from_secs(1).saturating_sub(self.view_saved.1.elapsed());
-        self.later(cx, wait, |v, cx| {
-            v.camera_pending = false;
-            let Some(s) = v.state.clone() else { return };
-            if v.maximized.is_some() || v.view_saved.0 == v.camera {
-                return;
+        // This split's camera, whichever split has the keyboard by then.
+        let second = self.second_active();
+        self.later(cx, wait, move |v, cx| {
+            v.on_pane(second, |v| v.save_camera_now(cx));
+        });
+    }
+
+    fn save_camera_now(&mut self, cx: &mut Context<Self>) {
+        self.camera_pending = false;
+        let Some(s) = self.state.clone() else { return };
+        if self.maximized.is_some() || self.view_saved.0 == self.camera {
+            return;
+        }
+        // The second split's camera is in `split`.
+        if self.second_active() {
+            self.save_split(cx);
+            return;
+        }
+        self.view_saved = (self.camera, Instant::now());
+        let cam = self.camera;
+        self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
+                v.stop_quitting();
             }
-            v.view_saved = (v.camera, Instant::now());
-            let cam = v.camera;
-            v.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("camera", camera_json(cam)).await }, |v, r, _| {
-                if let Err(e) = r {
-                    v.status = format!("View not saved: {}", remote::clean(&e.to_string()));
-                    v.stop_quitting();
-                }
-            });
         });
     }
 
@@ -330,6 +347,11 @@ impl CanvasView {
             self.status = super::sync::STILL_READING.into();
             return;
         };
+        // The second split's panels are in `split`.
+        if self.second_active() {
+            self.save_split(cx);
+            return;
+        }
         let (m, b) = (self.show_minimap, self.show_sidebar);
         self.run_write(
             cx,
@@ -362,7 +384,9 @@ impl CanvasView {
     fn on_quit(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let s = self.state.clone();
         let what = self.writes.describe();
-        let cam = (self.camera != self.view_saved.0 && self.maximized.is_none()).then_some(self.camera);
+        let moved = |v: &mut Self| (v.camera != v.view_saved.0 && v.maximized.is_none()).then_some(v.camera);
+        let cam = self.on_pane(false, moved).flatten();
+        let split = self.on_pane(true, moved).flatten().map(|_| self.split_json());
         cx.background_executor().spawn(async move {
             if let Some(s) = s {
                 if !what.is_empty() {
@@ -377,6 +401,9 @@ impl CanvasView {
                 let _ = s.flush().await;
                 if let Some(cam) = cam {
                     let _ = s.set_view("camera", camera_json(cam)).await;
+                }
+                if let Some(split) = split {
+                    let _ = s.set_view("split", split).await;
                 }
             }
         })
@@ -1318,6 +1345,8 @@ impl CanvasView {
     /// ⌘J: jump to the next node that needs you.
     /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
     /// ⌘= / ⌘− / ⌘0: the focused terminal's text size.
+    /// ⌘D / ⌘⇧D / ⌘⇧W / ⌘[ ⌘]: split side by side, stacked, close a split,
+    /// move between them.
     /// ⌘/: keybindings.
     pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
@@ -1359,6 +1388,11 @@ impl CanvasView {
                 let on = !self.hud_here();
                 self.set_hud_here(on, cx);
             }
+            ("d", false) => self.open_split(super::splits::Dir::Row, cx),
+            ("d", true) => self.open_split(super::splits::Dir::Column, cx),
+            ("w", true) => self.close_split(cx),
+            ("[", false) => self.focus_split(false),
+            ("]", false) => self.focus_split(true),
             (",", false) => self.toggle_settings(),
             ("=" | "+", _) | ("-", false) | ("0", false) => {
                 let step = match ks.key.as_str() {
