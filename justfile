@@ -4,11 +4,12 @@ cache := env_var_or_default("NIKS3_SERVER_URL", "https://nix-cache.tailb22a98.ts
 default:
     @just --list
 
-# Build the flake's default package (Battleground.app on macOS, bgr elsewhere) and push it to the cache.
+# Build the flake's default package (Battleground.app on macOS, bgr elsewhere) and push it to the
+# cache, with its compiled dependencies (crane's cargoArtifacts), so other machines skip those too.
 publish attr="default":
     #!/usr/bin/env bash
     set -euo pipefail
-    out="$(nix build '.#{{attr}}' --no-link --print-out-paths)"
+    out="$(nix build '.#{{attr}}' '.#{{attr}}.cargoArtifacts' --no-link --print-out-paths)"
     just push $out
 
 # Push store paths to the cache; with none, push the Battleground installed on PATH (as it is, no rebuild).
