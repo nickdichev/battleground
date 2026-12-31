@@ -51,6 +51,7 @@ pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
         "Nodes",
         &[
             (&["⌘T"], "New terminal"),
+            (&["⌘=", "⌘−"], "Text size (⌘0 resets)"),
             (&["⌘W"], "Close · archive card"),
             (&["⌘M"], "Minimize"),
             (&["⌘↩"], "Maximize"),
@@ -147,8 +148,7 @@ impl CanvasView {
         let (vw, vh) = viewport;
         let h = vh - STATUS_H;
         if let Some(s) = self.session_of(ni) {
-            let cols = ((vw - 2. * terminal::padding()) / self.cell.0).floor().max(10.) as u16;
-            let rows = ((h - HEADER_H - 2. * terminal::padding()) / self.cell.1).floor().max(3.) as u16;
+            let (cols, rows) = self.grid_fitting(ni, vw, h - HEADER_H);
             self.terminals[s].resize(cols, rows);
         }
         self.nodes[ni].size = size(vw, h);
@@ -167,7 +167,7 @@ impl CanvasView {
         if let (Some(s), Some((cols, rows))) = (self.session_of(ni), m.grid) {
             self.terminals[s].resize(cols, rows);
             let (cols, rows) = self.terminals[s].grid_size();
-            self.nodes[ni].size = self.terminal_node_size(cols, rows);
+            self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
     }
 
@@ -338,5 +338,90 @@ impl CanvasView {
                     }))),
             )
             .into_any_element()
+    }
+}
+
+/// The text sizes ⌘= and ⌘− step through, in points.
+const TEXT_SIZES: &[f32] = &[8., 9., 10., 11., 12., 13., 14., 15., 16., 18., 20., 22., 24., 28., 32., 36., 42., 48.];
+
+/// The next size up (`up`) or down from `now`; `now` at the ends.
+fn text_step(now: f32, up: bool) -> f32 {
+    if up {
+        TEXT_SIZES.iter().copied().find(|&f| f > now + 0.01).unwrap_or(now)
+    } else {
+        TEXT_SIZES.iter().rev().copied().find(|&f| f < now - 0.01).unwrap_or(now)
+    }
+}
+
+/// How a terminal's text size changes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextStep {
+    Bigger,
+    Smaller,
+    /// Back to the configured size.
+    Reset,
+}
+
+impl CanvasView {
+    /// ⌘= / ⌘− / ⌘0: a terminal's text size a step up or down, or back to
+    /// the configured size. Its box keeps its size and the grid refits, so
+    /// the program reflows, as in any terminal app. Saved with its layout.
+    pub(super) fn step_text_size(&mut self, node_id: usize, step: TextStep) {
+        let Some(ni) = self.node_index(node_id) else { return };
+        let Some(s) = self.session_of(ni) else {
+            self.status = "Text size is for terminals".into();
+            return;
+        };
+        let base = terminal::base_font_size();
+        let now = self.nodes[ni].font.unwrap_or(base);
+        let new = match step {
+            TextStep::Bigger => text_step(now, true),
+            TextStep::Smaller => text_step(now, false),
+            TextStep::Reset => base,
+        };
+        let font = ((new - base).abs() > 0.01).then_some(new);
+        if font == self.nodes[ni].font {
+            self.status = format!("Text is {now:.0} pt{}", if step == TextStep::Reset { " (the configured size)" } else { " (the end of the range)" });
+            return;
+        }
+        // The box (below the header) it has now; maximized: the one it goes back to.
+        let n = &self.nodes[ni];
+        let (w, h) = (n.size.width, n.size.height - HEADER_H);
+        let back = self.maximized.as_ref().filter(|m| m.node == node_id).map(|m| m.size);
+        self.nodes[ni].font = font;
+        // To the nearest whole cell (not always down), so steps up and down don't creep the box smaller.
+        let (cw, ch) = self.cell_of(ni);
+        let (cols, rows) = self.grid_fitting(ni, w + cw / 2., h + ch / 2.);
+        self.terminals[s].resize_cells(cols, rows, cw, ch);
+        match back {
+            Some(b) => {
+                let g = self.grid_fitting(ni, b.width, b.height - HEADER_H);
+                if let Some(m) = &mut self.maximized {
+                    m.grid = Some(g);
+                }
+            }
+            None => {
+                let (c, r) = self.terminals[s].grid_size();
+                self.nodes[ni].size = self.grid_node_size(ni, c, r);
+            }
+        }
+        self.save_layout(ni);
+        self.status = format!("Text {new:.0} pt{} · ⌘= ⌘− ⌘0", if font.is_none() { " (the configured size)" } else { "" });
+    }
+}
+
+#[cfg(test)]
+mod text_size_tests {
+    use super::*;
+
+    #[test]
+    fn steps_walk_the_sizes_and_stop_at_the_ends() {
+        assert_eq!(text_step(13., true), 14.);
+        assert_eq!(text_step(13., false), 12.);
+        // Between steps (a configured 13.5): to the neighbouring step.
+        assert_eq!(text_step(13.5, true), 14.);
+        assert_eq!(text_step(13.5, false), 13.);
+        assert_eq!(text_step(48., true), 48.);
+        assert_eq!(text_step(8., false), 8.);
     }
 }

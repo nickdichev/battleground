@@ -140,6 +140,8 @@ pub enum LayoutChange {
     Min(bool),
     MinWorkers(bool),
     LockWorkers(bool),
+    /// Text size in points; `None` takes it out (the viewer's own size).
+    Font(Option<f64>),
 }
 
 /// A region to make.
@@ -1512,6 +1514,9 @@ impl Inner {
                 }
                 LayoutChange::LockWorkers(b) => {
                     set.insert("lock_workers".into(), (*b).into());
+                }
+                LayoutChange::Font(f) => {
+                    set.insert("font".into(), f.map(|f| f.clamp(4.0, 72.0)).map(Value::from).unwrap_or(Value::Null));
                 }
             }
         }

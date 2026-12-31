@@ -88,6 +88,8 @@ pub struct Saved {
     pub size: Option<Size<f32>>,
     /// A pinned card's offset from its terminal.
     pub pin_offset: Option<Point<f32>>,
+    /// A terminal's text size in points (`None`: the configured size).
+    pub font: Option<f32>,
 }
 
 pub struct Node {
@@ -125,6 +127,8 @@ pub struct Node {
     pub minimize_workers: bool,
     /// Its workers move with it when it is dragged.
     pub lock_workers: bool,
+    /// A terminal's own text size in points (`None`: the configured size).
+    pub font: Option<f32>,
 }
 
 impl Node {
@@ -150,6 +154,7 @@ impl Node {
             minimized: false,
             minimize_workers: false,
             lock_workers: false,
+            font: None,
         }
     }
 
@@ -593,6 +598,30 @@ impl CanvasView {
         )
     }
 
+    /// A terminal's text scale: its own size over the configured one.
+    pub(super) fn text_scale(&self, ni: usize) -> f32 {
+        self.nodes.get(ni).and_then(|n| n.font).map(|f| f / terminal::base_font_size()).unwrap_or(1.)
+    }
+
+    /// Its cell size in world units, at its own text size.
+    pub(super) fn cell_of(&self, ni: usize) -> (f32, f32) {
+        let s = self.text_scale(ni);
+        (self.cell.0 * s, self.cell.1 * s)
+    }
+
+    /// Node size that exactly fits node `ni`'s grid at its own text size.
+    pub(super) fn grid_node_size(&self, ni: usize, cols: u16, rows: u16) -> Size<f32> {
+        let (s, (cw, ch)) = (self.text_scale(ni), self.cell_of(ni));
+        size(cols as f32 * cw + 2. * terminal::padding() * s, rows as f32 * ch + 2. * terminal::padding() * s + HEADER_H)
+    }
+
+    /// The grid that fits in `w` × `h` world units (below the header) at node `ni`'s text size.
+    pub(super) fn grid_fitting(&self, ni: usize, w: f32, h: f32) -> (u16, u16) {
+        let (s, (cw, ch)) = (self.text_scale(ni), self.cell_of(ni));
+        let pad = 2. * terminal::padding() * s;
+        (((w - pad) / cw).floor().max(10.) as u16, ((h - pad) / ch).floor().max(3.) as u16)
+    }
+
     /// Spawn `program` in a PTY and add it to the canvas as a terminal node.
     #[allow(clippy::too_many_arguments)]
     fn add_terminal(
@@ -715,7 +744,8 @@ impl CanvasView {
     /// World point → terminal-grid-local coordinates (world units, origin at cell 0,0).
     fn grid_local(&self, index: usize, world: Point<f32>) -> (f32, f32) {
         let n = &self.nodes[index];
-        (world.x - n.pos.x - terminal::padding(), world.y - n.pos.y - HEADER_H - terminal::padding())
+        let pad = terminal::padding() * self.text_scale(index);
+        (world.x - n.pos.x - pad, world.y - n.pos.y - HEADER_H - pad)
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -930,11 +960,10 @@ impl CanvasView {
                 };
                 let n = &self.nodes[index];
                 let (w, h) = (world.x - n.pos.x, world.y - n.pos.y - HEADER_H);
-                let cols = ((w - 2. * terminal::padding()) / self.cell.0).floor().max(10.) as u16;
-                let rows = ((h - 2. * terminal::padding()) / self.cell.1).floor().max(3.) as u16;
+                let (cols, rows) = self.grid_fitting(index, w, h);
                 self.terminals[s].resize(cols, rows);
                 let (cols, rows) = self.terminals[s].grid_size();
-                self.nodes[index].size = self.terminal_node_size(cols, rows);
+                self.nodes[index].size = self.grid_node_size(index, cols, rows);
                 self.fit_while_resizing(index);
                 self.status = format!("{cols}×{rows}");
                 cx.notify();
@@ -1029,7 +1058,7 @@ impl CanvasView {
         if self.node_at(world) != Some(i) {
             return false;
         }
-        let line_h = self.cell.1 * self.camera.zoom;
+        let line_h = self.cell_of(i).1 * self.camera.zoom;
         let lines = match ev.delta {
             ScrollDelta::Pixels(d) => f32::from(d.y) / line_h,
             ScrollDelta::Lines(d) => d.y * 3.,
@@ -1319,6 +1348,8 @@ impl CanvasView {
                 .child(text.clone())
                 .into_any_element(),
             NodeKind::Terminal { session } => {
+                // Its own text size: drawn at camera zoom × its scale.
+                let z = z * self.text_scale(i);
                 let t = &mut self.terminals[session];
                 if let Some(t) = t.title() {
                     title = t;
@@ -3313,6 +3344,74 @@ impl CanvasView {
                 eprintln!("nodemenu closed: status={:?} {}", self.status, self.scene_report());
                 None
             }
+            // A terminal's own text size: bigger (box kept, grid refits), its
+            // menu, maximized, back to the configured size.
+            ("textsize", 0) => {
+                self.show_minimap = false;
+                self.demo_fit_all(viewport);
+                Some(("start", 3000))
+            }
+            ("textsize", 1) => {
+                let i = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let (id, a) = (self.nodes[i].id, self.nodes[i].addr.clone()?);
+                self.set_focused_node(Some(id));
+                let c = self.hc.clone()?;
+                self.run(cx, async move { c.send_text(&a, "ls -la /usr/bin | head -30", true).await }, |_, _, _| {});
+                let s = self.session_of(i)?;
+                eprintln!("textsize before: grid {:?} size {:?}", self.terminals[s].grid_size(), self.nodes[i].size);
+                Some(("before", 1500))
+            }
+            ("textsize", 2) => {
+                let id = self.focused_node?;
+                for _ in 0..4 {
+                    self.step_text_size(id, windows::TextStep::Bigger);
+                }
+                let i = self.node_index(id)?;
+                let s = self.session_of(i)?;
+                eprintln!("textsize bigger: font {:?} grid {:?} size {:?} status {:?}", self.nodes[i].font, self.terminals[s].grid_size(), self.nodes[i].size, self.status);
+                Some(("bigger", 2000))
+            }
+            ("textsize", 3) => {
+                if let (Some(s), Some(r)) = (self.state.clone(), self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.nodes[i].region.clone())) {
+                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| d.value["nodes"].clone()) }, |_, r, _| eprintln!("textsize saved entry: {r:?}"));
+                }
+                let id = self.focused_node?;
+                self.toggle_node_menu(id);
+                let rows = self.node_menu.as_ref().map(|m| m.node);
+                eprintln!("textsize menu on {rows:?}");
+                // Down to "Text size", then into it.
+                self.handle_menu_key(&Self::synth_key("down", None, false).keystroke, cx);
+                self.handle_menu_key(&Self::synth_key("right", None, false).keystroke, cx);
+                Some(("menu", 500))
+            }
+            ("textsize", 4) => {
+                self.node_menu = None;
+                let id = self.focused_node?;
+                self.toggle_maximize(id);
+                Some(("maximized", 1200))
+            }
+            ("textsize", 5) => {
+                let id = self.focused_node?;
+                self.step_text_size(id, windows::TextStep::Smaller);
+                Some(("maximized-smaller", 1200))
+            }
+            ("textsize", 6) => {
+                let id = self.focused_node?;
+                self.toggle_maximize(id);
+                let i = self.node_index(id)?;
+                let s = self.session_of(i)?;
+                eprintln!("textsize restored: font {:?} grid {:?} size {:?}", self.nodes[i].font, self.terminals[s].grid_size(), self.nodes[i].size);
+                Some(("restored", 1200))
+            }
+            ("textsize", 7) => {
+                let id = self.focused_node?;
+                self.step_text_size(id, windows::TextStep::Reset);
+                let i = self.node_index(id)?;
+                let s = self.session_of(i)?;
+                eprintln!("textsize reset: font {:?} grid {:?} size {:?}", self.nodes[i].font, self.terminals[s].grid_size(), self.nodes[i].size);
+                Some(("reset", 2000))
+            }
+            ("textsize", 8) => None,
             // The magic wand, the selection bar, Group, a workspace growing
             // around what is put in it, a sidebar row's menu, ⌘T in the
             // focused terminal's folder.

@@ -168,6 +168,9 @@ Names live only in the region documents, so the two can't drift.
 - `min`, `min_workers`, `lock_workers` are optional. **Absent means "apply
   the first-layout defaults"** (the parent's minimize-workers setting, the
   orchestrator's auto-lock), so `bgr spawn --at` keeps them.
+- `font`: a terminal's own text size in points (4–72, from ⌘= ⌘− in the
+  app); absent means the viewer's configured size. `cols`/`rows` are the
+  grid at that size.
 - `placed` is required; `0` marks an automatic entry. `label`: `bg.name` if
   set, else the program's basename, then " · machine" ("browser · laptop",
   "card · laptop"). It never carries arguments, URLs or card text; at most 64
