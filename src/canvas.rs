@@ -39,6 +39,7 @@ mod palette;
 mod panels;
 mod projects;
 mod settings;
+mod sidefold;
 mod sidemenu;
 mod sizes;
 mod sideorder;
@@ -363,6 +364,8 @@ pub struct CanvasView {
     show_sidebar: bool,
     /// The sidebar rows' order, as dragged (`bg-view` `sidebar_order`).
     side_order: sideorder::SideOrder,
+    /// What is folded in the sidebar (`bg-view` `sidebar_fold`).
+    side_fold: sidefold::SideFold,
     /// Screenshot scenes: a drag (from, to, in window pixels) for the
     /// runner to make with mouse events.
     pub scene_drag: Option<(Point<f32>, Point<f32>)>,
@@ -563,6 +566,7 @@ impl CanvasView {
             card_edit_pending: None,
             show_sidebar: true,
             side_order: Default::default(),
+            side_fold: Default::default(),
             scene_drag: None,
             show_minimap: true,
             minimap_xf: None,
@@ -2259,7 +2263,7 @@ impl CanvasView {
             }
             ("sidemenu", 2) => {
                 let key = self.regions.first()?.key.clone();
-                self.toggle_side_menu(sidemenu::SideItem::Workspace(key), point(panels::SIDEBAR_W + 4., 300.));
+                self.toggle_side_menu(sidemenu::SideItem::Workspace(key), point(panels::SIDEBAR_W + 4., 300.), None);
                 Some(("ws-menu", 400))
             }
             ("sidemenu", 3) => {
@@ -2282,12 +2286,12 @@ impl CanvasView {
                 eprintln!("sidemenu after ws rename: {}", self.scene_report());
                 let key = self.regions.first()?.key.clone();
                 let at = point(panels::SIDEBAR_W + 4., 300.);
-                self.side_delete_click(sidemenu::SideItem::Workspace(key), at, cx);
+                self.side_delete_click(sidemenu::SideItem::Workspace(key), at, None, cx);
                 Some(("ws-delete-armed", 400))
             }
             ("sidemenu", 6) => {
                 let key = self.regions.first()?.key.clone();
-                self.side_delete_click(sidemenu::SideItem::Workspace(key), point(panels::SIDEBAR_W + 4., 300.), cx);
+                self.side_delete_click(sidemenu::SideItem::Workspace(key), point(panels::SIDEBAR_W + 4., 300.), None, cx);
                 Some(("ws-deleted", 2500))
             }
             ("sidemenu", 7) => {
@@ -2308,8 +2312,8 @@ impl CanvasView {
                 eprintln!("sidemenu projects: {:?}", self.projects.iter().map(|p| p.1.clone()).collect::<Vec<_>>());
                 let p = self.project.clone()?;
                 let at = point(panels::SIDEBAR_W + 4., 140.);
-                self.side_delete_click(sidemenu::SideItem::Project(p.clone()), at, cx);
-                self.side_delete_click(sidemenu::SideItem::Project(p), at, cx);
+                self.side_delete_click(sidemenu::SideItem::Project(p.clone()), at, None, cx);
+                self.side_delete_click(sidemenu::SideItem::Project(p), at, None, cx);
                 Some(("project-deleted", 3000))
             }
             ("sidemenu", 10) => {
@@ -2427,6 +2431,84 @@ impl CanvasView {
             ("machine", 6) => {
                 let gone = battleground_hcclient::Machine::named("gone");
                 eprintln!("machine unreachable: sampled {} · reason {:?}", self.board.stats.contains_key(&gone), self.unsampled_reason(&gone));
+                None
+            }
+            // Folding and moving the sidebar's levels: a workspace opened to
+            // what is in it, sections and an agent group folded, a section
+            // moved, a section's menu, a terminal dropped on the Inbox and a
+            // workspace on another project. sidefold2, the next start
+            // against the same core, shows what was kept.
+            ("sidefold", 0) => {
+                self.show_minimap = false;
+                self.create_project("beta".into(), cx);
+                Some(("beta", 1500))
+            }
+            ("sidefold", 1) => {
+                self.create_project("alpha".into(), cx);
+                Some(("alpha", 1500))
+            }
+            ("sidefold", 2) => {
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 200., c.y - 100.)), cx);
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x + 500., c.y - 100.)), cx);
+                Some(("terminals", 3000))
+            }
+            ("sidefold", 3) => {
+                self.create_workspace("api".into(), cx);
+                Some(("start", 3000))
+            }
+            ("sidefold", 4) => {
+                let key = self.regions.first()?.key.clone();
+                self.toggle_fold(&sidefold::workspace_fold(&key), cx);
+                // A terminal into it, to go along when it moves.
+                let last = self.nodes.iter().rev().find(|n| n.addr.is_some() && n.project == self.project)?.id;
+                self.move_node_to_region(last, key, cx);
+                Some(("ws-open", 3000))
+            }
+            ("sidefold", 5) => {
+                let folds = [(sidefold::section_fold("machines").0, true), (sidefold::section_fold("projects").0, true)];
+                self.set_folds(&folds, cx);
+                let shown: sideorder::Shown = std::rc::Rc::new(sidefold::SECTIONS.iter().map(|s| s.0.to_string()).collect());
+                let mut place = sideorder::SideDrag::new("sections", "sections", "agents".into(), "AGENTS");
+                place.shown = shown;
+                self.side_nudge(&place, isize::MIN, cx);
+                Some(("folded", 800))
+            }
+            ("sidefold", 6) => {
+                let shown: sideorder::Shown = std::rc::Rc::new(vec!["agents".into(), "projects".into(), "machines".into(), "workspaces".into()]);
+                let mut place = sideorder::SideDrag::new("sections", "sections", "agents".into(), "AGENTS");
+                place.shown = shown;
+                self.toggle_side_menu(sidemenu::SideItem::Section("agents"), point(panels::SIDEBAR_W + 4., 20.), Some(place));
+                Some(("section-menu", 500))
+            }
+            ("sidefold", 7) => {
+                self.side_menu = None;
+                // Unfold projects to see the drops land.
+                self.set_folds(&[(sidefold::section_fold("projects").0, false)], cx);
+                let term = self.nodes.iter().find(|n| n.addr.is_some() && n.project == self.project)?.id;
+                self.side_carry(sideorder::Carry::Node(term), sideorder::Carry::Project(None), cx);
+                let ws = self.regions.first()?.key.clone();
+                // A member focused, selected and maximized: none of it stays here.
+                let members: Vec<usize> = self.nodes_in_region(0).into_iter().filter(|&m| m != term).collect();
+                eprintln!("sidefold: api holds {} · focus on one", members.len());
+                if let Some(&m) = members.first() {
+                    self.set_focused_node(Some(m));
+                    self.selected = members.clone();
+                    self.toggle_maximize(m);
+                }
+                let beta = self.projects.iter().find(|p| p.1 == "beta")?.0.clone();
+                self.side_carry(sideorder::Carry::Workspace(ws), sideorder::Carry::Project(Some(beta)), cx);
+                Some(("dropped", 3000))
+            }
+            ("sidefold", 8) => {
+                eprintln!("sidefold: on {:?} · {} · regions here {} · fold {} · order {}", self.project_name(self.project.as_ref()), self.projects_report(), self.regions.len(), self.side_fold.to_json(), self.side_order.to_json());
+                eprintln!("sidefold: after the move · focus {:?} · selected {} · maximized {}", self.focused_node, self.selected.len(), self.maximized.is_some());
+                None
+            }
+            ("sidefold2", 0) => Some(("restored", 3000)),
+            ("sidefold2", 1) => {
+                eprintln!("sidefold2: {} · fold {} · order {}", self.projects_report(), self.side_fold.to_json(), self.side_order.to_json());
                 None
             }
             ("desk", 0) => {

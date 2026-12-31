@@ -107,16 +107,8 @@ impl CanvasView {
                 .hover(|d| d.bg(rgb(theme::t().border)))
                 .child(label)
         };
-        let mut out = vec![
-            div()
-                .pt(px(16.))
-                .pb(px(4.))
-                .px(px(16.))
-                .text_size(px(10.5))
-                .text_color(dim)
-                .child(format!("ARCHIVED CARDS · {}", all.len()))
-                .into_any_element(),
-        ];
+        // Under the ARCHIVED CARDS section's header (`render_sidebar`).
+        let mut out = Vec::new();
         for (card, color, text) in all {
             // Todo cards: the first item, without its box.
             let line = remote::clean(ops::items(&text).first().map(|(_, t)| *t).unwrap_or_default());

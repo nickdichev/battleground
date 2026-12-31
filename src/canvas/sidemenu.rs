@@ -1,26 +1,55 @@
-//! Renaming and deleting projects and workspaces from the sidebar: ⋯ and ×
-//! on a row under the pointer, or right-click it. Rename types into the
-//! row itself (Enter saves, Esc leaves it); Delete asks for a second click.
+//! The sidebar's row menus: ⋯ on a row or header under the pointer, or
+//! right-click it. Projects and workspaces rename (typed into the row
+//! itself: Enter saves, Esc leaves it) and delete (× too; a second click
+//! deletes). Everything moves up and down its list and folds where there
+//! is something under it; a section's menu also folds the other sections,
+//! unfolds them all and puts them back in their usual order.
 
 use battleground_state::{self as st, RegionChange, RegionKey};
 use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, SharedString, div, point, prelude::*, px, rgb};
 
+use super::sidefold::{self, SECTIONS};
+use super::sideorder::SideDrag;
 use super::{CanvasView, STATUS_H, writes};
 use crate::{remote, theme};
 
 const MENU_W: f32 = 232.;
 
-/// A sidebar row that can be renamed and deleted.
+/// A sidebar row or header with a menu.
 #[derive(Clone, PartialEq, Debug)]
 pub enum SideItem {
     Project(RegionKey),
     Workspace(RegionKey),
+    /// A section (key, as in `SECTIONS`).
+    Section(&'static str),
+    /// An agent status group (its title).
+    Group(String),
+    /// A machine (its name).
+    Machine(String),
+    /// A source's fleet (the source).
+    Fleet(String),
+}
+
+/// What a menu row does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Rename,
+    Fold,
+    FoldOthers,
+    UnfoldAll,
+    Up,
+    Down,
+    Top,
+    Bottom,
+    Reset,
+    Delete,
 }
 
 impl SideItem {
-    fn key(&self) -> &RegionKey {
+    fn region(&self) -> Option<&RegionKey> {
         match self {
-            SideItem::Project(k) | SideItem::Workspace(k) => k,
+            SideItem::Project(k) | SideItem::Workspace(k) => Some(k),
+            _ => None,
         }
     }
 
@@ -28,12 +57,29 @@ impl SideItem {
         match self {
             SideItem::Project(_) => "project",
             SideItem::Workspace(_) => "workspace",
+            SideItem::Section(_) => "section",
+            SideItem::Group(_) => "group",
+            SideItem::Machine(_) => "machine",
+            SideItem::Fleet(_) => "fleet",
+        }
+    }
+
+    /// Its fold key, when something folds under it.
+    fn fold(&self) -> Option<(String, bool)> {
+        match self {
+            SideItem::Section(k) => Some(sidefold::section_fold(k)),
+            SideItem::Group(t) => Some(sidefold::group_fold(t)),
+            SideItem::Fleet(s) => Some(sidefold::fleet_fold(s)),
+            SideItem::Workspace(k) => Some(sidefold::workspace_fold(k)),
+            _ => None,
         }
     }
 }
 
 pub struct SideMenu {
     pub item: SideItem,
+    /// Where the row is (Move up / down); none for rows that stay put.
+    place: Option<SideDrag>,
     at: Point<f32>,
     cursor: usize,
     /// Delete was picked once: the next pick deletes.
@@ -52,21 +98,88 @@ impl CanvasView {
         match item {
             SideItem::Project(k) => self.project_name(Some(k)),
             SideItem::Workspace(k) => self.regions.iter().find(|r| &r.key == k).map(|r| r.label.clone()).unwrap_or_default(),
+            SideItem::Section(k) => SECTIONS.iter().find(|s| s.0 == *k).map_or(k.to_string(), |s| s.1.to_string()),
+            SideItem::Group(t) => t.clone(),
+            SideItem::Machine(m) | SideItem::Fleet(m) => m.clone(),
+        }
+    }
+
+    /// Whether the user may rename and delete it.
+    fn side_editable(&self, item: &SideItem) -> bool {
+        match item {
+            SideItem::Project(_) => true,
+            SideItem::Workspace(k) => self.regions.iter().any(|r| &r.key == k && r.editable()),
+            _ => false,
+        }
+    }
+
+    /// A menu's rows, in order.
+    fn side_acts(&self, m: &SideMenu) -> Vec<Act> {
+        let mut out = Vec::new();
+        let editable = self.side_editable(&m.item);
+        if editable {
+            out.push(Act::Rename);
+        }
+        if m.item.fold().is_some() {
+            out.push(Act::Fold);
+        }
+        if matches!(m.item, SideItem::Section(_)) {
+            out.extend([Act::FoldOthers, Act::UnfoldAll]);
+        }
+        if let Some(p) = &m.place
+            && p.shown.len() > 1
+        {
+            let at = p.shown.iter().position(|k| *k == p.key);
+            if at != Some(0) {
+                out.extend([Act::Up, Act::Top]);
+            }
+            if at != Some(p.shown.len() - 1) {
+                out.extend([Act::Down, Act::Bottom]);
+            }
+            out.push(Act::Reset);
+        }
+        if editable {
+            out.push(Act::Delete);
+        }
+        out
+    }
+
+    fn act_label(&self, m: &SideMenu, a: Act) -> (String, &'static str, bool) {
+        let folded = m.item.fold().is_some_and(|f| self.is_folded(&f));
+        match a {
+            Act::Rename => ("Rename…".into(), "", false),
+            Act::Fold => match (&m.item, folded) {
+                (SideItem::Workspace(_), true) => ("Show what is in it".into(), "", false),
+                (SideItem::Workspace(_), false) => ("Hide what is in it".into(), "", false),
+                (SideItem::Fleet(_), true) => ("Show its agents".into(), "", false),
+                (SideItem::Fleet(_), false) => ("Hide its agents".into(), "", false),
+                (_, true) => ("Unfold".into(), "click", false),
+                (_, false) => ("Fold".into(), "click", false),
+            },
+            Act::FoldOthers => ("Fold the other sections".into(), "", false),
+            Act::UnfoldAll => ("Unfold every section".into(), "", false),
+            Act::Up => ("Move up".into(), "", false),
+            Act::Down => ("Move down".into(), "", false),
+            Act::Top => ("Move to the top".into(), "", false),
+            Act::Bottom => ("Move to the bottom".into(), "", false),
+            Act::Reset => ("Usual order".into(), "", false),
+            Act::Delete if m.confirm => ("Click again to delete".into(), "Esc", true),
+            Act::Delete => (format!("Delete {}", m.item.kind()), "", false),
         }
     }
 
     /// ⋯ or right-click: the row's menu at `at` (again: closes it).
-    pub(super) fn toggle_side_menu(&mut self, item: SideItem, at: Point<f32>) {
+    pub(super) fn toggle_side_menu(&mut self, item: SideItem, at: Point<f32>, place: Option<SideDrag>) {
         if self.side_menu.as_ref().is_some_and(|m| m.item == item) {
             self.side_menu = None;
         } else {
             self.node_menu = None;
-            self.side_menu = Some(SideMenu { item, at, cursor: 0, confirm: false });
+            self.side_menu = Some(SideMenu { item, place, at, cursor: 0, confirm: false });
         }
     }
 
     /// ×: delete, after a second click (the menu opens with Delete armed).
-    pub(super) fn side_delete_click(&mut self, item: SideItem, at: Point<f32>, cx: &mut Context<Self>) {
+    pub(super) fn side_delete_click(&mut self, item: SideItem, at: Point<f32>, place: Option<SideDrag>, cx: &mut Context<Self>) {
         if self.side_menu.as_ref().is_some_and(|m| m.item == item && m.confirm) {
             self.side_menu = None;
             self.delete_side_item(item, cx);
@@ -74,14 +187,16 @@ impl CanvasView {
         }
         self.node_menu = None;
         self.status = self.delete_warning(&item);
-        self.side_menu = Some(SideMenu { item, at, cursor: 1, confirm: true });
+        let mut m = SideMenu { item, place, at, cursor: 0, confirm: true };
+        m.cursor = self.side_acts(&m).iter().position(|a| *a == Act::Delete).unwrap_or(0);
+        self.side_menu = Some(m);
     }
 
     fn delete_warning(&self, item: &SideItem) -> String {
         let name = remote::clean(&self.side_name(item));
         match item {
             SideItem::Project(_) => format!("Delete project {name:?}? Its terminals and workspaces go to the Inbox · click again, or Esc"),
-            SideItem::Workspace(_) => format!("Delete workspace {name:?}? What is in it stays where it is · click again, or Esc"),
+            _ => format!("Delete workspace {name:?}? What is in it stays where it is · click again, or Esc"),
         }
     }
 
@@ -99,7 +214,9 @@ impl CanvasView {
         if name.is_empty() || name == self.side_name(&r.item) {
             return;
         }
-        self.rename_region(r.item.key().clone(), r.item.kind(), name, cx);
+        if let Some(k) = r.item.region() {
+            self.rename_region(k.clone(), r.item.kind(), name, cx);
+        }
     }
 
     /// Rename a project or workspace (the names on one machine are unique).
@@ -160,6 +277,7 @@ impl CanvasView {
                     v.canvas_dirty = true;
                 });
             }
+            _ => {}
         }
     }
 
@@ -194,12 +312,14 @@ impl CanvasView {
 
     /// Keys while a row's menu is open. It takes them all.
     pub(super) fn handle_side_menu_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let Some(m) = &self.side_menu else { return };
+        let n = self.side_acts(m).len();
         let Some(m) = &mut self.side_menu else { return };
         match ks.key.as_str() {
             "escape" if m.confirm => m.confirm = false,
             "escape" => self.side_menu = None,
-            "up" => m.cursor = 0,
-            "down" => m.cursor = 1,
+            "up" | "k" => m.cursor = m.cursor.saturating_sub(1),
+            "down" | "j" => m.cursor = (m.cursor + 1).min(n.saturating_sub(1)),
             "enter" | "space" => {
                 let k = m.cursor;
                 self.side_menu_pick(k, cx);
@@ -209,34 +329,72 @@ impl CanvasView {
     }
 
     fn side_menu_pick(&mut self, k: usize, cx: &mut Context<Self>) {
-        let Some(m) = &mut self.side_menu else { return };
-        let item = m.item.clone();
-        match k {
-            0 => self.start_side_rename(item),
-            _ if m.confirm => {
+        let Some(m) = &self.side_menu else { return };
+        let Some(act) = self.side_acts(m).get(k).copied() else { return };
+        let (item, place, confirm) = (m.item.clone(), m.place.clone(), m.confirm);
+        // Moves and folds keep the menu open (to press again); the rest close it.
+        match act {
+            Act::Rename => self.start_side_rename(item),
+            Act::Delete if confirm => {
                 self.side_menu = None;
                 self.delete_side_item(item, cx);
             }
-            _ => {
-                m.confirm = true;
-                m.cursor = 1;
+            Act::Delete => {
+                if let Some(m) = &mut self.side_menu {
+                    m.confirm = true;
+                }
                 self.status = self.delete_warning(&item);
+            }
+            Act::Fold => {
+                if let Some(f) = item.fold() {
+                    self.toggle_fold(&f, cx);
+                }
+            }
+            Act::FoldOthers | Act::UnfoldAll => {
+                let folds: Vec<(String, bool)> = SECTIONS
+                    .iter()
+                    .map(|(key, _)| (sidefold::section_fold(key).0, act == Act::FoldOthers && item != SideItem::Section(key)))
+                    .collect();
+                self.set_folds(&folds, cx);
+                self.side_menu = None;
+            }
+            Act::Up | Act::Down | Act::Top | Act::Bottom => {
+                let by = match act {
+                    Act::Up => -1,
+                    Act::Down => 1,
+                    Act::Top => isize::MIN,
+                    _ => isize::MAX,
+                };
+                if let Some(p) = place {
+                    self.side_nudge(&p, by, cx);
+                }
+                self.side_menu = None;
+            }
+            Act::Reset => {
+                if let Some(p) = place {
+                    self.side_order_reset(p.list, cx);
+                }
+                self.side_menu = None;
+            }
+        }
+        if let Some(m) = &self.side_menu {
+            let n = self.side_acts(m).len();
+            if let Some(m) = &mut self.side_menu {
+                m.cursor = m.cursor.min(n.saturating_sub(1));
             }
         }
     }
 
-    /// The open row menu: Rename…, Delete.
+    /// The open row menu.
     pub(super) fn render_side_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.side_menu.as_ref()?;
+        let acts = self.side_acts(m);
         let (_, vh) = self.last_viewport;
-        let (x, y) = (m.at.x, m.at.y.clamp(8., (vh - STATUS_H - 110.).max(8.)));
+        let height = 30. + acts.len() as f32 * 22.;
+        let (x, y) = (m.at.x, m.at.y.clamp(8., (vh - STATUS_H - height - 8.).max(8.)));
         let t = theme::t();
-        let kind = m.item.kind();
-        let rows = [
-            ("Rename…".to_string(), String::new(), false),
-            if m.confirm { ("Click again to delete".to_string(), "Esc".to_string(), true) } else { (format!("Delete {kind}"), String::new(), false) },
-        ];
-        let body = rows.into_iter().enumerate().map(|(k, (label, right, danger))| {
+        let body = acts.into_iter().enumerate().map(|(k, a)| {
+            let (label, right, danger) = self.act_label(m, a);
             let color = if danger { rgb(t.err) } else { rgb(t.text) };
             div()
                 .flex()
@@ -301,11 +459,12 @@ impl CanvasView {
         point(super::panels::SIDEBAR_W + 4., f32::from(ev.position.y) - 12.)
     }
 
-    /// ⋯ and × for a row, shown while the pointer is on it (`group`) or
-    /// its menu is open.
-    pub(super) fn side_row_actions(&self, item: SideItem, group: SharedString, cx: &mut Context<Self>) -> AnyElement {
+    /// ⋯ (and × for what can be deleted) for a row, shown while the
+    /// pointer is on it (`group`) or its menu is open.
+    pub(super) fn side_row_actions(&self, item: SideItem, group: SharedString, place: Option<SideDrag>, cx: &mut Context<Self>) -> AnyElement {
         let t = theme::t();
         let open = self.side_menu.as_ref().is_some_and(|m| m.item == item);
+        let deletable = self.side_editable(&item);
         let button = |label: &'static str, hover: u32| {
             div()
                 .flex_none()
@@ -322,6 +481,7 @@ impl CanvasView {
                 .child(label)
         };
         let (a, b) = (item.clone(), item);
+        let (pa, pb) = (place.clone(), place);
         div()
             .flex()
             .flex_none()
@@ -330,19 +490,21 @@ impl CanvasView {
             .child(button("⋯", t.text).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.toggle_side_menu(a.clone(), Self::side_menu_at(ev));
+                    v.toggle_side_menu(a.clone(), Self::side_menu_at(ev), pa.clone());
                     cx.stop_propagation();
                     cx.notify();
                 }),
             ))
-            .child(button("×", t.err).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.side_delete_click(b.clone(), Self::side_menu_at(ev), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            ))
+            .when(deletable, |d| {
+                d.child(button("×", t.err).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.side_delete_click(b.clone(), Self::side_menu_at(ev), pb.clone(), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ))
+            })
             .into_any_element()
     }
 

@@ -387,19 +387,7 @@ impl CanvasView {
         let dim = theme::c(theme::t().text_faint);
         let soft = theme::c(theme::t().text_dim);
         let bright = theme::c(theme::t().text);
-        let mut out: Vec<AnyElement> = vec![
-            div()
-                .flex()
-                .justify_between()
-                .px(px(16.))
-                .pt(px(16.))
-                .pb(px(4.))
-                .text_size(px(10.5))
-                .text_color(dim)
-                .child("PROJECTS")
-                .child(div().flex().items_center().gap_2().child("⌘K · ⌘\\").child(self.settings_gear(cx)))
-                .into_any_element(),
-        ];
+        let mut out: Vec<AnyElement> = Vec::new();
         let shown: super::sideorder::Shown = std::rc::Rc::new(self.projects.iter().map(|(k, _)| key_str(k)).collect());
         let rows: Vec<(Option<RegionKey>, String)> = std::iter::once((None, INBOX.to_string())).chain(self.projects.iter().map(|(k, n)| (Some(k.clone()), n.clone()))).collect();
         for (k, (p, name)) in rows.into_iter().enumerate() {
@@ -412,6 +400,11 @@ impl CanvasView {
             let group: gpui::SharedString = format!("side-project-{k}").into();
             let field = item.as_ref().and_then(|i| self.side_rename_field(i));
             let renaming = field.is_some();
+            // Terminals and workspaces dropped on it move there.
+            let mut drag = SideDrag::new("projects", if p.is_some() { "projects" } else { "inbox" }, p.as_ref().map_or_else(|| "inbox".into(), key_str), &name)
+                .carry(super::sideorder::Carry::Project(p.clone()));
+            drag.shown = shown.clone();
+            let place = drag.clone();
             let row = div()
                 .group(group.clone())
                 .flex()
@@ -429,20 +422,21 @@ impl CanvasView {
                     d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name.clone()))
                         .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
                         .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
-                        .children(item.clone().map(|i| self.side_row_actions(i, group.clone(), cx)))
+                        .children(item.clone().map(|i| self.side_row_actions(i, group.clone(), Some(place.clone()), cx)))
                         .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))))
                 })
                 .when_some(item.clone(), |d, i| {
+                    let place = place.clone();
                     d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_side_menu(i.clone(), Self::side_menu_at(ev));
+                        v.toggle_side_menu(i.clone(), Self::side_menu_at(ev), Some(place.clone()));
                         cx.stop_propagation();
                         cx.notify();
                     }))
                 });
             // The Inbox stays first (⌘1); the projects move.
             let row = match &p {
-                Some(key) => self.sortable(row, SideDrag::new("projects", "projects", key_str(key), &name), &shown, cx),
-                None => row.id("side:inbox"),
+                Some(_) => self.sortable(row, drag, &shown, cx),
+                None => self.side_drop_target(row.id("side:inbox"), drag, cx),
             };
             out.push(
                 row.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {

@@ -311,6 +311,56 @@ impl CanvasView {
         }
     }
 
+    /// Move a workspace, with what is in it, onto another project's canvas
+    /// (`None`: the Inbox), where it is: its `meta.project` names the new one.
+    pub(super) fn move_workspace_to_project(&mut self, key: st::RegionKey, project: Option<st::RegionKey>, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else {
+            self.status = super::sync::STILL_READING.into();
+            return;
+        };
+        let Some(k) = self.regions.iter().position(|r| r.key == key) else {
+            self.status = "That workspace is gone already".into();
+            return;
+        };
+        let (label, to) = (self.regions[k].label.clone(), self.project_name(project.as_ref()));
+        if !self.regions[k].editable() {
+            self.status = format!("{label} is read-only here");
+            return;
+        }
+        if project == self.project {
+            self.status = format!("{label} is in {to} already");
+            return;
+        }
+        // Off this canvas now, with its members and the cards pinned to
+        // them: nothing of it stays focused, selected or maximized here.
+        let until = std::time::Instant::now() + super::sync::HOLD;
+        let members = self.nodes_in_region(k);
+        let moved: Vec<usize> = self.nodes.iter().filter(|n| members.contains(&n.id) || n.pin.is_some_and(|p| members.contains(&p.anchor))).map(|n| n.id).collect();
+        for n in self.nodes.iter_mut().filter(|n| moved.contains(&n.id)) {
+            n.project = project.clone();
+            n.hold_until = Some(until);
+        }
+        self.selected.retain(|id| !moved.contains(id));
+        self.selected_regions.retain(|&r| r != k);
+        if self.focused_node.is_some_and(|f| moved.contains(&f)) {
+            self.set_focused_node(None);
+        }
+        if self.maximized.as_ref().is_some_and(|m| moved.contains(&m.node)) {
+            self.restore_maximized();
+        }
+        self.status = format!("Moved workspace {label} to {to}");
+        let lanes = [super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
+        let id = project.map(|p| p.id);
+        self.run_write(cx, format!("moving workspace {label}"), &lanes, async move { s.update_region(&key, st::RegionChange::Meta(st::META_PROJECT.into(), id)).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("Workspace not moved: {}", remote::clean(&e.to_string()));
+                v.release_holds();
+                v.stop_quitting();
+            }
+            v.canvas_dirty = true;
+        });
+    }
+
     /// Fly the camera to show a whole workspace.
     pub(super) fn fly_to_region(&mut self, k: usize) {
         let Some(r) = self.regions.get(k) else { return };
