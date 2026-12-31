@@ -995,7 +995,9 @@ impl CanvasView {
         spec.no_notify = true;
         spec.outlive_parent = true;
         spec.size.get_or_insert(DEFAULT_GRID);
-        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "battleground")] {
+        // The last one: terminal-browser asks the terminal whether it can show
+        // Kitty images. herdr-core answers for us and says no, though we draw them.
+        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "battleground"), ("PIXEL_SKIP_GRAPHICS_CHECK", "1")] {
             spec.env.entry(k.into()).or_insert_with(|| v.into());
         }
         if spec.machine.is_local() {
