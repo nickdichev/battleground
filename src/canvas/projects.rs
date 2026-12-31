@@ -164,6 +164,7 @@ impl CanvasView {
             return;
         }
         self.restore_maximized();
+        self.remember_canvas_focus();
         self.cameras.insert(camera_key(self.project.as_ref()), self.camera);
         self.project = p;
         self.project_set_at = Instant::now();
@@ -173,12 +174,11 @@ impl CanvasView {
         self.drag = None;
         self.selected.clear();
         self.selected_regions.clear();
-        if self.focused_node.and_then(|id| self.node_index(id)).is_some_and(|i| !self.shown(&self.nodes[i])) {
-            self.set_focused_node(None);
-        }
         self.naming_project = None;
         // Its workspaces now, so what follows (fit all, a jump) sees them.
         self.sync_from_state(cx);
+        // Something on this canvas takes the keyboard right away.
+        self.restore_canvas_focus();
         self.status = format!("→ {}", self.project_name(self.project.as_ref()));
         self.save_project_view(cx);
         cx.notify();

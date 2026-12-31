@@ -32,6 +32,7 @@ mod fleet;
 mod fleetviz;
 mod attention;
 mod hosts;
+mod nav;
 mod nodemenu;
 mod palette;
 mod panels;
@@ -365,6 +366,8 @@ pub struct CanvasView {
     projects: Vec<(RegionKey, String)>,
     /// Each canvas's last camera, by `projects::camera_key`.
     cameras: HashMap<String, Camera>,
+    /// The node last focused on each canvas (by `camera_key`), for ⌘1–⌘9.
+    canvas_focus: HashMap<String, usize>,
     /// "+ New project" was clicked: the name being typed.
     naming_project: Option<String>,
     /// Terminals made here for a project, until their entry says where they are.
@@ -552,6 +555,7 @@ impl CanvasView {
             project_set_at: Instant::now(),
             projects: Vec::new(),
             cameras: HashMap::new(),
+            canvas_focus: HashMap::new(),
             naming_project: None,
             pending_project: HashMap::new(),
             desk: desk::Desk::default(),
@@ -1214,7 +1218,7 @@ impl CanvasView {
             cx.notify();
             return;
         }
-        if self.handle_camera_key(ev, cx) || self.handle_node_key(ks, cx) {
+        if self.handle_camera_key(ev, cx) || self.handle_node_key(ks, cx) || self.handle_nav_key(ks, cx) {
             cx.stop_propagation();
             return;
         }
@@ -3454,6 +3458,60 @@ impl CanvasView {
             // The magic wand, the selection bar, Group, a workspace growing
             // around what is put in it, a sidebar row's menu, ⌘T in the
             // focused terminal's folder.
+            // BG_SHOT_SCENE=nav: ⌥h/j/k/l around a 2×2 grid, and ⌘1/⌘2
+            // bringing back the focus on each canvas.
+            ("nav", 0) => {
+                self.create_project("alpha".into(), cx);
+                Some(("alpha-empty", 1500))
+            }
+            ("nav", 1) => {
+                for (x, y) in [(0., 0.), (900., 0.), (0., 650.), (900., 650.)] {
+                    self.create_session(battleground_hcclient::Machine::Local, Some(point(x, y)), cx);
+                }
+                Some(("grid-made", 3000))
+            }
+            ("nav", 2) => {
+                self.fly_to_fit_all();
+                let tl = self.nodes.iter().filter(|n| self.shown(n)).min_by(|a, b| (a.pos.x + a.pos.y).total_cmp(&(b.pos.x + b.pos.y)))?.id;
+                self.focus_and_reveal(tl);
+                eprintln!("nav: {}", self.nav_report("start"));
+                Some(("00-top-left", 1200))
+            }
+            ("nav", n @ 3..=7) => {
+                let (key, name) = [("l", "01-alt-l"), ("j", "02-alt-j"), ("h", "03-alt-h"), ("k", "04-alt-k"), ("k", "05-alt-k-edge")][n - 3];
+                let mut ks = Self::synth_key(key, Some(key), false).keystroke;
+                ks.modifiers.alt = true;
+                self.handle_nav_key(&ks, cx);
+                eprintln!("nav: {}", self.nav_report(name));
+                Some((name, 700))
+            }
+            ("nav", 8) => {
+                // Over to the right column, then away to the Inbox and back.
+                let mut ks = Self::synth_key("l", Some("l"), false).keystroke;
+                ks.modifiers.alt = true;
+                self.handle_nav_key(&ks, cx);
+                self.switch_to_row(0, cx);
+                eprintln!("nav: {}", self.nav_report("06-inbox"));
+                Some(("06-inbox", 1200))
+            }
+            ("nav", 9) => {
+                self.switch_to_row(1, cx);
+                eprintln!("nav: {}", self.nav_report("07-back-to-alpha"));
+                Some(("07-back-to-alpha", 1200))
+            }
+            ("nav", 10) => {
+                let id = self.focused_node?;
+                self.toggle_maximize(id);
+                let mut ks = Self::synth_key("j", Some("j"), false).keystroke;
+                ks.modifiers.alt = true;
+                self.handle_nav_key(&ks, cx);
+                eprintln!("nav: {} maximized={:?}", self.nav_report("08-maximized-alt-j"), self.maximized.as_ref().map(|m| m.node));
+                Some(("08-maximized-alt-j", 1000))
+            }
+            ("nav", 11) => {
+                self.restore_maximized();
+                None
+            }
             ("wand", 0) => {
                 self.show_minimap = false;
                 self.demo_fit_all(viewport);
