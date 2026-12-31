@@ -566,7 +566,7 @@ impl CanvasView {
                         Err(e) => format!("Resume in {terminal}: {}; it is a shell in the last folder", remote::clean(&e.to_string())),
                     }
                 }
-                Change::Terminal { addr, change } => self.on_terminal(addr, change),
+                Change::Terminal { addr, change } => self.on_terminal(addr, change, cx),
                 Change::Machine { name, link } => {
                     let info = self.hc.as_ref().and_then(|c| c.machine(&name));
                     let usable = info.as_ref().is_some_and(|m| m.usable());
@@ -628,7 +628,7 @@ impl CanvasView {
         }
     }
 
-    fn on_terminal(&mut self, addr: Addr, change: hc::Change) {
+    fn on_terminal(&mut self, addr: Addr, change: hc::Change, cx: &mut Context<Self>) {
         match change {
             hc::Change::Created(t) => {
                 self.records.insert(addr, *t);
@@ -681,6 +681,10 @@ impl CanvasView {
                     t.state = "finished".into();
                 }
                 self.canvas_dirty = true;
+                // Its program ended (e.g. `exit` in a shell): the pane goes, as ⌘W would.
+                if self.terminal_node(&addr).is_some() {
+                    self.close_terminal(addr, cx);
+                }
             }
             hc::Change::Lost(_) | hc::Change::Other { .. } => {}
         }
@@ -960,20 +964,9 @@ impl CanvasView {
             Some(shell) if m.is_local() => vec![shell.clone(), "-l".into()],
             _ => LOGIN_SHELL.iter().map(|s| s.to_string()).collect(),
         };
-        // In the folder the focused terminal is in now, when it is on that
-        // machine. Asked fresh: a `cd` in its shell sends no event.
-        let focused = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.record_of(&self.nodes[i])).filter(|t| t.addr.machine == m);
-        let (Some(t), Some(c)) = (focused, self.hc.clone()) else {
-            self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx);
-            return;
-        };
-        let (addr, known) = (t.addr.clone(), cwd_of(t));
-        // Onto the canvas on screen now (the keyboard may move to the other split meanwhile).
-        let project = self.project.clone();
-        self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
-            let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
-            v.create_on(project, pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
-        });
+        // In the home folder: `create` gives a local one $HOME, and another
+        // machine's shell starts in its own home.
+        self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx);
     }
 
     /// Start a terminal. `pos` None: place it like an agent's spawn (next
@@ -1749,12 +1742,6 @@ mod tests {
         assert!(n.contains("the move of b/t1, a card") && n.contains("may not have been saved"), "{n}");
         assert_eq!(unsaved_list(&v).len(), 2);
     }
-}
-
-/// Where a terminal is now: its foreground program's folder, else the one it
-/// started in.
-fn cwd_of(t: &TerminalInfo) -> Option<String> {
-    t.foreground.as_ref().map(|f| f.cwd.clone()).filter(|p| !p.is_empty()).or_else(|| Some(t.cwd.clone())).filter(|p| !p.is_empty())
 }
 
 /// A blocked card's text until a reason is typed (Esc keeps it).
