@@ -173,21 +173,30 @@ impl CanvasView {
             return;
         }
         self.restore_maximized();
-        self.remember_canvas_focus();
+        // The keyboard, its focus and a drag are the split with the keyboard's
+        // (a project made in the other split lands there without them).
+        let keyboard = self.has_keyboard();
+        if keyboard {
+            self.remember_canvas_focus();
+        }
         self.cameras.insert(camera_key(self.project.as_ref()), self.camera);
         self.project = p;
         self.project_set_at = Instant::now();
         self.flight = None;
         self.camera = self.cameras.get(&camera_key(self.project.as_ref())).copied().unwrap_or_default();
         // What was picked on the old canvas stays there.
-        self.drag = None;
+        if keyboard {
+            self.drag = None;
+        }
         self.selected.clear();
         self.selected_regions.clear();
         self.naming_project = None;
         // Its workspaces now, so what follows (fit all, a jump) sees them.
         self.sync_from_state(cx);
         // Something on this canvas takes the keyboard right away.
-        self.restore_canvas_focus();
+        if keyboard {
+            self.restore_canvas_focus();
+        }
         self.status = format!("→ {}", self.project_name(self.project.as_ref()));
         self.save_project_view(cx);
         cx.notify();
@@ -251,12 +260,17 @@ impl CanvasView {
             return;
         }
         let new = NewRegion { name: name.clone(), rect: (0., 0., 1., 1.), meta: st::project_meta(), ..Default::default() };
+        // Shown in the split it was made in (the keyboard may move meanwhile).
+        let second = self.second_active();
         self.run_write(cx, "a new project", &[], async move { s.create_region(&Machine::Local, new).await }, move |v, r, cx| match r {
             Ok(k) => {
                 if !v.projects.iter().any(|(p, _)| *p == k) {
                     v.projects.push((k.clone(), remote::clean(&name)));
                 }
-                v.switch_project(Some(k), cx);
+                // That split closed meanwhile: the one left.
+                if v.on_pane(second, |v| v.switch_project(Some(k.clone()), cx)).is_none() {
+                    v.switch_project(Some(k), cx);
+                }
             }
             Err(st::Error::NameTaken) => v.status = format!("A workspace or project here is already called {:?}", remote::clean(&name)),
             Err(e) => {

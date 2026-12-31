@@ -960,15 +960,24 @@ impl CanvasView {
             return;
         };
         let (addr, known) = (t.addr.clone(), cwd_of(t));
+        // Onto the canvas on screen now (the keyboard may move to the other split meanwhile).
+        let project = self.project.clone();
         self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
             let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
-            v.create(pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+            v.create_on(project, pos,Spec { machine: m, argv, cwd, ..Default::default() }, cx);
         });
     }
 
     /// Start a terminal. `pos` None: place it like an agent's spawn (next
     /// to its parent, if it has one).
-    pub(super) fn create(&mut self, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
+    pub(super) fn create(&mut self, pos: Option<Point<f32>>, spec: Spec, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        self.create_on(project, pos, spec, cx);
+    }
+
+    /// Start a terminal; one placed at `pos` goes on `project`'s canvas (the
+    /// one on screen when it was asked for).
+    fn create_on(&mut self, project: Option<st::RegionKey>, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
@@ -1006,7 +1015,7 @@ impl CanvasView {
                 // attach may have won the race; the placing comes later).
                 v.focus_new = Some((a.clone(), from));
                 if let Some(p) = pos {
-                    v.pending_project.insert(a.clone(), v.project.clone());
+                    v.pending_project.insert(a.clone(), project);
                     v.pending_pos.insert(a.clone(), p);
                     v.place_new(a, p, cx);
                 }
