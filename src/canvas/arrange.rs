@@ -317,9 +317,26 @@ impl CanvasView {
         !self.glides.is_empty()
     }
 
+    /// Glide nodes to new spots (by id); each is saved when it lands.
+    pub(super) fn glide_nodes(&mut self, moves: &[(usize, Point<f32>)]) {
+        let now = Instant::now();
+        for &(id, to) in moves {
+            let Some(i) = self.node_index(id) else { continue };
+            let item = Item::Node(id);
+            self.glides.retain(|g| g.item != item);
+            self.glides.push(Glide { item, riders: Vec::new(), from: self.nodes[i].pos, to, start: now });
+        }
+    }
+
     /// ⌘L, then a key. Returns true if the key was used.
     pub(super) fn handle_layout_key(&mut self, key: &str) -> bool {
         let a = match key {
+            // Sizes (sizes.rs).
+            "s" => return self.layout_size_key(super::sizes::Sizing::Same),
+            "=" | "+" => return self.layout_size_key(super::sizes::Sizing::Larger),
+            "-" => return self.layout_size_key(super::sizes::Sizing::Smaller),
+            "f" => return self.layout_size_key(super::sizes::Sizing::Fit),
+            "o" => return self.layout_size_key(super::sizes::Sizing::Reflow),
             "v" | "c" => Arrangement::Column,
             "h" | "r" => Arrangement::Row,
             "g" | "t" => Arrangement::Tidy,
@@ -331,6 +348,11 @@ impl CanvasView {
             }
         };
         self.apply_arrangement(a);
+        true
+    }
+
+    fn layout_size_key(&mut self, how: super::sizes::Sizing) -> bool {
+        self.size_selection(how);
         true
     }
 
@@ -407,25 +429,27 @@ impl CanvasView {
         Some((self.camera.world_to_screen(a), self.camera.world_to_screen(b)))
     }
 
-    /// The bar floating above a selection: how many, arranging them (2+),
-    /// grouping them in a new workspace, moving them to a workspace or a
-    /// project, closing them.
+    /// The bar floating above a selection. Top row: how many, Group, Move,
+    /// Close. With two or more: arranging them (column, row, grid, N
+    /// columns) and sizing them (same size, larger, smaller, fit to view,
+    /// reflow).
     pub(super) fn render_selection_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use super::sizes::Sizing;
         let (a, b) = self.selection_bounds()?;
         let count = self.selection_count();
         let nodes = self.selected_nodes().len();
         let t = theme::t();
-        let arrangeable = self.selected_items().len() >= 2;
+        let two = self.selected_items().len() >= 2;
         // Bar's spot: above the selection; below it when that is off screen; else just above the status bar.
         let (vw, vh) = self.last_viewport;
-        let width = if arrangeable { 470. } else { 260. };
+        let (width, height) = if two { (600., 72.) } else { (260., 36.) };
         let x = ((a.x + b.x) / 2. - width / 2.).clamp(8. + self.sidebar_width(), (vw - width - 8.).max(8.));
-        let y = if a.y - 44. >= 8. {
-            a.y - 44.
-        } else if b.y + 44. <= vh - super::STATUS_H {
+        let y = if a.y - height - 8. >= 8. {
+            a.y - height - 8.
+        } else if b.y + height + 8. <= vh - super::STATUS_H {
             b.y + 8.
         } else {
-            vh - super::STATUS_H - 44.
+            vh - super::STATUS_H - height - 8.
         };
         let menu_y = y + 34.;
         let tool_in = |label: &'static str, tip: &'static str, hover: u32| {
@@ -451,7 +475,15 @@ impl CanvasView {
                 cx.notify();
             }))
         };
+        let sizing = |label: &'static str, tip: &'static str, how: Sizing| {
+            tool(label, tip).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                v.size_selection(how);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+        };
         let sep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(t.border));
+        let label = |s: &'static str| div().flex_none().px(px(4.)).text_size(px(10.5)).text_color(rgb(t.text_faint)).child(s);
         let cols = div()
             .flex()
             .flex_none()
@@ -480,14 +512,86 @@ impl CanvasView {
                     }))
             }));
         let menu_open = self.node_menu.as_ref().is_some_and(|m| !m.extra.is_empty() || (m.at.is_some() && self.selected.contains(&m.node)));
+        let row = || div().flex().items_center().gap(px(2.));
+        let top = row()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(24.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .text_color(rgb(t.text))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(t.accent)))
+                    .child(format!("{count} selected"))
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .text_color(rgb(t.text_faint))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
+                            .child("×")
+                            .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                v.clear_selection();
+                                v.node_menu = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(nodes > 0 && self.state.is_some(), |d| {
+                d.child(sep())
+                    .child(tool("▢", "Group").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.group_selection(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                    .child(
+                        tool("Move", "▸")
+                            .when(menu_open, |d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                v.toggle_selection_menu(point(f32::from(ev.position.x) - 20., menu_y));
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+            })
+            .when(nodes > 0, |d| {
+                d.child(tool_in("Close", "", t.err).on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                    v.close_selection(point(f32::from(ev.position.x) - 20., menu_y), cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+            });
+        let tools = two.then(|| {
+            row()
+                .pt(px(3.))
+                .border_t_1()
+                .border_color(rgb(t.border))
+                .child(label("ARRANGE"))
+                .child(arrange("↓", "Column", Arrangement::Column))
+                .child(arrange("→", "Row", Arrangement::Row))
+                .child(arrange("▦", "Grid", Arrangement::Tidy))
+                .child(cols)
+                .child(sep())
+                .child(label("SIZE"))
+                .child(sizing("▣", "Same", Sizing::Same))
+                .child(sizing("+", "", Sizing::Larger))
+                .child(sizing("−", "", Sizing::Smaller))
+                .child(sizing("⛶", "Fit", Sizing::Fit))
+                .child(sizing("↺", "Reflow", Sizing::Reflow))
+        });
         Some(
             div()
                 .absolute()
                 .left(px(x))
                 .top(px(y))
                 .flex()
-                .items_center()
-                .gap(px(2.))
+                .flex_col()
+                .gap(px(3.))
                 .p(px(3.))
                 .rounded(px(8.))
                 .bg(rgb(t.panel))
@@ -495,68 +599,8 @@ impl CanvasView {
                 .border_color(rgb(t.border))
                 .text_size(px(12.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(24.))
-                        .pl(px(8.))
-                        .pr(px(4.))
-                        .text_color(rgb(t.text))
-                        .child(div().size(px(6.)).rounded_full().bg(rgb(t.accent)))
-                        .child(format!("{count} selected"))
-                        .child(
-                            div()
-                                .px(px(4.))
-                                .rounded(px(4.))
-                                .text_color(rgb(t.text_faint))
-                                .cursor_pointer()
-                                .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
-                                .child("×")
-                                .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                                    v.clear_selection();
-                                    v.node_menu = None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .when(arrangeable, |d| {
-                    d.child(sep())
-                        .child(arrange("↓", "Column", Arrangement::Column))
-                        .child(arrange("→", "Row", Arrangement::Row))
-                        .child(arrange("▦", "Grid", Arrangement::Tidy))
-                        .child(cols)
-                })
-                .when(nodes > 0 && self.state.is_some(), |d| {
-                    d.child(sep())
-                        .child(tool("▢", "Group").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                            v.group_selection(cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        })))
-                        .child(
-                            tool("Move", "▸")
-                                .when(menu_open, |d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                                    v.toggle_selection_menu(point(f32::from(ev.position.x) - 20., menu_y));
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                })),
-                        )
-                })
-                .when(nodes > 0, |d| {
-                    d.child(
-                        tool_in("Close", "", t.err)
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                                v.close_selection(point(f32::from(ev.position.x) - 20., menu_y), cx);
-                                cx.stop_propagation();
-                                cx.notify();
-                            })),
-                    )
-                })
+                .child(top)
+                .children(tools)
                 .into_any_element(),
         )
     }

@@ -67,6 +67,9 @@ pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
             (&["⌘B"], "Blocked card"),
             (&["⌘L", "V H G"], "Column · row · grid"),
             (&["⌘L", "1–9"], "N columns"),
+            (&["⌘L", "S"], "Same size"),
+            (&["⌘L", "= −"], "Larger · smaller"),
+            (&["⌘L", "F O"], "Fit to view · reflow"),
         ],
     )],
     &[
