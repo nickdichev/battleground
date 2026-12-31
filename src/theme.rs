@@ -67,12 +67,28 @@ pub fn set(name: &str) -> bool {
     if !names().iter().any(|n| n == name) {
         return false;
     }
+    show(name);
+    true
+}
+
+fn show(name: &str) {
     t();
     let fresh: &'static mut Theme = Box::leak(Box::new(build(name)));
     CURRENT.store(fresh, Ordering::Release);
     *NAME.lock().unwrap() = name.to_string();
     GENERATION.fetch_add(1, Ordering::AcqRel);
-    true
+}
+
+/// After the config is read again: the scheme on screen is built again (the
+/// file's `colors { }` may have changed); one that is gone gives way to the
+/// file's `theme`, else the default.
+pub fn refresh() {
+    let names = names();
+    let mut name = current();
+    if !names.contains(&name) {
+        name = crate::settings::get().theme.clone().filter(|t| names.contains(t)).unwrap_or_else(|| DEFAULT_SCHEME.into());
+    }
+    show(&name);
 }
 
 /// The scheme on screen's name.
