@@ -808,7 +808,7 @@ impl CanvasView {
         }
         self.commit_card_edit(cx);
         self.commit_side_rename(cx);
-        self.activate_other_split();
+        self.activate_other_split(cx);
         cx.notify();
     }
 

@@ -1391,8 +1391,8 @@ impl CanvasView {
             ("d", false) => self.open_split(super::splits::Dir::Row, cx),
             ("d", true) => self.open_split(super::splits::Dir::Column, cx),
             ("w", true) => self.close_split(cx),
-            ("[", false) => self.focus_split(false),
-            ("]", false) => self.focus_split(true),
+            ("[", false) => self.focus_split(false, cx),
+            ("]", false) => self.focus_split(true, cx),
             (",", false) => self.toggle_settings(),
             ("=" | "+", _) | ("-", false) | ("0", false) => {
                 let step = match ks.key.as_str() {

@@ -110,6 +110,10 @@ pub struct Split {
     pub other: PaneState,
     /// The view's own fields are the second split's.
     pub second_active: bool,
+    /// The keyboard is in the second split. Changed only by opening,
+    /// closing and moving between splits (`second_active` also flips while
+    /// the other split is drawn or handles an event).
+    pub keyboard_second: bool,
 }
 
 /// A split's rectangle in the window, in pixels.
@@ -162,6 +166,19 @@ impl CanvasView {
     /// The view's own split is the second one.
     pub(super) fn second_active(&self) -> bool {
         self.split.as_ref().is_some_and(|s| s.second_active)
+    }
+
+    /// The view's own fields are the split with the keyboard's (always so
+    /// with no split; not while the other split is drawn or handles an event).
+    pub(super) fn has_keyboard(&self) -> bool {
+        self.split.as_ref().is_none_or(|s| s.second_active == s.keyboard_second)
+    }
+
+    /// The view's own split takes the keyboard.
+    fn mark_keyboard(&mut self) {
+        if let Some(s) = &mut self.split {
+            s.keyboard_second = s.second_active;
+        }
     }
 
     /// Exchange the view's own fields with the other split's.
@@ -218,13 +235,9 @@ impl CanvasView {
         }
     }
 
-    fn window_size(&self) -> (f32, f32) {
-        self.window_px
-    }
-
     /// The divider's grab area, in the window.
     fn divider_rect(&self) -> Option<Rect> {
-        self.split.as_ref().map(|s| layout(s.dir, s.ratio, self.window_size()).2)
+        self.split.as_ref().map(|s| layout(s.dir, s.ratio, self.window_px).2)
     }
 
     /// A window point in the view's own split (its sidebar and camera
@@ -239,37 +252,34 @@ impl CanvasView {
         if self.divider_rect().is_some_and(|d| d.contains(p)) {
             return false;
         }
-        self.split_rects(self.window_size()).1.is_some_and(|r| r.contains(p))
+        self.split_rects(self.window_px).1.is_some_and(|r| r.contains(p))
     }
 
     /// The other split takes the keyboard (a click in it, ⌘[ / ⌘]).
-    pub(super) fn activate_other_split(&mut self) {
+    pub(super) fn activate_other_split(&mut self, cx: &mut Context<Self>) {
         if self.split.is_none() {
             return;
         }
         self.remember_canvas_focus();
-        // Picks and menus stay where they were made.
+        // Picks, menus and a ⌘L waiting for its second key stay where they were made.
         self.drag = None;
         self.node_menu = None;
         self.side_menu = None;
         self.naming_project = None;
+        self.layout_keys = false;
         self.swap_pane();
+        self.mark_keyboard();
         self.status = format!("→ {}", self.project_name(self.project.as_ref()));
-        let focus_shown =self.focused_node.and_then(|id| self.node_index(id)).is_some_and(|i| self.shown(&self.nodes[i]));
-        if !focus_shown {
-            self.restore_canvas_focus();
-        }
+        self.restore_canvas_focus_if_hidden();
+        self.save_split(cx);
     }
 
     /// ⌘[ (first) / ⌘] (second): that split takes the keyboard.
-    pub(super) fn focus_split(&mut self, second: bool) {
+    pub(super) fn focus_split(&mut self, second: bool, cx: &mut Context<Self>) {
         match &self.split {
             None => self.status = "No split (⌘D side by side · ⌘⇧D stacked)".into(),
             Some(s) if s.second_active == second => {}
-            Some(_) => {
-                self.activate_other_split();
-                self.status = format!("→ {}", self.project_name(self.project.as_ref()));
-            }
+            Some(_) => self.activate_other_split(cx),
         }
     }
 
@@ -289,10 +299,11 @@ impl CanvasView {
         self.remember_canvas_focus();
         let mut other = PaneState::new(self.project.clone(), self.camera, self.show_sidebar, self.show_minimap);
         other.regions = self.regions.clone();
-        self.split = Some(Split { dir, ratio: 0.5, other, second_active: false });
+        self.split = Some(Split { dir, ratio: 0.5, other, second_active: false, keyboard_second: false });
         // The new one has the keyboard; its camera stays where it was.
         self.drag = None;
         self.swap_pane();
+        self.mark_keyboard();
         self.status = format!("Split {} · ⌘[ ⌘] move between splits · ⌘⇧W closes this one", if dir == Dir::Row { "side by side" } else { "stacked" });
         self.save_split(cx);
     }
@@ -330,7 +341,7 @@ impl CanvasView {
 
     /// Dragging the divider to a window point.
     pub(super) fn drag_divider(&mut self, p: Point<Pixels>) {
-        let (w, h) = self.window_size();
+        let (w, h) = self.window_px;
         let Some(s) = &mut self.split else { return };
         let (at, along) = match s.dir {
             Dir::Row => (f32::from(p.x), w),
@@ -344,7 +355,8 @@ impl CanvasView {
     /// `split` for `bg-view`: null, or the second split and the layout.
     pub(super) fn split_json(&mut self) -> Value {
         let Some(s) = &self.split else { return Value::Null };
-        let (dir, ratio, second) = (s.dir, s.ratio, s.second_active);
+        // Where the keyboard is, not which split's fields are swapped in now.
+        let (dir, ratio, second) = (s.dir, s.ratio, s.keyboard_second);
         let (project, camera, sidebar, minimap) = self
             .on_pane(true, |v| (v.project.as_ref().map(projects::key_str), v.camera, v.show_sidebar, v.show_minimap))
             .unwrap_or_default();
@@ -385,9 +397,10 @@ impl CanvasView {
         let camera = projects::parse_camera(&sv["camera"]).unwrap_or(self.camera);
         let sidebar = sv["sidebar"].as_bool().unwrap_or(true);
         let minimap = sv["minimap"].as_bool().unwrap_or(self.show_minimap);
-        self.split = Some(Split { dir, ratio, other: PaneState::new(project, camera, sidebar, minimap), second_active: false });
+        self.split = Some(Split { dir, ratio, other: PaneState::new(project, camera, sidebar, minimap), second_active: false, keyboard_second: false });
         if sv["second"].as_bool() == Some(true) {
             self.swap_pane();
+            self.mark_keyboard();
         }
         self.canvas_dirty = true;
     }
@@ -395,7 +408,7 @@ impl CanvasView {
     /// The line between the splits, and its grab area (drag to resize).
     pub(super) fn render_divider(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.split.as_ref()?;
-        let (_, _, grab) = layout(s.dir, s.ratio, self.window_size());
+        let (_, _, grab) = layout(s.dir, s.ratio, self.window_px);
         let row = s.dir == Dir::Row;
         let line = div().absolute().bg(rgb(theme::t().border));
         let line = if row { line.top_0().bottom_0().left(px((GRAB - DIVIDER) / 2.)).w(px(DIVIDER)) } else { line.left_0().right_0().top(px((GRAB - DIVIDER) / 2.)).h(px(DIVIDER)) };

@@ -360,7 +360,7 @@ impl CanvasView {
             Cmd::CloseSplit => self.close_split(cx),
             Cmd::OtherSplit => {
                 let second = !self.second_active();
-                self.focus_split(second);
+                self.focus_split(second, cx);
             }
             Cmd::LockWorkers => match focused {
                 Some(id) => self.toggle_lock_workers(id),
