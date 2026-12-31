@@ -17,6 +17,13 @@ pub struct Maximized {
     viewport: (f32, f32),
 }
 
+impl Maximized {
+    /// The node's size on the canvas, before it was maximized.
+    pub fn restore_size(&self) -> Size<f32> {
+        self.size
+    }
+}
+
 /// Shown by `?` / ⌘/, one inner list per column: (section, rows of (key
 /// chips, what it does)). Keep in step with the key handlers; commands
 /// without a key are found in the ⌘K palette.
@@ -30,6 +37,7 @@ pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
                 (&["F1–F4"], "Go to saved view"),
                 (&["⌃F1–F4"], "Save view"),
                 (&["⌘1–⌘9"], "Switch project (⌘1 Inbox)"),
+                (&["⌥h j k l"], "Focus left · down · up · right"),
                 (&["Esc"], "Clear selection"),
             ],
         ),
