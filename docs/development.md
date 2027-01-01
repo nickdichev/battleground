@@ -109,11 +109,12 @@ just shot <scene> <dir>
 Scenes are the arms of `scene_step` in `src/canvas.rs`. Each run saves
 `<dir>/<scene>-<step>-<name>.png` and quits. Scenes create and delete real
 projects, terminals and cards, so `just shot` makes a temp core the way the
-block above does (also unsetting `BG_HC`),
-checks its socket is under the temp directory, runs `BG_SHOT_DIR=<dir>
-BG_SHOT_SCENE=<scene> cargo run --features screenshot`, and stops the core
-when the run ends, also when it fails. The temp directory is kept and its
-path printed.
+block above does (also unsetting `BG_HC`), checks its socket is under the
+temp directory, runs `BG_SHOT_DIR=<dir> BG_SHOT_SCENE=<scene> cargo run
+--features screenshot` (the two passed as quoted arguments), and stops the
+core when the run ends, also when it fails. The temp directory is kept and
+its path printed. A relative `<dir>` is taken from the repository root, where
+`just` runs recipes, not from where you ran `just`.
 
 The screenshot build also checks for itself (`src/isolation.rs`): with
 `BG_SHOT_DIR` set it exits with code 2 before anything connects unless
@@ -124,8 +125,11 @@ The screenshot build also checks for itself (`src/isolation.rs`): with
 `battleground_config::path_from`). The user's core keeps its socket and
 state under `~/.local/state`, and the user's config lists hosts, which the
 temp core would reach over ssh, real cores and all; `BG_HOSTS` adds more.
-The check covers the stress run below too; it reads paths as written and
-does not resolve symlinks.
+The check covers the stress run below too. It guards against mistakes, not
+malice, and has two known limits: it trusts `$TMPDIR` (whoever sets
+`TMPDIR=~/.local` makes `~/.local/state` count as temporary), and it reads
+paths as written, without resolving symlinks (a link in `/tmp` to real state
+passes).
 
 `BG_STRESS=24 BG_SHOT_DIR=/tmp/s cargo run --release --features screenshot`,
 isolated, prints frame timing for 24 busy offline terminals (no program and no

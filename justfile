@@ -39,6 +39,7 @@ push *paths:
 
 # Run a screenshot scene (the arms of `scene_step` in src/canvas.rs) against a temp core of its own, never
 # yours, saving to dir; the core is stopped afterwards, also when the scene fails. The isolation block in AGENTS.md.
+[positional-arguments]
 shot scene dir="target/shots":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -52,4 +53,4 @@ shot scene dir="target/shots":
     hc server start >/dev/null
     [[ -S "$HC_SOCKET" ]] || { echo "the temp core has no socket at $HC_SOCKET" >&2; exit 1; }
     echo "temp core: $HC_SOCKET"
-    BG_SHOT_DIR="{{dir}}" BG_SHOT_SCENE="{{scene}}" cargo run --features screenshot
+    BG_SHOT_DIR="$2" BG_SHOT_SCENE="$1" cargo run --features screenshot   # quoted arguments, never pasted into the script
