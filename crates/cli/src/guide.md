@@ -92,4 +92,6 @@ Declared agents and other sources
 Exit codes
   0 ok; 1 failed, refused or a wait timed out; 2 usage; 3 bgr wait on a source
   run the source removed (it took no job); 75 a write whose outcome is unknown
-  (run it again).
+  (run it again). If the reader of a pipe
+  (`bgr list | head -1`) exits early, bgr dies from SIGPIPE (shell status 141)
+  without a message. `bgr hook` ignores it.
