@@ -148,7 +148,7 @@ Each with a regression test that fails before the fix.
 
 | # | Item | Notes |
 |---|---|---|
-| 4.1 | The app launches agents through `harness.launch` | One launch path with `bgr spawn`: hooks, prompt position, note, resume record |
+| 4.1 | The app launches agents through `harness.launch` | **Done.** One launch path with `bgr spawn`: hooks, prompt position, note, resume record. `state::launch::agent_spec` (the note, trust line and `harness.launch`, moved out of `bgr spawn`) builds the terminal for both; the app adds a login shell around it. A worker the app starts under an orchestrator now gets the note and trust line as a spawned one does; a prompt goes before the user's flags, not after. Was: the app ran a shell script that added `--settings` only when `bgr` was on `PATH` |
 | 4.2 | Merge with the user's own flags | Battleground's hooks are merged into a user `--settings`, and its note appended to a user `--append-system-prompt`; the user's values win on a conflict. On resume too |
 | 4.3 | Exit and ⌘W | A plain shell that exits still closes its pane. A terminal with a role or an agent program stays as "exited" until closed. ~~⌘W on a live agent asks first~~ **Done** (the one confirm rule, `src/ui/confirm.rs`); keeping an exited agent's pane is still to do |
 | 4.4 | `bgr wait` | First reproduce: a real Claude worker, `bgr wait` on it, watch `attention.signal` after it stops. Then: return on `blocked`, or when a turn that was running at or after the wait began has ended |

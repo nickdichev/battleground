@@ -316,7 +316,7 @@ gets Pi's status and resume from hc.
      model.) `bgr spawn --trust-mail` adds the line (an error together with the
      user's own `--append-system-prompt`, which would drop it) to any other
      agent. The default is decided in one place,
-     `trusts_mail` in `crates/cli/src/main.rs`.
+     `trusts_mail` in `crates/state/src/launch.rs`.
 2. **Resume when OSC 7577 can't be sent.** The state layer's restore label
    (typed into the new shell by the app when the user clicks resume; §18
    typed it by itself) is the alternative.

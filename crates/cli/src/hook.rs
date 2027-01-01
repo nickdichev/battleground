@@ -34,10 +34,7 @@ pub fn hook_command(harness: &str) -> String {
     format!("{} hook {harness}", shell_word(&exe))
 }
 
-/// A word for `sh -c`: as is when plain, else single-quoted.
-pub fn shell_word(s: &str) -> String {
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(&b)) { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) }
-}
+pub use battleground_state::launch::shell_word;
 
 pub fn run(name: &str, print_settings: bool) -> Result<()> {
     let Some(h) = harness::by_name(name) else {

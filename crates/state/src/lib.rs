@@ -118,6 +118,7 @@ mod engine;
 mod error;
 pub mod keys;
 pub mod labels;
+pub mod launch;
 pub mod ops;
 pub mod rank;
 pub mod resume;
