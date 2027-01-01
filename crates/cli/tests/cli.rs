@@ -347,8 +347,10 @@ fn spawn_list_read_type_set_card_kill() {
     wait_for("output", || c.bgr(&["read", "w1"]).contains("hello-from-w1"));
     c.bgr(&["type", "w1", "typed-in", "--enter"]);
     wait_for("echo", || c.bgr(&["read", "w1", "-n", "1"]).trim() == "typed-in");
-    // A bare number is still a terminal's number.
-    assert!(c.bgr(&["read", id.trim_start_matches('t')]).contains("hello-from-w1"));
+    // A bare number is not a terminal: ids are written in full.
+    let out = c.run(&["read", id.trim_start_matches('t')]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(c.bgr(&["read", &id]).contains("hello-from-w1"));
 
     let info = c.json(&["set", "w1", "--role", "orchestrator", "--tag", "lead", "--untag", "beads"]);
     assert_eq!(info["role"], "orchestrator");
@@ -543,7 +545,7 @@ fn ids_with_letters_are_addresses() {
     // No terminal has id t9z: the name, for resolve and for mail alike.
     wait_for("output", || c.bgr(&["read", "t9z"]).contains("i-am-t1c"));
     assert_eq!(c.json(&["mail", "send", "t9z", "by-name", "--via", "inbox"])[0]["to"], "t1c");
-    // Neither an id nor a name: the id, as before.
+    // Neither an id nor a name: an error from the resolver.
     let out = c.run(&["read", "t8z"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(err(&out).contains("no terminal \"t8z\""), "{}", err(&out));
@@ -552,6 +554,27 @@ fn ids_with_letters_are_addresses() {
     assert_eq!(c.info("t19")["alive"], true);
     // t1b is gone, so "t1b" is t19's name now.
     assert!(c.bgr(&["read", "t1b"]).contains("i-am-the-decoy"));
+
+    // Plan 3.1: no bare numbers; a name must be usable as a name.
+    let out = c.run(&["read", "19"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err(&out).contains("no terminal \"19\""), "{}", err(&out));
+    for (bad, why) in [("t19", "id of a terminal"), ("self", "reserved"), ("all", "reserved"), ("a:b", "':' or '/'"), ("x/y", "':' or '/'")] {
+        let out = c.run(&["spawn", "--name", bad, "--", "/bin/cat"]);
+        assert_eq!(out.status.code(), Some(1), "spawn --name {bad}");
+        assert!(err(&out).contains(why), "{bad}: {}", err(&out));
+        let out = c.run(&["set", "t19", "--name", bad]);
+        assert_eq!(out.status.code(), Some(1), "set --name {bad}");
+        assert!(err(&out).contains(why), "{bad}: {}", err(&out));
+    }
+    assert_eq!(c.json(&["list"]).as_array().unwrap().len(), 2, "a refused spawn starts nothing");
+    // A duplicate name is allowed, with a warning; then the name is ambiguous, for read and mail alike.
+    c.spawn(&["--name", "dup", "--", "/bin/cat"]);
+    let out = c.run(&["set", "t19", "--name", "dup"]);
+    assert!(out.status.success() && err(&out).contains("already named \"dup\""), "{}", err(&out));
+    let read = err(&c.run(&["read", "dup"]));
+    let mail = err(&c.run(&["mail", "send", "dup", "x", "--via", "inbox"]));
+    assert!(read.contains("2 terminals are named \"dup\"") && mail.contains("2 terminals are named \"dup\""), "{read} / {mail}");
 }
 
 #[test]
@@ -578,12 +601,14 @@ fn mail_addressing_inbox_and_injection() {
     assert_eq!(c.json(&["mail", "read", "--on", "o2", "--all", "--json"]).as_array().unwrap().len(), 2);
     // Peek leaves them unread.
     c.bgr(&["mail", "send", "w1", "first", "--via", "inbox"]);
-    assert!(c.bgr(&["mail", "read", "--on", "w1", "--peek"]).contains("first"));
+    // By name, the mail records the name as typed: "(to w1)", not the id.
+    assert!(c.bgr(&["mail", "read", "--on", "w1", "--peek"]).contains("from user (to w1)\n  first"));
     assert_eq!(c.info("w1")["unread"], 2);
 
     // A plain program never gets mail typed in (it would run as a command):
     // it waits in the inbox.
     let sent = c.json(&["mail", "send", "w1", "rebase on main", "--via", "inject"]);
+    assert_eq!(sent[0]["address"], "w1", "{sent:#}");
     assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool()), (Some("inbox"), Some(false)), "{sent:#}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!c.bgr(&["read", "w1"]).contains("rebase on main"));
@@ -609,6 +634,13 @@ fn mail_addressing_inbox_and_injection() {
     let out = c.run(&["mail", "send", "role:nobody", "x"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(err(&out).contains("role:nobody"), "{}", err(&out));
+
+    // A role or tag may contain `/`: still a group, not machine/terminal.
+    c.spawn(&["--name", "slashed", "--role", "r/1", "--tag", "feat/x", "--", "/bin/cat"]);
+    for to in ["tag:feat/x", "role:r/1"] {
+        let sent = c.json(&["mail", "send", to, "x", "--via", "inbox"]);
+        assert_eq!((sent.as_array().map(Vec::len), sent[0]["address"].as_str()), (Some(1), Some(to)), "{sent:#}");
+    }
 }
 
 /// B1: nothing is typed into an agent that any signal calls blocked (here
@@ -1149,7 +1181,9 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     assert!(e.contains(&format!("b answered too slowly to be listed, so a child of {orch} there can't be seen; {orch} itself is done")), "{e}");
     std::fs::write(&delay, "0").unwrap();
     // `b/t1` names b without --host too (N-g).
-    a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"]);
+    let sent = serde_json::from_str::<Value>(&a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"])).unwrap();
+    // A machine-qualified id is an id, not a typed name: the address is the bare id, as on main.
+    assert_eq!(sent[0]["address"], t.rsplit('/').next().unwrap(), "{sent:#}");
     assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(2));
 }
 

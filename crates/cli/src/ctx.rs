@@ -116,7 +116,7 @@ impl Ctx {
         }
     }
 
-    /// A terminal by "self", an address (`t7`, `t2q`, `box/t7`, `7`), or its
+    /// A terminal by "self", an address (`t7`, `t2q`, `box/t7`), or its
     /// name on the `--host` machine. See [`resolve_in`].
     pub fn resolve(&self, target: &str) -> Result<Addr> {
         resolve_in(target, &self.machine, |a| self.has_id(a), || self.terminals())
@@ -128,6 +128,19 @@ impl Ctx {
     /// reports the failure).
     pub fn has_id(&self, a: &Addr) -> bool {
         !matches!(block(self.client.get(a)), Err(hc::Error::NotFound { .. }))
+    }
+
+    /// Refuse a `--name` that can't work as one ([`name_problem`]); warn on
+    /// stderr when a live terminal other than `except` already has it.
+    pub fn check_name(&self, name: &str, except: Option<&Addr>) -> Result<()> {
+        if let Some(p) = name_problem(name, |a| self.has_id(a), &self.machine) {
+            bail!("{p}");
+        }
+        // A listing that fails only costs the warning.
+        if let Ok(terms) = self.terminals() {
+            warn_duplicate(&same_name(&terms, &self.machine, name, except), name);
+        }
+        Ok(())
     }
 
     /// The record of `a`, read now.
@@ -248,44 +261,37 @@ fn test_hold_debug() {
     }
 }
 
-/// [`Ctx::resolve`] on `machine`. In order:
+/// [`Ctx::resolve`] on `machine`, and the only place a token becomes a
+/// terminal (mail goes through it too). In order:
 ///
-/// - `self`; a bare number (`7` is `t7`); `box/t7`: as written, nothing
-///   asked.
-/// - Shaped like an id (`t7`, `t2q`: [`hc::id_shaped`]): the terminal with
-///   that id if `has_id` says one has it, even when another is named so.
-///   Else a live terminal with that name (a `bg.name` may look like an id;
-///   hc's own names can't); else still the id, whose command then says it
-///   isn't there, as before.
-/// - Anything else: a live terminal with that name; none or several is an
-///   error.
+/// - `self`: the caller's terminal.
+/// - `box/t7`: that machine's terminal, as written, nothing asked. (A name
+///   can't hold `/`, see [`name_problem`].)
+/// - Exactly the id of a terminal on `machine`: that terminal. `has_id` is
+///   asked only when the token is written like an id ([`hc::id_shaped`]):
+///   that is the id grammar, used to save a call and because hc reads such a
+///   string as an id, not a guess at what the user meant. A terminal's id
+///   beats another terminal's name.
+/// - Otherwise a name: one live terminal called so. None or several is an
+///   error, the same for every command and for mail.
 ///
 /// `terms` is read only when a name must be looked up, so a command by id
-/// on a [`Start::Bare`] context lists nothing.
+/// on a [`Start::Bare`] context lists nothing. A bare number (`7`) is a
+/// name like any other.
 fn resolve_in(target: &str, machine: &Machine, has_id: impl FnOnce(&Addr) -> bool, terms: impl FnOnce() -> Result<Vec<TerminalInfo>>) -> Result<Addr> {
     let target = target.trim();
     if target == "self" {
         return need_me();
     }
-    if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(Addr::on(machine.clone(), format!("t{target}")));
+    if target.contains('/')
+        && let Some(a) = Addr::parse(target)
+    {
+        return Ok(a);
     }
-    if let Some(a) = Addr::parse(target) {
-        if target.contains('/') {
+    if hc::id_shaped(target) {
+        let a = Addr::on(machine.clone(), target);
+        if has_id(&a) {
             return Ok(a);
-        }
-        if hc::id_shaped(target) {
-            let a = Addr::on(machine.clone(), a.id);
-            if has_id(&a) {
-                return Ok(a);
-            }
-            // A listing that leaves the machine out can't show a name.
-            let Ok(terms) = terms() else { return Ok(a) };
-            return match named(&terms, machine, target).as_slice() {
-                [one] => Ok(one.addr.clone()),
-                [] => Ok(a),
-                many => Err(several(many, target)),
-            };
         }
     }
     let terms = terms()?;
@@ -296,9 +302,45 @@ fn resolve_in(target: &str, machine: &Machine, has_id: impl FnOnce(&Addr) -> boo
     }
 }
 
+/// Words the CLI reads as something other than a terminal's name.
+pub const RESERVED_NAMES: &[&str] = &["self", "all", "*"];
+
+/// Why `name` can't be a terminal's `--name`, or `None`. `has_id` says
+/// whether a terminal on the machine has that id (an id beats a name, so a
+/// name equal to one could never be used).
+pub fn name_problem(name: &str, has_id: impl FnOnce(&Addr) -> bool, machine: &Machine) -> Option<String> {
+    let shown = state::clean(name);
+    if RESERVED_NAMES.contains(&name) {
+        return Some(format!("{shown:?} is a reserved word (self, all, *); pick another name"));
+    }
+    if name.contains(':') || name.contains('/') {
+        return Some(format!("{shown:?} has a ':' or '/', which addresses use (role:x, box/t7); pick another name"));
+    }
+    if hc::id_shaped(name) && has_id(&Addr::on(machine.clone(), name)) {
+        return Some(format!("{shown:?} is the id of a terminal on {machine}; pick another name"));
+    }
+    None
+}
+
+/// The live terminals other than `except` that already have `name`.
+fn same_name<'a>(terms: &'a [TerminalInfo], machine: &Machine, name: &str, except: Option<&Addr>) -> Vec<&'a TerminalInfo> {
+    named(terms, machine, name).into_iter().filter(|t| Some(&t.addr) != except).collect()
+}
+
 /// The live terminals on `machine` called `name`.
 fn named<'a>(terms: &'a [TerminalInfo], machine: &Machine, name: &str) -> Vec<&'a TerminalInfo> {
     terms.iter().filter(|t| &t.addr.machine == machine && t.is_live() && name_matches(t, name)).collect()
+}
+
+fn warn_duplicate(same: &[&TerminalInfo], name: &str) {
+    if !same.is_empty() {
+        eprintln!(
+            "bgr: warning: {} already named {:?} ({}); by name it will need an id to tell them apart",
+            if same.len() == 1 { "a terminal is" } else { "terminals are" },
+            state::clean(name),
+            same.iter().map(|t| t.addr.to_string()).collect::<Vec<_>>().join(", ")
+        );
+    }
 }
 
 fn several(many: &[&TerminalInfo], name: &str) -> anyhow::Error {
@@ -440,13 +482,12 @@ mod tests {
     fn no_listing() -> Result<Vec<TerminalInfo>> {
         panic!("an address must not need a listing")
     }
-
     fn not_asked(a: &Addr) -> bool {
         panic!("{a} isn't shaped like an id: hc must not be asked")
     }
 
     #[test]
-    fn ids_with_letters_are_addresses() {
+    fn an_existing_id_is_that_terminal() {
         let on = |m: &Machine, id: &str| Addr::on(m.clone(), id);
         for m in [Machine::Local, Machine::named("box")] {
             for id in ["t7", "t30", "t1q", "t2q", "t2v", "t9z", "t65jk"] {
@@ -458,10 +499,16 @@ mod tests {
                 assert_eq!(resolve_in(id, &m, has, no_listing).unwrap(), on(&m, id), "{id}");
                 assert_eq!(asked.take(), Some(on(&m, id)), "hc is asked on the --host machine");
             }
-            // As before: a bare number, and another machine's address, as written.
-            assert_eq!(resolve_in(" 7 ", &m, not_asked, no_listing).unwrap(), on(&m, "t7"));
         }
         assert_eq!(resolve_in("box/t2q", &Machine::Local, not_asked, no_listing).unwrap(), on(&Machine::named("box"), "t2q"));
+    }
+
+    #[test]
+    fn a_bare_number_is_a_name() {
+        // `7` is no longer `t7`: hc is not asked, and with no terminal so named, it is an error.
+        let e = resolve_in("7", &Machine::Local, not_asked, || Ok(vec![term("t7", "w")])).unwrap_err().to_string();
+        assert!(e.contains("no terminal \"7\" on this machine"), "{e}");
+        assert_eq!(resolve_in("7", &Machine::Local, not_asked, || Ok(vec![term("t3", "7")])).unwrap(), Addr::local("t3"));
     }
 
     #[test]
@@ -479,27 +526,43 @@ mod tests {
     #[test]
     fn an_id_beats_a_name_shaped_like_it() {
         // t5's `bg.name` is "t2q", and terminal t2q exists: the id wins.
-        let terms = || Ok(vec![term("t5", "t2q"), term("t2q", "w")]);
         assert_eq!(resolve_in("t2q", &Machine::Local, |_| true, no_listing).unwrap(), Addr::local("t2q"));
-        assert_eq!(resolve_in("w", &Machine::Local, not_asked, terms).unwrap(), Addr::local("t2q"));
         // No terminal has id t2q: the name.
         let terms = || Ok(vec![term("t5", "t2q"), term("t6", "w")]);
         assert_eq!(resolve_in("t2q", &Machine::Local, |_| false, terms).unwrap(), Addr::local("t5"));
     }
 
     #[test]
-    fn an_id_nothing_has_stays_an_address() {
-        // Neither an id nor a name: the address, as before, so the command
-        // says "no terminal t2q" (and `wait`, `kill` keep their exit codes).
+    fn an_id_nothing_has_is_not_found() {
+        // Neither an id nor a name: an error naming it, not an address to try.
         let terms = || Ok(vec![term("t5", "w")]);
         for id in ["t7", "t2q"] {
-            assert_eq!(resolve_in(id, &Machine::Local, |_| false, terms).unwrap(), Addr::local(id), "{id}");
+            let e = resolve_in(id, &Machine::Local, |_| false, terms).unwrap_err().to_string();
+            assert!(e.contains(&format!("no terminal \"{id}\" on this machine")), "{e}");
         }
-        // A listing that fails (it left the --host machine out) can't show a name.
-        assert_eq!(resolve_in("t2q", &Machine::named("box"), |_| false, || Err(anyhow!("unlisted"))).unwrap(), Addr::on(Machine::named("box"), "t2q"));
         // Two terminals with that name and no such id: say so.
         let terms = || Ok(vec![term("t5", "t2q"), term("t6", "t2q")]);
         let e = resolve_in("t2q", &Machine::Local, |_| false, terms).unwrap_err().to_string();
         assert!(e.contains("2 terminals are named \"t2q\"; use an id (t5, t6)"), "{e}");
+    }
+
+    #[test]
+    fn names_that_cannot_be_used() {
+        let m = Machine::Local;
+        for bad in ["self", "all", "*", "a:b", "role:x", "box/t7", "a/b"] {
+            assert!(name_problem(bad, not_asked, &m).is_some(), "{bad}");
+        }
+        // An existing id; but `t2q` with no such terminal, and `worker-3`, are fine.
+        assert!(name_problem("t2q", |_| true, &m).unwrap().contains("id of a terminal"));
+        assert!(name_problem("t2q", |_| false, &m).is_none());
+        assert!(name_problem("worker-3", not_asked, &m).is_none());
+    }
+
+    #[test]
+    fn a_duplicate_is_found_except_the_terminal_itself() {
+        let terms = vec![term("t1", "w"), term("t2", "w"), term("t3", "x")];
+        assert_eq!(same_name(&terms, &Machine::Local, "w", None).len(), 2);
+        assert_eq!(same_name(&terms, &Machine::Local, "w", Some(&Addr::local("t1"))).len(), 1);
+        assert!(same_name(&terms, &Machine::Local, "x", Some(&Addr::local("t3"))).is_empty());
     }
 }

@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, LaunchRequest, State as HState, Status as HStatus};
-use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec, id_shaped};
+use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
 use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -62,8 +62,9 @@ enum Cmd {
         /// Role tag, e.g. orchestrator or worker.
         #[arg(long)]
         role: Option<String>,
-        /// Name, e.g. worker-3. Must be unique, and not shaped like an id (t7,
-        /// t2q), to be used as an address.
+        /// Name, e.g. worker-3. Refused when it is the id of a terminal, `self`,
+        /// `all`, `*`, or has a `:` or `/`. A name another live terminal has
+        /// is allowed, with a warning; by name it is then ambiguous.
         #[arg(long)]
         name: Option<String>,
         /// Extra tags (repeatable).
@@ -216,6 +217,7 @@ enum Cmd {
         /// Terminal: id, name, or "self" (default).
         #[arg(default_value = "self")]
         target: String,
+        /// New name; the same rules as `spawn --name`.
         #[arg(long)]
         name: Option<String>,
         #[arg(long, conflicts_with = "no_role")]
@@ -437,7 +439,7 @@ enum CardCmd {
 
 #[derive(Subcommand)]
 enum MailCmd {
-    /// Send a message. TO: an id (t7, t2q, or box/t7 on machine box), a name, role:ROLE, tag:TAG, or all.
+    /// Send a message. TO: an id (t7, t2q, or box/t7 on machine box), a name (one terminal: several with it is an error), role:ROLE, tag:TAG, or all.
     /// Prints who got it as JSON.
     Send {
         to: String,
@@ -638,33 +640,21 @@ fn delivery_of(s: &str) -> Result<Delivery> {
     })
 }
 
-fn address_of(s: &str) -> Result<Address> {
-    // As before: a bare number is a terminal's number.
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
-        return Ok(Address::Terminal(format!("t{s}")));
+/// Where a mail goes. `all`, `role:x` and `tag:x` are groups; anything else
+/// is one terminal, found by the same resolver as every other command
+/// ([`Ctx::resolve`]: an id, else a name; `box/t7` names its machine). So a
+/// duplicate name is the same error here as for `read`, and mail goes to
+/// exactly one terminal.
+fn mail_target(c: &Ctx, s: &str) -> Result<(Machine, Address)> {
+    if s == "*" || s == "all" || s.starts_with("role:") || s.starts_with("tag:") {
+        return Ok((c.machine.clone(), s.parse::<Address>().map_err(|e| anyhow!(e))?));
     }
-    s.parse::<Address>().map_err(|e| anyhow!(e))
-}
-
-/// As [`Ctx::resolve`] reads an id: if no terminal on `on` has it, a name
-/// shaped like one (a `bg.name` may be `t2q`). Only an id written as is:
-/// `7` and `box/t7` stay addresses.
-fn by_name_unless_id(written: &str, on: &Machine, to: Address, has_id: impl FnOnce(&Addr) -> bool) -> Address {
-    match to {
-        Address::Terminal(id) if id == written && !has_id(&Addr::on(on.clone(), id.clone())) => Address::Name(id),
-        to => to,
-    }
-}
-
-/// Where a mail goes: `machine/tN` names its machine (as `read` takes
-/// it), anything else is on the `--host` machine.
-fn mail_target(s: &str, host: &Machine) -> Result<(Machine, Address)> {
-    if s.contains('/')
-        && let Some(a) = Addr::parse(s).filter(|a| id_shaped(&a.id))
-    {
-        return Ok((a.machine, Address::Terminal(a.id)));
-    }
-    Ok((host.clone(), address_of(s)?))
+    let a = c.resolve(s)?;
+    // By id as typed (`t1` or `b/t1`, which `resolve_in` takes as a literal id): the id.
+    // By name: delivered by id, recorded as the name typed.
+    let s = s.trim();
+    let to = if s == a.id || s.contains('/') { Address::Terminal(a.id) } else { Address::Named { id: a.id, name: s.into() } };
+    Ok((a.machine, to))
 }
 
 fn read_body(body: String) -> Result<String> {
@@ -761,6 +751,9 @@ fn run(cli: Cli) -> Result<()> {
                 Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read {path}"))?),
                 None => prompt,
             };
+            if let Some(n) = name.as_deref().filter(|n| !n.is_empty()) {
+                c.check_name(n, None)?;
+            }
             let argv = if command.is_empty() { battleground_config::load().config.agent } else { command };
             let at = at.as_deref().map(point_of).transpose()?;
             let parent = if no_parent { None } else { ctx::me() };
@@ -786,6 +779,9 @@ fn run(cli: Cli) -> Result<()> {
             typed
         }
         Cmd::Browse { url, name, size } => {
+            if let Some(n) = name.as_deref() {
+                c.check_name(n, None)?;
+            }
             let url = if url.chars().all(|c| c.is_ascii_digit()) { format!("localhost:{url}") } else { url };
             let before = browser_keys();
             let s = SpawnSpec {
@@ -862,6 +858,7 @@ fn run(cli: Cli) -> Result<()> {
             let info = c.get(&a)?;
             let mut set = BTreeMap::new();
             if let Some(n) = name {
+                c.check_name(&n, Some(&a))?;
                 set.insert("bg.name".to_string(), n);
             }
             if no_role {
@@ -887,8 +884,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Region(cmd) => region_cmd(&c, cmd),
         Cmd::Card(cmd) => card_cmd(&c, cmd),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
-            let (on, addr) = mail_target(&to, &c.machine)?;
-            let to = by_name_unless_id(&to, &on, addr, |a| c.has_id(a));
+            let (on, to) = mail_target(&c, &to)?;
             let body = read_body(body)?;
             let me = ctx::me();
             let sent = block(c.state.send_mail(&on, me.as_ref(), &to, &body, delivery_of(&via)?))?;
@@ -1521,29 +1517,6 @@ mod tests {
 
     #[test]
     fn addresses_and_words() {
-        assert_eq!(address_of("7").unwrap(), Address::Terminal("t7".into()));
-        assert_eq!(address_of("t7").unwrap(), Address::Terminal("t7".into()));
-        assert_eq!(address_of("role:worker").unwrap(), Address::Role("worker".into()));
-        assert_eq!(address_of("w1").unwrap(), Address::Name("w1".into()));
-        // hc's ids have letters after the first digit (`t1q`); names hc allows don't.
-        assert_eq!(address_of("t2q").unwrap(), Address::Terminal("t2q".into()));
-        for name in ["todo", "test", "t1l", "t01"] {
-            assert_eq!(address_of(name).unwrap(), Address::Name(name.into()), "{name}");
-        }
-        // `machine/tN` is that machine's terminal, whatever --host says.
-        assert_eq!(mail_target("b/t1", &Machine::Local).unwrap(), (Machine::named("b"), Address::Terminal("t1".into())));
-        assert_eq!(mail_target("b/t2q", &Machine::Local).unwrap(), (Machine::named("b"), Address::Terminal("t2q".into())));
-        assert_eq!(mail_target("t1", &Machine::named("c")).unwrap(), (Machine::named("c"), Address::Terminal("t1".into())));
-        assert_eq!(mail_target("role:worker", &Machine::Local).unwrap(), (Machine::Local, Address::Role("worker".into())));
-        // An id no terminal has is a name shaped like one; one it has stays the id.
-        let t = |s: &str| Address::Terminal(s.into());
-        let c = Machine::named("c");
-        assert_eq!(by_name_unless_id("t2q", &c, t("t2q"), |a| *a == Addr::on(Machine::named("c"), "t2q")), t("t2q"));
-        assert_eq!(by_name_unless_id("t2q", &c, t("t2q"), |_| false), Address::Name("t2q".into()));
-        let not_asked = |a: &Addr| panic!("{a}: written as a number or with its machine, not asked");
-        assert_eq!(by_name_unless_id("7", &c, t("t7"), not_asked), t("t7"));
-        assert_eq!(by_name_unless_id("b/t2q", &Machine::named("b"), t("t2q"), not_asked), t("t2q"));
-        assert_eq!(by_name_unless_id("w1", &c, Address::Name("w1".into()), not_asked), Address::Name("w1".into()));
         assert_eq!(color_of("todo").unwrap(), "blue");
         assert!(color_of("pink").is_err());
         assert_eq!(shown_of("waiting").unwrap(), Shown::Waiting);
