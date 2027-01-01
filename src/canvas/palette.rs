@@ -121,6 +121,14 @@ pub fn fuzzy(query: &str, title: &str) -> bool {
     query.chars().flat_map(char::to_lowercase).filter(|c| !c.is_whitespace()).all(|q| t.any(|c| c == q))
 }
 
+/// Pasted text as one line: control characters go, each run of spaces,
+/// tabs and line breaks becomes one space, and the ends are trimmed (a
+/// copied URL often carries a trailing newline).
+fn one_line(t: &str) -> String {
+    let t: String = t.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[derive(Default)]
 pub struct Palette {
     query: String,
@@ -201,12 +209,31 @@ impl CanvasView {
             "escape" => self.palette = None,
             "up" => p.move_to(p.cursor.saturating_sub(1)),
             "down" => p.move_to((p.cursor + 1).min(p.len().saturating_sub(1))),
-            "backspace" if p.asking.is_some() => {
-                p.text.pop();
-            }
+            // ⌫ a character, ⌥⌫ a word, ⌘⌫ the whole line.
             "backspace" => {
-                p.query.pop();
-                p.move_to(0);
+                let asking = p.asking.is_some();
+                let line = if asking { &mut p.text } else { &mut p.query };
+                if m.platform {
+                    line.clear();
+                } else if m.alt {
+                    let keep = line.trim_end().rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+                    line.truncate(keep);
+                } else {
+                    line.pop();
+                }
+                if !asking {
+                    p.move_to(0);
+                }
+            }
+            "v" if m.platform => {
+                let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+                let t = one_line(&t);
+                if p.asking.is_some() {
+                    p.text.push_str(&t);
+                } else {
+                    p.query.push_str(&t);
+                    p.move_to(0);
+                }
             }
             "enter" => {
                 if let Some((cmd, _)) = p.asking {
@@ -545,6 +572,13 @@ mod tests {
         assert!(!fuzzy("agent start", "Start agent"));
         // 1–9 always pick rows, so no command may have a digit in its name.
         assert!(ENTRIES.iter().all(|e| !e.title.chars().any(|c| c.is_ascii_digit())));
+    }
+
+    #[test]
+    fn pasted_text_is_one_clean_line() {
+        assert_eq!(one_line("https://example.com/a?b=1\n"), "https://example.com/a?b=1");
+        assert_eq!(one_line("  a\r\nb\tc\u{1b}[0m "), "a b c[0m");
+        assert_eq!(one_line("\n\n"), "");
     }
 
     #[test]
