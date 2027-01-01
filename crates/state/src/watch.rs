@@ -52,9 +52,9 @@ pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
 
 /// Run the watch loop; why it ended by itself, if it did without telling
 /// ([`Change::Ended`]). A panic is caught here (the panic hook, where one
-/// is installed, has logged it already); nothing of the loop's is used
-/// after it but the channel, so `AssertUnwindSafe` holds, and a lock it
-/// poisoned is the receiver's to avoid.
+/// is installed, has logged it already). `AssertUnwindSafe`: the `State`
+/// stays in use after it, under `Inner::lock`, which recovers from
+/// poisoning; what the panic left half-done is at worst stale.
 fn ended(run: impl FnOnce() -> Option<String>) -> Option<String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
         Ok(why) => why,
