@@ -1,0 +1,336 @@
+# `bgr`, the harness and config (`crates/cli`, `crates/harness`, `crates/config`)
+
+`bgr` is the command line agents and the user run. It keeps no state: every
+command is a short-lived process that connects to this machine's herdr-core
+through the state layer. `crates/harness` holds what is specific to each
+agent program (today Claude Code, plus `generic` for everything else).
+`crates/config` parses `~/.config/battleground/config.kdl` and the color
+schemes.
+
+`bgr guide` is the agent-facing manual (`crates/cli/src/guide.md`, compiled
+in). It matches the code. `docs/design/harness.md` has the reasoning behind
+the harness.
+
+## Files
+
+| File | Job |
+|---|---|
+| `crates/cli/src/main.rs` | The `clap` command tree and one `match` arm per command (`run`); `spawn`, `type_text`, `region_cmd`, `card_cmd` |
+| `crates/cli/src/ctx.rs` | `Ctx`: the connection, the `State`, the `--host` machine, "self"; error-to-exit-code mapping (`failure`) |
+| `crates/cli/src/hook.rs` | `bgr hook claude`: one hook call, with a 4 s budget, that never fails |
+| `crates/cli/src/out.rs` | Everything `bgr` prints: JSON shapes and text formats; cleans untrusted strings |
+| `crates/cli/src/source.rs` | `source list`, and `read`/`wait`/`send`/`action` on source nodes |
+| `crates/harness/src/lib.rs` | The `Harness` trait; `for_argv`, `by_name` |
+| `crates/harness/src/claude.rs` | Claude Code: launch argv, hook event map, resume argv, mail replies |
+| `crates/harness/src/generic.rs` | Any other program: argv as given, no hooks, mail to the inbox only |
+| `crates/harness/src/status.rs` | `State`, `Status`, `pick` (newer of hook report and program report wins) |
+| `crates/harness/src/osc7577.rs` | Encode, decode and send herdr-core's resume frame |
+| `crates/config/src/lib.rs`, `theme.rs` | `Config`, `parse`, `load`, `TEMPLATE`; color tokens and schemes |
+
+## One command, start to finish
+
+`bgr` has no async runtime. `ctx::block` runs a future to its end on the
+calling thread, so nothing runs in parallel unless a thread is started by
+hand, and a call that never answers blocks the command unless it has its own
+timeout.
+
+`run` goes in four steps:
+
+1. Commands that need nothing: `config`, `hook`, `guide`, `source list`.
+2. Source nodes: if the target parses as `<source>:<kind>/<id>`, `read`,
+   `wait`, `send` and `action` are handled in `source.rs` without a core.
+3. Open the context. Commands about one terminal start **bare** (`status`,
+   `need-user`, `waiting`, `on-restart`, `mail read`, `type`, `read`,
+   `kill`); everything else starts **listed**. Bare is for speed.
+4. The command's own arm.
+
+On error `main` prints `bgr: <one line>` to stderr and exits with the code
+from `ctx::failure`.
+
+### Finding "self" and a target
+
+- "self" is `$HC_TERMINAL_ID`, which herdr-core sets in every terminal.
+- `Ctx::resolve` tries, in order: `self`; a bare number (`7` means `t7`); an
+  address with a slash (`box/t7`); a terminal id; otherwise a **name** (a
+  live terminal whose `bg.name` or hc name equals it; none or several is an
+  error).
+- Mail has its own parser, which adds `role:R`, `tag:T` and `all`.
+
+### Finding a project
+
+- `bgr whoami` adds `region` and `project` to the terminal JSON (`null`
+  project is the Inbox).
+- `bgr region create` puts the region in the caller's project inside a
+  terminal, in the Inbox outside one; `--project NAME|id|self|inbox`
+  overrides.
+- `bgr region move NODE REGION` looks on the `--host` machine, then for that
+  id on any machine, then for the one project with that name.
+
+## Spawn
+
+1. The command is what follows `--`, else the config's `agent` (default
+   `claude`).
+2. The harness is picked from the program's **file name**: `claude` or
+   `generic`.
+3. **Parent**: the calling terminal, unless `--no-parent`. hc records it once
+   and it cannot change.
+4. **Lifetime**: workers outlive the parent unless `--die-with-parent`.
+5. **Worker note** (Claude, local, has a parent, no user
+   `--append-system-prompt`): one line added to the system prompt saying who
+   the parent is and how to report. It must stay one line: a control
+   character makes the OSC 7577 frame impossible.
+6. **Trust line**: on with `--trust-mail`, or when there is a parent and no
+   own system prompt. So on for workers, off for agents the user starts.
+7. **Hooks**: for Claude, `--settings <JSON>` with Battleground's hooks,
+   unless the user passed their own `--settings`. The hook command is this
+   binary's own path.
+8. **Prompt**: placed right after Battleground's flags and before the
+   user's, so a flag that takes several values cannot swallow it. With
+   `--type` it is typed in once the screen is still.
+9. **Labels**: `bg=1`, and `bg.name`, `bg.role`, `bg.tags` when given.
+10. **Keep**: agents are started "kept" so herdr-core brings them back after
+    a loss; `generic` programs are not.
+11. `{"id": "t7"}` is printed **before** placing and typing are checked, so
+    the id is on stdout even when the exit code is 1.
+
+## Mail
+
+Stored in one mailbox document per terminal (`bg-mail-<id>`).
+
+| `--via` | Claude | generic |
+|---|---|---|
+| `auto` (default) | Inbox, plus a typed nudge `[Battleground] New mail from X. Run \`bgr mail read\` and act on it.` | Inbox only |
+| `inbox` | Inbox only | Inbox only |
+| `inject` | The whole message typed in, and marked read | Inbox only |
+
+Nothing is typed when the recipient is working with live hooks (its next
+hook hands the mail over), is blocked, or has changed program. The mail
+waits in the inbox.
+
+Text format: a header `--- message N from NAME`, then every body line
+indented by two spaces. The indent is a security rule: a body cannot forge a
+header.
+
+## Attention
+
+The rules live in `crates/state/src/attention.rs`. Inputs, each stored on
+the terminal:
+
+| Signal | Written by | Stored as |
+|---|---|---|
+| The program's own status (OSC 7501) | the program; hc parses it | `status`, `turn` on the record |
+| Hook report | `bgr hook claude`, `bgr status` | label `bg.hook` |
+| Turn start | `bgr hook` at `UserPromptSubmit` | label `bg.turn` |
+| Declaration | `bgr need-user`, `bgr waiting` | label `bg.decl` |
+| Seen | the app on focus, `bgr seen` | label `bg.seen` |
+| Parent | hc at start | `parent` on the record |
+
+The hook report and the program report are merged by `harness::pick`: the
+newer wins, a tie goes to the hook. A hook report counts only while its
+`pid` is still the terminal's process.
+
+What is shown, first match wins:
+
+| Shown | When | Counts for the badge? |
+|---|---|---|
+| `unknown` | Not live, or nothing reported | no |
+| `blocked`, kind `user` | A `bgr need-user` declaration. Beats `working` | **yes** |
+| `blocked` | A permission prompt, a question, a plan to review | **yes** |
+| `working` | The report is `working` | no |
+| `waiting` on children | The turn ended and a child is busy, just started, or ended under 60 s ago | no |
+| `waiting` on a declared thing | A `bgr waiting` declaration | no |
+| `idle` | Reported `idle`, or a `done` the user has seen | no |
+| `done · tN has it` | `done` and the parent is a live agent | no |
+| `done`, or `blocked` kind `error` | Otherwise | **yes** |
+
+`waiting` is never reported, only computed or declared; `bgr status waiting`
+is refused. A declaration ends when the next turn begins, and a wait also at
+its deadline (24 h at most).
+
+`bgr wait T` polls attention until it is one of `--until` (default
+`blocked,done`), then prints the terminal JSON. `waiting` is not `done`.
+
+## The Claude hooks
+
+Not installed in `~/.claude/settings.json`. `bgr spawn` passes them per
+launch as `--settings '{"hooks":{…}}'`: eight events, each running
+`<bgr path> hook claude` with a 5 s timeout. `bgr hook claude
+--print-settings` prints that JSON.
+
+One hook call:
+
+1. Read the payload from stdin. Not in a herdr terminal, or not JSON: exit
+   0.
+2. If the core's socket does not accept a connection: exit 0. A hook must
+   never start a stopped core.
+3. Ask the harness what the payload means.
+4. Open a bare context with a 3 s write budget.
+5. Register or clear the resume command.
+6. Mail: print the hand-over JSON on stdout **first**, then mark exactly
+   those messages read. A hook that runs out of time hands the mail over
+   again; it never loses it.
+7. Report the status.
+8. Give up after 4 s. Always exit 0.
+
+| Event | Status | Mail | Resume |
+|---|---|---|---|
+| `SessionStart` | none | none | Set: `claude <saved flags> --settings <hooks> --resume <session id>` |
+| `UserPromptSubmit` | `working`, new turn | Handed over as extra context (not when the prompt is the nudge line itself) | none |
+| `PreToolUse` | `working`; `blocked` for `AskUserQuestion` and `ExitPlanMode` | none | none |
+| `PostToolUse` | `working` | Handed over as extra context | none |
+| `PermissionRequest` | `blocked`, kind `permission` | none | none |
+| `Notification` | `blocked` for permission and elicitation types | none | none |
+| `Stop` | `done` | Handed over by refusing to stop: Claude continues with the mail as input | none |
+| `SessionEnd` | clears the report | none | Cleared only when the user quit on purpose |
+
+Subagent events are ignored, except `PermissionRequest`.
+
+## OSC 7577: resume after a loss
+
+A terminal escape sequence that a program in a "kept" herdr terminal writes
+to say "if I am lost, run this command here instead of a shell":
+
+```text
+ESC ] 7577 ; pid=<n>:time=<unix s>:argv=<b64>,<b64>…[:cwd=<b64>]:mac=<hex> BEL
+ESC ] 7577 ; pid=<n>:time=<unix s>:clear=1:mac=<hex> BEL
+```
+
+`mac` is the SHA-256 of `<body>:<token>`, with the token from
+`$OSC7577_TOKEN`. The frame is at most 8192 bytes, with no control
+characters. This is herdr-core's format, not ours.
+
+Claude Code does not send it, so the `SessionStart` hook does:
+
+1. Find the agent's own long-lived process. **The pid in the frame must be
+   the agent's**, because the core drops a record 2 s after its owner exits.
+2. Write the frame to the agent's own terminal device (Claude runs hooks
+   without a controlling terminal). Under tmux or screen that device is not
+   the herdr terminal's, and the send is refused.
+3. If the send fails, write the fallback label `bg.restore` instead; the app
+   then offers a resume button. `bgr` never types it.
+
+The resume command repeats the flags the agent was launched with, saved at
+launch in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | OK. `bgr hook` always |
+| 1 | Failed: not found, refused, timed out, a terminal that ended, an action a source refused |
+| 2 | Usage error (from `clap`) |
+| 3 | `bgr wait <source>:run/<id>`: the source removed the run |
+| 75 | A **write** whose outcome is unknown. Check, then run it again |
+
+A read that loses its line is 1, not 75: nothing changed.
+
+## Output is an interface
+
+Agents parse what `bgr` prints. JSON is pretty-printed on stdout; errors are
+one line on stderr starting `bgr: `. The terminal object, printed by `list`,
+`whoami`, `set` and `wait`:
+
+```json
+{
+  "id": "t7",
+  "name": "", "role": null, "tags": [], "parent": null,
+  "command": "claude --settings …", "title": "", "pwd": "/src/x",
+  "cols": 100, "rows": 30, "alive": true, "battleground": true,
+  "attention": {
+    "state": "working",
+    "kind": null, "message": null,
+    "signal": "hook",
+    "since_ms": 1798751475387,
+    "needs_user": false,
+    "reports_to": null,
+    "waiting_on": null
+  },
+  "unread": 0
+}
+```
+
+`attention.state` is one of `unknown`, `working`, `waiting`, `blocked`,
+`done`, `idle`. `signal` is `hook`, `program_status` or `null`.
+
+| Command | Output |
+|---|---|
+| `spawn` | `{"id": "t7"}` |
+| `mail send` | An array, one per recipient: `{"id", "to", "from", "from_name", "address", "delivery": "typed"\|"inbox", "nudged"}` |
+| `mail read --json` | An array of `{"id", "to", "from", "from_name", "address", "body", "sent_ms", "delivery", "read"}` |
+| `region create` | `{"id", "name", "project"}` |
+| `region list` | An array with `id`, `project`, `machine`, `name`, `color`, `rect`, `meta`, `access`, `nodes` |
+| `card add` / `card list` | `{"id": N}` / an array of `{"id", "text", "color", "session", "author", "archived", "min", "machine"}` |
+| `source list --json` | An array of `{"name", "transport", "where", "status", "token", …}` |
+
+Field names with a history that callers may depend on: `attention.signal`
+values, `card.session`, a bare number meaning a terminal.
+
+## Config
+
+- Path: `$BG_CONFIG`, else `$XDG_CONFIG_HOME/battleground/config.kdl`, else
+  `~/.config/battleground/config.kdl`.
+- `load()` never fails. A missing file means defaults; every mistake becomes
+  a `line N: …` problem and the default is used. `bgr config check` prints
+  the problems and exits 1.
+- Settings: `font`, `terminal`, `shell`, `agent`, `browser`, `host`,
+  `source`, `theme`, `theme-file`, `colors { }`.
+- `bgr` reads only `agent` and `source` entries. `--host` names a machine
+  herdr-core has added; it does not read `host` entries. The app turns
+  `host` entries into hc machines.
+- Source names: 1–32 of `a-z 0-9 - _`, starting with a letter, and not
+  `role`, `tag`, `card`, `self`, `all`, `local` or `t`.
+- Themes: five built-in schemes compiled in; the token list comes from one
+  macro (`tokens!`), so a new color is one line there plus one in each
+  built-in scheme. Reference: `docs/design/themes.md`.
+
+## Things that break silently
+
+1. **The harness is picked from the program's file name.** A wrapper script
+   not named `claude`, or a shell that later runs `claude`, is `generic`: no
+   hooks, no mail typing, no resume. Nothing warns.
+2. **The user's own `--settings` turns Battleground's hooks off entirely.**
+3. **The user's own `--append-system-prompt` removes the worker note and the
+   trust line.**
+4. **A hook failure is invisible by design.** The only symptom is stale
+   status.
+5. **The hook command path is fixed at spawn time.** An agent started by
+   `./target/debug/bgr` runs its hooks with that file; rebuilding while it
+   runs changes its hook binary. Spawn real agents with the installed `bgr`.
+6. **Wrapping an error hides it from the exit-code mapping.** `ctx::failure`
+   walks the chain of causes looking for typed errors. `anyhow!("{e}")`
+   quietly turns exit 75 into exit 1. Keep errors typed and add context with
+   `.context(…)`.
+7. **Commands handled early are listed again as `unreachable!`** in the big
+   `match`. A new early command that does not return early panics at run
+   time.
+
+## Ordering rules
+
+1. In a hook: print the mail, then mark it read.
+2. In `spawn`: print the id, then report placing or typing errors.
+3. In `launch`: program, Battleground's flags, prompt, the user's flags.
+4. `Enter` is a separate write 150 ms after the text. Agent TUIs treat text
+   that ends in a carriage return in one burst as a paste.
+5. Typing is always preceded by a fresh read of the recipient and the
+   blocked check. The one exception is `bgr type`, which says so on stderr.
+
+## Names that must not change casually
+
+- The labels in [state-layer.md](state-layer.md).
+- Hook entries are recognized by the suffix ` hook claude`.
+- The nudge line must start with `[Battleground] New mail from`: the
+  `UserPromptSubmit` hook uses that prefix.
+- The trust line and worker note must stay free of newlines.
+- The mail text format and the JSON above.
+
+## Adding an agent program
+
+One new file in `crates/harness/src/`, an entry in `all()` (the array length
+is in the type), and `generic` must stay last because it accepts everything.
+
+## Timeouts
+
+`hello` to the core 5 s; first forwarded call to a `--host` machine 5 s;
+pending write 10 s for commands and 3 s in a hook; whole hook 4 s against
+Claude's 5 s; `spawn --type` readiness 30 s; source connect and reply 10 s
+each; `wait` 600 s by default.

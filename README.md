@@ -31,9 +31,15 @@ bgr --help
 ## Develop
 
 The dev shell is [devenv](https://devenv.sh) (`devenv shell`, or direnv).
-`cargo build -p battleground-cli` builds `./target/debug/bgr`; the tests start
-herdr-core, so run them with `cargo test` inside the dev shell. Design notes
-live in `docs/design/`.
+`cargo build -p battleground-cli` builds `./target/debug/bgr`. The tests start
+their own herdr-core, so `hc` (0.1.23 or later) must be on `PATH`; without it
+they skip.
+
+- [AGENTS.md](AGENTS.md): rules and commands for coding agents.
+- [docs/architecture/](docs/architecture/README.md): how the code works today.
+- [docs/development.md](docs/development.md), [docs/testing.md](docs/testing.md),
+  [docs/rust-conventions.md](docs/rust-conventions.md).
+- `docs/design/`: design notes, written as proposals.
 
 ## License
 

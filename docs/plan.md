@@ -1,0 +1,149 @@
+# Plan: acting on the 2026-12-31 scan
+
+The ordered work that follows from the decisions in
+[scan-2026-12-31.md](scan-2026-12-31.md). **Status: proposed, waiting for the
+owner's approval.** Nothing here has been started.
+
+Each numbered item is one pull request from its own worktree. Items in a
+phase can run in parallel unless "after" says otherwise. Every item ends
+with the checks of the phase it is in, and says in the pull request what was
+run.
+
+## Order, and why
+
+1. **Clear out** first: deletions make every later change smaller and every
+   build faster, and they touch many files, so they should land before
+   anything else is in flight.
+2. **Checks** second: the formatting commit rewrites every file, so it must
+   land while nothing else is open; after it, every later item is held to
+   clippy, format and tests that cannot skip.
+3. **Bugs** third, each with a regression test.
+4. **Behavior changes** that were decided.
+5. **Tests**: the shared kit, goldens, properties, the headless harness.
+6. **Structure**: the refactors that the harness then protects.
+
+## Phase 1: clear out
+
+| # | Item | Notes |
+|---|---|---|
+| 1.1 | Delete `crates/daemon`, `crates/proto`, `crates/hc`, `crates/link` | Remove from `members`; drop the second libghostty pin. Check `cargo tree` loses tokio and iroh |
+| 1.2 | Remove the old-daemon import | `src/olddaemon.rs`, `crates/state/src/import.rs`, `State::import*`, `bgr state import`, `bg-import` handling, `rusqlite` from three manifests, `pkg-config`/`sqlite` from the flake, the `BG_CANVAS_FILE`/`BATTLEGROUND_SOCKET` variables |
+| 1.3 | Shrink `crates/transport` to `local` | Remove `ssh`, `iroh`, `command`, external transports, `Target::from_config`, the `bg-net:` facts parsing. Config: drop `command=`/`daemon=`/`transport="iroh"` host forms and fix the template's host comments; the app's `HostPlan` keeps "host entry → hc machine". Rewrite `docs/design/transport.md`. After 1.2 |
+| 1.4 | Remove `BG_NO_DAEMON`, `LocalPty`, `run_demo`/`demo_step` | `BG_SHOT_SCENE` becomes required with `BG_SHOT_DIR`. Needs a terminal without a PTY for the existing terminal unit tests and `BG_STRESS`: add `TerminalSession::offline` here (item 5.4 builds on it) |
+| 1.5 | Remove unused harness code | `install_hooks`, `uninstall_hooks` and helpers, `osc7577::send`, `osc7577::agent_pid`, `spawn --outlive-parent`; `model::Unknown` and `addr::KINDS` in `crates/source`; the unused `serde` dependency in `crates/cli` |
+| 1.6 | Docs | Move `docs/spike-findings.md` and `docs/plan-state-layer.md` to `docs/archive/` with a "historical" line. Correct `docs/design/sources.md` (unknown kinds and protocol refusal are not built; status; the "Not built" list), `desk.md`, `harness.md`, `fleet-viz.md`, `state.md`'s API outline. Fix the `--help` gaps (exit code 3, `--until` words, `open` kinds) |
+
+Checks for this phase: `cargo clippy --workspace --all-targets`,
+`cargo clippy -p battleground --features screenshot`, `cargo test
+--workspace` with `hc` on `PATH` and no `skipped:` lines.
+
+## Phase 2: checks
+
+| # | Item | Notes |
+|---|---|---|
+| 2.1 | Clippy clean | Fix the 7 warnings (gate three screenshot-only items, one type alias, two item orders, one test lint). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs` |
+| 2.2 | Format once | `rustfmt.toml` (`edition = "2024"`, `max_width = 180`, `use_small_heuristics = "Max"`), one commit that is only `cargo fmt --all`, its hash in `.git-blame-ignore-revs`. **Nothing else may be open when this lands.** Then remove "do not run `cargo fmt`" from `AGENTS.md` |
+| 2.3 | Pin herdr-core | Add it to `devenv.nix` and as a flake input. Open: where the package comes from (see "Still open" in the scan page). `BG_REQUIRE_HC=1` in the dev shell turns `need_hc!` into a failure; the same for missing `python3` and `script`. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` in the dev shell |
+| 2.4 | Flake `checks` and `just check` | Below. After 2.1–2.3 |
+| 2.5 | Isolation | An explicit `HC_SOCKET` beats `HC_TERMINAL_SOCKET` in `crates/transport`, with a test. Screenshot scenes refuse to start unless the core is isolated. `just shot <scene>` builds a temp core, runs the scene and stops the core. Update `AGENTS.md`, `development.md` and the worktree skill |
+| 2.6 | Panic log | A panic hook in the app and `bgr` (not `bgr hook`) that appends the panic and a backtrace to a log file under the state directory. The app shows a "something broke, restart" notice and keeps running. The watch thread reports its own end as a `Change` so a dead thread is visible |
+
+### 2.4 in detail: what Nixbot needs
+
+Nixbot evaluates the flake's `checks` output and builds each derivation in it
+as its own job, reported as a GitHub check run. It builds nothing from
+`packages` unless it is also under `checks`. The owner's instance builds
+`x86_64-linux` only, in the Nix sandbox.
+
+So:
+
+- `checks.x86_64-linux` (what Nixbot runs), built with crane from the shared
+  dependency derivation:
+  - `package-bgr`: the `bgr` package itself. This is the first proof that
+    `bgr` builds on Linux.
+  - `clippy`: `cargoClippy` with `--all-targets -- -D warnings` for the
+    crates that do not need gpui.
+  - `fmt`: `cargoFmt`.
+  - `test`: `cargoNextest` (or `cargoTest`) for the same crates, with the
+    pinned herdr-core on `PATH` and `BG_REQUIRE_HC=1`.
+  - `doc`: `cargoDoc` with warnings as errors.
+- `checks.aarch64-darwin`: the same, plus the app (`package-battleground`,
+  clippy with and without `--features screenshot`, the app's unit tests).
+  Nixbot will not build these; `just check` does, on the Mac.
+- `just check` runs `nix flake check -L` for the current system. `just test`
+  and `just lint` run the cargo commands directly for a fast loop.
+
+One thing must be proven before the `test` check can be trusted in the
+sandbox: the herdr-core tests make their temp directories under a hardcoded
+`/tmp` and start real server processes on unix sockets. They need to use the
+build's temp directory while keeping socket paths under about 100 bytes, and
+herdr-core has to run inside the sandbox at all. If it cannot, the `test`
+check runs the unit tests only, and the herdr-core tests stay in `just test`
+until a non-sandboxed runner exists. The item is done when that is known
+either way and written down.
+
+## Phase 3: bugs
+
+Each with a regression test that fails before the fix.
+
+| # | Bug | Fix |
+|---|---|---|
+| 3.1 | Terminal ids with letters | One resolver shared by `Ctx::resolve` and mail: a token that is exactly an existing terminal's id on that machine is that terminal, otherwise a name. Drop the bare-number shorthand. Refuse a `--name` equal to an existing id, a reserved word, or containing `:` or `/`; warn on a duplicate. Sort `bgr list` by creation, not by parsing the id. Test: start enough terminals on one core to reach letter ids (or seed them), then `read`, `wait`, `mail send` by id. Update `guide.md` |
+| 3.2 | Mail to agents not started by `bgr spawn` | Pick the harness from the foreground program. `bgr mail send` says on stderr, and in its JSON, when a recipient has neither hooks nor a nudge |
+| 3.3 | Terminal sessions never freed | Key sessions by node id (or clear the slot) in `remove_node`; release Kitty images on drop; stop the `killed` set growing |
+| 3.4 | Text attributes not drawn | Carry italic, underline (with style), strikethrough, faint and invisible through `build_frame` to `paint_frame`. Tested by the frame goldens of 5.4, so land after it or with it |
+| 3.5 | Overflow on label numbers | `saturating_add` in `attention.rs`; a test with `ms = u64::MAX` |
+| 3.6 | `bgr` panics on a closed pipe | Restore default `SIGPIPE` at the start of `main`, not in `bgr hook`. Test: `bgr list` into a reader that exits |
+| 3.7 | Source records vanish silently | Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
+| 3.8 | `Model::runs` grows for ever | Prune finished runs with the history |
+| 3.9 | Small ones, one pull request | Zoom clamp from `MIN_ZOOM`/`MAX_ZOOM`; `strip_prefix` in `watch.rs`; the CLI source test that skips itself and misses the isolation; the `401` token hint; `card_set` size check |
+
+## Phase 4: decided behavior
+
+| # | Item | Notes |
+|---|---|---|
+| 4.1 | The app launches agents through `harness.launch` | One launch path with `bgr spawn`: hooks, prompt position, note, resume record |
+| 4.2 | Merge with the user's own flags | Battleground's hooks are merged into a user `--settings`, and its note appended to a user `--append-system-prompt`; the user's values win on a conflict. On resume too |
+| 4.3 | Exit and ⌘W | A plain shell that exits still closes its pane. A terminal with a role or an agent program stays as "exited" until closed. ⌘W on a live agent asks first |
+| 4.4 | `bgr wait` | First reproduce: a real Claude worker, `bgr wait` on it, watch `attention.signal` after it stops. Then: return on `blocked`, or when a turn that was running at or after the wait began has ended |
+| 4.5 | No frame for hidden output | Skip `cx.notify()` when the terminal that produced output is off screen, minimized or on another project in both splits. Measure with `BG_STRESS` before and after |
+
+## Phase 5: tests
+
+| # | Item | Notes |
+|---|---|---|
+| 5.1 | `crates/testkit` | One `Root`, `Core`, `Pair`, `via`, `slow_via`, `within`, `until` and one `isolate()` for all six test files; a socket-path length check; a deadline on every child `bgr` so a hang fails instead of hanging |
+| 5.2 | Goldens for `bgr` | `insta` snapshots of every command's JSON and text, every error line with its exit code, `bgr guide` and each `--help`. Changes show in review; there is no compatibility promise. After 3.1 |
+| 5.3 | Properties | `proptest` for the frame codecs, OSC 7577, labels, addresses and ids, document parsing, `config::parse`, the cleaners, `ops` (applied twice equals once; every node in one region) and attention. Build `cargo fuzz` targets for the frame readers; do not run them in checks |
+| 5.4 | Frame goldens | `TerminalSession::offline`, `dump(frame)`, and snapshots for SGR attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, cursor, a Kitty image; two or three committed recordings |
+| 5.5 | hc contract test | `crates/hcclient/tests/hc_facts.rs` asserts the facts table in `docs/design/state.md` and prints the hc version |
+| 5.6 | Headless app harness | gpui `test-support` as a dev-dependency; `CanvasView::for_test` with no core, a `StaticSource` and offline terminals; first tests for key routing, focus and navigation |
+| 5.7 | Port scenes | Each scene family becomes asserting tests on the harness and moves out of `src/canvas.rs`. A few scenes stay as PNG generators for docs, in `src/canvas/scenes/`. After 5.6 |
+| 5.8 | Source fixtures | Put the fakes behind a `fake` feature; rename the binary `bg-fake-source` and install it. Record a session from the real desk and deploys services and replay each as a test over the command transport, with a "tried against real" note per source. Needs the owner's access to those services |
+| 5.9 | Speed | `cargo nextest` with a slow-timeout; split the 93 s test; a slow set; a multiplier for the "must be fast" limits. `just bench` for `bench_frame` and the stress run |
+| 5.10 | Scale and fault tests | N live terminals against one isolated core with memory and time budgets; failure points on the write engine's error paths, asserting no leaked processes or sockets |
+
+## Phase 6: structure
+
+After 5.6 and 5.7, so the harness protects each step.
+
+| # | Item | Notes |
+|---|---|---|
+| 6.1 | A test that fails when `PaneState` and `swap_pane` disagree | Cheap; can land any time, ahead of this phase |
+| 6.2 | Split `src/canvas.rs` | `model.rs`, `render.rs`, `input_mouse.rs`, `input_keys.rs`; scenes are already out after 5.7. No behavior change |
+| 6.3 | Split `src/canvas/hosts.rs` and `crates/cli/src/main.rs` | Connection and events, attach and output, creation, keys; one module per `bgr` command group with a method saying which start a command needs |
+| 6.4 | A real `PaneState` | `CanvasView` holds two panes and functions take a pane. Depends on whether more than two panes are likely |
+| 6.5 | The watch loop | Read documents concurrently, read mailboxes lazily, time-box `list_all`; drop the cache when a machine's core id changes; timeouts on the start-up calls |
+
+## Not planned
+
+Left as they are by decision: mail trust; unknown source kinds and protocol
+refusal (the design note is corrected instead); pixel goldens; a
+compatibility promise for `bgr`'s JSON.
+
+## How it would be run
+
+One orchestrator session dispatches each item to a worker in its own
+worktree (`bgr spawn`, the `managing-worktree` skill), reviews the result
+against this page and the checks, and opens the pull request. Phase 1 items
+1.1, 1.2, 1.5 and 1.6 can start together; 2.2 lands alone.

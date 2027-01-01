@@ -1,0 +1,241 @@
+# Sources (`crates/source`)
+
+A **source** is an outside program that owns things Battleground shows but
+that are not terminals: declared agents and their runs, decisions waiting for
+a person, deployments. Battleground connects, receives a snapshot and then
+live changes, and can ask the source to do something (an **action**). Every
+such thing has an address, `<source>:<kind>/<id>`, and `bgr read`, `wait`,
+`send`, `action` and `open` work on it as they do on terminals. No source
+code runs inside Battleground; a source only sends data.
+
+Three sources exist, told apart by the channel topic they serve:
+
+| | Fleet (agent console) | Desk (agent-desk) | Deploys (deploy-control) |
+|---|---|---|---|
+| Config | `source "portal" url=…` | `… topic="queue"` | `… topic="deploys" token-in="header"` |
+| Topic | `fleet` (default) | `queue` | `deploys` |
+| Records | `Agent`, `Run`, `Event`, history rows | `Item` | `Target`, `Deployment`, `Promotion`, `Request`, `fenced` |
+| Token | `?token=` | none for a person (Tailscale Serve identifies them) | `Authorization: Bearer` only |
+| Design note | `docs/design/sources.md`, `fleet-viz.md` | `docs/design/desk.md` | `docs/design/deploys.md` |
+| Tried against the real service | yes (`docs/fleet-demo.md`) | not recorded | not recorded |
+
+The wire contracts themselves are written down in the services' own
+repositories. Here, the fake is the only local copy.
+
+## Files
+
+| File | Job |
+|---|---|
+| `lib.rs` | The public face: the `Source` trait, `Status`, `Update`, `Error`, `Pending<T>`, `start()` from a config entry, `StaticSource` (in-memory) |
+| `frame.rs` | The frame codec |
+| `wire.rs` | The two transports (`Ws`, `Stdio_`) and TLS |
+| `client.rs` | The engine: one thread per source; `engine()`, `session()`, `push()`, backoff |
+| `model.rs` | The typed records and the `Model` a client keeps |
+| `deploys.rs` | deploy-control's records |
+| `addr.rs` | Node addresses, and how `bgr` tells them from terminals |
+| `text.rs` | Plain-text views (`bgr read`'s fallback) and short status lines |
+| `viz.rs` | What the fleet visuals draw, computed from a `Model`. Pure functions |
+| `fake.rs`, `fakedesk.rs`, `fakedeploys.rs` | The fake server for all three topics, with demo data and players |
+| `bin/fake_fleet.rs` | `bg-fake-fleet`: the fake on a port or on stdio |
+
+Callers: `crates/cli/src/source.rs` for `bgr`; `src/canvas/fleet.rs`,
+`fleetviz.rs`, `desk.rs`, `deploys.rs`, `deploys_act.rs` in the app.
+
+## Wire protocol
+
+**Frames.** Phoenix Channels version 2: a JSON array
+`[join_ref, ref, topic, event, payload]`. `ref` numbers a request so its
+reply can be matched. A reply is event `phx_reply` with payload
+`{"status": "ok"|"error", "response": …}`.
+
+**Transports.** Both are blocking and polled by the engine thread every
+100 ms.
+
+| | Websocket (`url=`) | Command (`command=`) |
+|---|---|---|
+| Framing | One frame per text message | One frame per line on the child's stdin and stdout |
+| Heartbeat | Every 30 s; no reply for 60 s ends the connection | None |
+| End | Close frame | Child killed |
+
+**Token.** Appended as `&token=…`, or with `token-in="header"` sent as
+`Authorization: Bearer …`. Never both. `vsn=2.0.0` is always appended to the
+URL.
+
+**TLS.** rustls with certificates checked by the operating system's verifier.
+There is no option to skip verification. The TLS handshake is done before the
+websocket upgrade so a refused certificate gives a readable reason.
+
+**What the client sends:**
+
+| When | Frame | Reply |
+|---|---|---|
+| On connect | `phx_join` on the topic | `ok` with the snapshot |
+| After a `fleet` join | `history` `{"since": now − 7 days}` | `ok` with runs |
+| `Source::action` | `action` `{"node", "action", "args"}` | `ok` `{"result": {"status", "message", …}}` |
+| `Source::read` | `read` `{"node"}` | `ok` `{"text"}` |
+| `Source::run` | `phx_join` on `run:<id>`, then `phx_leave` | `ok` `{"run", "events"}` |
+
+**What the server pushes:** `agent`, `run`, `event`, `run_removed`, `item`,
+`target`, `deployment`, `promotion`, `request`, `fence`. `phx_error` or
+`phx_close` on the topic ends the connection. Anything else is ignored.
+
+**Snapshot:** `{"source": {"name", "protocol"}, "agents": [], "runs": [],
+"items": [], "targets": [], "deployments": [], "promotions": [],
+"requests": [], "fenced": bool}`. Every list is optional.
+
+## Nodes and actions
+
+- The address is `<source>:<path>`, where `<source>` is the config name and
+  the path is the record's `id` exactly as the source sent it
+  (`agent/o11y-triage`, `run/8c1f…`, `request/staging/<uuid>`). The source
+  never learns its Battleground name.
+- `bgr` decides an argument is a source node when the text before the first
+  `:` is a configured source. Reserved prefixes (`role`, `tag`, `card`,
+  `self`, `all`, `local`, `t`) are never sources.
+- Each record carries an `actions` list of what it accepts now.
+
+| Source | Node | Actions |
+|---|---|---|
+| Fleet | agent, run | `run_now`, `enqueue_job`, `step_in` |
+| Desk | item | `answer`, `reply`, `withdraw` |
+| Deploys | target | `request_staging`, `promotion_prepare`, `release_start` |
+| Deploys | promotion | `ship` |
+| Deploys | deployment | `cancel` |
+
+A `step_in` reply may carry a **spawn spec** (`host`, `argv`, `cwd`,
+`title`). The crate only carries it. The callers turn it into a terminal: on
+the named host only if it is one of hc's machines, on this computer only
+with explicit consent (`--allow-local`, or the "Run here" button).
+
+## Threads
+
+```mermaid
+flowchart LR
+  A["Caller: gpui (app) or blocking (bgr)"]
+  subgraph client["Client"]
+    S["Shared: Mutex<Arc<Model>>, status, subscribers"]
+    T["thread bg-source-NAME: engine() → session()"]
+  end
+  W["Ws (tungstenite, blocking) or Stdio_ (child + reader thread)"]
+  SRC["The source"]
+  A -- "commands (only while Connected)" --> T
+  A -- "read model, status" --> S
+  T -- "edit model, send Update" --> S
+  S -- "channel per subscriber" --> A
+  T <--> W <--> SRC
+```
+
+- One OS thread per source owns the connection. There is no async runtime in
+  this crate; callers wait on channels.
+- `engine()` loops: open the wire, run one `session()`, close, mark `Down`,
+  back off (250 ms doubling to 30 s), repeat.
+- **The model is copy-on-write.** Readers get a cheap shared pointer from
+  `model_arc()`. The engine edits through `Arc::make_mut`, which copies the
+  whole model first if any reader still holds the old pointer.
+- On every (re)join the engine builds a new `Model` from the snapshot and
+  carries over history, events, traces and finished records from the old
+  one. Active records the new snapshot lacks are dropped.
+
+How the two programs use it:
+
+- **`bgr`** opens a new connection per command and blocks up to 10 s for the
+  snapshot. No herdr-core is needed, except for `action --open` and `open`.
+  `bgr open` does not touch the source: it writes a request into the
+  `bg-view` document and the app reacts.
+- **The app** keeps one long-lived client per configured source, drains
+  updates in bursts, and recomputes the visuals on change. A per-source
+  on/off switch lives in `bg-view` (`sources_off`), not in the config.
+
+## Rules for changing it
+
+1. **The record `id` is the key and the address.** A record without `id`
+   fails to parse and is skipped.
+2. **Unknown fields survive; a wrong type does not.** Every record keeps
+   unnamed fields in `extra`. But a named field arriving with another type
+   fails the whole record, and it is dropped without a message.
+3. **A new field always gets `#[serde(default)]`** (or is an `Option`).
+   Without it the field is required, and every record from a source that
+   does not send it vanishes.
+4. **Times are unix seconds kept as `serde_json::Number`**, so integers
+   print back as integers.
+5. **`ActionReply.status` must be exactly `"accepted"`** to count as
+   success.
+6. **A refusal is a reply, not an error.**
+7. **Commands are never queued.** While not connected, `action`, `read` and
+   `run` fail at once. An action sent after a reconnect would surprise a
+   caller who gave up. Do not add a retry queue.
+8. **Actions are never retried.** One in flight when the line drops is
+   `Error::MayHaveHappened` (exit 75 in `bgr`).
+9. **Events are deduplicated per (run, `seq`).**
+10. **Event `tokens` and `cost_usd` are running totals**, folded with `max`.
+11. **No panicking operations on source data.** The source thread edits the
+    model under a mutex. A panic there poisons the lock, and the next reader
+    is the UI. No `[..n]` slicing of strings from a source, no `unwrap()` on
+    parsed data.
+12. **Holding a `model_arc()` for long makes the next edit copy the model.**
+13. **Dropping a `Client` does real work**: it stops a thread, may kill a
+    child, and can block for up to 2 s.
+14. **No tokio here.**
+
+Bounds, per source, in memory: 200 events per run; 256 runs with events and
+a trace; 7 days of history; 100 decided items; 100 each of finished
+deployments, closed promotions and decided requests.
+
+## Adding a source kind or node kind
+
+There is no single registration point. All of these change:
+
+1. `crates/config/src/lib.rs`: `SOURCE_TOPICS` and its error text.
+2. `model.rs`: a record type, a map in `Model`, then `from_snapshot`,
+   `carry_over`, `to_snapshot`, `node_json`, and a bound for finished
+   records.
+3. `lib.rs`: an `Update` variant and `StaticSource::apply`.
+4. `client.rs`: `push()`.
+5. `text.rs`: `node_text`.
+6. `crates/cli/src/source.rs`: `list`, the `wait` kind lists, `action_on`,
+   `no_node`.
+7. `crates/cli/src/main.rs` (`bgr open` kinds) and `src/canvas/fleet.rs`.
+8. `fake.rs`: `handle` and `FakeFleet::url`.
+9. `crates/cli/src/guide.md` and a design note.
+
+## The fakes
+
+One fake server covers all three topics. `FakeState` is shared state behind
+a mutex: a `Model`, the expected token, switches, and a log of what it
+received. It is served three ways:
+
+1. **In-process over a websocket**: `FakeFleet::serve("127.0.0.1:0", state)`,
+   or `serve_tls`. Used by the crate's tests, the CLI's source tests and the
+   app's screenshot scenes.
+2. **On stdio**: `bg-fake-fleet --stdio`, which exercises the command
+   transport.
+3. **As a demo server**: `bg-fake-fleet` on `127.0.0.1:4000`.
+
+Test hooks: `push_agent`, `push_run`, `push_event`, `remove_run`,
+`push_item`, `push_deploy`, `set_fence`, `drop_all` (hang up without a close
+frame), `set_control`, `set_read`, `set_history`.
+
+`StaticSource` is a simpler stand-in that never touches the network.
+
+What differs from a real source: the fake accepts any URL path and does not
+check `vsn`; its `read` text is Battleground's own fallback text; a run
+known only from history gets a made-up timeline. The fake was written from
+the services' documents, and it is also what the tests check against, so the
+tests cannot catch a misreading of those documents.
+
+Demos:
+
+```sh
+# Fleet: three agents, runs played in a loop, token "tok"
+cargo run -p battleground-source --bin bg-fake-fleet -- --token tok --play
+printf 'source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"\n' > /tmp/bg-fleet.kdl
+BG_CONFIG=/tmp/bg-fleet.kdl BG_PORTAL_TOKEN=tok bgr source list
+
+# Desk
+cargo run -p battleground-source --bin bg-fake-fleet -- --desk --play --listen 127.0.0.1:4711
+# Deploys
+cargo run -p battleground-source --bin bg-fake-fleet -- --deploys --play --token dca_test
+```
+
+`bg-fake-fleet` is not installed by the Nix package; it exists only in a
+cargo `target/` directory.
