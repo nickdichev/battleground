@@ -108,7 +108,10 @@ impl CanvasView {
                 let (c, r) = self.terminals[s].grid_size();
                 self.nodes[ni].size = self.grid_node_size(ni, c, r);
             }
-            None => self.nodes[ni].size = size(want.width.max(140.), want.height.max(HEADER_H + 50.)),
+            None => {
+                self.nodes[ni].size = size(want.width.max(140.), want.height.max(HEADER_H + 50.));
+                self.nodes[ni].user_sized = true;
+            }
         }
         self.save_layout(ni);
     }

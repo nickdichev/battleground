@@ -187,7 +187,8 @@ one lock is not, it recovers.
    `canvas.rs`, so they see `CanvasView`'s private fields. Methods called
    across siblings are `pub(super)`. Nothing but care keeps features apart.
 5. **A new user-editable property goes in three places:** `Saved`,
-   `sync_node` (respecting the hold) and `save_layout`.
+   `sync_node` (respecting the hold) and `save_layout`; for cards,
+   `card_from_data` (free and pinned cards alike) and `card_changes`.
 6. **`render` has side effects.** It syncs state, moves pinned cards, starts
    camera-save timers and records hit rectangles that input handlers read on
    the next event. The other split is drawn first on purpose, so those
@@ -225,6 +226,13 @@ one lock is not, it recovers.
     Enter) never confirms. Asking leaves a maximized node maximized; only
     closing it restores the canvas. A terminal whose program ends is closed
     at once.
+15. **A card's height is not its size.** `fit_cards` grows a card, every
+    frame, to hold its text at its text size (⌘= ⌘− ⌘0 and ⋯ → Text size
+    work on cards as on terminals; the body scales, the header stays;
+    absent, the configured `font` size). `save_layout` writes a card's size
+    only when the user gave it one (its grip, the selection's sizes:
+    `Node::user_sized`), never the grown height: that would become its
+    minimum and the card could never shrink back (`card_changes`).
 
 Names the app depends on: hc labels `bg`, `bg.name`, `bg.role`, `bg.tags`;
 `bg-view` keys `camera`, `cameras`, `minimap`, `sidebar`, `project`, `split`,

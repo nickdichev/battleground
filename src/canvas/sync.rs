@@ -50,6 +50,42 @@ fn parse_color(c: Option<&str>) -> Option<Hsla> {
     (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(crate::theme::workspace_color(v)).into())
 }
 
+/// A card node from its data: what it shows always; its size, flag and
+/// text size unless a change of ours is on its way (`held`).
+pub(super) fn card_from_data(n: &mut Node, d: &st::doc::CardData, held: bool) {
+    n.title = hosts::card_heading(&d.color, &d.text);
+    n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
+    n.accent = crate::theme::card_tone(&d.color);
+    let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
+    let font = d.font.map(|f| f as f32);
+    n.saved.size = Some(sz);
+    n.saved.minimized = d.min;
+    n.saved.font = font;
+    if !held {
+        n.size = sz;
+        n.minimized = d.min;
+        n.font = font;
+    }
+}
+
+/// What to write for a card: what the user changed. Its size only when the
+/// user gave it one (`user_sized`), never the height it grew to fit its
+/// text: that would become its minimum, so a card whose text got bigger
+/// and then smaller again could never shrink back.
+pub(super) fn card_changes(n: &Node) -> Vec<CardChange> {
+    let mut ch = Vec::new();
+    if n.minimized != n.saved.minimized {
+        ch.push(CardChange::Min(n.minimized));
+    }
+    if n.user_sized && n.saved.size != Some(n.size) {
+        ch.push(CardChange::Size { w: n.size.width as f64, h: n.size.height as f64 });
+    }
+    if n.font != n.saved.font {
+        ch.push(CardChange::Font(n.font.map(f64::from)));
+    }
+    ch
+}
+
 fn to_point(p: (f64, f64)) -> Point<f32> {
     point(p.0 as f32, p.1 as f32)
 }
@@ -354,16 +390,7 @@ impl CanvasView {
                 n.card = Some(c.clone());
                 n.badge = author;
                 if let Some(d) = &data {
-                    n.title = hosts::card_heading(&d.color, &d.text);
-                    n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
-                    n.accent = crate::theme::card_tone(&d.color);
-                    let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
-                    if !held {
-                        n.size = sz;
-                        n.minimized = d.min;
-                    }
-                    n.saved.size = Some(sz);
-                    n.saved.minimized = d.min;
+                    card_from_data(n, d, held);
                 } else if is_new {
                     n.title = "card".into();
                     n.kind = NodeKind::Card { todo: false, body: String::new() };
@@ -480,14 +507,9 @@ impl CanvasView {
         let n = &mut self.nodes[ni];
         n.card = Some(cv.card.clone());
         n.badge = author;
-        n.title = hosts::card_heading(&d.color, &d.text);
-        n.kind = NodeKind::Card { todo: d.color == "blue", body: d.text.clone() };
-        n.accent = crate::theme::card_tone(&d.color);
+        card_from_data(n, d, held);
         let offset = d.pin.as_ref().map(|p| point(p.dx as f32, p.dy as f32)).unwrap_or(point(0., 0.));
-        let sz = size(d.w.unwrap_or(CARD_SIZE.0 as f64) as f32, d.h.unwrap_or(CARD_SIZE.1 as f64) as f32);
         n.saved.pin_offset = Some(offset);
-        n.saved.size = Some(sz);
-        n.saved.minimized = d.min;
         if held {
             if let Some(p) = &mut n.pin {
                 p.anchor = anchor;
@@ -496,8 +518,6 @@ impl CanvasView {
         }
         n.hold_until = None;
         n.pin = Some(Pin { anchor, offset });
-        n.size = sz;
-        n.minimized = d.min;
     }
 
     /// Pins whose anchor wasn't on the canvas yet.
@@ -675,13 +695,7 @@ impl CanvasView {
                 let n = &self.nodes[ni];
                 match (&n.card, n.addr.is_some()) {
                     (Some(c), _) => {
-                        let mut ch = Vec::new();
-                        if n.minimized != n.saved.minimized {
-                            ch.push(CardChange::Min(n.minimized));
-                        }
-                        if n.saved.size != Some(n.size) {
-                            ch.push(CardChange::Size { w: n.size.width as f64, h: n.size.height as f64 });
-                        }
+                        let ch = card_changes(n);
                         if !ch.is_empty() {
                             lanes.push(writes::card_lane(c));
                             card_ch = Some((c.clone(), ch));
@@ -725,19 +739,15 @@ impl CanvasView {
                     }
                     self.nodes[ni].pin = Some(Pin { anchor: p.anchor, offset });
                 }
-                let n = &self.nodes[ni];
-                if n.minimized != n.saved.minimized {
-                    ch.push(CardChange::Min(n.minimized));
-                }
-                if n.saved.size != Some(n.size) {
-                    ch.push(CardChange::Size { w: n.size.width as f64, h: n.size.height as f64 });
-                }
+                ch.extend(card_changes(&self.nodes[ni]));
                 if !ch.is_empty() {
                     lanes.push(writes::card_lane(c));
                     card_ch = Some((c.clone(), ch));
                 }
             }
         }
+        // Its size (if the user gave it one) is in this write.
+        self.nodes[ni].user_sized = false;
         if mv.is_none() && layout.is_empty() && card_ch.is_none() {
             return;
         }

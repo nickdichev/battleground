@@ -197,7 +197,7 @@ Names live only in the region documents, so the two can't drift.
 { "bg": "cards", "v": 1, "next": 4,
   "cards": { "3": {
     "text": "[ ] wire the index\n[x] name rules", "color": "blue",
-    "author": "t9", "w": 260, "h": 160, "min": false, "archived": false,
+    "author": "t9", "w": 260, "h": 160, "font": 15, "min": false, "archived": false,
     "pin": { "t": "t7", "dx": 420, "dy": -172 },
     "op": "q8m2kd0x", "ms": 1766491300000, "ops": { "h2k9x0qa": 1766491310000 } } } }
 ```
@@ -205,6 +205,10 @@ Names live only in the region documents, so the two can't drift.
 - Ids are small numbers per core (`bgr card rm 3`), taken from `next` in the
   write that adds the card. `op` is the add's token; `ops` the last 16
   `add_item` tokens.
+- `font` is the card's text size, 4 to 72 (clamped on write and on read).
+  Absent means the configured `font` size (13 unless set); resetting it
+  (⌘0) takes the field out. `w` and `h` are the size the user gave the
+  card, not the height it grew to fit its text.
 - `pin` names a terminal **on the same core**, so agents there see the card.
   A free card has no `pin`; its position is a node in a region on any core,
   else it is unplaced in its core's `home`.

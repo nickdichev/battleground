@@ -372,7 +372,7 @@ fn text_step(now: f32, up: bool) -> f32 {
     }
 }
 
-/// How a terminal's text size changes.
+/// How a terminal's or card's text size changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TextStep {
     Bigger,
@@ -382,15 +382,18 @@ pub enum TextStep {
 }
 
 impl CanvasView {
-    /// ⌘= / ⌘− / ⌘0: a terminal's text size a step up or down, or back to
-    /// the configured size. Its box keeps its size and the grid refits, so
-    /// the program reflows, as in any terminal app. Saved with its layout.
+    /// ⌘= / ⌘− / ⌘0: a terminal's or card's text size a step up or down, or
+    /// back to the configured size. A terminal's box keeps its size and the
+    /// grid refits, so the program reflows, as in any terminal app. A card's
+    /// body scales and the card grows to fit it (`fit_cards`), or shrinks
+    /// back to the size it was given. Saved with its layout.
     pub(super) fn step_text_size(&mut self, node_id: usize, step: TextStep) {
         let Some(ni) = self.node_index(node_id) else { return };
-        let Some(s) = self.session_of(ni) else {
-            self.status = "Text size is for terminals".into();
+        let session = self.session_of(ni);
+        if session.is_none() && self.nodes[ni].card.is_none() {
+            self.status = "Text size is for terminals and cards".into();
             return;
-        };
+        }
         let base = terminal::base_font_size();
         let now = self.nodes[ni].font.unwrap_or(base);
         let new = match step {
@@ -403,6 +406,13 @@ impl CanvasView {
             self.status = format!("Text is {now:.0} pt{}", if step == TextStep::Reset { " (the configured size)" } else { " (the end of the range)" });
             return;
         }
+        let Some(s) = session else {
+            // A card: its height follows on the next frame (`fit_cards`).
+            self.nodes[ni].font = font;
+            self.save_layout(ni);
+            self.status = format!("Text {new:.0} pt{} · ⌘= ⌘− ⌘0", if font.is_none() { " (the configured size)" } else { "" });
+            return;
+        };
         // The box (below the header) it has now; maximized: the one it goes back to.
         let n = &self.nodes[ni];
         let (w, h) = (n.size.width, n.size.height - HEADER_H);

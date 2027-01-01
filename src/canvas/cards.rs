@@ -183,7 +183,8 @@ impl CanvasView {
     /// struck through; click an item's words to change them, its × (under
     /// the pointer) to take it out; "+ Add item" under them.
     pub(super) fn todo_rows(&self, node_id: usize, body: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let z = self.camera.zoom;
+        // At the card's text size (the header stays as it is).
+        let z = self.camera.zoom * self.card_scale(node_id);
         let items = ops::items(body);
         let accent = theme::c(theme::t().accent);
         let mut out: Vec<AnyElement> = items
@@ -216,6 +217,8 @@ impl CanvasView {
                     Some(field) => field,
                     None => div()
                         .flex_1()
+                        // Long items wrap rather than run out of the card.
+                        .min_w(px(0.))
                         .cursor_text()
                         .when(done, |d| d.line_through().text_color(rgb(theme::t().text_faint)))
                         .child(text.to_string())

@@ -100,7 +100,7 @@ pub struct Saved {
     pub size: Option<Size<f32>>,
     /// A pinned card's offset from its terminal.
     pub pin_offset: Option<Point<f32>>,
-    /// A terminal's text size in points (`None`: the configured size).
+    /// A terminal's or card's text size in points (`None`: the configured size).
     pub font: Option<f32>,
 }
 
@@ -139,8 +139,14 @@ pub struct Node {
     pub minimize_workers: bool,
     /// Its workers move with it when it is dragged.
     pub lock_workers: bool,
-    /// A terminal's own text size in points (`None`: the configured size).
+    /// A terminal's or card's own text size in points (`None`: the
+    /// configured size).
     pub font: Option<f32>,
+    /// A card the user gave a size (its grip, the selection's sizes) since
+    /// its layout was last saved. Only then is its size saved: never the
+    /// height it grew to fit its text (`fit_cards`), which would become its
+    /// minimum, so it could never shrink back.
+    pub user_sized: bool,
     /// The source widget it is drawn in (its header's address): an agent,
     /// a decision or a deploy card laid out by that widget (`widgets.rs`).
     pub in_widget: Option<battleground_source::NodeAddr>,
@@ -170,6 +176,7 @@ impl Node {
             minimize_workers: false,
             lock_workers: false,
             font: None,
+            user_sized: false,
             in_widget: None,
         }
     }
@@ -1098,6 +1105,7 @@ impl CanvasView {
                     // A card: any size, down to something still readable.
                     let n = &mut self.nodes[index];
                     n.size = size((world.x - n.pos.x).max(140.), (world.y - n.pos.y).max(HEADER_H + 50.));
+                    n.user_sized = true;
                     self.fit_while_resizing(index);
                     cx.notify();
                     return;
@@ -1546,12 +1554,14 @@ impl CanvasView {
                 } else {
                     self.card_text(self.nodes[i].id, body, self.nodes[i].title == "Blocked", cx)
                 };
+                // Its own text size: the body scales, the header stays.
+                let s = self.card_scale(self.nodes[i].id);
                 div()
                     .flex_1()
                     .w_full()
                     .relative()
                     .overflow_hidden()
-                    .child(div().p(px(10. * z)).flex().flex_col().gap(px(4. * z)).children(lines))
+                    .child(div().p(px(10. * z * s)).flex().flex_col().gap(px(4. * z * s)).text_size(px(cardedit::CARD_TEXT * z * s)).children(lines))
                     .child(grip(z))
                     .into_any_element()
             }
@@ -3286,6 +3296,7 @@ impl CanvasView {
                 // Resize a card as if by its grip, then select both cards and both workspaces.
                 let ci = self.nodes.iter().position(|n| n.card.is_some())?;
                 self.nodes[ci].size = size(380., 220.);
+                self.nodes[ci].user_sized = true;
                 self.save_layout(ci);
                 self.selected = self.nodes.iter().filter(|n| n.card.is_some()).map(|n| n.id).collect();
                 self.selected_regions = self.regions.iter().enumerate().filter(|(_, r)| r.editable()).map(|(k, _)| k).collect();
@@ -4410,6 +4421,107 @@ impl CanvasView {
                 Some(("lasso-bar", 300))
             }
             ("cards2", 10) => None,
+            // Text size on cards: a note, a todo and a blocked card pinned to
+            // a terminal, at the default size, small (⌘−), large (⌘=, and the
+            // todo by ⋯ → Text size), then one size each. `cardtext2` against
+            // the same core reads the documents again in a new app.
+            ("cardtext", 0) => {
+                self.show_sidebar = false;
+                self.show_minimap = false;
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 700., c.y - 100.)), cx);
+                self.demo_fit_all(viewport);
+                Some(("start", 3000))
+            }
+            ("cardtext", 1) => {
+                let t = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?.id;
+                self.set_focused_node(Some(t));
+                self.add_card("red", "waiting on the schema PR from the billing team".into(), true, cx);
+                self.add_card("yellow", "Ask about the rollout window before Friday, and who signs off".into(), false, cx);
+                self.add_card("blue", "[ ] wire the index\n[x] name rules\n[ ] tests for the new path".into(), false, cx);
+                Some(("made", 2000))
+            }
+            ("cardtext", 2) => {
+                // The two free cards side by side, right of the terminal.
+                let t = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let (tx, ty, tw) = (self.nodes[t].pos.x, self.nodes[t].pos.y, self.nodes[t].size.width);
+                let note = self.nodes.iter().position(|n| n.card.is_some() && n.pin.is_none() && matches!(n.kind, NodeKind::Card { todo: false, .. }))?;
+                let todo = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Card { todo: true, .. }))?;
+                self.nodes[note].pos = point(tx + tw + 60., ty);
+                self.nodes[todo].pos = point(tx + tw + 300., ty);
+                self.save_layout(note);
+                self.save_layout(todo);
+                self.set_focused_node(None);
+                self.demo_fit_all(viewport);
+                Some(("default", 2000))
+            }
+            ("cardtext", 3) => {
+                for id in self.scene_cards()? {
+                    for _ in 0..3 {
+                        self.scene_cmd(id, "-", cx);
+                    }
+                }
+                self.set_focused_node(None);
+                self.fit_cards();
+                self.demo_fit_all(viewport);
+                Some(("small", 1500))
+            }
+            ("cardtext", 4) => {
+                let [note, todo, blocked] = self.scene_cards()?;
+                for id in [note, blocked] {
+                    self.scene_cmd(id, "0", cx);
+                    for _ in 0..7 {
+                        self.scene_cmd(id, "=", cx);
+                    }
+                }
+                // The todo by its menu: ⋯ → Text size ▸ → Bigger, to 24 pt too.
+                self.set_focused_node(None);
+                self.toggle_node_menu(todo);
+                let key = |k: &str| gpui::Keystroke { key: k.into(), key_char: None, modifiers: Default::default() };
+                self.handle_menu_key(&key("right"), false, cx);
+                for _ in 0..10 {
+                    self.handle_menu_key(&key("enter"), false, cx);
+                }
+                self.fit_cards();
+                self.demo_fit_all(viewport);
+                Some(("large-menu", 1500))
+            }
+            ("cardtext", 5) => {
+                // Esc: all three large, the menu out of the way.
+                let esc = gpui::Keystroke { key: "escape".into(), key_char: None, modifiers: Default::default() };
+                self.handle_menu_key(&esc, false, cx);
+                self.handle_menu_key(&esc, false, cx);
+                Some(("large", 800))
+            }
+            ("cardtext", 6) => {
+                // One each: the note small, the todo back to the configured size, the blocked one large.
+                self.node_menu = None;
+                let [note, todo, _] = self.scene_cards()?;
+                self.scene_cmd(note, "0", cx);
+                for _ in 0..3 {
+                    self.scene_cmd(note, "-", cx);
+                }
+                self.scene_cmd(todo, "0", cx);
+                self.set_focused_node(None);
+                self.fit_cards();
+                self.demo_fit_all(viewport);
+                Some(("mixed", 2500))
+            }
+            ("cardtext", 7) => {
+                self.scene_card_fonts("cardtext");
+                None
+            }
+            ("cardtext2", 0) => {
+                self.show_sidebar = false;
+                self.show_minimap = false;
+                self.demo_fit_all(viewport);
+                Some(("read-again", 1000))
+            }
+            ("cardtext2", 1) => {
+                self.scene_card_fonts("cardtext2");
+                None
+            }
             // Watch the canvas while a machine's line goes and comes back.
             ("link", k) if k < 40 => {
                 if k == 0 {
@@ -4456,6 +4568,40 @@ impl CanvasView {
             self.camera.pos.y,
             self.camera.zoom
         )
+    }
+
+    /// The `cardtext` scene's note, todo and (pinned) blocked card.
+    fn scene_cards(&self) -> Option<[usize; 3]> {
+        let find = |f: &dyn Fn(&Node) -> bool| self.nodes.iter().find(|n| n.card.is_some() && f(n)).map(|n| n.id);
+        let note = find(&|n| n.pin.is_none() && matches!(n.kind, NodeKind::Card { todo: false, .. }))?;
+        let todo = find(&|n| matches!(n.kind, NodeKind::Card { todo: true, .. }))?;
+        let blocked = find(&|n| n.pin.is_some())?;
+        Some([note, todo, blocked])
+    }
+
+    /// ⌘`key` with node `id` focused, as `on_key_down` routes it.
+    fn scene_cmd(&mut self, id: usize, key: &str, cx: &mut Context<Self>) {
+        self.set_focused_node(Some(id));
+        let ks = gpui::Keystroke { key: key.into(), key_char: Some(key.into()), modifiers: gpui::Modifiers { platform: true, ..Default::default() } };
+        self.handle_node_key(&ks, false, cx);
+    }
+
+    /// Each card's text size as the documents say and as drawn, and its height.
+    fn scene_card_fonts(&self, scene: &str) {
+        for cv in self.card_data.values().flatten().filter(|c| !c.data.archived) {
+            let node = self.nodes.iter().find(|n| n.card.as_ref() == Some(&cv.card));
+            let words: String = cv.data.text.chars().take(18).collect();
+            eprintln!(
+                "{scene}: card {:?} {words:?}: document font {:?} w {:?} h {:?} · drawn font {:?} height {:?} pinned {}",
+                cv.card.n,
+                cv.data.font,
+                cv.data.w,
+                cv.data.h,
+                node.and_then(|n| n.font),
+                node.map(|n| n.size.height),
+                node.is_some_and(|n| n.pin.is_some())
+            );
+        }
     }
 
     /// ⌘W, routed as `on_key_down` routes it (an open menu takes it).
