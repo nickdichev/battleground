@@ -336,7 +336,7 @@ fn of(w: &World, t: &Facts, now: u64, depth: usize) -> Attention {
     }
     // 6. A declared wait.
     if let Some(Ok(d)) = decl {
-        let until = d.until_ms.unwrap_or(d.ms + labels::MAX_WAIT_MS).min(d.ms + labels::MAX_WAIT_MS);
+        let until = d.until_ms.unwrap_or(d.ms.saturating_add(labels::MAX_WAIT_MS)).min(d.ms.saturating_add(labels::MAX_WAIT_MS));
         return Attention {
             state: Shown::Waiting,
             message: Some(d.msg.clone()),
@@ -367,7 +367,7 @@ fn of(w: &World, t: &Facts, now: u64, depth: usize) -> Attention {
     // 10. Counted.
     let message = match decl {
         Some(Err(w)) if w.want == "wait" => {
-            let until = w.until_ms.unwrap_or(w.ms).min(w.ms + labels::MAX_WAIT_MS);
+            let until = w.until_ms.unwrap_or(w.ms).min(w.ms.saturating_add(labels::MAX_WAIT_MS));
             Some(format!("waited {} min on {}", until.saturating_sub(w.ms) / 60_000, w.msg))
         }
         _ => st.message.clone(),
@@ -784,5 +784,23 @@ mod tests {
             t.status = Some(battleground_hcclient::Status { state: word.into(), ..Default::default() });
             assert!(blocked_signal(&t).is_some_and(|w| w.contains("program")), "{word}");
         }
+    }
+
+    // A `bg.decl` label is outside data: a huge `ms` must not overflow (a panic in a debug build).
+    #[test]
+    fn declared_wait_with_a_huge_ms_does_not_overflow() {
+        // Rule 6: the declared wait is still open.
+        let w = world([waiting(agent("t1", HState::Done, 1), "CI", u64::MAX, u64::MAX)]);
+        let o = attention(&w, &a("t1"), NOW);
+        assert_eq!((o.state, o.recheck_ms), (Shown::Waiting, Some(u64::MAX)));
+    }
+
+    #[test]
+    fn counted_wait_with_a_huge_ms_does_not_overflow() {
+        // Rule 10: the wait ran out, so it is counted. `until_ms` is lower than `ms` here.
+        let w =
+            world([Facts { decl: Some(Decl { want: "wait".into(), msg: "CI".into(), ms: u64::MAX, until_ms: Some(0), pid: Some(100), turn: 0 }), ..agent("t1", HState::Done, 1) }]);
+        let o = attention(&w, &a("t1"), NOW);
+        assert!(o.needs_user);
     }
 }
