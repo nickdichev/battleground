@@ -818,6 +818,7 @@ fn run(cli: Cli) -> Result<()> {
             let argv = if command.is_empty() { battleground_config::load().config.agent } else { command };
             let at = at.as_deref().map(point_of).transpose()?;
             let parent = if no_parent { None } else { ctx::me() };
+            let project = child_project(&c, region.as_deref(), at.is_some(), parent.is_some());
             let s = SpawnSpec {
                 argv,
                 prompt,
@@ -831,6 +832,7 @@ fn run(cli: Cli) -> Result<()> {
                 parent,
                 die_with_parent,
                 trust_mail,
+                project,
             };
             let (addr, typed) = spawn(&c, s)?;
             let placed = place_new(&c, &addr, region.as_deref(), at);
@@ -1099,6 +1101,13 @@ fn run(cli: Cli) -> Result<()> {
             let project = node.as_ref().and_then(|n| canvas.project_of_node(n));
             v["region"] = out::region_ref(&canvas, region.as_ref());
             v["project"] = out::region_ref(&canvas, project.as_ref());
+            // The project's core can't be read from here (a remote machine):
+            // the project the app labelled this terminal with.
+            if v["project"].is_null()
+                && let Some(p) = t.labels.get(state::labels::PROJECT).and_then(|s| state::labels::Project::parse(s))
+            {
+                v["project"] = out::label_project_ref(&p);
+            }
             c.warn_unlisted();
             print_json(&v);
             Ok(())
@@ -1192,6 +1201,8 @@ struct SpawnSpec {
     parent: Option<Addr>,
     die_with_parent: bool,
     trust_mail: bool,
+    /// Its `bg.project` label to start with ([`child_project`]).
+    project: Option<String>,
 }
 
 /// Start a terminal through its harness: hooks and the prompt where the
@@ -1238,6 +1249,9 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
     }
     if !s.tags.is_empty() {
         labels.insert("bg.tags".into(), s.tags.join(","));
+    }
+    if let Some(p) = s.project {
+        labels.insert(state::labels::PROJECT.into(), p);
     }
     // A remote machine may not have the caller's directory; an explicit --cwd is kept.
     let cwd = s.cwd.or_else(|| c.machine.is_local().then(|| std::env::current_dir().ok()).flatten().map(|d| d.display().to_string()));
@@ -1393,13 +1407,20 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
             if given && project.is_some() {
                 bail!("--project and --meta project=… both name its project; give one");
             }
-            if !given && let Some(p) = project_for_new(c, project.as_deref())? {
-                meta.insert(state::META_PROJECT.into(), p.id);
+            let mut shown = Value::Null;
+            if !given && let Some((id, v)) = project_for_new(c, project.as_deref())? {
+                meta.insert(state::META_PROJECT.into(), id);
+                shown = v;
             }
             let new = NewRegion { name: name.clone(), color, rect: rect_of(&rect)?, meta, by, ..NewRegion::default() };
             let k = block(c.state.create_region(&c.machine, new))?;
             let canvas = c.state.canvas();
-            print_json(&json!({"id": k.id, "name": clean(&name), "project": out::region_ref(&canvas, canvas.project_of(&k).as_ref())}));
+            // A project this machine can't read is known from the label only.
+            let project = match out::region_ref(&canvas, canvas.project_of(&k).as_ref()) {
+                Value::Null => shown,
+                v => v,
+            };
+            print_json(&json!({"id": k.id, "name": clean(&name), "project": project}));
             Ok(())
         }
         RegionCmd::List { all } => {
@@ -1463,7 +1484,12 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
 /// says: "self" (the caller's, read from every machine's regions),
 /// "inbox", or a project's name or id on any machine. Not given: the
 /// caller's inside a terminal, the Inbox outside one.
-fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<RegionKey>> {
+fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<(String, Value)>> {
+    let canvas_or_label = |canvas: &state::Canvas, found: Option<RegionKey>, label: Option<state::labels::Project>| match found {
+        Some(k) => Some((k.id.clone(), out::region_ref(canvas, Some(&k)))),
+        None => label.map(|p| (p.id.clone(), out::label_project_ref(&p))),
+    };
+    let label = my_project_label(c);
     let asked = match asked.map(str::trim) {
         None => match ctx::me() {
             Some(_) => "self",
@@ -1478,18 +1504,48 @@ fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<RegionKey>> {
     let canvas = c.state.canvas();
     if asked == "self" {
         let me = need_me()?;
-        return Ok(c.state.node_of(&me).and_then(|n| canvas.project_of_node(&n)));
+        // Where the canvas shows the caller, else (its project's core can't
+        // be read from here) the project the app labelled it with.
+        return Ok(canvas_or_label(&canvas, c.state.node_of(&me).and_then(|n| canvas.project_of_node(&n)), label));
     }
     let by_id: Vec<_> = canvas.projects().filter(|p| p.key.id == asked).collect();
     let by_name: Vec<_> = canvas.projects().filter(|p| p.name == asked).collect();
     match (by_id.as_slice(), by_name.as_slice()) {
-        ([one], _) | ([], [one]) => Ok(Some(one.key.clone())),
-        ([], []) => bail!("no project {asked:?} (`bgr region list --all` lists them: meta.kind = \"project\")"),
+        ([one], _) | ([], [one]) => Ok(canvas_or_label(&canvas, Some(one.key.clone()), None)),
+        ([], []) => match label.filter(|p| p.id == asked || p.name == asked) {
+            Some(p) => Ok(canvas_or_label(&canvas, None, Some(p))),
+            None => bail!("no project {asked:?} (`bgr region list --all` lists them: meta.kind = \"project\")"),
+        },
         (ids, names) => {
             let many = if ids.len() > 1 { ids } else { names };
             bail!("more than one project is {asked:?} ({}); give its id", many.iter().map(|p| clean(&p.key.to_string())).collect::<Vec<_>>().join(", "))
         }
     }
+}
+
+/// The `bg.project` label a new terminal starts with: the caller's, when
+/// the terminal goes where the caller is (its worker, not placed: the app
+/// puts it by its parent) or into a region of the caller's project. So a
+/// worker knows its project from its first command; the app corrects the
+/// label once it places the terminal.
+fn child_project(c: &Ctx, region: Option<&str>, at: bool, has_parent: bool) -> Option<String> {
+    let p = my_project_label(c)?;
+    let same = match region {
+        None => has_parent && !at,
+        Some(r) => {
+            let rs = block(c.state.regions(&c.machine)).ok()?;
+            let g = rs.iter().find(|g| !g.home && g.key.id == r).or_else(|| rs.iter().find(|g| !g.home && g.name == r))?;
+            g.meta.get(state::META_PROJECT).is_some_and(|m| *m == p.id || *m == p.name)
+        }
+    };
+    same.then(|| p.to_label())
+}
+
+/// The caller's `bg.project` label (the app keeps it): its project when
+/// the project's core can't be read from here.
+fn my_project_label(c: &Ctx) -> Option<state::labels::Project> {
+    let me = ctx::me()?;
+    c.get(&me).ok()?.labels.get(state::labels::PROJECT).and_then(|s| state::labels::Project::parse(s))
 }
 
 /// A region by name or id on `--host`'s machine; failing that, one with

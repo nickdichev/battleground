@@ -440,6 +440,9 @@ pub struct CanvasView {
     naming_project: Option<String>,
     /// Terminals made here for a project, until their entry says where they are.
     pending_project: HashMap<Addr, Option<RegionKey>>,
+    /// `bg.project` labels written and not heard back yet (or failed), by
+    /// terminal: not written again until the wanted label changes.
+    project_labels: HashMap<Addr, String>,
     /// Desk sources' decision cards (`desk.rs`).
     desk: desk::Desk,
     /// Deploys sources' target cards and deployment nodes (`deploys.rs`).
@@ -642,6 +645,7 @@ impl CanvasView {
             canvas_focus: HashMap::new(),
             naming_project: None,
             pending_project: HashMap::new(),
+            project_labels: HashMap::new(),
             desk: desk::Desk::default(),
             deploys: deploys::Deploys::default(),
             deploy_acts: deploys_act::DeployActs::default(),

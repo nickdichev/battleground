@@ -1497,6 +1497,58 @@ fn a_hook_with_a_closed_stdout_is_not_killed_by_sigpipe() {
     assert_eq!(out.status.signal(), None, "a hook is never killed by a signal: {}", err(&out));
 }
 
+/// A terminal on a machine that can't read its project's core: `bgr` knows
+/// the project from the `bg.project` label the app keeps on the terminal,
+/// makes regions in it, and starts workers that carry it.
+#[test]
+fn a_terminal_knows_its_project_from_its_label() {
+    let hc = need_hc!();
+    let c = Core::new("plabel", hc);
+    // `/bin/cat` isn't on every Linux (NixOS); `/bin/sh` is.
+    let sh = ["--", "/bin/sh", "-c", "cat"];
+    let spawn = |args: &[&str]| c.spawn(&[args, &sh[..]].concat());
+    let me = spawn(&["--name", "orch"]);
+    let whoami = |id: &str| serde_json::from_str::<Value>(&c.bgr_as(id, &["whoami"])).unwrap();
+    assert_eq!(whoami(&me)["project"], Value::Null, "no label, no entry: the Inbox");
+
+    // What the app on another computer writes.
+    let label = r#"{"v":1,"id":"ab12cd34","core":"mac-core","name":"alpha"}"#;
+    assert!(c.hc(&["label", &me, &format!("bg.project={label}")]).status.success());
+    let p = whoami(&me)["project"].clone();
+    assert_eq!(
+        (p["id"].as_str(), p["name"].as_str(), p["elsewhere"].as_bool(), p["core"].as_str(), p["machine"].clone()),
+        (Some("ab12cd34"), Some("alpha"), Some(true), Some("mac-core"), Value::Null),
+        "{p:#}"
+    );
+
+    // A region made from inside it is in that project, by default or by its name.
+    let run = serde_json::from_str::<Value>(&c.bgr_as(&me, &["region", "create", "run"])).unwrap();
+    assert_eq!((run["project"]["id"].as_str(), run["project"]["elsewhere"].as_bool()), (Some("ab12cd34"), Some(true)), "{run:#}");
+    let meta = |name: &str| c.json(&["region", "list"]).as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["meta"]["project"].clone();
+    assert_eq!(meta("run"), "ab12cd34");
+    let named = serde_json::from_str::<Value>(&c.bgr_as(&me, &["region", "create", "named", "--project", "alpha"])).unwrap();
+    assert_eq!(named["project"]["id"], "ab12cd34");
+    assert_eq!(meta("named"), "ab12cd34");
+    let out = serde_json::from_str::<Value>(&c.bgr_as(&me, &["region", "create", "out", "--project", "inbox"])).unwrap();
+    assert_eq!(out["project"], Value::Null);
+    assert!(!c.run_as(&me, &["region", "create", "x", "--project", "beta"]).status.success());
+
+    // Its workers carry the label, when they go where it is or into a region of the project.
+    let labels = |id: &str| serde_json::from_slice::<Value>(&c.hc(&["get", id, "--json"]).stdout).unwrap()["labels"].clone();
+    let project = |id: &str| labels(id)["bg.project"].as_str().map(|s| serde_json::from_str::<Value>(s).unwrap());
+    let label_v: Value = serde_json::from_str(label).unwrap();
+    let child = |args: &[&str]| serde_json::from_str::<Value>(&c.bgr_as(&me, &[&["spawn"][..], args, &sh[..]].concat())).unwrap()["id"].as_str().unwrap().to_string();
+    let w = child(&["--name", "w"]);
+    assert_eq!(project(&w).as_ref(), Some(&label_v));
+    assert_eq!(whoami(&w)["project"]["id"], "ab12cd34");
+    let inside = child(&["--name", "inside", "--region", "run"]);
+    assert_eq!(project(&inside).as_ref(), Some(&label_v));
+    for args in [&["--name", "free", "--no-parent"][..], &["--name", "boxed", "--region", "out"], &["--name", "there", "--at", "5,5"]] {
+        let t = child(args);
+        assert_eq!(project(&t), None, "{args:?}");
+    }
+}
+
 #[test]
 fn offer_sets_and_clears_the_label() {
     let hc = need_hc!();

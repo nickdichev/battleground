@@ -14,6 +14,10 @@ pub const TURN: &str = "bg.turn";
 pub const SEEN: &str = "bg.seen";
 pub const DECL: &str = "bg.decl";
 pub const RESTORE: &str = "bg.restore";
+/// `bg.project`: the project whose canvas shows the terminal ([`Project`]);
+/// absent in the Inbox. The app keeps it, on the terminal's own core, so
+/// an agent on a machine that can't read the project's core knows it.
+pub const PROJECT: &str = "bg.project";
 
 /// `bg.hook`: what the hooks last said. `ms` is when (state, kind, msg)
 /// last changed.
@@ -154,6 +158,29 @@ impl Restore {
     }
 }
 
+/// `bg.project`: a project as the app that owns it saw it. `core` is the
+/// id of the core the project is stored on (the app computer's): only an
+/// app on that core writes or clears the label, so two app computers don't
+/// undo each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Project {
+    pub id: String,
+    pub core: String,
+    pub name: String,
+}
+
+impl Project {
+    pub fn parse(s: &str) -> Option<Project> {
+        let v: Value = serde_json::from_str(s).ok()?;
+        let text = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+        Some(Project { id: text("id")?, core: text("core")?, name: v.get("name").and_then(Value::as_str).unwrap_or("").into() })
+    }
+
+    pub fn to_label(&self) -> String {
+        json!({"v": 1, "id": self.id, "core": self.core, "name": self.name}).to_string()
+    }
+}
+
 /// A label holding a number of ms (`bg.turn`, `bg.seen`).
 pub fn ms(s: &str) -> Option<u64> {
     s.trim().parse().ok()
@@ -179,6 +206,11 @@ mod tests {
         assert_eq!(Restore::parse(r#"{"argv":[]}"#), None);
         assert_eq!(Restore::parse(r#"{"argv":[1]}"#), None);
         assert_eq!(ms(" 12 "), Some(12));
+        let p = Project { id: "ab12cd34".into(), core: "core-1".into(), name: "alpha".into() };
+        assert_eq!(Project::parse(&p.to_label()), Some(p));
+        for bad in ["", "ab12cd34", r#"{"id":"x"}"#, r#"{"core":"c"}"#, r#"{"id":"","core":"c"}"#] {
+            assert_eq!(Project::parse(bad), None, "{bad}");
+        }
     }
 }
 
