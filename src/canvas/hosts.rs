@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use battleground_config::ShellCwd;
 use battleground_hcclient::{self as hc, Addr, Client, Machine, MachineInfo, Output, Parent, Spec, TerminalInfo};
-use battleground_state::{self as st, Address, Attention, Change, Delivery, ImportSources, NewCard, Shown, State};
+use battleground_state::{self as st, Address, Attention, Change, Delivery, NewCard, Shown, State};
 use battleground_transport::Transports;
 use gpui::{Context, Hsla, Keystroke, Point, point, rgb};
 use serde_json::{Value, json};
@@ -255,27 +255,6 @@ impl CanvasView {
             }
         });
         self.refresh_cards(Machine::Local, cx);
-        // canvas.json and the old daemon's cards, once.
-        let s = state.clone();
-        self.run(
-            cx,
-            async move {
-                let src = ImportSources::defaults();
-                let db = src.daemon_db.clone();
-                match s.import_needed(&src).await {
-                    // The old daemon's sessions aren't carried over: count
-                    // the ones still running there, from a copy.
-                    Ok(true) => s.import(src).await.map(|rep| Some((rep, db.and_then(|p| crate::olddaemon::running_sessions(&p))))),
-                    Ok(false) => Ok(None),
-                    Err(e) => Err(e),
-                }
-            },
-            |v, r, _| match r {
-                Ok(Some((rep, old))) if !rep.already => v.add_note(import_summary(&rep, old)),
-                Ok(_) => {}
-                Err(e) => v.status = format!("import: {}", remote::clean(&e.to_string())),
-            },
-        );
     }
 
     /// The camera and panels from `bg-view`.
@@ -1627,28 +1606,6 @@ pub(super) fn shown_terminals<'a>(all: impl Iterator<Item = &'a TerminalInfo> + 
         }
         shown.extend(more);
     }
-}
-
-/// What the first-run import did, in words.
-fn import_summary(rep: &st::ImportReport, old_sessions: Option<u64>) -> String {
-    let mut line = format!("Imported {} workspace(s) and {} card(s) from the old Battleground", rep.regions.len(), rep.cards);
-    if rep.mail_left > 0 {
-        line.push_str(&format!("; {} unread old message(s) were left behind", rep.mail_left));
-    }
-    match old_sessions {
-        Some(0) | None => {}
-        Some(n) => line.push_str(&format!(
-            ". {n} old session{} {} running in battleground-daemon when it last saved, and {} shown here: finish or stop {} there",
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "was" } else { "were" },
-            if n == 1 { "isn't" } else { "aren't" },
-            if n == 1 { "it" } else { "them" }
-        )),
-    }
-    if let Some(p) = rep.problems.first() {
-        line.push_str(&format!("; {}", remote::clean(p)));
-    }
-    line
 }
 
 pub(super) fn camera_json(c: crate::camera::Camera) -> Value {

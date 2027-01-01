@@ -134,7 +134,7 @@ How it runs:
 
 | File | Job |
 |---|---|
-| `state.rs` | The public `State`: constructors, regions, nodes, cards, mail, status, resume, import, view |
+| `state.rs` | The public `State`: constructors, regions, nodes, cards, mail, status, resume, view |
 | `engine.rs` | The cache and the write engine: `gate`, `read`, `update`, `set_at` |
 | `ops.rs` | The fixed list of operations, each a pure function from one document to an edit |
 | `doc.rs` | The document envelope, limits, read-only typed views |
@@ -143,7 +143,7 @@ How it runs:
 | `canvas.rs` | `Canvas`: regions in drawing order, one `NodeView` per node, projects |
 | `attention.rs` | `attention()`: the pure "needs the user?" function |
 | `labels.rs` | The `bg.*` labels |
-| `resume.rs`, `import.rs`, `watch.rs` | The resume fallback; the old-daemon importer; the watch loop |
+| `resume.rs`, `watch.rs` | The resume fallback; the watch loop |
 
 ### Documents
 
@@ -158,7 +158,6 @@ All names start with `bg-`. Each is a JSON object with `"bg"` (its kind) and
 | `bg-mail-<terminal id>` | every core | One terminal's mailbox |
 | `bg-restore` | every core | Resume-fallback claims |
 | `bg-view` | local core | Camera, panels, current project, theme, source switches, `open` requests |
-| `bg-import` | local core | What the importer did |
 
 Node keys inside a region's `nodes`:
 
@@ -306,7 +305,6 @@ signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
 | `HC_SOCKET`, `HC_SESSION`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | hc itself | Which core, and where it keeps state |
 | `XDG_CONFIG_HOME` | hc, `crates/config` | Config location |
 | `BG_HC` | transport | Another hc binary |
-| `BG_CANVAS_FILE`, `BATTLEGROUND_SOCKET` | the importer | The old app's files |
 | `BGR_TEST_HOLD` | state, cli (debug builds) | A test pause before a write |
 
 An hc terminal exports `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SCOPE` and

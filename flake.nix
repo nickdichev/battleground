@@ -81,9 +81,6 @@
             common
             // {
               pname = "bgr";
-              # rusqlite (the old daemon's cards, read once) links the system's.
-              nativeBuildInputs = [ pkgs.pkg-config ];
-              buildInputs = [ pkgs.sqlite ];
               cargoExtraArgs = "--locked -p battleground-cli";
               meta.mainProgram = "bgr";
             }
@@ -106,7 +103,6 @@
               ];
               buildInputs = [
                 pkgs.apple-sdk_15
-                pkgs.sqlite
               ];
               # Zig is only a tool for libghostty-vt-sys here.
               dontUseZigConfigure = true;

@@ -19,7 +19,6 @@ attaches to them.
 | `src/pty.rs` | `PtyBackend` trait; `LocalPty` (only for `BG_NO_DAEMON`, `BG_STRESS` and unit tests) |
 | `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`) |
 | `src/settings.rs` | Loads `config.kdl` once into a static |
-| `src/olddaemon.rs` | First run only: counts sessions in the old daemon's database |
 | `nix/launcher.c` | The `.app` bundle's executable: adds Nix profile dirs to `PATH`, then `execv`s the real binary |
 
 `src/canvas/` by feature:
@@ -78,8 +77,7 @@ flowchart LR
    the documents are read), adds configured hosts as hc machines, starts
    resource sampling and starts `State::watch`.
 5. `watching` stores the `State`, spawns the change-event loop, reads the
-   `bg-view` document (camera, panels, theme, sources switched off) and runs
-   the one-time import.
+   `bg-view` document (camera, panels, theme, sources switched off).
 6. Sources start after `bg-view` is read, or after 3 s without it.
 
 ### How a terminal gets its bytes and draws
