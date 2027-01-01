@@ -876,6 +876,16 @@ mod tests {
     }
 
     #[test]
+    fn a_non_finite_card_size_is_ignored_like_a_non_finite_font() {
+        let cards = json!({"bg": "cards", "v": 1, "next": 4, "cards": {"3": {"text": "t", "w": 100.0, "h": 200.0}}});
+        let set = |w: f64, h: f64| val(card_set(Cur::new(2, &cards), 3, &CardChange::Size { w, h }, 1).unwrap())["cards"]["3"].clone();
+        let v = set(f64::NAN, f64::INFINITY);
+        assert_eq!((v["w"].clone(), v["h"].clone()), (json!(100.0), json!(200.0)));
+        let v = set(f64::NAN, 300.0);
+        assert_eq!((v["w"].clone(), v["h"].clone()), (json!(100.0), json!(300.0)));
+    }
+
+    #[test]
     fn archived_cards_are_pruned_past_the_soft_limit() {
         let mut cards = Map::new();
         let big = "x".repeat(2000);
