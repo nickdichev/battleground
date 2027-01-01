@@ -33,6 +33,8 @@ use super::fleetviz::pal;
 use super::{CanvasView, Node};
 use crate::terminal::Mono as _;
 use crate::theme::Tone;
+use crate::ui::chip::{Chip, Look};
+use crate::ui::text::{TextSize, TextStyle as _};
 
 /// A target card and a deployment node, in world units.
 pub const CARD_W: f32 = 470.;
@@ -214,38 +216,41 @@ impl CanvasView {
     /// A deploy node's body: a target's status card or a deployment's steps.
     pub(super) fn deploy_body(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col));
         let Some((addr, m)) = self.deploy_of(&self.nodes[i]) else {
-            return div().flex_1().p(px(14. * z)).child(mono(12., pal::dim()).child("no longer in the source's snapshot")).into_any_element();
+            return div().flex_1().p(px(14. * z)).child(mono(TextSize::Body, pal::dim()).child("no longer in the source's snapshot")).into_any_element();
         };
         let body = match addr.kind() {
             "deployment" => m.deployments.get(&addr.path).map(|d| self.deployment_body(&addr, d, cx)),
             _ => m.targets.get(&addr.path).map(|t| self.target_body(&addr, &m, t, cx)),
         };
-        body.unwrap_or_else(|| div().flex_1().p(px(14. * z)).child(mono(12., pal::dim()).child("no longer in the source's snapshot")).into_any_element())
+        body.unwrap_or_else(|| div().flex_1().p(px(14. * z)).child(mono(TextSize::Body, pal::dim()).child("no longer in the source's snapshot")).into_any_element())
     }
 
     fn target_body(&self, addr: &NodeAddr, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
-        let chip =
-            move |t: String, col: Hsla| div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).mono().border_1().border_color(col.opacity(0.6)).text_color(col).child(t);
         let row = move |k: &str, v: String, col: u32| {
-            div().flex().gap(u(8.)).child(mono(11.5, pal::faint()).flex_none().w(u(78.)).child(k.to_string())).child(mono(11.5, col).flex_1().min_w_0().truncate().child(v))
+            div()
+                .flex()
+                .gap(u(8.))
+                .child(mono(TextSize::Meta, pal::faint()).flex_none().w(u(78.)).child(k.to_string()))
+                .child(mono(TextSize::Meta, col).flex_1().min_w_0().truncate().child(v))
         };
 
         // Chips: environment, freshness, a legacy owner, the fence.
         let fresh = t.freshness(now);
-        let mut chips = vec![chip(t.environment.clone().unwrap_or_else(|| "?".into()), c(if t.is_production() { pal::fail() } else { pal::accent() }))];
-        chips.push(chip(fresh.to_string(), c(if fresh == "fresh" { pal::ok() } else { pal::timeout() })));
+        let mut chips =
+            vec![Chip::new(t.environment.clone().unwrap_or_else(|| "?".into()), c(if t.is_production() { pal::fail() } else { pal::accent() }), Look::Outline).zoom(z).build()];
+        chips.push(Chip::new(fresh.to_string(), c(if fresh == "fresh" { pal::ok() } else { pal::timeout() }), Look::Outline).zoom(z).build());
         if t.owner != "deploy_control" && !t.owner.is_empty() {
-            chips.push(chip(format!("owner {}", t.owner), c(pal::faint())));
+            chips.push(Chip::new(format!("owner {}", t.owner), c(pal::faint()), Look::Outline).zoom(z).build());
         }
         if m.fenced {
-            chips.push(chip("restore fence".into(), c(pal::timeout())));
+            chips.push(Chip::new("restore fence", c(pal::timeout()), Look::Outline).zoom(z).build());
         }
 
         let observed = match &t.observed {
@@ -314,7 +319,7 @@ impl CanvasView {
             .child(div().flex_none().flex().gap(u(6.)).children(chips))
             .child(div().flex_none().flex().flex_col().gap(u(4.)).children(rows))
             .child(div().flex_1().min_h_0().overflow_hidden().child(lower))
-            .when_some(note, |d, n| d.child(mono(11., pal::dim()).flex_none().truncate().child(n)))
+            .when_some(note, |d, n| d.child(mono(TextSize::Small, pal::dim()).flex_none().truncate().child(n)))
             .when(!buttons.is_empty(), |d| d.child(div().flex_none().flex().flex_wrap().gap(u(6.)).children(buttons)))
             .into_any_element()
     }
@@ -323,7 +328,7 @@ impl CanvasView {
     fn stepper(&self, addr: &NodeAddr, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let requests = m.requests_of(&t.name);
         let candidate = requests.iter().find(|r| r.request_kind == "candidate");
@@ -364,9 +369,9 @@ impl CanvasView {
                 div()
                     .flex()
                     .gap(u(8.))
-                    .child(mono(12., col).flex_none().child(mark))
-                    .child(mono(11.5, pal::text()).flex_none().w(u(78.)).child(label))
-                    .child(mono(11.5, if state == 0 { pal::faint() } else { pal::dim() }).flex_1().min_w_0().truncate().child(clean(&detail)))
+                    .child(mono(TextSize::Body, col).flex_none().child(mark))
+                    .child(mono(TextSize::Meta, pal::text()).flex_none().w(u(78.)).child(label))
+                    .child(mono(TextSize::Meta, if state == 0 { pal::faint() } else { pal::dim() }).flex_1().min_w_0().truncate().child(clean(&detail)))
                     .into_any_element()
             })
             .collect();
@@ -395,10 +400,10 @@ impl CanvasView {
             .flex()
             .flex_col()
             .gap(u(5.))
-            .child(mono(11., pal::faint()).child("release to production"))
+            .child(mono(TextSize::Small, pal::faint()).child("release to production"))
             .children(lines)
             .when(prepare.is_some() || ship.is_some(), |d| d.child(div().mt(u(4.)).flex().gap(u(6.)).children(prepare).children(ship)))
-            .when_some(ship_note, |d, n| d.child(mono(11., pal::dim()).truncate().child(n)))
+            .when_some(ship_note, |d, n| d.child(mono(TextSize::Small, pal::dim()).truncate().child(n)))
             .when_some(review, |d, url| {
                 d.child(
                     div().mt(u(4.)).flex_none().w_full().flex().child(
@@ -407,7 +412,7 @@ impl CanvasView {
                             .py(u(4.))
                             .rounded(u(6.))
                             .bg(c(pal::run()))
-                            .text_size(px(11.5 * z))
+                            .text_scaled(TextSize::Meta, z)
                             .text_color(c(crate::theme::t().on_color))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
@@ -431,7 +436,7 @@ impl CanvasView {
     fn request_list(&self, requests: &[&Request]) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col));
         let now = now_secs();
         let lines: Vec<AnyElement> = requests
             .iter()
@@ -445,15 +450,15 @@ impl CanvasView {
                 };
                 let who = r.requested_by_id.as_deref().unwrap_or("");
                 let line = format!("{} {} · {} · {} ago", r.commit().map(short).unwrap_or("—"), text::request_status(r), who, text::duration(now - r.inserted()));
-                mono(11.5, col).truncate().child(crate::remote::clean(&line)).into_any_element()
+                mono(TextSize::Meta, col).truncate().child(crate::remote::clean(&line)).into_any_element()
             })
             .collect();
         div()
             .flex()
             .flex_col()
             .gap(u(4.))
-            .child(mono(11., pal::faint()).child("staging requests"))
-            .when(lines.is_empty(), |d| d.child(mono(11.5, pal::faint()).child("none recorded")))
+            .child(mono(TextSize::Small, pal::faint()).child("staging requests"))
+            .when(lines.is_empty(), |d| d.child(mono(TextSize::Meta, pal::faint()).child("none recorded")))
             .children(lines)
             .into_any_element()
     }
@@ -462,7 +467,7 @@ impl CanvasView {
     fn deployment_body(&self, addr: &NodeAddr, d: &Deployment, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
         let state_col = c(deployment_tone(d).token());
@@ -479,10 +484,10 @@ impl CanvasView {
                     .border_color(state_col.opacity(0.7))
                     .text_color(state_col)
                     .mono()
-                    .text_size(px(11. * z))
+                    .text_scaled(TextSize::Small, z)
                     .child(d.state.clone()),
             )
-            .child(mono(11.5, pal::dim()).flex_1().min_w_0().truncate().child(clean(&format!(
+            .child(mono(TextSize::Meta, pal::dim()).flex_1().min_w_0().truncate().child(clean(&format!(
                 "{} · asked by {}",
                 d.commit.as_deref().map(short).unwrap_or("—"),
                 d.requested_by_id.as_deref().unwrap_or("?")
@@ -501,10 +506,10 @@ impl CanvasView {
                 div()
                     .flex()
                     .gap(u(8.))
-                    .child(mono(11., pal::faint()).flex_none().w(u(18.)).child(format!("{}", s.position)))
-                    .child(mono(11.5, step_color(s)).flex_none().w(u(84.)).child(s.state.clone()))
-                    .child(mono(11.5, if book { pal::faint() } else { pal::text() }).flex_1().min_w_0().truncate().child(clean(&what)))
-                    .child(mono(11., pal::dim()).flex_none().child(took))
+                    .child(mono(TextSize::Small, pal::faint()).flex_none().w(u(18.)).child(format!("{}", s.position)))
+                    .child(mono(TextSize::Meta, step_color(s)).flex_none().w(u(84.)).child(s.state.clone()))
+                    .child(mono(TextSize::Meta, if book { pal::faint() } else { pal::text() }).flex_1().min_w_0().truncate().child(clean(&what)))
+                    .child(mono(TextSize::Small, pal::dim()).flex_none().child(took))
                     .into_any_element()
             })
             .collect();
@@ -519,10 +524,10 @@ impl CanvasView {
             .gap(u(8.))
             .overflow_hidden()
             .child(div().flex_none().child(head))
-            .when_some(d.attention.clone(), |el, a| el.child(mono(11.5, pal::fail()).flex_none().truncate().child(clean(&format!("needs you: {}", a.text)))))
+            .when_some(d.attention.clone(), |el, a| el.child(mono(TextSize::Meta, pal::fail()).flex_none().truncate().child(clean(&format!("needs you: {}", a.text)))))
             .child(div().flex_1().min_h_0().overflow_hidden().flex().flex_col().gap(u(3.)).children(steps))
-            .child(mono(10.5, pal::faint()).flex_none().child("bookkeeping steps (faint) never change the outcome"))
-            .when_some(self.deploy_note(addr), |el, n| el.child(mono(11., pal::dim()).flex_none().truncate().child(n)))
+            .child(mono(TextSize::Caption, pal::faint()).flex_none().child("bookkeeping steps (faint) never change the outcome"))
+            .when_some(self.deploy_note(addr), |el, n| el.child(mono(TextSize::Small, pal::dim()).flex_none().truncate().child(n)))
             .when(d.actions.iter().any(|a| a == "cancel"), |el| {
                 el.child(div().flex_none().flex().child(self.deploy_button(
                     addr,

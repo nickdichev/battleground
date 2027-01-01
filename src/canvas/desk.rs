@@ -32,6 +32,8 @@ use super::palette::Cmd;
 use super::{CanvasView, Node};
 use crate::terminal::Mono as _;
 use crate::theme::Tone;
+use crate::ui::chip::{Chip, Look};
+use crate::ui::text::{TextSize, TextStyle as _};
 
 /// A card, in world units.
 pub const ITEM_W: f32 = 470.;
@@ -293,9 +295,9 @@ impl CanvasView {
     pub(super) fn item_body(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col));
         let Some((addr, it)) = self.item_of(&self.nodes[i]) else {
-            return div().flex_1().p(u(14.)).child(mono(12., pal::dim()).child("no longer on the desk")).into_any_element();
+            return div().flex_1().p(u(14.)).child(mono(TextSize::Body, pal::dim()).child("no longer on the desk")).into_any_element();
         };
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
@@ -305,33 +307,25 @@ impl CanvasView {
         let busy = self.desk.busy.contains(&addr);
 
         // Meta: urgency, blocks, deadline, who and when.
-        let chip = move |t: String, col: Hsla, solid: bool| {
-            div()
-                .flex_none()
-                .px(u(6.))
-                .rounded(u(4.))
-                .text_size(px(11. * z))
-                .mono()
-                .when(solid, |d| d.bg(col.opacity(0.85)).text_color(c(crate::theme::t().on_color)))
-                .when(!solid, |d| d.border_1().border_color(col.opacity(0.6)).text_color(col))
-                .child(t)
-        };
-        let mut meta: Vec<AnyElement> = vec![chip(it.urgency.clone(), urgency_color(&it.urgency), it.urgency == "urgent").into_any_element()];
+        let look = |solid: bool| if solid { Look::Solid } else { Look::Outline };
+        let mut meta: Vec<AnyElement> = vec![Chip::new(it.urgency.clone(), urgency_color(&it.urgency), look(it.urgency == "urgent")).zoom(z).build().into_any_element()];
         if it.blocks_orchestrator {
-            meta.push(chip("blocks its orchestrator".into(), c(pal::timeout()), false).into_any_element());
+            meta.push(Chip::new("blocks its orchestrator", c(pal::timeout()), look(false)).zoom(z).build().into_any_element());
         }
         if let Some(d) = it.deadline() {
             let left = d - now;
             let col = if left < 300. { pal::fail() } else { pal::timeout() };
-            meta.push(chip(if left > 0. { format!("due in {}", text::duration(left)) } else { "past due".into() }, c(col), left < 300.).into_any_element());
+            meta.push(
+                Chip::new(if left > 0. { format!("due in {}", text::duration(left)) } else { "past due".into() }, c(col), look(left < 300.)).zoom(z).build().into_any_element(),
+            );
         } else if let Some(left) = text::num(&it.deadline_remaining_s) {
-            meta.push(chip(format!("paused · {} left", text::duration(left)), c(pal::faint()), false).into_any_element());
+            meta.push(Chip::new(format!("paused · {} left", text::duration(left)), c(pal::faint()), look(false)).zoom(z).build().into_any_element());
         }
         if sent_back {
-            meta.push(chip("sent back".into(), c(pal::faint()), false).into_any_element());
+            meta.push(Chip::new("sent back", c(pal::faint()), look(false)).zoom(z).build().into_any_element());
         }
         let age = text::duration(now - it.created());
-        let who = mono(11., pal::dim()).truncate().child(clean(&format!("{} · {} ago", it.filer, age)));
+        let who = mono(TextSize::Small, pal::dim()).truncate().child(clean(&format!("{} · {} ago", it.filer, age)));
 
         // Options: a click chooses one (held).
         let rec = it.recommended_option().map(|o| o.label.clone());
@@ -359,17 +353,17 @@ impl CanvasView {
                     pal::line()
                 }))
                 .bg(if chosen { chosen_bg() } else { c(pal::panel2()) })
-                .child(mono(11., pal::faint()).flex_none().child(format!("{}", k + 1)))
+                .child(mono(TextSize::Small, pal::faint()).flex_none().child(format!("{}", k + 1)))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(12.5 * z))
+                        .text_scaled(TextSize::Lead, z)
                         .text_color(c(pal::text()))
                         .child(clean(&o.label))
-                        .when_some(o.detail.clone(), |d, det| d.child(div().text_size(px(11. * z)).text_color(c(pal::dim())).child(clean(&det)))),
+                        .when_some(o.detail.clone(), |d, det| d.child(div().text_scaled(TextSize::Small, z).text_color(c(pal::dim())).child(clean(&det)))),
                 )
-                .when(is_rec, |d| d.child(mono(10.5, pal::accent()).flex_none().child("recommended")))
+                .when(is_rec, |d| d.child(mono(TextSize::Caption, pal::accent()).flex_none().child("recommended")))
                 .when(open, |d| {
                     d.cursor_pointer().on_mouse_down(
                         MouseButton::Left,
@@ -391,7 +385,7 @@ impl CanvasView {
             .take(2)
             .rev()
             .map(|m| {
-                mono(11., if m.kind == "question" { pal::timeout() } else { pal::ok() })
+                mono(TextSize::Small, if m.kind == "question" { pal::timeout() } else { pal::ok() })
                     .flex_none()
                     .whitespace_normal()
                     .line_clamp(2)
@@ -410,7 +404,7 @@ impl CanvasView {
                 .border_1()
                 .border_color(c(if primary { pal::run() } else { pal::line() }))
                 .bg(c(if primary { pal::run() } else { pal::panel2() }))
-                .text_size(px(11.5 * z))
+                .text_scaled(TextSize::Meta, z)
                 .text_color(c(if primary { crate::theme::t().on_color } else { pal::text() }))
                 .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .cursor_pointer()
@@ -461,7 +455,7 @@ impl CanvasView {
                 .bg(chosen_bg())
                 .border_1()
                 .border_color(c(pal::run()))
-                .child(mono(12., pal::text()).flex_1().min_w_0().truncate().child(clean(&format!("{} in {left} s", h.label))))
+                .child(mono(TextSize::Body, pal::text()).flex_1().min_w_0().truncate().child(clean(&format!("{} in {left} s", h.label))))
                 .child(btn("Undo", "u", true).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|v, _: &MouseDownEvent, _, cx| {
@@ -472,14 +466,14 @@ impl CanvasView {
                 ))
                 .into_any_element()
         } else if busy {
-            mono(12., pal::dim()).child("sending…").into_any_element()
+            mono(TextSize::Body, pal::dim()).child("sending…").into_any_element()
         } else {
             div()
                 .flex()
                 .flex_col()
                 .gap(u(6.))
-                .when_some(self.desk.notes.get(&addr).cloned(), |d, n| d.child(mono(11., pal::dim()).truncate().child(n)))
-                .when(sent_back && !open, |d| d.child(mono(11., pal::faint()).child(clean(&format!("with {}: waiting for its reply", it.filer)))))
+                .when_some(self.desk.notes.get(&addr).cloned(), |d, n| d.child(mono(TextSize::Small, pal::dim()).truncate().child(n)))
+                .when(sent_back && !open, |d| d.child(mono(TextSize::Small, pal::faint()).child(clean(&format!("with {}: waiting for its reply", it.filer)))))
                 .child(div().flex().flex_wrap().gap(u(6.)).children(buttons))
                 .into_any_element()
         };
@@ -505,12 +499,18 @@ impl CanvasView {
                     .flex()
                     .flex_col()
                     .gap(u(8.))
-                    .child(div().flex_none().text_size(px(13. * z)).text_color(c(pal::text())).whitespace_normal().line_clamp(4).child(clean(&it.question)))
+                    .child(div().flex_none().text_scaled(TextSize::Title, z).text_color(c(pal::text())).whitespace_normal().line_clamp(4).child(clean(&it.question)))
                     .child(div().flex_none().flex().flex_col().gap(u(5.)).children(opts))
                     .when(!it.recommendation_reason.is_empty(), |d| {
-                        d.child(mono(11., pal::accent()).flex_none().whitespace_normal().line_clamp(2).child(clean(&format!("why recommended: {}", it.recommendation_reason))))
+                        d.child(
+                            mono(TextSize::Small, pal::accent())
+                                .flex_none()
+                                .whitespace_normal()
+                                .line_clamp(2)
+                                .child(clean(&format!("why recommended: {}", it.recommendation_reason))),
+                        )
                     })
-                    .when(!it.blocks.is_empty(), |d| d.child(mono(11., pal::dim()).flex_none().truncate().child(clean(&format!("blocks: {}", it.blocks)))))
+                    .when(!it.blocks.is_empty(), |d| d.child(mono(TextSize::Small, pal::dim()).flex_none().truncate().child(clean(&format!("blocks: {}", it.blocks)))))
                     .children(msgs),
             )
             .child(div().flex_none().child(footer))
