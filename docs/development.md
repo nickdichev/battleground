@@ -179,25 +179,28 @@ git config blame.ignoreRevsFile .git-blame-ignore-revs
 ### Bringing an open branch over the formatting commit
 
 A branch made before item 2.2 conflicts with the format commit wherever it
-touched a line the formatter rewrote. Format the branch with the same
-`rustfmt.toml` first, then merge `main` with `-X ours`. In the branch, with
-`<fmt-base>` the `rustfmt.toml` commit (`git log --diff-filter=A --format=%H -- rustfmt.toml`):
+touched a line the formatter rewrote. Bring it over in steps, so that
+`-X ours` is used once, at the one point where the two sides differ by
+formatting alone. Run these in the branch, in the dev shell:
 
 ```sh
-git merge --no-edit <fmt-base>              # adds rustfmt.toml only; no conflicts
-cargo fmt --all && git commit -am "Format branch"
-git merge --no-edit -X ours origin/main     # conflicts in formatted code go to your side
-cargo fmt --all --check                     # must pass
-git diff origin/main --stat                 # must list only your own changes
+git fetch origin
+FMT=$(git show origin/main:.git-blame-ignore-revs | grep -v '^#' | head -n1)   # the format commit
+git merge $FMT^                    # main up to just before the format, with rustfmt.toml
+                                   #   real conflicts can happen here: resolve them by hand
+cargo fmt --all && git commit -am "Format branch"   # your branch, formatted the same way
+git merge -X ours $FMT             # your formatted code wins where only formatting differs
+git merge origin/main              # everything merged after the format; resolve by hand
+cargo fmt --all --check            # must pass; then clippy and tests
 ```
 
-Tried on a throwaway branch made from the commit before item 2.2 (two
-commits, one on a line the formatter rewrites): a plain `git merge` of the
-format commit had one conflict; this recipe had none, and `git diff` against
-the merged result was exactly the branch's own two edits. `-X ours` also
-settles a real conflict on your side without asking, so read the last
-command's output before you push. Do not rebase the branch over the format
-commit by hand.
+Why `-X ours` is safe in that merge and only there: after the format commit your
+branch and `$FMT` come from the same code (`$FMT^`) and the formatter has
+run on both, so the only lines on which they disagree are lines you changed.
+"Ours" keeps your formatted version of your own change. Used on a merge of
+`origin/main` it would also throw away main's real changes, so the last merge
+is a plain one. Do not rebase the branch over the format commit: each of its
+commits would conflict with the formatting separately.
 
 Integration tests **skip and pass** when `hc` (or for some, `python3` or
 `script`) is missing, unless `BG_REQUIRE_HC` is on (non-empty and not `0`): then the skip is a
