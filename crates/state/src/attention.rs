@@ -232,8 +232,9 @@ impl Until {
 }
 
 /// [`Until::TurnEnd`]'s memory: the turn markers of the first read, and
-/// whether a read showed `working`. No clock is compared: a report's time
-/// is another machine's.
+/// whether a read showed `working`. No time is compared with this
+/// machine's clock: a report's time is the terminal's machine's, compared
+/// only with `bg.turn`, written there too.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TurnEnd {
     first: Option<Marks>,
@@ -273,9 +274,15 @@ impl TurnEnd {
             }
             Shown::Blocked | Shown::Done => true,
             // A turn ran since the first read: one read showed it, hc
-            // counted a `working` that ended, a hook saw one begin, or a
-            // new `done` came (turned into `waiting` or `idle`).
-            _ => self.ran || now.hc_turn > first.hc_turn || now.turn_began > first.turn_began || (now.done_ms.is_some() && now.done_ms != first.done_ms),
+            // counted a `working` that ended, a hook saw one begin and the
+            // report shown is newer than that, or a new `done` came
+            // (turned into `waiting` or `idle`). A newer `bg.turn` alone
+            // is a turn beginning: after an interrupt the hook's `working`
+            // isn't rewritten, so hc's older `idle` is still shown.
+            _ => {
+                let began = now.turn_began > first.turn_began && now.turn_began.is_some_and(|t| f.report_since() > t);
+                self.ran || now.hc_turn > first.hc_turn || began || (now.done_ms.is_some() && now.done_ms != first.done_ms)
+            }
         }
     }
 }
@@ -904,6 +911,36 @@ mod tests {
         // A turn too short for any read to show `working`: hc counted it.
         let before = world([program(agent("t1", HState::Working, NOW - 500), HState::Idle, NOW - 900, 1)]);
         assert_eq!(turn_end(&[before, interrupted]), [false, true]);
+    }
+
+    /// The review of 4.4: after an interrupt the hook still says `working`
+    /// and hc's newer `idle` is shown. The next prompt's
+    /// `UserPromptSubmit` leaves that report alone but moves `bg.turn`; a
+    /// turn beginning isn't one ending, until hc says `working` and then
+    /// not.
+    #[test]
+    fn a_turn_beginning_after_an_interrupt_doesnt_end_the_default_wait() {
+        let interrupted = |turn_began: u64, st: HState, ms: u64, hc_turn: u64| {
+            world([program(Facts { turn_began: Some(turn_began), ..agent("t1", HState::Working, NOW - 900) }, st, ms, hc_turn)])
+        };
+        let before = interrupted(NOW - 900, HState::Idle, NOW - 800, 2);
+        let submitted = interrupted(NOW - 300, HState::Idle, NOW - 800, 2);
+        assert_eq!(attention(&submitted, &a("t1"), NOW).state, Shown::Idle);
+        let working = interrupted(NOW - 300, HState::Working, NOW - 200, 2);
+        let ended = interrupted(NOW - 300, HState::Idle, NOW - 10, 3);
+        assert_eq!(turn_end(&[before.clone(), submitted.clone(), working, ended.clone()]), [false, false, false, true]);
+        // hc counted it, though no read showed `working`.
+        assert_eq!(turn_end(&[before, submitted, ended]), [false, false, true]);
+    }
+
+    /// A turn no read showed, known only from hooks (`bgr status working`,
+    /// then `idle`): `bg.turn` moved, and the report shown is newer.
+    #[test]
+    fn a_hook_turn_no_read_showed_ends_the_default_wait() {
+        let idle = |turn_began: u64, ms: u64| world([Facts { turn_began: Some(turn_began), ..agent("t1", HState::Idle, ms) }]);
+        assert_eq!(turn_end(&[idle(NOW - 900, NOW - 800), idle(NOW - 300, NOW - 10)]), [false, true]);
+        // The report from the moment the turn began: that's its start.
+        assert_eq!(turn_end(&[idle(NOW - 900, NOW - 800), idle(NOW - 300, NOW - 300)]), [false, false]);
     }
 
     #[test]

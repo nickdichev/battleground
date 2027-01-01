@@ -233,8 +233,12 @@ that was running when the wait began, or began after, has ended, whatever it
 shows then: `idle` after an interrupted turn (Esc fires no `Stop` hook, and
 hc's status says `idle`), `waiting` on workers or a declaration. A turn is
 seen to run by a read that shows `working`, or, for one no read caught, by
-hc's `turn` going up, a newer `bg.turn`, or a newer `done` report; no clocks
-are compared. An ended terminal is still an error (exit 1).
+hc's `turn` going up, a newer `done` report, or a newer `bg.turn` with a
+report newer than it. A newer `bg.turn` alone is a turn beginning: after an
+interrupt, `UserPromptSubmit` moves it but leaves the hook's `working` as it
+was, so hc's `idle` is still shown. No time is compared with the waiting
+machine's clock (the report's and `bg.turn`'s are both the terminal's
+machine's). An ended terminal is still an error (exit 1).
 
 ## The Claude hooks
 
