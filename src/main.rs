@@ -16,6 +16,13 @@ actions!(battleground, [Quit]);
 use canvas::CanvasView;
 
 fn main() {
+    // Screenshots run a named scene (or the stress test): refuse before
+    // anything starts rather than open a window that does nothing.
+    #[cfg(feature = "screenshot")]
+    if std::env::var_os("BG_SHOT_DIR").is_some() && std::env::var_os("BG_SHOT_SCENE").is_none() && std::env::var_os("BG_STRESS").is_none() {
+        eprintln!("BG_SHOT_DIR is set but BG_SHOT_SCENE is not: name a scene (the arms of `scene_step` in src/canvas.rs), or set BG_STRESS=N");
+        std::process::exit(2);
+    }
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         // open_window is async in gpui 0.3: the handle arrives when the task resolves.
@@ -67,8 +74,6 @@ fn main() {
                         screenshot::run_scene(window, dir.into(), scene, cx);
                     } else if std::env::var("BG_STRESS").is_ok() {
                         screenshot::run_stress(window, dir.into(), cx);
-                    } else {
-                        screenshot::run_demo(window, dir.into(), cx);
                     }
                 }
                 let _ = (window, cx);
@@ -85,35 +90,6 @@ mod screenshot {
     use gpui::{App, AppContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowHandle, point, px, size};
 
     use crate::canvas::CanvasView;
-
-    pub fn run_demo(window: WindowHandle<CanvasView>, dir: PathBuf, cx: &mut App) {
-        std::fs::create_dir_all(&dir).unwrap();
-        cx.spawn(async move |cx| {
-            let executor = cx.background_executor().clone();
-            let shots = [(2500, "01-initial"), (1200, "02-typed-moved-zoomed-out"), (600, "03-recalled-f1"), (600, "04-zoomed-in"), (600, "05-blocks-zoomed-out")];
-            for (step, (delay, name)) in shots.into_iter().enumerate() {
-                if step > 0 {
-                    window
-                        .update(cx, |view, window, cx| {
-                            let vp = window.viewport_size();
-                            view.demo_step(step, size(vp.width.into(), vp.height.into()), cx)
-                        })
-                        .unwrap();
-                }
-                executor.timer(Duration::from_millis(delay)).await;
-                window
-                    .update(cx, |_, window, _| {
-                        let img = window.render_to_image().expect("render_to_image");
-                        let path = dir.join(format!("{name}.png"));
-                        img.save(&path).unwrap();
-                        eprintln!("saved {}", path.display());
-                    })
-                    .unwrap();
-            }
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
-    }
 
     /// BG_SHOT_SCENE=name: let the canvas settle, then run the scene's steps
     /// (`CanvasView::scene_step`), saving a frame after each. Steps run until

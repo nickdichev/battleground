@@ -35,7 +35,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
-| App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | `/bin/zsh`, a pty |
+| App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
@@ -317,14 +317,14 @@ decision in `sync_node`, `save_layout`'s diff, and a test that fails when
 ### 5. Golden tests for terminal rendering (two days)
 
 Do not re-test Ghostty's parser; test this app's layer, from
-`TerminalSession::feed` to `frame()`. It needs a constructor without a pty
-(today every terminal test spawns a shell) and a `dump(frame) -> String`
+`TerminalSession::feed` to `frame()`, on `TerminalSession::offline` (a
+terminal with no pty behind it). It needs a `dump(frame) -> String`
 that prints the rows, then the style runs, cursor and selection:
 
 ```rust
 #[test]
 fn sgr_attributes() {
-    let mut s = TerminalSession::offline(40, 5);
+    let mut s = TerminalSession::offline(40, 5, 8., 17.).unwrap();
     s.feed(b"\x1b[1mbold\x1b[0m \x1b[4munder\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m");
     insta::assert_snapshot!(dump(&s.frame()));
 }

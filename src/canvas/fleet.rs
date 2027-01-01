@@ -1282,10 +1282,10 @@ impl CanvasView {
     fn open_spawn(&mut self, node_id: usize, addr: &NodeAddr, s: &Spawn, here_ok: bool, cx: &mut Context<Self>) {
         let Some(ni) = self.node_index(node_id) else { return };
         let pos = point(self.nodes[ni].pos.x, self.nodes[ni].pos.y + self.nodes[ni].size.height + 40.);
-        let Some((prog, args)) = s.argv.split_first() else {
+        if s.argv.is_empty() {
             self.status = format!("the spawn spec from {addr} has no argv");
             return;
-        };
+        }
         let argv = crate::remote::clean(&battleground_source::text::command(&s.argv));
         let resolved = self.spawn_machine(s);
         if resolved.is_none() && !here_ok {
@@ -1297,12 +1297,7 @@ impl CanvasView {
         let machine = resolved.unwrap_or(Machine::Local);
         let note = format!(" on {}: {argv}", if machine.is_local() { "this computer".to_string() } else { crate::remote::clean(&s.host) });
         if self.hc.is_none() {
-            // BG_NO_DAEMON: a terminal the app runs itself.
-            let id = self.next_id;
-            self.next_id += 1;
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.add_terminal(id, crate::remote::clean(&s.title), pos, (100, 28), prog, &args, cx);
-            self.status = format!("stepped in to {addr}{note} (no herdr-core: a terminal of the app's own)");
+            self.status = format!("not started: no herdr-core (not connected yet){note}");
             return;
         }
         let cwd = s.cwd.clone().filter(|d| !machine.is_local() || std::path::Path::new(d).is_dir());

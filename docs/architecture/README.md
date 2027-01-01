@@ -127,7 +127,7 @@ These are worth knowing before reading any one page.
 The crates of the design before herdr-core (`daemon`, `proto`, `hc` and `link`)
 were deleted (plan item 1.1); they are in git history.
 
-Live code that still knows about the old world: the `BG_NO_DAEMON` variable, and the
+Live code that still knows about the old world: the
 `command="ssh … battleground-daemon proxy"` host form in the config.
 
 `docs/spike-findings.md` and `docs/plan-state-layer.md` are history. The
