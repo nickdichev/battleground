@@ -50,6 +50,14 @@ fn agent_hook_command(m: &Machine, agent: &[String]) -> String {
     }
 }
 
+/// Whether a terminal whose program just ended has its pane closed: only with
+/// `on-exit="close"`, and only for a plain shell. An agent or a role stays as
+/// "exited", and so does a terminal with no record (missing is not proof it
+/// is a plain shell).
+fn closes_when_finished(on_exit: battleground_config::OnExit, rec: Option<&TerminalInfo>) -> bool {
+    on_exit == battleground_config::OnExit::Close && rec.is_some_and(|t| !st::attention::keeps_pane_when_exited(t))
+}
+
 /// The terminal the app starts for an agent: the same path as `bgr spawn`
 /// (hooks, the prompt's place, a worker's note and the resume record), inside
 /// the user's login shell, and a worker's parent named by id.
@@ -793,8 +801,7 @@ impl CanvasView {
                 // Its program ended (e.g. `exit` in a shell): a plain shell's pane goes,
                 // as ⌘W would. An agent's or a role's stays as "exited" until
                 // closed, and so does any when `terminal on-exit="keep"`.
-                let keeps = self.records.get(&addr).is_some_and(st::attention::keeps_pane_when_exited);
-                if crate::settings::get().on_exit == battleground_config::OnExit::Close && !keeps && self.terminal_node(&addr).is_some() {
+                if closes_when_finished(crate::settings::get().on_exit, self.records.get(&addr)) && self.terminal_node(&addr).is_some() {
                     self.close_terminal(addr, cx);
                 }
             }
@@ -966,11 +973,14 @@ impl CanvasView {
                         self.nodes[ni].size = self.grid_node_size(ni, c, r);
                     }
                 }
-                Output::Ended(_) => {
+                Output::Ended(x) => {
                     self.terminals[s].feed(&[]);
                     self.links.remove(addr);
                     if let Some(t) = self.records.get_mut(addr) {
                         t.state = "finished".into();
+                        // A late or missed `Finished`: keep what it said, fill the gaps.
+                        (t.exit_code, t.signal, t.reason, t.finished_ms) =
+                            (t.exit_code.or(x.exit_code), t.signal.or(x.signal), t.reason.take().or(x.reason), t.finished_ms.or(x.finished_ms));
                     }
                 }
             }
@@ -1939,6 +1949,56 @@ mod tests {
     #[test]
     fn the_app_refuses_an_empty_agent_command() {
         assert!(app_agent_spec(Machine::Local, vec![], "hi".into(), "agent-1".into(), "agent", None, None).is_err());
+    }
+
+    fn finished(argv: &[&str], role: Option<&str>) -> TerminalInfo {
+        let mut t = TerminalInfo {
+            addr: Addr::local("t1"),
+            name: None,
+            labels: Default::default(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: String::new(),
+            state: "finished".into(),
+            cols: 80,
+            rows: 24,
+            pid: None,
+            title: String::new(),
+            status: None,
+            status_ms: None,
+            foreground: None,
+            exit_code: Some(0),
+            signal: None,
+            reason: None,
+            keep: true,
+            created_ms: 0,
+            finished_ms: None,
+            parent: None,
+            die_with_parent: false,
+            turn: 0,
+            reported: false,
+            raw: Value::Null,
+        };
+        if let Some(r) = role {
+            t.labels.insert("bg.role".into(), r.into());
+        }
+        t
+    }
+
+    /// The `Finished` handler's one decision: only a known plain shell closes,
+    /// and only with `on-exit="close"`.
+    #[test]
+    fn a_finished_terminal_closes_only_as_a_known_plain_shell() {
+        use battleground_config::OnExit::{Close, Keep};
+        let shell = finished(&["/bin/zsh", "-l"], None);
+        let agent = finished(&["claude"], None);
+        let worker = finished(&["/bin/sh", "-c", "make"], Some("worker"));
+        assert!(closes_when_finished(Close, Some(&shell)));
+        assert!(!closes_when_finished(Close, Some(&agent)));
+        assert!(!closes_when_finished(Close, Some(&worker)));
+        assert!(!closes_when_finished(Close, None), "an unknown record is kept");
+        for r in [Some(&shell), Some(&agent), Some(&worker), None] {
+            assert!(!closes_when_finished(Keep, r));
+        }
     }
 
     /// A refresh says the machine's line now, and what to do when it is down.
