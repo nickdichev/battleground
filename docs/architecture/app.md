@@ -199,8 +199,7 @@ New terminals get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 ## Screenshots
 
 Built only with `--features screenshot`. With `BG_SHOT_DIR` set the window is
-a pop-up and one of two runners starts; with neither variable set the app
-refuses to start:
+a pop-up and one of two runners starts:
 
 - `BG_SHOT_SCENE=name`: `run_scene` loops `step = 0, 1, 2…` calling
   `CanvasView::scene_step(scene, step, viewport)`. Each step changes the view
@@ -209,6 +208,9 @@ refuses to start:
   `<dir>/<scene>-<step>-<name>.png`. A scene can ask for a real synthesized
   mouse drag.
 - `BG_STRESS=N`: N offline terminals fed colored lines every 16 ms, with frame timing.
+
+With `BG_SHOT_DIR` set but neither `BG_SHOT_SCENE` nor `BG_STRESS`, the app
+prints an error and exits with code 2 before it opens the window.
 
 There are about 45 scenes in one `match (scene, step)`. They print reports to
 stderr; **nothing is asserted**. Scenes create and delete real projects,
