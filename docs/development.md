@@ -160,14 +160,47 @@ Nothing is enforced today: there is no CI, no flake `checks` and no
 pre-commit hook. Run these by hand before a pull request.
 
 ```sh
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p battleground --features screenshot -- -D warnings   # the feature compiles different code
 cargo test --workspace                                # see testing.md
 ```
 
-**Do not run `cargo fmt`.** There is no `rustfmt.toml` and the code is not
-written to rustfmt's defaults: `cargo fmt` rewrites every file (about 3,100
-hunks). Match the surrounding style by hand.
+`cargo fmt --all --check` must pass; `cargo fmt --all` fixes it. The settings
+are in `rustfmt.toml`. The one commit that formatted the whole tree is listed
+in `.git-blame-ignore-revs`; to make `git blame` skip it, run once per clone:
+
+```sh
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
+
+`spikes/` is outside the workspace and stays unformatted.
+
+### Bringing an open branch over the formatting commit
+
+A branch made before item 2.2 conflicts with the format commit wherever it
+touched a line the formatter rewrote. Bring it over in steps, so that
+`-X ours` is used once, at the one point where the two sides differ by
+formatting alone. Run these in the branch, in the dev shell:
+
+```sh
+git fetch origin
+FMT=$(git show origin/main:.git-blame-ignore-revs | grep -v '^#' | head -n1)   # the format commit
+git merge $FMT^                    # main up to just before the format, with rustfmt.toml
+                                   #   real conflicts can happen here: resolve them by hand
+cargo fmt --all && git commit -am "Format branch"   # your branch, formatted the same way
+git merge -X ours $FMT             # your formatted code wins where only formatting differs
+git merge origin/main              # everything merged after the format; resolve by hand
+cargo fmt --all --check            # must pass; then clippy and tests
+```
+
+Why `-X ours` is safe in that merge and only there: after the format commit your
+branch and `$FMT` come from the same code (`$FMT^`) and the formatter has
+run on both, so the only lines on which they disagree are lines you changed.
+"Ours" keeps your formatted version of your own change. Used on a merge of
+`origin/main` it would also throw away main's real changes, so the last merge
+is a plain one. Do not rebase the branch over the format commit: each of its
+commits would conflict with the formatting separately.
 
 Integration tests **skip and pass** when `hc` (or for some, `python3` or
 `script`) is missing, unless `BG_REQUIRE_HC` is on (non-empty and not `0`): then the skip is a

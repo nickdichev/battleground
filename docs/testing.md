@@ -393,7 +393,7 @@ changes. No CI gate: shared runners are too noisy.
 
 | Job | Runner | Commands | Blocks merge |
 |---|---|---|---|
-| lint | macOS | `cargo clippy --workspace --all-targets --all-features -- -D warnings` (and `cargo fmt --check` once a format is committed) | yes |
+| lint | macOS | `cargo clippy --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --all --check` | yes |
 | test | macOS | `BG_REQUIRE_HC=1 cargo nextest run --workspace`; `cargo test --doc --workspace` | yes |
 | scenes compile | macOS | `cargo check -p battleground --features screenshot` | yes |
 | linux | Linux | `nix build .#bgr`; tests for the non-gpui crates | yes |
