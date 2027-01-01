@@ -188,8 +188,13 @@ How the two programs use it:
 
 Bounds, per source, in memory: 200 events per run; 256 runs with events and
 a trace; 7 days of history, and finished runs by the same cut (`Model::prune_history`:
-never a live run, one that ended inside the 7 days, or an agent's newest finished run); 100 decided items; 100 each of finished
+never a live run, one that ended inside the 7 days, an agent's newest finished run, or one whose trace a `run:<id>` join just kept, which `TRACED_RUNS` bounds); 100 decided items; 100 each of finished
 deployments, closed promotions and decided requests.
+
+The run bound has two edges. It reads the source's own timestamps: a run whose
+`ended_at` lies in the future is kept until the local clock reaches it. And
+"an agent's newest finished run" is counted per distinct agent name, declared
+or not, so a source that invents agent names grows `runs` by one each.
 
 ## Adding a source kind or node kind
 
