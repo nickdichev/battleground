@@ -169,6 +169,27 @@ Node keys inside a region's `nodes`:
 | `s/<source>/<path>` | A source's node |
 | anything else | Unknown: kept, drawn as a placeholder |
 
+A source widget's entry (`s/<source>/widget/<id>`, or the older
+`s/<source>/fleet`) carries, besides `x`, `y` and `placed`, its frame `w`,
+`h`, its `filter` and its pins, `items`: an object keyed by item path
+(`agent/x`, `item/7`), each `{x, y, at}`. `x` and `y` are an offset from the
+widget's corner, `at` is when it was pinned (ms). Rules:
+
+- A reader keeps at most 200 pins, skips one that is malformed or whose
+  path has an empty segment (the entry and its other pins stay usable), and
+  clamps positions.
+- `LayoutChange::ItemAt { path, at }` pins (`Some`) or unpins (`None`) one
+  item; `LayoutChange::ItemsCleared` removes all. They are queued with the
+  other layout changes, coalesced per path (a clear replaces every queued
+  pin), and **written together in one edit** (`ops::node_items`), so
+  arranging several items is one write. The time is read once before the
+  edit and passed in, so a retry after a conflict writes the same pin.
+- Past 200 pins the oldest by `at` go (ties: by path), never one written in
+  that edit. Unknown fields on the entry and inside a pin survive.
+- `place` copies the whole entry, so pins survive a move between regions.
+- `Layout.items` (`crates/state/src/canvas.rs`) carries them to the app,
+  beside `w`, `h` and `filter`.
+
 A project is a region with `meta.kind = "project"`; a workspace joins it with
 `meta.project`.
 

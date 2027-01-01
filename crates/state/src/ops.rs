@@ -9,8 +9,10 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::Error;
+use std::collections::BTreeSet;
+
 use crate::doc::{self, Entry, Kind, Rect};
+use crate::{Error, LayoutChange};
 
 /// A document as read: `version` 0 and `Null` when never written; `Null`
 /// at a later version when deleted.
@@ -257,6 +259,69 @@ pub fn node_layout(cur: Cur, key: &str, set: &Map<String, Value>) -> Edit<()> {
         } else {
             e.insert(k.clone(), v.clone());
         }
+    }
+    write(m, ())
+}
+
+/// `node.items(N, R, edits, ms)`: a source widget's pins. Applies the
+/// `ItemAt` and `ItemsCleared` in `edits`, in order (others are ignored),
+/// to the entry's `items`, and nothing else. A pin is `{x, y, at: ms}`:
+/// `ms` comes from the caller, so applying it again gives the same result.
+/// Past [`doc::MAX_ITEMS`] the oldest pins (by `at`, then by path) go, but
+/// never one this call pinned. A path with an empty segment is skipped.
+/// Fields a newer client wrote, on the entry and inside a pin, stay.
+/// N absent from R: nothing.
+pub fn node_items(cur: Cur, key: &str, edits: &[LayoutChange], ms: u64) -> Edit<()> {
+    if !cur.value.get("nodes").and_then(|n| n.get(key)).is_some_and(Value::is_object) {
+        return Edit::Keep(());
+    }
+    let mut m = doc::begin(Kind::Region, cur.value);
+    let e = nodes(&mut m).get_mut(key).and_then(Value::as_object_mut).expect("checked");
+    let before = e.get("items").cloned();
+    let mut mine: BTreeSet<&str> = BTreeSet::new();
+    for c in edits {
+        match c {
+            LayoutChange::ItemsCleared => {
+                e.remove("items");
+                mine.clear();
+            }
+            LayoutChange::ItemAt { path, at: Some((x, y)) } if doc::valid_item_path(path) && x.is_finite() && y.is_finite() => {
+                let items = doc::obj(e, "items");
+                let pin = items.entry(path.clone()).or_insert_with(|| Value::Object(Map::new()));
+                if !pin.is_object() {
+                    *pin = Value::Object(Map::new());
+                }
+                let p = pin.as_object_mut().expect("just made");
+                p.insert("x".into(), doc::clamp_pos(*x).into());
+                p.insert("y".into(), doc::clamp_pos(*y).into());
+                p.insert("at".into(), ms.min(doc::MAX_STAMP).into());
+                mine.insert(path);
+            }
+            LayoutChange::ItemAt { path, at: None } if doc::valid_item_path(path) => {
+                if let Some(items) = e.get_mut("items").and_then(Value::as_object_mut) {
+                    items.remove(path);
+                }
+                mine.remove(path.as_str());
+            }
+            _ => {}
+        }
+    }
+    if let Some(items) = e.get_mut("items").and_then(Value::as_object_mut) {
+        let over = items.len().saturating_sub(doc::MAX_ITEMS);
+        if over > 0 {
+            let mut old: Vec<(u64, String)> =
+                items.iter().filter(|(k, _)| !mine.contains(k.as_str())).map(|(k, v)| (v.get("at").and_then(Value::as_u64).unwrap_or(0), k.clone())).collect();
+            old.sort();
+            for (_, k) in old.into_iter().take(over) {
+                items.remove(&k);
+            }
+        }
+        if items.is_empty() {
+            e.remove("items");
+        }
+    }
+    if e.get("items") == before.as_ref() {
+        return Edit::Keep(());
     }
     write(m, ())
 }
@@ -731,6 +796,50 @@ mod tests {
         keeps_unknown(&v);
         assert_eq!(v["nodes"]["t/a/t1"], json!({"x": 7, "y": 2, "placed": 5, "glow": true, "cols": 90}));
         assert!(matches!(node_layout(Cur::new(3, &r), "t/a/t9", &map(json!({"x": 7}))), Edit::Keep(())));
+
+        // Pins: in place, twice-safe, everything else kept.
+        let w = json!({"bg": "region", "v": 1, "future": 1, "nodes": {"s/p/widget/a": {"x": 1, "y": 2, "placed": 5, "glow": true,
+            "items": {"agent/k": {"x": 1, "y": 1, "at": 3, "shape": "hex"}}}}});
+        let at = |p: &str, xy: Option<(f64, f64)>| LayoutChange::ItemAt { path: p.into(), at: xy };
+        let two = [at("agent/k", Some((9.0, 8.0))), at("item/7", Some((1.0, 2.0)))];
+        let v = val(node_items(Cur::new(3, &w), "s/p/widget/a", &two, 50));
+        assert_eq!(v["nodes"]["s/p/widget/a"]["items"]["agent/k"], json!({"x": 9.0, "y": 8.0, "at": 50, "shape": "hex"}));
+        assert_eq!(v["nodes"]["s/p/widget/a"]["items"]["item/7"], json!({"x": 1.0, "y": 2.0, "at": 50}));
+        assert_eq!((v["future"].clone(), v["nodes"]["s/p/widget/a"]["glow"].clone()), (json!(1), json!(true)));
+        again(&v, |c| node_items(c, "s/p/widget/a", &two, 50));
+        // Unpin: the other pin stays; twice is the same.
+        let u = val(node_items(Cur::new(3, &v), "s/p/widget/a", &[at("agent/k", None)], 60));
+        assert!(u["nodes"]["s/p/widget/a"]["items"].get("agent/k").is_none() && u["nodes"]["s/p/widget/a"]["items"].get("item/7").is_some());
+        again(&u, |c| node_items(c, "s/p/widget/a", &[at("agent/k", None)], 60));
+        // Empty segments and non-numbers are refused; an unknown widget is left alone.
+        for bad in ["", "a//b", "/a", "a/"] {
+            assert!(matches!(node_items(Cur::new(3, &w), "s/p/widget/a", &[at(bad, Some((1.0, 1.0)))], 5), Edit::Keep(())), "{bad:?}");
+        }
+        assert!(matches!(node_items(Cur::new(3, &w), "s/p/widget/a", &[at("a/b", Some((f64::NAN, 1.0)))], 5), Edit::Keep(())));
+        assert!(matches!(node_items(Cur::new(3, &w), "s/p/widget/zz", &[at("a/b", Some((1.0, 1.0)))], 5), Edit::Keep(())));
+        // Cleared: `items` gone, the rest kept; a pin after it in the same write stays.
+        let c = val(node_items(Cur::new(3, &w), "s/p/widget/a", &[LayoutChange::ItemsCleared], 5));
+        assert_eq!(c["nodes"]["s/p/widget/a"], json!({"x": 1, "y": 2, "placed": 5, "glow": true}));
+        again(&c, |c| node_items(c, "s/p/widget/a", &[LayoutChange::ItemsCleared], 5));
+        let c = val(node_items(Cur::new(3, &w), "s/p/widget/a", &[LayoutChange::ItemsCleared, at("n/1", Some((0.0, 0.0)))], 5));
+        assert_eq!(c["nodes"]["s/p/widget/a"]["items"], json!({"n/1": {"x": 0.0, "y": 0.0, "at": 5}}));
+        // The cap: the oldest by `at` goes, ties by path; never one written now.
+        let mut full = Map::new();
+        for i in 0..doc::MAX_ITEMS {
+            full.insert(format!("a/{i:03}"), json!({"x": 0, "y": 0, "at": 100 + (i as u64 % 2)}));
+        }
+        let f = json!({"bg": "region", "v": 1, "nodes": {"w": {"placed": 1, "items": full}}});
+        let v = val(node_items(Cur::new(3, &f), "w", &[at("new/1", Some((1.0, 1.0)))], 1));
+        let items = v["nodes"]["w"]["items"].as_object().unwrap();
+        assert_eq!(items.len(), doc::MAX_ITEMS);
+        assert!(items.contains_key("new/1"), "the new pin is kept although it is the oldest");
+        assert!(!items.contains_key("a/000") && items.contains_key("a/001"), "at 100 before 101, then by path");
+        again(&v, |c| node_items(c, "w", &[at("new/1", Some((1.0, 1.0)))], 1));
+        // Several in one write, all kept.
+        let batch: Vec<LayoutChange> = (0..3).map(|i| at(&format!("b/{i}"), Some((i as f64, 0.0)))).collect();
+        let v = val(node_items(Cur::new(3, &f), "w", &batch, 1));
+        let items = v["nodes"]["w"]["items"].as_object().unwrap();
+        assert!(items.len() == doc::MAX_ITEMS && (0..3).all(|i| items.contains_key(&format!("b/{i}"))));
 
         // Drop is conditional on the stamp.
         assert!(matches!(node_drop(Cur::new(3, &r), "t/a/t1", 4), Edit::Keep(())));
