@@ -4,7 +4,7 @@
 //! [`clean_text`] for multi-line text such as a mail body).
 
 use battleground_harness::Source;
-use battleground_hcclient::{Addr, Machine, TerminalInfo};
+use battleground_hcclient::{Addr, Machine, TerminalInfo, id_shaped};
 use battleground_state::{Access, Attention, Canvas, CardView, Mail, NodeView, NodeWhat, RegionKey, RegionView, WaitingOn, Why, clean, invisible};
 use serde_json::{Value, json};
 
@@ -161,7 +161,7 @@ pub fn mail_json(m: &Mail) -> Value {
 pub fn format_mail(mail: &[Mail]) -> String {
     let mut out = String::new();
     for m in mail {
-        let to = if crate::ctx::is_terminal_id(&m.address) { String::new() } else { format!(" (to {})", clean(&m.address)) };
+        let to = if id_shaped(&m.address) { String::new() } else { format!(" (to {})", clean(&m.address)) };
         out.push_str(&format!("--- message {} from {}{to}\n", m.n, clean(&m.from_name)));
         for line in clean_text(m.body.trim_end()).lines() {
             out.push_str("  ");

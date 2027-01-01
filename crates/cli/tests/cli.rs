@@ -499,6 +499,56 @@ fn attention_status_and_declarations() {
 }
 
 #[test]
+fn ids_with_letters_are_addresses() {
+    let hc = need_hc!();
+    let c = Core::new("letters", hc);
+    // hc counts t1..t19, then t1b (no vowels, no `l`). Use up t1..t18.
+    for _ in 0..18 {
+        let out = c.hc(&["run", "--bg", "--rm", "--no-parent", "--json", "--", "/usr/bin/true"]);
+        assert!(out.status.success(), "hc run: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // A `bg.name` may look like an id (hc's own names may not): t19 is
+    // named like t1b's id, t1c like an id nothing has.
+    let decoy = c.spawn(&["--name", "t1b", "--", "/bin/sh", "-c", "echo i-am-the-decoy; exec cat"]);
+    assert_eq!(decoy, "t19");
+    let id = c.spawn(&["--name", "w1", "--", "/bin/sh", "-c", "echo i-am-t1b; exec cat"]);
+    assert_eq!(id, "t1b");
+    let other = c.spawn(&["--name", "t9z", "--", "/bin/sh", "-c", "echo i-am-t1c; exec cat"]);
+    assert_eq!(other, "t1c");
+    let ids: Vec<Value> = c.json(&["list"]).as_array().unwrap().iter().map(|t| t["id"].clone()).collect();
+    assert_eq!(ids, vec![json!("t19"), json!("t1b"), json!("t1c")], "oldest first");
+
+    // By id (read, type and kill start without a listing); the id wins
+    // over t19's name.
+    wait_for("output", || c.bgr(&["read", "t1b"]).contains("i-am-t1b"));
+    assert!(!c.bgr(&["read", "t1b"]).contains("i-am-the-decoy"));
+    c.bgr(&["type", "t1b", "typed-by-id", "--enter"]);
+    wait_for("echo", || c.bgr(&["read", "w1", "-n", "1"]).trim() == "typed-by-id");
+    assert_eq!(c.json(&["set", "t1b", "--role", "worker"])["id"], "t1b");
+    c.bgr(&["status", "done", "--on", "t1b"]);
+    assert!(c.run(&["wait", "t1b", "--timeout", "5"]).status.success());
+
+    // Mail by id is to that terminal: no "(to t1b)".
+    assert_eq!(c.json(&["mail", "send", "t1b", "by-id", "--via", "inbox"]).as_array().unwrap().len(), 1);
+    let text = c.bgr(&["mail", "read", "--on", "t1b"]);
+    assert!(text.contains("from user\n  by-id"), "{text}");
+    assert_eq!(c.bgr(&["mail", "read", "--on", "t19"]).trim(), "No new messages.");
+
+    // No terminal has id t9z: the name, for resolve and for mail alike.
+    wait_for("output", || c.bgr(&["read", "t9z"]).contains("i-am-t1c"));
+    assert_eq!(c.json(&["mail", "send", "t9z", "by-name", "--via", "inbox"])[0]["to"], "t1c");
+    // Neither an id nor a name: the id, as before.
+    let out = c.run(&["read", "t8z"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err(&out).contains("no terminal \"t8z\""), "{}", err(&out));
+
+    c.bgr(&["kill", "t1b"]);
+    assert_eq!(c.info("t19")["alive"], true);
+    // t1b is gone, so "t1b" is t19's name now.
+    assert!(c.bgr(&["read", "t1b"]).contains("i-am-the-decoy"));
+}
+
+#[test]
 fn mail_addressing_inbox_and_injection() {
     let hc = need_hc!();
     let c = Core::new("mail", hc);

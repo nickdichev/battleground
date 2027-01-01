@@ -240,7 +240,7 @@ mod sub;
 mod terminal;
 mod types;
 
-pub use addr::{Addr, Machine};
+pub use addr::{Addr, Machine, id_shaped};
 pub use battleground_transport::Backoff;
 #[doc(hidden)]
 pub use client::Stats;

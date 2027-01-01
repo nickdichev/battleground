@@ -92,6 +92,20 @@ impl fmt::Display for Addr {
     }
 }
 
+/// After `t` and a first digit 1-9, herdr-core writes a terminal's counter
+/// in these 30 symbols (no vowels, no `l`): `t1`..`t9`, `t10`..`t9z`,
+/// `t100`, ... So the 20th terminal is `t1b`.
+const ID_SYMBOLS: &[u8; 30] = b"0123456789bcdfghjkmnpqrstvwxyz";
+
+/// `t7`, `t2q`: shaped like a terminal id as herdr-core writes one (its
+/// `id_shaped`). hc reads such a string as an id, never as a name, and
+/// refuses it as a terminal's name; whether a terminal has that id only
+/// the core can say.
+pub fn id_shaped(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('t') else { return false };
+    rest.starts_with(|c: char| matches!(c, '1'..='9')) && rest.bytes().all(|b| ID_SYMBOLS.contains(&b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +123,17 @@ mod tests {
         assert_eq!(Machine::from_field(None), Machine::Local);
         assert_eq!(Machine::named("b").on(), Some("b"));
         assert_ne!(Machine::Local.to_string(), Machine::named("local").to_string());
+    }
+
+    #[test]
+    fn ids_are_a_digit_then_digits_and_consonants() {
+        // As herdr-core counts them: t1..t19, t1b (the 20th), t1z, t20, t9z, t100.
+        for id in ["t1", "t9", "t10", "t19", "t1b", "t1q", "t1z", "t20", "t2q", "t9z", "t100", "t9zz", "t65jk", "t9zzzzzzzzzz"] {
+            assert!(id_shaped(id), "{id}");
+        }
+        // Names hc allows, and other things that are not ids.
+        for not_id in ["", "t", "t0", "t01", "tb", "t1l", "t1a", "t1e", "T1", "t1B", "x1", "7", "tmp", "test", "todo", "t3po", "t2-x", "box/t7", "t7 "] {
+            assert!(!id_shaped(not_id), "{not_id}");
+        }
     }
 }

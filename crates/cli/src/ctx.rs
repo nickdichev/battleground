@@ -116,31 +116,18 @@ impl Ctx {
         }
     }
 
-    /// A terminal by "self", an address (`t7`, `box/t7`, `7`), or its name on
-    /// the `--host` machine.
+    /// A terminal by "self", an address (`t7`, `t2q`, `box/t7`, `7`), or its
+    /// name on the `--host` machine. See [`resolve_in`].
     pub fn resolve(&self, target: &str) -> Result<Addr> {
-        let target = target.trim();
-        if target == "self" {
-            return need_me();
-        }
-        if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(Addr::on(self.machine.clone(), format!("t{target}")));
-        }
-        if let Some(a) = Addr::parse(target) {
-            if target.contains('/') {
-                return Ok(a);
-            }
-            if is_terminal_id(target) {
-                return Ok(Addr::on(self.machine.clone(), a.id));
-            }
-        }
-        let terms = self.terminals()?;
-        let named: Vec<&TerminalInfo> = terms.iter().filter(|t| t.addr.machine == self.machine && t.is_live() && name_matches(t, target)).collect();
-        match named.as_slice() {
-            [one] => Ok(one.addr.clone()),
-            [] => bail!("no terminal {:?} on {}", state::clean(target), self.machine),
-            many => bail!("{} terminals are named {:?}; use an id ({})", many.len(), state::clean(target), many.iter().map(|t| t.addr.to_string()).collect::<Vec<_>>().join(", ")),
-        }
+        resolve_in(target, &self.machine, |a| self.has_id(a), || self.terminals())
+    }
+
+    /// Whether a terminal has `a`'s id, live or finished: one `get`, no
+    /// listing. Only hc's `not_found` says no; when the call fails another
+    /// way this can't tell, and says yes (the command's own call then
+    /// reports the failure).
+    pub fn has_id(&self, a: &Addr) -> bool {
+        !matches!(block(self.client.get(a)), Err(hc::Error::NotFound { .. }))
     }
 
     /// The record of `a`, read now.
@@ -261,9 +248,61 @@ fn test_hold_debug() {
     }
 }
 
-/// `t7`: a terminal id as hc writes it.
-pub fn is_terminal_id(s: &str) -> bool {
-    s.len() > 1 && s.starts_with('t') && s[1..].bytes().all(|b| b.is_ascii_digit())
+/// [`Ctx::resolve`] on `machine`. In order:
+///
+/// - `self`; a bare number (`7` is `t7`); `box/t7`: as written, nothing
+///   asked.
+/// - Shaped like an id (`t7`, `t2q`: [`hc::id_shaped`]): the terminal with
+///   that id if `has_id` says one has it, even when another is named so.
+///   Else a live terminal with that name (a `bg.name` may look like an id;
+///   hc's own names can't); else still the id, whose command then says it
+///   isn't there, as before.
+/// - Anything else: a live terminal with that name; none or several is an
+///   error.
+///
+/// `terms` is read only when a name must be looked up, so a command by id
+/// on a [`Start::Bare`] context lists nothing.
+fn resolve_in(target: &str, machine: &Machine, has_id: impl FnOnce(&Addr) -> bool, terms: impl FnOnce() -> Result<Vec<TerminalInfo>>) -> Result<Addr> {
+    let target = target.trim();
+    if target == "self" {
+        return need_me();
+    }
+    if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(Addr::on(machine.clone(), format!("t{target}")));
+    }
+    if let Some(a) = Addr::parse(target) {
+        if target.contains('/') {
+            return Ok(a);
+        }
+        if hc::id_shaped(target) {
+            let a = Addr::on(machine.clone(), a.id);
+            if has_id(&a) {
+                return Ok(a);
+            }
+            // A listing that leaves the machine out can't show a name.
+            let Ok(terms) = terms() else { return Ok(a) };
+            return match named(&terms, machine, target).as_slice() {
+                [one] => Ok(one.addr.clone()),
+                [] => Ok(a),
+                many => Err(several(many, target)),
+            };
+        }
+    }
+    let terms = terms()?;
+    match named(&terms, machine, target).as_slice() {
+        [one] => Ok(one.addr.clone()),
+        [] => bail!("no terminal {:?} on {}", state::clean(target), machine),
+        many => Err(several(many, target)),
+    }
+}
+
+/// The live terminals on `machine` called `name`.
+fn named<'a>(terms: &'a [TerminalInfo], machine: &Machine, name: &str) -> Vec<&'a TerminalInfo> {
+    terms.iter().filter(|t| &t.addr.machine == machine && t.is_live() && name_matches(t, name)).collect()
+}
+
+fn several(many: &[&TerminalInfo], name: &str) -> anyhow::Error {
+    anyhow!("{} terminals are named {:?}; use an id ({})", many.len(), state::clean(name), many.iter().map(|t| t.addr.to_string()).collect::<Vec<_>>().join(", "))
 }
 
 fn name_matches(t: &TerminalInfo, name: &str) -> bool {
@@ -367,5 +406,100 @@ mod tests {
         let (code, msg) = failure(&CallError::write(e));
         assert_eq!(code, 1);
         assert!(msg.contains("n is unreachable: hc is not installed on n") && msg.contains("hc machine update n") && msg.contains("nothing was sent"), "{msg}");
+    }
+
+    fn term(id: &str, name: &str) -> TerminalInfo {
+        TerminalInfo {
+            addr: Addr::local(id),
+            name: None,
+            labels: [("bg.name".to_string(), name.to_string())].into(),
+            argv: vec![],
+            cwd: String::new(),
+            state: "live".into(),
+            cols: 80,
+            rows: 24,
+            pid: Some(1),
+            title: String::new(),
+            status: None,
+            status_ms: None,
+            foreground: None,
+            exit_code: None,
+            signal: None,
+            reason: None,
+            keep: false,
+            created_ms: 0,
+            finished_ms: None,
+            parent: None,
+            die_with_parent: false,
+            turn: 0,
+            reported: false,
+            raw: serde_json::Value::Null,
+        }
+    }
+
+    fn no_listing() -> Result<Vec<TerminalInfo>> {
+        panic!("an address must not need a listing")
+    }
+
+    fn not_asked(a: &Addr) -> bool {
+        panic!("{a} isn't shaped like an id: hc must not be asked")
+    }
+
+    #[test]
+    fn ids_with_letters_are_addresses() {
+        let on = |m: &Machine, id: &str| Addr::on(m.clone(), id);
+        for m in [Machine::Local, Machine::named("box")] {
+            for id in ["t7", "t30", "t1q", "t2q", "t2v", "t9z", "t65jk"] {
+                let asked = std::cell::Cell::new(None);
+                let has = |a: &Addr| {
+                    asked.set(Some(a.clone()));
+                    true
+                };
+                assert_eq!(resolve_in(id, &m, has, no_listing).unwrap(), on(&m, id), "{id}");
+                assert_eq!(asked.take(), Some(on(&m, id)), "hc is asked on the --host machine");
+            }
+            // As before: a bare number, and another machine's address, as written.
+            assert_eq!(resolve_in(" 7 ", &m, not_asked, no_listing).unwrap(), on(&m, "t7"));
+        }
+        assert_eq!(resolve_in("box/t2q", &Machine::Local, not_asked, no_listing).unwrap(), on(&Machine::named("box"), "t2q"));
+    }
+
+    #[test]
+    fn names_that_only_look_like_ids_are_names() {
+        // hc allows these as names (a vowel, an `l`, a leading 0, no digit),
+        // so it is never asked about them.
+        let terms = || Ok(vec![term("t4", "test"), term("t5", "t1l"), term("t6", "t01"), term("t7", "todo"), term("t8", "t3po")]);
+        for (name, id) in [("test", "t4"), ("t1l", "t5"), ("t01", "t6"), ("todo", "t7"), ("t3po", "t8")] {
+            assert_eq!(resolve_in(name, &Machine::Local, not_asked, terms).unwrap(), Addr::local(id), "{name}");
+        }
+        let e = resolve_in("tmp", &Machine::Local, not_asked, terms).unwrap_err().to_string();
+        assert!(e.contains("no terminal \"tmp\" on this machine"), "{e}");
+    }
+
+    #[test]
+    fn an_id_beats_a_name_shaped_like_it() {
+        // t5's `bg.name` is "t2q", and terminal t2q exists: the id wins.
+        let terms = || Ok(vec![term("t5", "t2q"), term("t2q", "w")]);
+        assert_eq!(resolve_in("t2q", &Machine::Local, |_| true, no_listing).unwrap(), Addr::local("t2q"));
+        assert_eq!(resolve_in("w", &Machine::Local, not_asked, terms).unwrap(), Addr::local("t2q"));
+        // No terminal has id t2q: the name.
+        let terms = || Ok(vec![term("t5", "t2q"), term("t6", "w")]);
+        assert_eq!(resolve_in("t2q", &Machine::Local, |_| false, terms).unwrap(), Addr::local("t5"));
+    }
+
+    #[test]
+    fn an_id_nothing_has_stays_an_address() {
+        // Neither an id nor a name: the address, as before, so the command
+        // says "no terminal t2q" (and `wait`, `kill` keep their exit codes).
+        let terms = || Ok(vec![term("t5", "w")]);
+        for id in ["t7", "t2q"] {
+            assert_eq!(resolve_in(id, &Machine::Local, |_| false, terms).unwrap(), Addr::local(id), "{id}");
+        }
+        // A listing that fails (it left the --host machine out) can't show a name.
+        assert_eq!(resolve_in("t2q", &Machine::named("box"), |_| false, || Err(anyhow!("unlisted"))).unwrap(), Addr::on(Machine::named("box"), "t2q"));
+        // Two terminals with that name and no such id: say so.
+        let terms = || Ok(vec![term("t5", "t2q"), term("t6", "t2q")]);
+        let e = resolve_in("t2q", &Machine::Local, |_| false, terms).unwrap_err().to_string();
+        assert!(e.contains("2 terminals are named \"t2q\"; use an id (t5, t6)"), "{e}");
     }
 }
