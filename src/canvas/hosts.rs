@@ -699,6 +699,7 @@ impl CanvasView {
         self.run(cx, async move { s.cards(&m2, true).await }, move |v, r, _| {
             if let Ok(cards) = r {
                 v.card_data.insert(m, cards);
+                v.sync_archived_confirm();
                 v.canvas_dirty = true;
             }
         });

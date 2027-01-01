@@ -104,6 +104,15 @@ impl CanvasView {
         self.status = "Card deleted".into();
     }
 
+    /// Disarm the archived list's Delete if its card left the list (another
+    /// client restored or deleted it), so it can't come back armed.
+    pub(super) fn sync_archived_confirm(&mut self) {
+        let archived: Vec<CardRef> = self.archived_cards().into_iter().map(|c| c.card.clone()).collect();
+        if self.archived_confirm.keep_while(|c| archived.contains(c)) && self.status.starts_with("Deleting this card") {
+            self.status.clear();
+        }
+    }
+
     /// The agents panel's ARCHIVED section: each card with restore and delete.
     pub(super) fn render_archived(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let dim = theme::c(theme::t().text_faint);
