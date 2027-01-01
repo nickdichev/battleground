@@ -62,14 +62,57 @@ pub fn rows(models: &[(&str, &Model)]) -> Vec<AskRow> {
     out
 }
 
-/// An answer as lines to draw: each cleaned (the source's text is
-/// untrusted, and `clean` would drop the line breaks), blank lines dropped,
-/// and bounded so a 64 KiB answer costs no more to lay out than a short one.
-/// Counts characters, never bytes.
-pub fn answer_lines(answer: &str) -> Vec<String> {
-    const LINES: usize = 40;
-    const WIDTH: usize = 600;
-    answer.lines().take(LINES * 4).map(|l| clean(&l.chars().take(WIDTH).collect::<String>())).filter(|l| !l.trim().is_empty()).take(LINES).collect()
+/// The most rows of an answer that are built (64 KiB of ordinary text stays
+/// far under it); past it the last row says how many lines were left out.
+const ROWS: usize = 8000;
+
+/// An answer as rows to draw, each at most `cols` characters: every line
+/// cleaned (the source's text is untrusted, and `clean` would drop the line
+/// breaks), wrapped at a space where there is one, and a run of blank lines
+/// kept as one blank row so paragraphs stay apart. Counts characters, never
+/// bytes, and reads no more than 70 000 of them (the contract's 64 KiB).
+pub fn answer_rows(answer: &str, cols: usize) -> Vec<String> {
+    let cols = cols.max(8);
+    let mut out: Vec<String> = Vec::new();
+    let mut left = 0usize;
+    let text: String = answer.chars().take(70_000).collect();
+    for line in text.lines() {
+        if out.len() >= ROWS {
+            left += 1;
+            continue;
+        }
+        let line = clean(line);
+        let chars: Vec<char> = line.trim_end().chars().collect();
+        if chars.is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut start = 0;
+        while start < chars.len() {
+            let mut end = (start + cols).min(chars.len());
+            if end < chars.len() {
+                let window = chars.get(start..end).unwrap_or_default();
+                if let Some(p) = window.iter().rposition(|c| *c == ' ').filter(|p| *p > 0) {
+                    end = start + p + 1;
+                }
+            }
+            let row: String = chars.get(start..end).unwrap_or_default().iter().collect();
+            out.push(row.trim_end().to_string());
+            start = end;
+            while chars.get(start) == Some(&' ') {
+                start += 1;
+            }
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    if left > 0 {
+        out.push(format!("… {left} more lines not shown"));
+    }
+    out
 }
 
 /// An ask sent, waiting for its run.
@@ -198,14 +241,20 @@ impl CanvasView {
             self.status = format!("{} is off: not sent, your text is kept", clean(&row.source));
             return false;
         };
-        if let Status::Down { reason } = src.status() {
-            self.status = format!("{} is unreachable ({}): not sent, your text is kept", clean(&row.source), clean(&reason));
-            return false;
+        // Only a connected source takes a command: `Client::send` refuses
+        // the rest, and that refusal would arrive after the palette closed.
+        match src.status() {
+            Status::Connected => {}
+            s => {
+                self.status = format!("{} is {}: not sent, your text is kept", clean(&row.source), clean(&s.describe()));
+                return false;
+            }
         }
         let id = self.fleet.asks.start(&row.source, &row.agent, Instant::now());
         self.status = format!("Asking {} on {}…", row.agent, row.machine);
         let pending = src.action(&row.path, ACTION, json!({"message": text}));
         let row = row.clone();
+        let typed = text.to_string();
         self.run(cx, async move { pending.within(REPLY).await }, move |v, r, cx| {
             let what = format!("{} on {}", row.agent, row.machine);
             match r {
@@ -225,21 +274,39 @@ impl CanvasView {
                         }
                     }
                 }
+                // The source refused: nothing was queued, so the text comes back.
                 Ok(reply) => {
                     v.fleet.asks.forget(id);
-                    v.status = format!("{what} {}: {}", clean(&reply.status), clean(&reply.message));
+                    v.status = format!("{what} {}: {} (not sent, your text is kept)", clean(&reply.status), clean(&reply.message));
+                    v.reopen_ask(&row, &typed);
                 }
+                // It may have been queued: the text is not offered again, so
+                // it cannot be sent twice. The run will not open by itself.
                 Err(battleground_source::Error::Timeout) => {
                     v.fleet.asks.forget(id);
-                    v.status = format!("{what}: no reply in {} s; it may have happened", REPLY.as_secs());
+                    v.status = format!("{what}: no reply in {} s; it may have happened, so nothing was kept or resent: watch the agent for its run", REPLY.as_secs());
                 }
+                Err(e @ battleground_source::Error::MayHaveHappened(_)) => {
+                    v.fleet.asks.forget(id);
+                    v.status = format!("{what}: {}; nothing was kept or resent: watch the agent for its run", clean(&e.to_string()));
+                }
+                // Nothing was sent (down, or the source answered with an error).
                 Err(e) => {
                     v.fleet.asks.forget(id);
-                    v.status = format!("{what}: {}", clean(&e.to_string()));
+                    v.status = format!("{what}: {} (not sent, your text is kept)", clean(&e.to_string()));
+                    v.reopen_ask(&row, &typed);
                 }
             }
         });
         true
+    }
+
+    /// Put the ask line back with its text, after a reply that says nothing
+    /// was sent. Leaves whatever the user has open meanwhile alone.
+    fn reopen_ask(&mut self, row: &AskRow, text: &str) {
+        if self.palette.is_none() {
+            self.palette = Some(super::palette::Palette::asking_agent(row.clone(), None).with_text(text));
+        }
     }
 
     /// Open the runs that carry a pending ask's job id, pinned, and fly to
@@ -391,15 +458,28 @@ mod tests {
     }
 
     #[test]
-    fn answer_lines_are_clean_bounded_and_trimmed() {
-        assert_eq!(answer_lines("\n\nfirst\x1b[31m line\n\nsecond\n\n"), ["first[31m line", "second"]);
-        assert!(answer_lines("  \n ").is_empty());
-        // Multi-byte text is cut by characters, not bytes.
-        let long = "é".repeat(5000);
-        let l = answer_lines(&long);
-        assert_eq!((l.len(), l[0].chars().count()), (1, 600));
-        let many = "x\n".repeat(500);
-        assert_eq!(answer_lines(&many).len(), 40);
+    fn answer_rows_are_clean_wrapped_and_keep_paragraphs() {
+        assert_eq!(answer_rows("\n\nfirst\x1b[31m line\n\n\n\nsecond\n\n", 40), ["first[31m line", "", "second"]);
+        assert!(answer_rows("  \n ", 40).is_empty());
+        // Wrapped at a space when there is one.
+        assert_eq!(answer_rows("aaa bbb ccc ddd", 8), ["aaa bbb", "ccc ddd"]);
+        // Multi-byte text is cut by characters, not bytes, and none is lost.
+        let l = answer_rows(&"é".repeat(5000), 60);
+        assert!(l.iter().all(|r| r.chars().count() <= 60));
+        assert_eq!(l.iter().map(|r| r.chars().count()).sum::<usize>(), 5000);
+    }
+
+    #[test]
+    fn a_long_answer_is_all_there_and_bounded() {
+        // 64 KiB of ordinary text: every word is in the rows.
+        let text: String = (0..20000).map(|i| format!("w{i} ")).collect::<String>().chars().take(65536).collect();
+        let rows = answer_rows(&text, 58);
+        assert!(rows.len() > 1000 && rows.len() < ROWS);
+        assert_eq!(rows.join(" ").split_whitespace().count(), text.split_whitespace().count());
+        // Pathological short lines are capped, and the last row says so.
+        let rows = answer_rows(&"x\n".repeat(30000), 58);
+        assert_eq!(rows.len(), ROWS + 1);
+        assert!(rows.last().unwrap().contains("more lines not shown"));
     }
 
     #[test]

@@ -171,8 +171,7 @@ impl Palette {
         Palette { agents: list, asking: Some((Cmd::AskAgent, "Ask")), target: Some(row), ..Palette::default() }
     }
 
-    /// The same line with `text` typed (a screenshot scene's).
-    #[cfg(feature = "screenshot")]
+    /// The same line with `text` typed (a refused ask's, or a scene's).
     pub(super) fn with_text(mut self, text: &str) -> Palette {
         self.text = text.into();
         self
@@ -615,7 +614,8 @@ impl CanvasView {
         } else if p.picks_agent() {
             self.ask_pick_rows(p, cx)
         } else if p.asking.is_some() {
-            vec![div().text_color(dim).child("Enter to run · Esc to go back").into_any_element()]
+            let verb = if p.target.is_some() { "ask" } else { "run" };
+            vec![div().text_color(dim).child(format!("Enter to {verb} · Esc to go back")).into_any_element()]
         } else {
             let matches = p.matches();
             if matches.is_empty() {

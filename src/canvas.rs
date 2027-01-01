@@ -2294,8 +2294,8 @@ impl CanvasView {
                 std::thread::spawn(move || {
                     for _ in 0..100 {
                         if let Some(job) = st.jobs().last().and_then(|j| j["job_id"].as_str().map(String::from)) {
-                            let answer = "Checkout p99 went from 180 ms to 1.4 s at 14:10, when the payments-gateway pool dropped from 40 to 8 connections after the 14:08 config roll.\n\nEvidence: gateway wait time tracks the pool size; cms-web and search are flat.\nSuggested next step: roll the pool setting back, then check why the roll changed it.";
-                            battleground_source::fake::play_ask_run(&st, "o11y-triage", &job, "succeeded", Some(answer), std::time::Duration::from_millis(700));
+                            let answer = ask_scene_answer();
+                            battleground_source::fake::play_ask_run(&st, "o11y-triage", &job, "succeeded", Some(&answer), std::time::Duration::from_millis(700));
                             return;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -4770,4 +4770,27 @@ impl CanvasView {
         }
         out
     }
+}
+
+/// The `ask` scene's answer: well over what the answer box shows (about
+/// three thousand characters in paragraphs), so the shot shows the box saying
+/// there is more to scroll to.
+#[cfg(feature = "screenshot")]
+fn ask_scene_answer() -> String {
+    let mut s = String::from("Checkout p99 went from 180 ms to 1.4 s at 14:10, when the payments-gateway pool dropped from 40 to 8 connections after the 14:08 config roll.\n\n");
+    for (k, what) in [
+        "gateway wait time tracks the pool size",
+        "cms-web and search are flat",
+        "the retry rate doubled at 14:11",
+        "no deploy touched checkout itself",
+        "the 14:08 roll changed the pool key",
+        "staging never got the roll",
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.push_str(&format!("Evidence {}: {what}. The query was a 5 minute window around 14:10, grouped by service and pool, compared with the same window a week ago; nothing else moved by more than noise.\n\n", k + 1));
+    }
+    s.push_str("Suggested next step: roll the pool setting back, then check why the roll changed it.\n\nLast line: this is the end of the answer.");
+    s
 }
