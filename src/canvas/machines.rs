@@ -14,7 +14,7 @@
 //!   shell, which may be fish or nu) reads `/proc` on
 //!   Linux, `vm_stat`/`netstat`/`ps` on macOS, and `df` for the home
 //!   folder's disk. CPU and network are rates, so they need two samples.
-//!   The sidebar shows a CPU sparkline and memory percent per machine.
+//!   The sidebar shows [`rings`] per machine: CPU, memory and disk.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -402,6 +402,55 @@ pub fn sparkline(values: Vec<f32>, max: f32, slots: usize, color: Hsla) -> impl 
     .size_full()
 }
 
+/// The sidebar's rings gauge, across.
+pub const RINGS: f32 = 18.;
+
+/// Concentric rings, outermost first, each a faint track with an arc from
+/// twelve o'clock clockwise to its fraction, in its [`level_color`]. A
+/// `None` (not measured) is the track alone.
+pub fn rings(values: [Option<f32>; 3]) -> impl IntoElement {
+    const STROKE: f32 = 2.;
+    const PITCH: f32 = 2.75;
+    canvas(
+        |_, _, _| {},
+        move |b: Bounds<gpui::Pixels>, _, window: &mut Window, _| {
+            let (w, h): (f32, f32) = (b.size.width.into(), b.size.height.into());
+            let (cx, cy): (f32, f32) = (f32::from(b.origin.x) + w / 2., f32::from(b.origin.y) + h / 2.);
+            let at = |r: f32, turn: f32| {
+                let a = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                point(px(cx + r * a.cos()), px(cy + r * a.sin()))
+            };
+            let track = theme::c(theme::t().text_faint).opacity(0.22);
+            for (i, v) in values.iter().enumerate() {
+                let r = w.min(h) / 2. - STROKE / 2. - i as f32 * PITCH;
+                if r <= STROKE / 2. {
+                    break;
+                }
+                let circle: Vec<_> = (0..48).map(|k| at(r, k as f32 / 48.)).collect();
+                let mut path = gpui::PathBuilder::stroke(px(STROKE));
+                path.add_polygon(&circle, true);
+                if let Ok(p) = path.build() {
+                    window.paint_path(p, track);
+                }
+                let f = v.unwrap_or(0.).clamp(0., 1.);
+                if f <= 0. {
+                    continue;
+                }
+                // Long enough to be seen at 1%.
+                let f = f.max(0.03);
+                let steps = ((f * 48.).ceil() as usize).max(2);
+                let arc: Vec<_> = (0..=steps).map(|k| at(r, f * k as f32 / steps as f32)).collect();
+                let mut path = gpui::PathBuilder::stroke(px(STROKE));
+                path.add_polygon(&arc, f >= 1.);
+                if let Ok(p) = path.build() {
+                    window.paint_path(p, level_color(f));
+                }
+            }
+        },
+    )
+    .size_full()
+}
+
 /// Keys that work while the machine canvas covers the focused node and the
 /// selection: only ⌘ keys that go somewhere else (⌘T, ⌘K, ⌘J, ⌘1–⌘9, ⌘\, ⌘/,
 /// ⌘, ⌘Q, and the split keys ⌘D, ⌘⇧D, ⌘[, ⌘] and ⌘⇧W), without ⌃ or ⌥. The
@@ -513,38 +562,15 @@ impl CanvasView {
         self.board.open.is_some() && x >= self.sidebar_width()
     }
 
-    /// The sidebar's bit for a machine: a CPU sparkline and memory percent.
+    /// The sidebar's bit for a machine: [`rings`] for CPU (outside), memory
+    /// and the home disk (inside), once a sample has come in.
     pub(super) fn machine_meter(&self, m: &Machine) -> Option<AnyElement> {
         let st = self.board.stats.get(m)?;
         if st.cpu.is_empty() && st.mem.is_none() {
             return None;
         }
-        let cpu: Vec<f32> = st.cpu.iter().rev().take(12).rev().copied().collect();
-        let color = level_color(st.cpu_now().unwrap_or(0.));
-        let mem = st.mem.map(|(u, t)| u as f32 / t.max(1) as f32);
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .child(div().w(px(36.)).h(px(12.)).child(sparkline(cpu, 1., 12, color)))
-                .children(mem.map(|f| {
-                    div()
-                        .w(px(28.))
-                        .text_right()
-                        .text_style(TextSize::Caption)
-                        .text_color(if f >= 0.9 {
-                            rgb(theme::t().err)
-                        } else if f >= 0.8 {
-                            rgb(theme::t().warn)
-                        } else {
-                            rgb(theme::t().text_faint)
-                        })
-                        .child(format!("{:.0}%", f * 100.))
-                }))
-                .into_any_element(),
-        )
+        let frac = |v: Option<(u64, u64)>| v.map(|(u, t)| u as f32 / t.max(1) as f32);
+        Some(div().flex_none().size(px(RINGS)).child(rings([st.cpu_now(), frac(st.mem), frac(st.disk)])).into_any_element())
     }
 
     fn board_cards(&self, m: &Machine) -> Vec<(Option<Option<RegionKey>>, Card)> {

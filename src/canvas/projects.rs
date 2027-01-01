@@ -456,7 +456,10 @@ impl CanvasView {
                     d.child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if here { bright } else { soft }).child(name.clone()))
                         .when(needs > 0, |d| d.child(div().text_color(rgb(theme::t().err)).child(format!("● {needs}"))))
                         .when(terms > 0, |d| d.child(div().text_color(dim).child(format!("{terms}"))))
-                        .children(item.clone().map(|i| self.side_row_actions(i, group.clone(), Some(place.clone()), cx)))
+                        .child(match item.clone() {
+                            Some(i) => self.side_row_actions(i, group.clone(), Some(place.clone()), cx),
+                            None => Self::side_row_actions_gap(),
+                        })
                         .when(k < 9, |d| d.child(div().w(px(22.)).flex_none().text_size(px(10.)).text_color(dim).child(format!("⌘{}", k + 1))))
                 })
                 .when_some(item.clone(), |d, i| {
