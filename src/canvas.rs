@@ -25,6 +25,7 @@ use crate::ui::text::{TextSize, TextStyle as _};
 
 mod appearance;
 mod arrange;
+mod ask;
 mod attention;
 mod cardedit;
 mod cards;
@@ -2270,6 +2271,43 @@ impl CanvasView {
             // BG_SHOT_SCENE=fleetviz: the roster fake (in-process, playing),
             // reached over a websocket: the zoom levels, the HUD and a toast,
             // run nodes.
+            // BG_SHOT_SCENE=ask: ⌘K → Ask agent…: the list, the ask line, the
+            // run streaming (opened by the job id in the reply), the answer.
+            ("ask", 0) => {
+                self.show_sidebar = false;
+                self.sync_fleet();
+                self.fleet_shot_camera(1.0, None);
+                self.palette = None;
+                self.open_ask_picker();
+                Some(("list", 1500))
+            }
+            ("ask", 1) => {
+                let row = self.ask_rows().into_iter().find(|r| r.agent == "o11y-triage")?;
+                self.palette = Some(palette::Palette::asking_agent(row, None).with_text("why did checkout p99 jump at 14:10?"));
+                Some(("ask-line", 600))
+            }
+            ("ask", 2) => {
+                // Enter: the fake accepts with a job id; its run plays with
+                // that id, 0.7 s a step, and ends with an answer.
+                let row = self.ask_rows().into_iter().find(|r| r.agent == "o11y-triage")?;
+                let st = self.fleet.fake.as_ref()?.state.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        if let Some(job) = st.jobs().last().and_then(|j| j["job_id"].as_str().map(String::from)) {
+                            let answer = "Checkout p99 went from 180 ms to 1.4 s at 14:10, when the payments-gateway pool dropped from 40 to 8 connections after the 14:08 config roll.\n\nEvidence: gateway wait time tracks the pool size; cms-web and search are flat.\nSuggested next step: roll the pool setting back, then check why the roll changed it.";
+                            battleground_source::fake::play_ask_run(&st, "o11y-triage", &job, "succeeded", Some(answer), std::time::Duration::from_millis(700));
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+                let sent = self.send_ask(&row, "why did checkout p99 jump at 14:10?", cx);
+                self.palette = None;
+                eprintln!("ask sent: {sent}");
+                Some(("sent", 2500))
+            }
+            ("ask", 3) => Some(("streaming", 2500)),
+            ("ask", 4) => Some(("answer", 3500)),
             ("fleetviz", 0) => {
                 // The agents panel off: the fleet gets the window.
                 self.show_sidebar = false;

@@ -195,6 +195,8 @@ pub struct Fleet {
     /// The models changed or time moved on: compute `viz` before drawing.
     pub viz_dirty: bool,
     pub open_runs: Vec<OpenRun>,
+    /// Asks sent that wait for their run (`ask.rs`); the view's, not a pane's.
+    pub asks: super::ask::Asks,
     /// Runs seen running: one of them ending failed raises a toast.
     live: HashSet<NodeAddr>,
     pub toasts: Vec<Toast>,
@@ -285,6 +287,22 @@ impl CanvasView {
                     let url = f.url();
                     self.fleet.fake = Some(f);
                     self.fleet.sources.push(Arc::new(source::Client::start_on("desk", source::Endpoint::Url { url, token: None, bearer: false }, "queue", None)));
+                }
+            }
+            Ok("ask") => {
+                // The roster fake with ask control on, three agents askable,
+                // quiet (no background runs): the scene plays the ask's run.
+                use battleground_source::fake::{Control, FakeFleet, FakeState, fleet_model};
+                let state = FakeState::new(fleet_model(now_secs() as u64, 20261225));
+                state.set_control(Control::Ask);
+                for a in battleground_source::fake::roster_agents() {
+                    state.set_askable(&a.name, matches!(a.name.as_str(), "o11y-triage" | "pr-review-risk" | "o11y-observer"));
+                }
+                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
+                    let url = f.url();
+                    self.fleet.fake = Some(f);
+                    let make = move || Arc::new(source::Client::start("portal", source::Endpoint::Url { url: url.clone(), token: None, bearer: false })) as Arc<dyn Source>;
+                    self.fleet.makers.push(("portal".into(), Arc::new(make)));
                 }
             }
             Ok("fleetviz" | "widgets" | "widgets2") => {
@@ -409,6 +427,7 @@ impl CanvasView {
                     }
                     v.fleet_updates(&name, &batch, cx);
                     v.sync_fleet();
+                    v.follow_asks(&name, cx);
                     v.refetch_evicted(cx);
                     cx.notify();
                     true
@@ -455,6 +474,7 @@ impl CanvasView {
         self.fleet.live.retain(|a| a.source != name);
         self.fleet.backlog.retain(|a| a.source != name);
         self.fleet.open_runs.retain(|o| o.addr.source != name);
+        self.fleet.asks.drop_source(name);
         if self.fleet.pending_spawn.as_ref().is_some_and(|(_, a, _)| a.source == name) {
             self.fleet.pending_spawn = None;
         }
@@ -618,6 +638,7 @@ impl CanvasView {
     fn fleet_tick(&mut self, k: u64) -> bool {
         let before = self.fleet.toasts.len();
         self.fleet.toasts.retain(|t| t.at.elapsed() < TOAST);
+        self.fleet.asks.expire(Instant::now());
         if k.is_multiple_of(30) {
             self.fleet.tz_offset = local_offset();
             self.fleet.viz_dirty = true;

@@ -585,7 +585,10 @@ impl CanvasView {
             text::time(started + self.fleet.tz_offset as f64)[11..16].to_string() + if self.fleet.tz_offset == 0 { "Z" } else { "" }
         );
         let row_h = 18.;
-        let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. };
+        // An ask's answer sits under the trace; the trace gives it the room.
+        let answer = r.answer.as_deref().map(super::ask::answer_lines).filter(|l| !l.is_empty());
+        let answer_h = if answer.is_some() { ANSWER_H + 10. } else { 0. };
+        let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. } - answer_h;
         let rows = ((trace_h / row_h) as usize).max(3);
         let mut shown: Vec<&battleground_source::Event> = events.map(|ev| ev.iter().rev().take(rows).collect()).unwrap_or_default();
         shown.reverse();
@@ -649,7 +652,24 @@ impl CanvasView {
                         }))
                     })
                     .children(trace_rows),
-            );
+            )
+            .children(answer.map(|lines| {
+                let note = if r.answer_truncated == Some(true) { " · cut short by the source" } else { "" };
+                div()
+                    .mt(u(10.))
+                    .flex_none()
+                    .h(u(ANSWER_H))
+                    .bg(c(pal::panel2()))
+                    .rounded(u(8.))
+                    .px(u(10.))
+                    .py(u(7.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(2.))
+                    .overflow_hidden()
+                    .child(mono(TextSize::Caption, pal::dim()).child(format!("answer{note}")))
+                    .children(lines.into_iter().map(|l| mono(TextSize::Body, pal::text()).whitespace_normal().child(l)))
+            }));
 
         // Right: meters, actions, the command, the note.
         let meter = |k: &str, v: AnyElement| {
@@ -1154,6 +1174,9 @@ fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
 }
 
 #[allow(dead_code, reason = "keeps FAR and NEAR referenced")]
+/// The answer box under a run's trace, in world units.
+const ANSWER_H: f32 = 190.;
+
 const _ZOOMS: (f32, f32) = (FAR, NEAR);
 
 /// The HUD's collapse / expand button.
