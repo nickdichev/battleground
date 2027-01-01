@@ -113,6 +113,15 @@ pub fn term_font() -> Font {
     .clone()
 }
 
+/// An OSC 8 hyperlink on screen: cells `start..end` of visible row `row`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub row: u16,
+    pub start: u16,
+    pub end: u16,
+    pub uri: String,
+}
+
 /// Everything needed to paint one terminal frame, as plain data
 /// (no libghostty handles), so it can move into a gpui paint closure.
 #[derive(Default)]
@@ -544,6 +553,49 @@ impl TerminalSession {
         Point::Viewport(Coordinate { x, y })
     }
 
+    // ----- links -----
+
+    /// The OSC 8 hyperlink under a grid-local point, if any: the run of cells
+    /// on that row that carry the same URI. The URI is the program's (outside
+    /// data): check it before opening it, and clean it before showing it.
+    pub fn link_at(&self, local: (f32, f32)) -> Option<Link> {
+        if local.0 < 0. || local.1 < 0. || self.cell_w <= 0. || self.cell_h <= 0. {
+            return None;
+        }
+        let (x, y) = ((local.0 / self.cell_w) as u32, (local.1 / self.cell_h) as u32);
+        if x >= self.cols as u32 || y >= self.rows as u32 {
+            return None;
+        }
+        let (x, row) = (x as u16, y as u16);
+        let uri = self.uri_at(x, row)?;
+        let mut start = x;
+        while start > 0 && self.uri_at(start - 1, row).as_deref() == Some(uri.as_str()) {
+            start -= 1;
+        }
+        let mut end = x + 1;
+        while end < self.cols && self.uri_at(end, row).as_deref() == Some(uri.as_str()) {
+            end += 1;
+        }
+        Some(Link { row, start, end, uri })
+    }
+
+    /// The hyperlink URI of one visible cell; `None` when it has none.
+    fn uri_at(&self, x: u16, y: u16) -> Option<String> {
+        let cell = self.term.grid_ref(Point::Viewport(Coordinate { x, y: y as u32 })).ok()?;
+        let mut buf = vec![0u8; 512];
+        let n = match cell.hyperlink_uri(&mut buf) {
+            Ok(n) => n,
+            // Long URIs: once more at the size it asks for, within reason.
+            Err(libghostty_vt::Error::OutOfSpace { required }) if required <= 64 * 1024 => {
+                buf.resize(required, 0);
+                cell.hyperlink_uri(&mut buf).ok()?
+            }
+            Err(_) => return None,
+        };
+        let uri = String::from_utf8_lossy(buf.get(..n)?).into_owned();
+        (!uri.is_empty()).then_some(uri)
+    }
+
     fn send_mouse(&mut self, action: mouse::Action, button: Option<mouse::Button>, local: (f32, f32), m: &Modifiers) {
         // In the pixel space the program was told about, so SGR-pixel mouse
         // reports (mode 1016, used by terminal-browser) land where you clicked.
@@ -811,6 +863,17 @@ pub fn cell_metrics(zoom: f32, window: &Window) -> CellMetrics {
         .map(|s| s.width)
         .unwrap_or(font_size * 0.6);
     CellMetrics { font_size, cell_w, line_h: font_size * line_height_factor() }
+}
+
+/// Underline a link (the one ⌘ is held over), in the cursor's color, which
+/// is the terminal's text color unless the program changed it.
+pub fn paint_link_underline(frame: &TermFrame, link: &Link, bounds: Bounds<Pixels>, zoom: f32, window: &mut Window) {
+    let CellMetrics { cell_w, line_h, .. } = cell_metrics(zoom, window);
+    let thick = (line_h / 14.).max(px(1.));
+    let origin = bounds.origin + point(px(padding() * zoom), px(padding() * zoom));
+    let at = origin + point(cell_w * link.start as f32, line_h * (link.row as f32 + 1.) - thick);
+    let width = cell_w * link.end.saturating_sub(link.start) as f32;
+    window.paint_quad(fill(Bounds::new(at, size(width, thick)), frame.cursor_color));
 }
 
 /// Paint a terminal frame into `bounds` at the given zoom.
@@ -1150,6 +1213,24 @@ mod tests {
         // Each wide char is its own segment; X lands in column 4.
         let x = line.segments.iter().find(|seg| seg.text.starts_with('X')).expect("X segment");
         assert_eq!(x.col, 4);
+    }
+
+    #[test]
+    fn osc8_links_are_found_under_the_pointer() {
+        let (mut s, rx) = zsh();
+        pump_until(&mut s, &rx, |t| !t.trim().is_empty());
+        // Straight into the emulator: "ab LINK cd" with LINK an OSC 8 link.
+        s.feed(b"\r\n\x1b[2Kab \x1b]8;id=1;https://example.com/x\x1b\\LINK\x1b]8;;\x1b\\ cd\r\n");
+        let text = screen_text(&mut s);
+        let row = text.lines().position(|l| l.starts_with("ab LINK cd")).expect("the line") as u16;
+        let at = |col: u16| ((col as f32 + 0.5) * s.cell_w, (row as f32 + 0.5) * s.cell_h);
+        let want = Some(Link { row, start: 3, end: 7, uri: "https://example.com/x".into() });
+        assert_eq!(s.link_at(at(3)), want);
+        assert_eq!(s.link_at(at(6)), want);
+        assert_eq!(s.link_at(at(1)), None);
+        assert_eq!(s.link_at(at(8)), None);
+        assert_eq!(s.link_at((-1., 0.)), None);
+        assert_eq!(s.link_at((1e6, 1e6)), None);
     }
 
     #[test]

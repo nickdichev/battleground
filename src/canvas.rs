@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla,
-    InputHandler, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    InputHandler, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size, UTF16Selection,
     Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
@@ -32,6 +32,7 @@ mod fleet;
 mod fleetviz;
 mod attention;
 mod hosts;
+mod links;
 mod machines;
 mod nav;
 mod nodemenu;
@@ -276,6 +277,10 @@ pub struct CanvasView {
     pending_keystroke: Option<Keystroke>,
     /// Uncommitted IME composition text.
     marked_text: Option<String>,
+    /// The terminal link ⌘ is held over (underlined; ⌘-click opens it).
+    link_hover: Option<links::LinkHover>,
+    /// The pointer's last window position, for a modifier change without a move.
+    pointer: Point<Pixels>,
     next_id: usize,
     /// The one connection, to this machine's herdr-core.
     hc: Option<Arc<Client>>,
@@ -536,6 +541,8 @@ impl CanvasView {
             scroll_accum: 0.,
             pending_keystroke: None,
             marked_text: None,
+            link_hover: None,
+            pointer: point(px(0.), px(0.)),
             next_id: 3,
             hc: None,
             state: None,
@@ -979,6 +986,10 @@ impl CanvasView {
             (Zone::Body, button) => {
                 if let Some(s) = self.session_of(i) {
                     let local = self.grid_local(i, world);
+                    if button == MouseButton::Left && self.click_link(i, local, &ev.modifiers, cx) {
+                        cx.notify();
+                        return;
+                    }
                     self.terminals[s].mouse_down(local, button, &ev.modifiers);
                     self.drag = Some(Drag::Terminal { index: i, button });
                 }
@@ -994,6 +1005,7 @@ impl CanvasView {
             cx.notify();
             return;
         }
+        self.hover_link(ev.position, &ev.modifiers, cx);
         let screen = self.local(ev.position);
         let world = self.camera.screen_to_world(screen);
         match self.drag {
@@ -1536,6 +1548,7 @@ impl CanvasView {
             NodeKind::Terminal { session } => {
                 // Its own text size: drawn at camera zoom × its scale.
                 let z = z * self.text_scale(i);
+                let link = self.link_hover.as_ref().filter(|h| h.node == self.nodes[i].id).map(|h| h.link.clone());
                 let t = &mut self.terminals[session];
                 if let Some(t) = t.title() {
                     title = t;
@@ -1550,7 +1563,7 @@ impl CanvasView {
                     .flex_1()
                     .w_full()
                     .relative()
-                    .cursor(if app_mouse { CursorStyle::Arrow } else { CursorStyle::IBeam })
+                    .cursor(if link.is_some() { CursorStyle::PointingHand } else if app_mouse { CursorStyle::Arrow } else { CursorStyle::IBeam })
                     .child(
                         canvas(
                             |_, _, _| {},
@@ -1565,6 +1578,9 @@ impl CanvasView {
                                     window,
                                     cx,
                                 );
+                                if let Some(l) = &link {
+                                    terminal::paint_link_underline(&frame, l, bounds, z, window);
+                                }
                                 if let Some((view, focus)) = input {
                                     // Register for text input (typing, IME, dead keys) while focused.
                                     let m = terminal::cell_metrics(z, window);
@@ -2007,6 +2023,7 @@ impl Render for CanvasView {
             .capture_any_mouse_down(cx.listener(Self::on_mouse_down_capture))
             .on_any_mouse_down(cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| this.hover_link(this.pointer, &ev.modifiers, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
@@ -2583,6 +2600,26 @@ impl CanvasView {
             }
             // BG_SHOT_SCENE=machine: terminals on two canvases, then this
             // machine's canvas with what runs there and its resource use.
+            ("links", 0) => {
+                self.show_minimap = false;
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 300., c.y - 200.)), cx);
+                Some(("start", 6000))
+            }
+            ("links", 1) => {
+                // A line with a link on it, and ⌘ held over the link.
+                let i = self.nodes.iter().rposition(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let s = self.session_of(i)?;
+                self.terminals[s].feed(b"\x1b[H\x1b[2J\x1b[2;1Hsee \x1b]8;;https://example.com/docs\x1b\\the docs\x1b]8;;\x1b\\ for more\r\n");
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.demo_fit_all(viewport);
+                self.link_hover = Some(links::LinkHover { node: id, link: terminal::Link { row: 1, start: 4, end: 12, uri: "https://example.com/docs".into() } });
+                self.status = "https://example.com/docs  ·  ⌘-click: your browser, ⌘⇧-click: a browser node".into();
+                Some(("hover", 800))
+            }
+            ("links", 2) => None,
             ("machine", 0) => {
                 self.show_minimap = false;
                 self.create_project("alpha".into(), cx);
