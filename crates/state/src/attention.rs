@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use battleground_harness::{self as harness, Source, State as HState, Status as HStatus};
+use battleground_harness::{self as harness, Harness as _, Source, State as HState, Status as HStatus};
 use battleground_hcclient::{Addr, Machine, TerminalInfo};
 
 use crate::labels::{self, Decl, Hook};
@@ -105,6 +105,28 @@ pub fn is_bare_shell(t: &TerminalInfo) -> bool {
     let name = name.rsplit('/').next().unwrap_or(name);
     let own = fg.argv == t.argv || (t.argv == LOGIN_SHELL && matches!(fg.argv.as_slice(), [_, l] if l == "-l"));
     t.pid == Some(fg.pid) && own && SHELLS.contains(&name)
+}
+
+/// Whether a terminal whose program ended keeps its pane, as "exited", until
+/// it is closed: one with a role (`bg.role`) or run by an agent program (its
+/// `argv[0]`, or the program in its foreground, is claimed by a specific
+/// harness). A plain shell is not: its pane closes when it exits. Decided
+/// from the record alone, so it gives the same answer after a restart.
+pub fn keeps_pane_when_exited(t: &TerminalInfo) -> bool {
+    let specific = |argv: &[String]| argv.first().is_some_and(|p| harness::for_argv(argv).name() != harness::GENERIC.name() && !p.is_empty());
+    t.labels.get(labels::ROLE).is_some_and(|r| !r.is_empty())
+        || specific(&t.argv)
+        || t.foreground.as_ref().is_some_and(|f| harness::for_foreground_program(&f.name, &f.argv).is_some())
+}
+
+/// What an ended terminal's pane says: how it ended, with the exit code or
+/// signal when hc knows it.
+pub fn exit_text(t: &TerminalInfo) -> String {
+    match (t.exit_code, t.signal) {
+        (Some(c), _) if c != 0 => format!("exited with code {c}"),
+        (_, Some(s)) => format!("ended by signal {s}"),
+        _ => "exited".to_string(),
+    }
 }
 
 /// Which signal on `t`'s own record says it is blocked, if any: hc's OSC
@@ -817,6 +839,63 @@ mod tests {
         let fg = t.foreground.as_mut().unwrap();
         fg.argv = vec!["/bin/zsh".into(), "-l".into()];
         assert!(!is_bare_shell(&t));
+    }
+
+    fn ended(argv: &[&str], fg: Option<&str>, role: Option<&str>) -> TerminalInfo {
+        let mut t = TerminalInfo {
+            addr: a("t1"),
+            name: None,
+            labels: Default::default(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: "/".into(),
+            state: "finished".into(),
+            cols: 80,
+            rows: 24,
+            pid: Some(5),
+            title: String::new(),
+            status: None,
+            status_ms: None,
+            foreground: fg.map(|n| battleground_hcclient::Foreground { pid: 5, name: n.into(), argv: vec![n.into()], cwd: "/".into() }),
+            exit_code: None,
+            signal: None,
+            reason: None,
+            keep: true,
+            created_ms: 0,
+            finished_ms: None,
+            parent: None,
+            die_with_parent: false,
+            turn: 0,
+            reported: false,
+            raw: serde_json::Value::Null,
+        };
+        if let Some(r) = role {
+            t.labels.insert(labels::ROLE.into(), r.into());
+        }
+        t
+    }
+
+    #[test]
+    fn an_ended_agent_or_role_keeps_its_pane_and_a_plain_shell_does_not() {
+        assert!(!keeps_pane_when_exited(&ended(&["/bin/zsh", "-l"], Some("-zsh"), None)));
+        assert!(!keeps_pane_when_exited(&ended(&["/bin/sh", "-c", "make"], None, None)));
+        assert!(!keeps_pane_when_exited(&ended(&["/bin/zsh"], Some("zsh"), Some(""))));
+        assert!(keeps_pane_when_exited(&ended(&["claude", "--model", "x"], None, None)));
+        assert!(keeps_pane_when_exited(&ended(&["/nix/store/x/bin/claude"], None, None)));
+        assert!(keeps_pane_when_exited(&ended(&["/bin/zsh", "-l"], Some(".claude-wrapped"), None)));
+        assert!(keeps_pane_when_exited(&ended(&["/bin/zsh", "-l"], Some("-zsh"), Some("worker"))));
+    }
+
+    #[test]
+    fn the_exit_text_says_how_it_ended() {
+        let mut t = ended(&["claude"], None, None);
+        assert_eq!(exit_text(&t), "exited");
+        t.exit_code = Some(0);
+        assert_eq!(exit_text(&t), "exited");
+        t.exit_code = Some(2);
+        assert_eq!(exit_text(&t), "exited with code 2");
+        t.exit_code = None;
+        t.signal = Some(9);
+        assert_eq!(exit_text(&t), "ended by signal 9");
     }
 
     #[test]

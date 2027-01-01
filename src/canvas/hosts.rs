@@ -784,14 +784,17 @@ impl CanvasView {
                     t.foreground = f;
                 }
             }
-            hc::Change::Finished(_) => {
+            hc::Change::Finished(x) => {
                 if let Some(t) = self.records.get_mut(&addr) {
                     t.state = "finished".into();
+                    (t.exit_code, t.signal, t.reason, t.finished_ms) = (x.exit_code, x.signal, x.reason, x.finished_ms);
                 }
                 self.canvas_dirty = true;
-                // Its program ended (e.g. `exit` in a shell): the pane goes, as
-                // ⌘W would, unless `terminal on-exit="keep"` keeps it to read.
-                if crate::settings::get().on_exit == battleground_config::OnExit::Close && self.terminal_node(&addr).is_some() {
+                // Its program ended (e.g. `exit` in a shell): a plain shell's pane goes,
+                // as ⌘W would. An agent's or a role's stays as "exited" until
+                // closed, and so does any when `terminal on-exit="keep"`.
+                let keeps = self.records.get(&addr).is_some_and(st::attention::keeps_pane_when_exited);
+                if crate::settings::get().on_exit == battleground_config::OnExit::Close && !keeps && self.terminal_node(&addr).is_some() {
                     self.close_terminal(addr, cx);
                 }
             }

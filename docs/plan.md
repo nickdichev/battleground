@@ -1,4 +1,4 @@
-# Plan: acting on the 2026-12-31 scan
+ **Done** too: `attention::keeps_pane_when_exited` (a role label, or an agent program in `argv` or the foreground) decides; the app closes only a plain shell on exit (`on-exit="keep"` still keeps all), and an exited pane says "exited with code N" / "ended by signal N" in its badge or placeholder. No `bgr` change: `bgr list` already shows `alive: false` |# Plan: acting on the 2026-12-31 scan
 
 The ordered work that follows from the decisions in
 [scan-2026-12-31.md](scan-2026-12-31.md). **Status: proposed, waiting for the
