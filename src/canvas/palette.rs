@@ -6,6 +6,7 @@ use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, pre
 
 use super::CanvasView;
 use super::arrange::Arrangement;
+use super::ask::{AskRow, Draft};
 use super::cardedit::Editing;
 use crate::theme;
 
@@ -57,6 +58,8 @@ pub enum Cmd {
     CloseSplit,
     OtherSplit,
     ColorScheme,
+    /// Pick an askable agent, then ask it one question (`ask.rs`).
+    AskAgent,
 }
 
 pub struct Entry {
@@ -108,6 +111,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::AskWidgetFilter, "Filter focused widget", "", None),
     e(Cmd::Settings, "Settings: sources, the fleet HUD and appearance", "⌘,", None),
     e(Cmd::ColorScheme, "Color scheme…", "", None),
+    e(Cmd::AskAgent, "Ask agent…", "", None),
     e(Cmd::RemoveExited, "Remove exited terminals", "", None),
     e(Cmd::ShowKeys, "Show all keys", "⌘/", None),
     e(Cmd::DeskOwnWords, "Answer focused decision in your own words", "w", Some("Your answer, in your words")),
@@ -139,6 +143,11 @@ pub struct Palette {
     /// Picking a color scheme (⌘K → Color scheme…): the one shown before,
     /// put back on Esc. The rows are schemes and moving over one shows it.
     schemes: Option<String>,
+    /// Picking an agent to ask (⌘K → Ask agent…): the rows, when there is
+    /// more than one and none is chosen yet.
+    agents: Option<Vec<AskRow>>,
+    /// The agent being asked: the ask line is for it.
+    target: Option<AskRow>,
     /// Keeps the cursor's row in view when the list scrolls.
     scroll: gpui::ScrollHandle,
 }
@@ -150,6 +159,63 @@ impl Palette {
 
     fn scheme_matches(&self) -> Vec<String> {
         crate::theme::names().into_iter().filter(|n| fuzzy(&self.query, n)).collect()
+    }
+
+    /// The list of agents to ask, open.
+    pub(super) fn picking_agent(rows: Vec<AskRow>) -> Palette {
+        Palette { agents: Some(rows), ..Palette::default() }
+    }
+
+    /// The ask line for `row`; `list` is the list Esc goes back to.
+    pub(super) fn asking_agent(row: AskRow, list: Option<Vec<AskRow>>) -> Palette {
+        Palette { agents: list, asking: Some((Cmd::AskAgent, "Ask")), target: Some(row), ..Palette::default() }
+    }
+
+    /// The same line with `text` typed (a refused ask's, or a scene's).
+    pub(super) fn with_text(mut self, text: &str) -> Palette {
+        self.text = text.into();
+        self
+    }
+
+    /// Esc on an ask line: back to the list, if there was one. The user
+    /// cleared this agent's question, so its kept draft goes too; another
+    /// agent's draft stays.
+    fn leave_ask_line(&mut self, draft: &mut Draft) {
+        if let Some(t) = &self.target {
+            draft.clear_for(t);
+        }
+        self.asking = None;
+        self.target = None;
+        self.text.clear();
+    }
+
+    /// ⌫ a character, ⌥⌫ a word, ⌘⌫ the whole line. Emptying an agent's ask
+    /// line clears that agent's kept draft, never another's.
+    fn backspace(&mut self, m: &gpui::Modifiers, draft: &mut Draft) {
+        let asking = self.asking.is_some();
+        let line = if asking { &mut self.text } else { &mut self.query };
+        if m.platform {
+            line.clear();
+        } else if m.alt {
+            let keep = line.trim_end().rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+            line.truncate(keep);
+        } else {
+            line.pop();
+        }
+        if !asking {
+            self.move_to(0);
+        } else if let Some(t) = self.target.as_ref().filter(|_| self.text.is_empty()) {
+            draft.clear_for(t);
+        }
+    }
+
+    /// Choosing from the agent list (no one chosen yet).
+    fn picks_agent(&self) -> bool {
+        self.agents.is_some() && self.target.is_none()
+    }
+
+    fn agent_matches(&self) -> Vec<AskRow> {
+        self.agents.iter().flatten().filter(|r| fuzzy(&self.query, &r.title)).cloned().collect()
     }
 
     fn len(&self) -> usize {
@@ -196,35 +262,22 @@ impl CanvasView {
             self.handle_scheme_key(ks, cx);
             return;
         }
+        if p.picks_agent() {
+            self.handle_agent_key(ks, cx);
+            return;
+        }
         let m = &ks.modifiers;
         if m.platform && ks.key == "k" {
             self.palette = None;
             return;
         }
         match ks.key.as_str() {
-            "escape" if p.asking.is_some() => {
-                p.asking = None;
-                p.text.clear();
-            }
+            // From an agent's ask line: back to the list, if there was one.
+            "escape" if p.asking.is_some() => p.leave_ask_line(&mut self.fleet.ask_draft),
             "escape" => self.palette = None,
             "up" => p.move_to(p.cursor.saturating_sub(1)),
             "down" => p.move_to((p.cursor + 1).min(p.len().saturating_sub(1))),
-            // ⌫ a character, ⌥⌫ a word, ⌘⌫ the whole line.
-            "backspace" => {
-                let asking = p.asking.is_some();
-                let line = if asking { &mut p.text } else { &mut p.query };
-                if m.platform {
-                    line.clear();
-                } else if m.alt {
-                    let keep = line.trim_end().rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-                    line.truncate(keep);
-                } else {
-                    line.pop();
-                }
-                if !asking {
-                    p.move_to(0);
-                }
-            }
+            "backspace" => p.backspace(m, &mut self.fleet.ask_draft),
             "v" if m.platform => {
                 let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
                 let t = one_line(&t);
@@ -236,7 +289,13 @@ impl CanvasView {
                 }
             }
             "enter" => {
-                if let Some((cmd, _)) = p.asking {
+                if let (Some((Cmd::AskAgent, _)), Some(row)) = (p.asking, p.target.clone()) {
+                    // Not sent (source down, nothing typed): the palette and the text stay.
+                    let text = p.text.clone();
+                    if self.send_ask(&row, &text, cx) {
+                        self.palette = None;
+                    }
+                } else if let Some((cmd, _)) = p.asking {
                     let text = std::mem::take(&mut p.text);
                     self.palette = None;
                     self.run_command(cmd, text, cx);
@@ -312,6 +371,86 @@ impl CanvasView {
         } else if let Some(name) = show {
             self.set_scheme(&name, false, cx);
         }
+    }
+
+    /// Keys while picking an agent to ask: type to filter (digits too, agent
+    /// names have them), ↑↓, Enter, Esc back to the commands.
+    fn handle_agent_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.palette else { return };
+        let m = &ks.modifiers;
+        match ks.key.as_str() {
+            "escape" => self.palette = None,
+            _ if m.platform && ks.key == "k" => self.palette = None,
+            "up" => p.move_to(p.cursor.saturating_sub(1)),
+            "down" => p.move_to((p.cursor + 1).min(p.agent_matches().len().saturating_sub(1))),
+            "backspace" => {
+                if m.platform {
+                    p.query.clear();
+                } else {
+                    p.query.pop();
+                }
+                p.move_to(0);
+            }
+            "v" if m.platform => {
+                let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
+                p.query.push_str(&one_line(&t));
+                p.move_to(0);
+            }
+            "enter" => {
+                if let Some(row) = p.agent_matches().get(p.cursor).cloned() {
+                    self.pick_agent(row);
+                }
+            }
+            _ if m.platform || m.control => {}
+            _ => {
+                let Some(ch) = ks.key_char.as_deref().filter(|c| !c.chars().any(char::is_control)) else { return };
+                p.query.push_str(ch);
+                p.move_to(0);
+            }
+        }
+    }
+
+    /// A row chosen: its ask line, with the list behind it.
+    fn pick_agent(&mut self, row: AskRow) {
+        let list = self.palette.as_mut().and_then(|p| p.agents.take());
+        self.palette = Some(Palette::asking_agent(row, list));
+    }
+
+    fn ask_pick_rows(&self, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme::t();
+        let dim = theme::c(t.text_faint);
+        let rows = p.agent_matches();
+        if rows.is_empty() {
+            return vec![div().text_color(dim).child("No matching agent").into_any_element()];
+        }
+        let mut out: Vec<AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(k, row)| {
+                let title = row.title.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .when(k == p.cursor, |d| d.bg(rgb(t.surface_hi)))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(t.surface_hi)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.pick_agent(row.clone());
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                    .into_any_element()
+            })
+            .collect();
+        out.push(div().px_2().pt_1().text_size(px(11.)).text_color(dim).child("Type to filter · Enter to choose · Esc to go back").into_any_element());
+        out
     }
 
     /// The scheme list's rows.
@@ -460,6 +599,7 @@ impl CanvasView {
                 p.move_to(at);
                 self.palette = Some(p);
             }
+            Cmd::AskAgent => self.open_ask_picker(),
             Cmd::DeskOwnWords | Cmd::DeskSendBack => self.desk_typed(cmd, text, cx),
             Cmd::DeployStagingCommit => self.deploy_typed(text, cx),
         }
@@ -471,14 +611,24 @@ impl CanvasView {
         let dim = theme::c(theme::t().text_faint);
         let input = match p.asking {
             _ if p.schemes.is_some() => div().flex().gap_2().child(div().text_color(accent).child("Color scheme:")).child(format!("{}▏", p.query)),
+            _ if p.picks_agent() => div().flex().gap_2().child(div().text_color(accent).child("Ask agent:")).child(format!("{}▏", p.query)),
+            // An ask line names its agent and machine: that gets a line of its
+            // own and the question wraps under it.
+            Some(_) if p.target.is_some() => {
+                let t = p.target.as_ref().map(|t| format!("Ask {} on {}:", t.agent, t.machine)).unwrap_or_default();
+                div().flex().flex_col().child(div().text_color(accent).child(t)).child(div().whitespace_normal().child(format!("{}▏", p.text)))
+            }
             Some((_, prompt)) => div().flex().gap_2().child(div().text_color(accent).child(format!("{prompt}:"))).child(format!("{}▏", p.text)),
             None if p.query.is_empty() => div().text_color(dim).child("Type a command, or press 1–9▏"),
             None => div().child(format!("{}▏", p.query)),
         };
         let rows = if p.schemes.is_some() {
             self.scheme_rows(p, cx)
+        } else if p.picks_agent() {
+            self.ask_pick_rows(p, cx)
         } else if p.asking.is_some() {
-            vec![div().text_color(dim).child("Enter to run · Esc to go back").into_any_element()]
+            let verb = if p.target.is_some() { "ask" } else { "run" };
+            vec![div().text_color(dim).child(format!("Enter to {verb} · Esc to go back")).into_any_element()]
         } else {
             let matches = p.matches();
             if matches.is_empty() {
@@ -575,6 +725,48 @@ mod tests {
         assert_eq!(one_line("https://example.com/a?b=1\n"), "https://example.com/a?b=1");
         assert_eq!(one_line("  a\r\nb\tc\u{1b}[0m "), "a b c[0m");
         assert_eq!(one_line("\n\n"), "");
+    }
+
+    fn agent(path: &str) -> AskRow {
+        AskRow { source: "portal".into(), path: path.into(), agent: path.into(), machine: "m".into(), title: path.into() }
+    }
+
+    /// A draft kept for agent/a, and an ask line open for `on` with text.
+    fn draft_and_line(on: &str) -> (Draft, Palette) {
+        let mut d = Draft::default();
+        d.keep(agent("agent/a"), "why?");
+        (d, Palette::asking_agent(agent(on), Some(vec![agent("agent/a"), agent("agent/b")])).with_text("hm"))
+    }
+
+    #[test]
+    fn only_the_drafts_own_ask_line_clears_it() {
+        // Esc on another agent's line keeps the draft; on its own it goes.
+        let (mut d, mut p) = draft_and_line("agent/b");
+        p.leave_ask_line(&mut d);
+        assert!(p.picks_agent() && p.text.is_empty());
+        assert_eq!(d.text(), Some("why?"));
+        let (mut d, mut p) = draft_and_line("agent/a");
+        p.leave_ask_line(&mut d);
+        assert!(d.text().is_none());
+        // Emptying another agent's line keeps it, by ⌫ or ⌘⌫.
+        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+        let (mut d, mut p) = draft_and_line("agent/b");
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        assert!(p.text.is_empty());
+        assert_eq!(d.text(), Some("why?"));
+        let (mut d, mut p) = draft_and_line("agent/b");
+        p.backspace(&cmd, &mut d);
+        assert_eq!(d.text(), Some("why?"));
+        // On its own line: a line not yet empty keeps it, an empty one clears it.
+        let (mut d, mut p) = draft_and_line("agent/a");
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        assert_eq!(d.text(), Some("why?"));
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        assert!(d.text().is_none());
+        let (mut d, mut p) = draft_and_line("agent/a");
+        p.backspace(&cmd, &mut d);
+        assert!(d.text().is_none());
     }
 
     #[test]
