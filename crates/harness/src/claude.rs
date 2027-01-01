@@ -4,7 +4,7 @@
 //!   to the user's settings), the prompt right after them, before the user's
 //!   flags (a variadic flag such as `--allowedTools a b` would swallow it).
 //!   The user's own `--settings` and `--append-system-prompt` are merged with
-//!   ours, not replaced: see [`merge_settings`] and [`Claude::launch`].
+//!   ours, not replaced: see `merge_settings` and `Claude::launch`.
 //! - Status: OSC 7501 (Claude Code 2.1.295+, herdr-core parses it) and hooks.
 //! - Resume: the SessionStart hook knows the session id; it becomes
 //!   `claude <flags> --resume <id>`. Claude Code 2.1.333 sends no OSC 7577
@@ -276,7 +276,7 @@ impl Harness for Claude {
     /// Battleground's hooks and note go in *with* the user's own flags.
     ///
     /// - `--settings`: ours is merged into the user's (file or inline JSON,
-    ///   either flag form) as [`merge_settings`] says. If the user's can't be
+    ///   either flag form) as `merge_settings` says. If the user's can't be
     ///   read (a missing file, not JSON) their flag is passed untouched, with
     ///   no hooks of ours (status and mail then come from the program's own
     ///   status only).
