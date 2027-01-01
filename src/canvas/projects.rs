@@ -42,7 +42,8 @@ pub fn camera_key(p: Option<&RegionKey>) -> String {
 
 pub(super) fn parse_camera(c: &Value) -> Option<Camera> {
     let (x, y, z) = (c["x"].as_f64()?, c["y"].as_f64()?, c["zoom"].as_f64()?);
-    (x.is_finite() && y.is_finite() && z.is_finite() && z > 0.).then(|| Camera { pos: gpui::point(x as f32, y as f32), zoom: (z as f32).clamp(0.05, 8.0) })
+    (x.is_finite() && y.is_finite() && z.is_finite() && z > 0.)
+        .then(|| Camera { pos: gpui::point(x as f32, y as f32), zoom: (z as f32).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM) })
 }
 
 /// The project a typed name means: exact (any case), else the first whose
@@ -517,6 +518,14 @@ impl CanvasView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_zoom_is_clamped_to_the_cameras_range() {
+        let z = |z: f64| parse_camera(&serde_json::json!({"x": 0.0, "y": 0.0, "zoom": z})).map(|c| c.zoom);
+        assert_eq!(z(0.07), Some(crate::camera::MIN_ZOOM));
+        assert_eq!(z(6.0), Some(crate::camera::MAX_ZOOM));
+        assert_eq!(z(1.5), Some(1.5));
+    }
 
     #[test]
     fn keys_round_trip_and_names_find_projects() {
