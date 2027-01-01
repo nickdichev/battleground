@@ -56,17 +56,17 @@ prints to stderr and exits 101, as before.
 ### Finding "self" and a target
 
 - "self" is `$HC_TERMINAL_ID`, which herdr-core sets in every terminal.
-- `Ctx::resolve` tries, in order: `self`; a bare number (`7` means `t7`); an
-  address with a slash (`box/t7`); then, for a string shaped like an id
-  (`hcclient::id_shaped`: `t`, a digit 1-9, then digits and consonants, as
-  herdr-core writes `t7` and `t2q`), the terminal with that id if one has
-  it (one `terminal.get`, no listing), else a live terminal with that name,
-  else still the id; otherwise a **name** (a live terminal whose `bg.name`
-  or hc name equals it; none or several is an error). An id beats a name.
-  hc refuses id-shaped names of its own, so only a `bg.name` can collide.
-- Mail has its own parser, which adds `role:R`, `tag:T` and `all`. A
-  plain id no terminal has is sent as a name, as `resolve` reads it
-  (`by_name_unless_id`).
+- `Ctx::resolve` (`resolve_in`) is the one resolver, and mail uses it too
+  (`mail_target`). In order: `self`; an address with a slash (`box/t7`); a
+  token that is exactly the id of a terminal on the machine (written like
+  an id, `hcclient::id_shaped`: `t`, a digit 1-9, then digits and
+  consonants; one `terminal.get`, no listing); otherwise a **name** (a live
+  terminal whose `bg.name` or hc name equals it; none or several is an
+  error). A bare number is a name, not `tN`. Mail adds `role:R`, `tag:T`
+  and `all` in front, and sends to the one terminal found.
+- `spawn --name` and `set --name` refuse a name equal to an existing id,
+  `self`, `all`, `*`, or holding `:` or `/` (`ctx::name_problem`), and warn
+  on stderr when a live terminal already has the name.
 
 ### Finding a project
 
@@ -275,7 +275,7 @@ one line on stderr starting `bgr: `. The terminal object, printed by `list`,
 | `source list --json` | An array of `{"name", "transport", "where", "status", "token", …}` |
 
 Field names with a history that callers may depend on: `attention.signal`
-values, `card.session`, a bare number meaning a terminal.
+values, `card.session`.
 
 ## Config
 

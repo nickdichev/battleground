@@ -347,8 +347,10 @@ fn spawn_list_read_type_set_card_kill() {
     wait_for("output", || c.bgr(&["read", "w1"]).contains("hello-from-w1"));
     c.bgr(&["type", "w1", "typed-in", "--enter"]);
     wait_for("echo", || c.bgr(&["read", "w1", "-n", "1"]).trim() == "typed-in");
-    // A bare number is still a terminal's number.
-    assert!(c.bgr(&["read", id.trim_start_matches('t')]).contains("hello-from-w1"));
+    // A bare number is not a terminal: ids are written in full.
+    let out = c.run(&["read", id.trim_start_matches('t')]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(c.bgr(&["read", &id]).contains("hello-from-w1"));
 
     let info = c.json(&["set", "w1", "--role", "orchestrator", "--tag", "lead", "--untag", "beads"]);
     assert_eq!(info["role"], "orchestrator");
@@ -552,6 +554,27 @@ fn ids_with_letters_are_addresses() {
     assert_eq!(c.info("t19")["alive"], true);
     // t1b is gone, so "t1b" is t19's name now.
     assert!(c.bgr(&["read", "t1b"]).contains("i-am-the-decoy"));
+
+    // Plan 3.1: no bare numbers; a name must be usable as a name.
+    let out = c.run(&["read", "19"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(err(&out).contains("no terminal \"19\""), "{}", err(&out));
+    for (bad, why) in [("t19", "id of a terminal"), ("self", "reserved"), ("all", "reserved"), ("a:b", "':' or '/'"), ("x/y", "':' or '/'")] {
+        let out = c.run(&["spawn", "--name", bad, "--", "/bin/cat"]);
+        assert_eq!(out.status.code(), Some(1), "spawn --name {bad}");
+        assert!(err(&out).contains(why), "{bad}: {}", err(&out));
+        let out = c.run(&["set", "t19", "--name", bad]);
+        assert_eq!(out.status.code(), Some(1), "set --name {bad}");
+        assert!(err(&out).contains(why), "{bad}: {}", err(&out));
+    }
+    assert_eq!(c.json(&["list"]).as_array().unwrap().len(), 2, "a refused spawn starts nothing");
+    // A duplicate name is allowed, with a warning; then the name is ambiguous, for read and mail alike.
+    c.spawn(&["--name", "dup", "--", "/bin/cat"]);
+    let out = c.run(&["set", "t19", "--name", "dup"]);
+    assert!(out.status.success() && err(&out).contains("already named \"dup\""), "{}", err(&out));
+    let read = err(&c.run(&["read", "dup"]));
+    let mail = err(&c.run(&["mail", "send", "dup", "x", "--via", "inbox"]));
+    assert!(read.contains("2 terminals are named \"dup\"") && mail.contains("2 terminals are named \"dup\""), "{read} / {mail}");
 }
 
 #[test]

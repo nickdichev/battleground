@@ -15,8 +15,11 @@ Workers
   bgr wait t7 --until idle,done   other states: working, waiting, blocked, done, idle, unknown
   bgr read t7 -n 40               its screen
   A terminal is its id (t7, t2q; box/t7 on machine box), its name, or "self".
-  An id beats a name; a name that looks like an id (t2q) works only while no
-  terminal has that id.
+  A token that is exactly a terminal's id is that terminal, else it is a
+  name; "7" is not "t7". A name can't be an existing id, "self", "all", "*",
+  or hold ":" or "/" (`spawn`/`set` refuse it, exit 1). A name two terminals
+  share is allowed, with a warning, but `read`, `mail send` etc. then refuse
+  it: use an id.
 
 If you are a worker
   When your task is done, or you are stuck, tell your parent in one line
