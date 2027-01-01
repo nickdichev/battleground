@@ -39,10 +39,10 @@ Checks for this phase: `cargo clippy --workspace --all-targets`,
 
 ### Found during phase 1
 
-Not fixed in phase 1; each fits a later phase.
+Not fixed in phase 1; each fits a later phase, except the archive note, which records a move already made.
 
 - **Phase 2 (clippy, 2.1):** the `scene_drag` field (`src/canvas.rs`) is never
-  read outside the `screenshot` feature, which is one of the 7 known warnings;
+  read outside the `screenshot` feature, which is one of the known clippy warnings (2.1);
   gate it with the scenes.
 - **Phase 2 (conventions):** after 1.1, `cargo tree --workspace --target all`
   still finds one tokio, through gpui's wasm-only `wasm-bindgen-futures`. It is
@@ -120,7 +120,6 @@ Each with a regression test that fails before the fix.
 | 3.7 | Source records vanish silently | Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
 | 3.8 | `Model::runs` grows for ever | Prune finished runs with the history |
 | 3.9 | Small ones, one pull request | Zoom clamp from `MIN_ZOOM`/`MAX_ZOOM`; `strip_prefix` in `watch.rs`; the CLI source test that skips itself and misses the isolation; the `401` token hint; `card_set` size check |
-| 3.10 | Ids that `bgr kill` and `bgr read` refuse | `bgr kill <id>` and `bgr read <id>` answer "no terminal on this machine" for some terminal ids that `bgr list` shows as alive on this machine (seen 2026-12-31 with t2b, t2c, t2d, t2j; t26 and t29 worked; the same terminals resolve by name). Not investigated. Investigate first; may be the same cause as 3.1 |
 
 ## Phase 4: decided behavior
 
