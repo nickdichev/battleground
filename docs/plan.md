@@ -67,7 +67,7 @@ Not fixed in phase 1; each fits a later phase, except the archive note, which re
 | 2.1 | Clippy clean (**finished**) | Fix the 6 warnings on `main` (they were 7 until 1.1 deleted a legacy crate; they include screenshot-only items to gate, a type alias, item orders and a test lint: list them with `cargo clippy --workspace --all-targets`). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs`. Done: both clippy commands pass with `-D warnings`. Five lints of the proposed block (`needless_pass_by_value`, `trivially_copy_pass_by_ref`, `unused_self`, `unnecessary_wraps`, `option_option`) had about 70 hits that change signatures, so they are `allow` in `[workspace.lints]` until phase 6 |
 | 2.2 | Format once (**finished**) | `rustfmt.toml` (`edition = "2024"`, `max_width = 180`, `use_small_heuristics = "Max"`), one commit that is only `cargo fmt --all`, its hash in `.git-blame-ignore-revs`. **Nothing else may be open when this lands.** Then remove "do not run `cargo fmt`" from `AGENTS.md`. **Finished:** the rule is gone; `cargo fmt --all --check` must pass, and `.git-blame-ignore-revs` lists the formatting commit |
 | 2.3 | Pin herdr-core | Package it the way the owner's Nix config does (`dotfiles/pkgs/herdr-core`: the release tarball from `releases.herdr.dev/core/<version>/`, installing `herdr-core` with an `hc` link), as `nix/herdr-core.nix` here at the same version, used by `devenv.nix` and the flake's checks. `BG_REQUIRE_HC=1` in the dev shell turns `need_hc!` into a failure; the same for missing `python3` and `script`. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` in the dev shell. **Finished:** the package is `nix/herdr-core.nix` (also `packages.<system>.herdr-core` in the flake); the flake `checks` that use it are item 2.4 |
-| 2.4 | Flake `checks` and `just check` (**finished**) | Below. After 2.1–2.3. **Finished:** `checks.<system>` for x86_64-linux, aarch64-linux and aarch64-darwin (`clippy`, `fmt`, `doc`, `test`, beside the packages `bgr` and `herdr-core` that `main` already made checks; on aarch64-darwin also the `battleground` package, `clippy-app`, `clippy-app-screenshot`, `test-app`), crane, dev profile. `just check`, `just lint`, `just test`. Sandbox answer: **no**, the herdr-core tests cannot run in a Nix build (below), so `test` runs the unit tests (less one that needs `/bin/ps`) and the herdr-core tests stay in `just test`. The darwin checks were built on the owner's Mac; the Linux ones only evaluated, with nixpkgs overridden (see [development.md](development.md#the-flake-checks)). Eight doc-link warnings fixed and `rustdoc::invalid_html_tags` allowed in `bgr` (its doc comments are `--help` text) so `doc` passes |
+| 2.4 | Flake `checks` and `just check` (**finished**) | Below. After 2.1–2.3. **Finished:** `checks.<system>` for x86_64-linux, aarch64-linux and aarch64-darwin (`clippy`, `fmt`, `doc`, `test`, beside the packages `bgr` and `herdr-core` that `main` already made checks; on aarch64-darwin also the `battleground` package, `clippy-app`, `clippy-app-screenshot`, `test-app`), crane, dev profile. `just check`, `just lint`, `just test`. Sandbox answer: **no**, the herdr-core tests cannot run in a Nix build (below), so `test` runs the unit tests (less one that needs `/bin/ps`) and the herdr-core tests stay in `just test`. The darwin checks were built on the owner's Mac; Nixbot builds the x86_64-linux ones (its first `test` failed one unit test that needs CA certificates, now skipped on Linux); it cannot evaluate the aarch64 ones, on `main` too, and where the Mac checks belong is open (see [development.md](development.md#the-flake-checks)). Eight doc-link warnings fixed and `rustdoc::invalid_html_tags` allowed in `bgr` (its doc comments are `--help` text) so `doc` passes |
 | 2.5 | Isolation | **Done.** An explicit `HC_SOCKET` beats `HC_TERMINAL_SOCKET` in `crates/transport`, with a test. Screenshot scenes refuse to start unless the core is isolated. `just shot <scene>` builds a temp core, runs the scene and stops the core. Update `AGENTS.md`, `development.md` and the worktree skill |
 | 2.6 | Panic log | **Done.** A panic hook in the app and `bgr` (not `bgr hook`) that appends the panic and a backtrace to a log file under the state directory. The app shows a "something broke, restart" notice and keeps running. The watch thread reports its own end as a `Change` so a dead thread is visible |
 
@@ -117,11 +117,15 @@ in [testing.md](testing.md#the-flake-checks).
   obstacle.
 - So the `test` check runs `--lib --bins` for every crate but the app (and
   `test-app` the app's unit tests on a Mac), skipping the one transport unit
-  test that runs `/bin/ps`. The way to more: the test kit (5.1) looks its
+  test that runs `/bin/ps` (and on Linux the platform-verifier test, for want
+  of CA certificates). The way to more: the test kit (5.1) looks its
   tools up on `PATH`.
-- Unproven until Nixbot builds it: every Linux check. Evaluating them on the
-  Mac needs nixpkgs overridden, because the devenv-nixpkgs input patches
-  nixpkgs in a Linux build (import from derivation); Nixbot must allow that.
+- Nixbot builds `checks.x86_64-linux` (it allows import from derivation);
+  its build 7 passed all but `test`, which then got the Linux skip.
+  Evaluating the Linux checks on the Mac needs nixpkgs overridden, because
+  the devenv-nixpkgs input patches nixpkgs in a build for the target system
+  (import from derivation); for the same reason Nixbot fails to evaluate the
+  aarch64 checks, on `main` too. Where the Mac checks belong is open.
 
 ## Phase 3: bugs
 

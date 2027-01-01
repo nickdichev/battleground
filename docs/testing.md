@@ -16,9 +16,9 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
   `CanvasView`. `src/canvas.rs`, `sync.rs`, `fleet.rs`, `fleetviz.rs`,
   `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
 - **Only the unit tests run automatically, and only where a Nix build runs
-  them.** There is no CI. The flake `checks` (`just check`; Nixbot builds the
-  Linux ones) run the unit tests but not the herdr-core tests, which cannot
-  run in a Nix build (see [The flake checks](#the-flake-checks)). Those run
+  them.** The flake `checks` (`just check`; Nixbot builds
+  `checks.x86_64-linux`) run the unit tests but not the herdr-core tests,
+  which cannot run in a Nix build (see [The flake checks](#the-flake-checks)). Those run
   only in `cargo test` / `just test`, where every one of them passes silently
   when `hc` is not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`;
   the dev shell and `just test` set `1`).
@@ -315,7 +315,7 @@ been re-checked line by line.
   with `BG_REQUIRE_HC=1`.
 - A Linux job: `nix build .#bgr` and the tests of the crates that do not need
   gpui. (Partly done, item 2.4: `checks.x86_64-linux` builds `bgr` and runs
-  those crates' unit tests, once Nixbot builds the repository; the herdr-core
+  those crates' unit tests, and Nixbot builds it; the herdr-core
   tests need the test kit first.)
 
 ### 2. One shared test kit (half a day)

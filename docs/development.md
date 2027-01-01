@@ -218,18 +218,18 @@ they need neither gpui nor Zig.
   afresh, the vendored crates and the dependency builds included); under a
   second when nothing changed (Nix caches the evaluation).
 - **Nixbot**, the owner's CI for Nix flakes, builds `checks.x86_64-linux`
-  (the first five above), each as its own GitHub check, in the Linux sandbox,
-  once it is turned on for this repository. Nobody has built them yet: on the
-  Mac they were only evaluated (below). `checks.aarch64-linux` has the same
-  five and is built by no one. The darwin checks are built only by
-  `just check` on a Mac.
+  (the first five rows above), each as its own GitHub check, in the Linux
+  sandbox. It fails to evaluate the aarch64-darwin and aarch64-linux checks
+  (the import from derivation below, for a system it cannot build), on
+  `main` too, and where the Mac checks should live is an open decision. The
+  darwin checks are built only by `just check` on a Mac.
 - Evaluating anything for Linux on the Mac fails: the flake's nixpkgs input
   (`cachix/devenv-nixpkgs`) patches nixpkgs in a build for the target system
   (import from derivation), which needs a Linux builder. Nixbot evaluates on
   x86_64-linux, where that works if it allows import from derivation. To
   check on the Mac that the Linux checks evaluate, override the input with
-  plain nixpkgs at the same revision (the derivations then differ from
-  Nixbot's):
+  plain nixpkgs at the same revision (the `test` derivation came out the
+  same as the one Nixbot built):
 
   ```sh
   nix eval .#checks.x86_64-linux --apply builtins.attrNames \
