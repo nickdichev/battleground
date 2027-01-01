@@ -40,7 +40,7 @@ current directory is:
 
 ```bash
 bash -c 'PS1= source /Users/nick/Workspace/personal/battleground/.devenv/shell-*.sh
-export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # libtool for libghostty, hc
+export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # libtool for libghostty; hc too until the primary's cached shell is rebuilt (the dev shell pins it since 2.3)
 cd <worktree-path> && cargo build'
 ```
 

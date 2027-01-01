@@ -116,6 +116,9 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
 ## Proposed
 
 - **Say why next to each new dependency**, and remove it with its last use.
+- **`#[expect(lint, reason = "…")]`, not a bare `#[allow]`.** *`expect`
+  warns when the exception is no longer needed.* (Not adopted: the code has
+  no `#[expect]` yet; today's rule is the `reason` above.)
 - **`u32::try_from(x)`, not `x as u32`,** for sizes, ids and anything from
   the wire. *`as` silently truncates.*
 - **`.get(i)`, not `[i]`,** when the index comes from outside the function.
