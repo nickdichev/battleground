@@ -409,8 +409,12 @@ pub fn card_set(cur: Cur, n: u64, ch: &CardChange, now: u64) -> Result<Edit<()>,
             c.insert("color".into(), col.clone().into());
         }
         CardChange::Size { w, h } => {
-            c.insert("w".into(), w.clamp(40.0, 4000.0).into());
-            c.insert("h".into(), h.clamp(40.0, 4000.0).into());
+            // A non-finite side is ignored (as a non-finite font is), never stored: NaN would become null.
+            for (k, v) in [("w", w), ("h", h)] {
+                if v.is_finite() {
+                    c.insert(k.into(), v.clamp(40.0, 4000.0).into());
+                }
+            }
         }
         CardChange::Min(b) => {
             c.insert("min".into(), (*b).into());
