@@ -1181,7 +1181,9 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     assert!(e.contains(&format!("b answered too slowly to be listed, so a child of {orch} there can't be seen; {orch} itself is done")), "{e}");
     std::fs::write(&delay, "0").unwrap();
     // `b/t1` names b without --host too (N-g).
-    a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"]);
+    let sent = serde_json::from_str::<Value>(&a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"])).unwrap();
+    // A machine-qualified id is an id, not a typed name: the address is the bare id, as on main.
+    assert_eq!(sent[0]["address"], t.rsplit('/').next().unwrap(), "{sent:#}");
     assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(2));
 }
 
