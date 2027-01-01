@@ -31,7 +31,9 @@ than changing it, run `bgr guide`.
 2. **Do not run `cargo fmt`.** There is no `rustfmt.toml`; it rewrites every
    file. Match the surrounding style by hand.
 3. **A green `cargo test` may have tested nothing.** Integration tests skip
-   and pass when `hc` is not on `PATH`. Look for `skipped:` in the output.
+   and pass when `hc` (or `python3`, or `script`) is missing, unless
+   `BG_REQUIRE_HC=1`, which the dev shell sets, turns the skip into a failure.
+   The cached shell below may predate that: look for `skipped:` in the output.
 
 ## Build, check, test
 
@@ -39,7 +41,7 @@ than changing it, run `bgr guide`.
 
 ```sh
 bash -c 'PS1= source .devenv/shell-*.sh
-export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # hc; libtool for libghostty
+export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # libtool for libghostty; hc until the shell is rebuilt
 cargo build -p battleground-cli'
 ```
 

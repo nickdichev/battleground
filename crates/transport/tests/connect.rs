@@ -191,7 +191,7 @@ fn the_command_has_no_terminal_and_leads_its_own_session() {
 fn a_client_with_a_terminal_doesnt_lend_it_to_the_command() {
     let script = ["/usr/bin/script", "/bin/script"].into_iter().find(|p| Path::new(p).exists());
     let Some(script) = script else {
-        eprintln!("skipped: no script(1) to give the client a terminal");
+        skip("no script(1) to give the client a terminal");
         return;
     };
     let dir = Dir::new("ctty");
@@ -257,12 +257,18 @@ fn killed_client_leaves_nothing_running() {
     wait_until("the orphaned host and its child to die", 5, || pids.iter().all(|p| !alive(*p)));
 }
 
+/// Says why a test can't run. With `BG_REQUIRE_HC=1` (the dev shell sets it) that is a failure, not a skip.
+fn skip(why: &str) {
+    assert!(std::env::var_os("BG_REQUIRE_HC").is_none(), "BG_REQUIRE_HC is set, but: {why}");
+    eprintln!("skipped: {why}");
+}
+
 /// `local` against an isolated core (never the user's). Skipped when
 /// herdr-core isn't installed.
 #[test]
 fn local_reaches_an_isolated_core() {
     let Some(hc) = Transports::new().find("herdr-core") else {
-        eprintln!("skipped: herdr-core isn't on PATH");
+        skip("herdr-core isn't on PATH");
         return;
     };
     let dir = Dir::new("core");

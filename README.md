@@ -32,8 +32,9 @@ bgr --help
 
 The dev shell is [devenv](https://devenv.sh) (`devenv shell`, or direnv).
 `cargo build -p battleground-cli` builds `./target/debug/bgr`. The tests start
-their own herdr-core, so `hc` (0.1.23 or later) must be on `PATH`; without it
-they skip.
+their own herdr-core, so `hc` (0.1.23 or later) must be on `PATH`. The dev
+shell provides the pinned one and sets `BG_REQUIRE_HC=1`, so a test that
+cannot find `hc` fails; outside it, such tests skip and pass.
 
 - [AGENTS.md](AGENTS.md): rules and commands for coding agents.
 - [docs/architecture/](docs/architecture/README.md): how the code works today.

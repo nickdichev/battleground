@@ -23,13 +23,19 @@ pub fn hc_bin() -> Option<PathBuf> {
     Transports::new().find("herdr-core")
 }
 
+/// Says why a test can't run. With `BG_REQUIRE_HC=1` (the dev shell sets it) that is a failure, not a skip.
+pub fn skip(why: &str) {
+    assert!(std::env::var_os("BG_REQUIRE_HC").is_none(), "BG_REQUIRE_HC is set, but: {why}");
+    eprintln!("skipped: {why}");
+}
+
 #[macro_export]
 macro_rules! need_hc {
     () => {
         match common::hc_bin() {
             Some(b) => b,
             None => {
-                eprintln!("skipped: herdr-core isn't on PATH");
+                common::skip("herdr-core isn't on PATH");
                 return;
             }
         }

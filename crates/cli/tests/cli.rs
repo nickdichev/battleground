@@ -25,12 +25,18 @@ fn hc_dir() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).find(|d| d.join("hc").is_file() && d.join("herdr-core").is_file())
 }
 
+/// Says why a test can't run. With `BG_REQUIRE_HC=1` (the dev shell sets it) that is a failure, not a skip.
+fn skip(why: &str) {
+    assert!(std::env::var_os("BG_REQUIRE_HC").is_none(), "BG_REQUIRE_HC is set, but: {why}");
+    eprintln!("skipped: {why}");
+}
+
 macro_rules! need_hc {
     () => {
         match hc_dir() {
             Some(d) => d,
             None => {
-                eprintln!("skipped: hc isn't on PATH");
+                skip("hc isn't on PATH");
                 return;
             }
         }
@@ -848,7 +854,7 @@ fn hooks_report_status_turns_mail_and_resume() {
 fn spawn_type_waits_until_the_program_is_ready() {
     let hc = need_hc!();
     let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
-        eprintln!("skipped: no python3 on PATH");
+        skip("no python3 on PATH");
         return;
     };
     let c = Core::new("typed", hc);
@@ -913,7 +919,7 @@ os.waitpid(pid, 0)
 fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
     let hc = need_hc!();
     let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
-        eprintln!("skipped: no python3 on PATH");
+        skip("no python3 on PATH");
         return;
     };
     let c = Core::new("nested", hc);
@@ -1015,7 +1021,7 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
 fn a_machine_too_slow_to_be_listed_is_said_so() {
     let hc = need_hc!();
     let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
-        eprintln!("skipped: no python3 on PATH");
+        skip("no python3 on PATH");
         return;
     };
     let b = Core::new("slowb", hc.clone());
@@ -1076,7 +1082,7 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
 fn a_turn_that_starts_during_a_send_is_not_typed_into() {
     let hc = need_hc!();
     let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
-        eprintln!("skipped: no python3 on PATH");
+        skip("no python3 on PATH");
         return;
     };
     let b = Core::new("turnb", hc.clone());

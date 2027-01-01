@@ -185,12 +185,18 @@ fn run_case(owner: &str, wait_for: &str, within: Duration) -> Option<String> {
     run_case_in(owner, wait_for, within, false)
 }
 
+/// Says why a test can't run. With `BG_REQUIRE_HC=1` (the dev shell sets it) that is a failure, not a skip.
+fn skip(why: &str) {
+    assert!(std::env::var_os("BG_REQUIRE_HC").is_none(), "BG_REQUIRE_HC is set, but: {why}");
+    eprintln!("skipped: {why}");
+}
+
 fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> Option<String> {
     if std::env::var_os(HELPER).is_some() {
         return None;
     }
     let Some(hc) = find_hc() else {
-        eprintln!("skipped: no hc on PATH");
+        skip("no hc on PATH");
         return None;
     };
     let core = Core { hc, dir: tempfile::tempdir().unwrap() };
@@ -202,7 +208,7 @@ fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> O
     let python = find_on_path("python3");
     if nested {
         let Some(py) = python.as_deref() else {
-            eprintln!("skipped: no python3 on PATH");
+            skip("no python3 on PATH");
             return None;
         };
         std::fs::write(&wrapper, NESTED).unwrap();
