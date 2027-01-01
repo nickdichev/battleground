@@ -219,11 +219,22 @@
               cargoExtraArgs = "--all";
             };
             doc = craneChecks.cargoDoc (cratesArgs // { cargoArtifacts = cratesDeps; env.RUSTDOCFLAGS = "-D warnings"; });
-            # Unit tests only, less one (docs/testing.md, "The flake checks"): the
-            # herdr-core tests and that one run /bin/ps, which a Nix build on macOS
-            # may not run and the Linux sandbox has not, and the herdr-core tests
-            # also /bin/cat and /usr/bin/script, also missing there.
-            test = craneChecks.cargoTest (cratesArgs // testArgs // { cargoArtifacts = cratesDeps; cargoTestExtraArgs = "--lib --bins -- --skip process::tests::a_failed_exec_is_an_error_and_retires_the_watchdog"; });
+            # Unit tests only, less one or two (docs/testing.md, "The flake checks"):
+            # the herdr-core tests and the transport one run /bin/ps, which a Nix
+            # build on macOS may not run and the Linux sandbox has not, and the
+            # herdr-core tests also /bin/cat and /usr/bin/script, also missing
+            # there. On Linux the platform-verifier test too: the sandbox has no
+            # CA certificates for it to load.
+            test = craneChecks.cargoTest (
+              cratesArgs
+              // testArgs
+              // {
+                cargoArtifacts = cratesDeps;
+                cargoTestExtraArgs =
+                  "--lib --bins -- --skip process::tests::a_failed_exec_is_an_error_and_retires_the_watchdog"
+                  + lib.optionalString pkgs.stdenv.hostPlatform.isLinux " --skip wire::tests::the_platform_verifier_builds";
+              }
+            );
           }
           // lib.optionalAttrs pkgs.stdenv.isDarwin {
             clippy-app = craneChecks.cargoClippy (appCheckArgs // { cargoArtifacts = appDeps; cargoClippyExtraArgs = "--all-targets -- -D warnings"; });

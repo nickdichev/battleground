@@ -203,7 +203,9 @@ they need neither gpui nor Zig.
   with clippy and rustfmt; the packages keep the minimal one, so adding the
   checks did not change their hashes.
 - The `test` check does not run the herdr-core tests, nor one transport unit
-  test that runs `/bin/ps`: they cannot run in a Nix build.
+  test that runs `/bin/ps`: they cannot run in a Nix build. On Linux it also
+  skips `wire::tests::the_platform_verifier_builds` in `battleground-source`:
+  the sandbox has no CA certificates for it to load.
   [testing.md](testing.md#the-flake-checks) says why. They stay in
   `just test`.
 - How long, measured on the owner's Mac (aarch64-darwin) on 2026-12-31:

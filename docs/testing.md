@@ -90,9 +90,9 @@ built with crane on top of a dependency build it shares with the others.
 `just check` (`nix flake check -L`) builds this computer's checks;
 [development.md](development.md#check) has the list and timings. The `test`
 check runs the **unit tests only** (`--lib --bins` for every crate but the
-app, less one test; `test-app` runs the app's on a Mac), with the pinned
-herdr-core on `PATH` and `BG_REQUIRE_HC=1`. The herdr-core tests stay in
-`cargo test` / `just test`.
+app, less one test, two on Linux; `test-app` runs the app's on a Mac), with
+the pinned herdr-core on `PATH` and `BG_REQUIRE_HC=1`. The herdr-core tests
+stay in `cargo test` / `just test`.
 
 Why: **the herdr-core tests cannot run in a Nix build, sandboxed or not.**
 Found out on 2026-12-31 (item 2.4):
@@ -110,13 +110,20 @@ Found out on 2026-12-31 (item 2.4):
   (`a_failed_exec_is_an_error_and_retires_the_watchdog`), which the `test`
   check skips for that reason. A sandbox only takes more away, so the darwin
   sandbox cannot run them either; it was not tried.
-- **Linux, reasoned, not built.** By default the Linux sandbox has `/bin/sh`
-  and nothing else in `/bin` or `/usr/bin`, and the tests run `/bin/cat` (23 times),
-  `/bin/ps`, `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by absolute
-  path. Temp directories are not the obstacle: the Linux sandbox has a
-  writable `/tmp` of its own, and `/private/tmp` is open to a build on the
-  Mac. Nixbot's first build of `checks.x86_64-linux.test` is the first proof
-  that even the unit tests pass there.
+- **Linux, reasoned, not tried.** By default the Linux sandbox has `/bin/sh`
+  and nothing else in `/bin` or `/usr/bin`, and the tests run `/bin/cat` (23
+  times), `/bin/ps`, `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by
+  absolute path. Temp directories are not the obstacle: the Linux sandbox has
+  a writable `/tmp` of its own, and `/private/tmp` is open to a build on the
+  Mac.
+- **Linux unit tests, built by Nixbot.** Its first build of
+  `checks.x86_64-linux.test` (build 7) failed one unit test,
+  `battleground-source`'s `wire::tests::the_platform_verifier_builds`: "No CA
+  certificates were loaded from the system". The sandbox has no
+  `/etc/ssl/certs`; a Linux machine has them, and on the Mac the test passes
+  (the macOS verifier asks the keychain). So `test` skips it on Linux only.
+  Cargo stopped at that crate, so the `battleground-state` and
+  `battleground-transport` unit tests had not run on Linux before this skip.
 - **`/tmp`.** The helpers make their directories with `mkdtemp` under a
   hardcoded `/tmp` (`/tmp/bgcli-…` in `cli.rs`, `/tmp/bgst-…` in
   `state/tests/common/mod.rs`, `/tmp/bghcc-…` in `hcclient/tests/client.rs`,
