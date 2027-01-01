@@ -47,6 +47,9 @@ pub struct Config {
     pub focus_new: bool,
     /// What dragging the empty canvas does (`canvas drag=`).
     pub drag: PointerDrag,
+    /// Where ⌘-clicking a link in a terminal opens it (`browser links=`);
+    /// ⌘⇧-click opens it in the other.
+    pub links: LinkOpen,
     /// `project NAME dir=…`: each project's folder, for `shell cwd="project"`.
     pub projects: Vec<ProjectDir>,
     /// `managed-by dir=… file=…`: the repository that writes this file (Nix),
@@ -105,6 +108,17 @@ choice!(
         Select = "select",
         /// Pans; right-drag is the wand.
         Pan = "pan",
+    }
+);
+
+choice!(
+    /// Where a link ⌘-clicked in a terminal opens.
+    LinkOpen {
+        /// The Mac's default browser.
+        System = "system",
+        /// A Battleground browser node (terminal-browser), through the
+        /// terminal's machine when it is another one.
+        Battleground = "battleground",
     }
 );
 
@@ -277,6 +291,7 @@ impl Default for Config {
             on_exit: OnExit::default(),
             focus_new: true,
             drag: PointerDrag::default(),
+            links: LinkOpen::default(),
             projects: Vec::new(),
             managed_by: None,
         }
@@ -825,6 +840,10 @@ managed-by dir="~/src/nix-config" file="modules/battleground.nix"
         );
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!((c.on_exit, c.focus_new, c.shell_cwd, c.drag), (OnExit::Keep, false, ShellCwd::Project, PointerDrag::Pan));
+        assert_eq!(c.links, LinkOpen::System);
+        let (l, problems) = parse("browser links=\"battleground\"\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(l.links, LinkOpen::Battleground);
         assert_eq!(c.projects, [ProjectDir { name: "battleground".into(), dir: "~/Workspace/personal/battleground".into() }]);
         assert_eq!(c.managed_by, Some(ManagedBy { dir: "~/src/nix-config".into(), file: Some("modules/battleground.nix".into()) }));
         let (c, problems) = parse("shell cwd=\"there\"\nproject \"a\"\nproject \"b\" dir=\"/b\"\nproject \"b\" dir=\"/c\"\nmanaged-by file=\"x\"\nterminal focus-new=\"yes\"\n");

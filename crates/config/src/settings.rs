@@ -13,7 +13,7 @@
 
 use kdl::{KdlNode, KdlValue};
 
-use crate::{Config, PointerDrag, OnExit, Problems, ShellCwd, as_f32};
+use crate::{Config, LinkOpen, PointerDrag, OnExit, Problems, ShellCwd, as_f32};
 
 /// A setting's value, whatever it came from (the file, the app, JSON).
 #[derive(Debug, Clone, PartialEq)]
@@ -119,7 +119,12 @@ pub const NODES: &[(&str, &str)] = &[
         "New shells (⌘T). The program is this machine's (default: $SHELL); others use their own.\n\
          cwd: \"home\", the \"focused\" terminal's folder, or the \"project\"'s dir (see project below).",
     ),
-    ("browser", "Open browser: the page when no URL is given, and the node's size."),
+    (
+        "browser",
+        "Open browser: the page when no URL is given, and the node's size. links: where ⌘-clicking\n\
+         a link in a terminal opens it, \"system\" (your default browser) or \"battleground\" (a browser\n\
+         node); ⌘⇧-click opens it in the other.",
+    ),
     (
         "canvas",
         "drag: what dragging the empty canvas does. \"select\": the magic wand selects (⇧ adds),\n\
@@ -336,6 +341,21 @@ pub static SETTINGS: &[Setting] = &[
                 }
                 _ => Err(format!("browser size {s:?} should be COLSxROWS, e.g. \"120x38\"")),
             }
+        },
+    },
+    Setting {
+        key: "browser.links",
+        node: "browser",
+        prop: Some("links"),
+        section: "Browser",
+        label: "Links open in",
+        help: "Where ⌘-clicking a link in a terminal opens it (⌘⇧-click: the other). system: your default browser. battleground: a browser node.",
+        kind: Kind::Choice(LinkOpen::NAMES),
+        applies: Applies::Now,
+        get: |c| text(c.links.name()),
+        set: |c, v| {
+            c.links = LinkOpen::from_name(&take_text(v)).unwrap_or_default();
+            Ok(())
         },
     },
     Setting {
