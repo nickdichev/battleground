@@ -50,7 +50,7 @@ cargo build -p battleground-cli'
 | Lint | `cargo clippy --workspace --all-targets`, then `cargo clippy -p battleground --features screenshot` |
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli`, and `-p battleground` for the app) |
-| Test everything | `cargo test --workspace` (about 4 minutes; also builds the legacy crates) |
+| Test everything | `cargo test --workspace` (about 4 minutes) |
 | Screenshot a scene | `BG_SHOT_DIR=out BG_SHOT_SCENE=<scene> cargo run --features screenshot`, isolated; scenes are the arms of `scene_step` in `src/canvas.rs` |
 
 There is no CI. Run lint and the tests of the crates you touched before a
@@ -74,7 +74,6 @@ pull request.
 | `crates/harness` | Per-agent knowledge: Claude hooks, mail policy, resume (OSC 7577) |
 | `crates/source` | Sources (fleet, desk, deploys): client, models, fakes |
 | `crates/config` | `config.kdl` and color schemes |
-| `crates/daemon`, `crates/proto`, `crates/hc`, `crates/link` | **Legacy. Do not extend, and do not mistake `crates/hc` for the hc client.** Nothing that ships uses them |
 | `docs/architecture/` | How the code works today |
 | `docs/design/` | Design notes written as proposals; mostly built, partly drifted |
 | `docs/scan-2026-12-31.md`, `docs/plan.md` | Known bugs and risks, the decisions made on them, and the ordered plan |
