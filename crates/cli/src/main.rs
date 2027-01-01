@@ -1244,8 +1244,7 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         project: s.project,
         hook_command: Some(hook_command),
         login_shell: false,
-    })
-    .map_err(|e| anyhow!("{e}"))?;
+    })?;
     let info = block(c.client.create(&spec)).map_err(CallError::write)?;
     Ok((info.addr, type_prompt))
 }
