@@ -107,14 +107,25 @@ fn cells(c: char) -> usize {
     }
 }
 
+/// Whether a row may end before `chars[at]`: it takes a cell, so the
+/// character before keeps its marks and variation selectors. (`clean` has
+/// already dropped zero-width joiners.)
+fn clean_break(chars: &[char], at: usize) -> bool {
+    chars.get(at).is_some_and(|c| cells(*c) > 0)
+}
+
 /// An answer as rows to draw, each at most `cols` terminal cells wide (a
-/// CJK character or an emoji takes two): every line cleaned (the source's
-/// text is untrusted, and `clean` would drop the line breaks), wrapped at a
-/// space where there is one, and a run of blank lines kept as one blank row
-/// so paragraphs stay apart. Counts characters, never bytes, and reads no
-/// more than 70 000 of them (the contract's 64 KiB).
+/// CJK character or an emoji takes two) and at most `4 × cols` characters
+/// (so a run of zero-width ones cannot make one huge row): every line
+/// cleaned (the source's text is untrusted, and `clean` would drop the line
+/// breaks), wrapped at a space where there is one and never inside a
+/// character's marks or an emoji sequence when the row has room, and a run
+/// of blank lines kept as one blank row so paragraphs stay apart. Counts
+/// characters, never bytes, and reads no more than 70 000 of them (the
+/// contract's 64 KiB).
 pub fn answer_rows(answer: &str, cols: usize) -> Vec<String> {
     let cols = cols.max(8);
+    let most = cols * 4;
     let mut out: Vec<String> = Vec::new();
     let mut left = 0usize;
     let text: String = answer.chars().take(70_000).collect();
@@ -133,18 +144,23 @@ pub fn answer_rows(answer: &str, cols: usize) -> Vec<String> {
         }
         let mut start = 0;
         while start < chars.len() {
-            // As many characters as fit in `cols` cells (at least one).
+            // As many characters as fit in `cols` cells and `most`
+            // characters (at least one).
             let mut end = start;
             let mut used = 0;
             while let Some(c) = chars.get(end) {
                 let w = cells(*c);
-                if used + w > cols && end > start {
+                if end > start && (used + w > cols || end - start >= most) {
                     break;
                 }
                 used += w;
                 end += 1;
             }
             if end < chars.len() {
+                // Back to the last clean break, when the row has one.
+                if let Some(e) = (start + 1..=end).rev().find(|e| clean_break(&chars, *e)) {
+                    end = e;
+                }
                 let window = chars.get(start..end).unwrap_or_default();
                 if let Some(p) = window.iter().rposition(|c| *c == ' ').filter(|p| *p > 0) {
                     end = start + p + 1;
@@ -252,8 +268,10 @@ impl Draft {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.0 = None;
+    /// The user cleared `row`'s ask line: the draft goes if it is that
+    /// agent's. Another agent's line never clears it.
+    pub fn clear_for(&mut self, row: &AskRow) {
+        self.sent(row);
     }
 
     /// Sent: the draft for this agent is done.
@@ -649,6 +667,61 @@ mod tests {
         assert_eq!(answer_rows(&"a".repeat(120), 58).iter().map(|r| r.len()).collect::<Vec<_>>(), [58, 58, 4]);
     }
 
+    /// Every row fits `cols` cells and `4 × cols` characters.
+    fn bounded(rows: &[String], cols: usize) {
+        for r in rows {
+            assert!(r.chars().count() <= cols * 4, "a row of {} characters", r.chars().count());
+            assert!(r.chars().map(cells).sum::<usize>() <= cols);
+        }
+    }
+
+    #[test]
+    fn zero_width_characters_cannot_make_a_huge_row() {
+        // 64 KiB of each: rows of at most 4 × 58 characters, none lost.
+        for z in ['\u{301}', '\u{FE0F}', '\u{2060}', '\u{20E3}'] {
+            let text: String = std::iter::once('e').chain(std::iter::repeat_n(z, 65536 / z.len_utf8())).collect();
+            let rows = answer_rows(&text, 58);
+            bounded(&rows, 58);
+            assert!(rows.len() >= text.chars().count() / (4 * 58), "{z:?}: {} rows", rows.len());
+            assert_eq!(rows.concat(), text, "{z:?}");
+        }
+        // 70 000 of them (past 64 KiB of the 2-byte ones): still bounded.
+        let rows = answer_rows(&"\u{301}".repeat(70_000), 58);
+        bounded(&rows, 58);
+        assert_eq!(rows.concat().chars().count(), 70_000);
+    }
+
+    #[test]
+    fn marks_and_emoji_sequences_stay_whole_in_mixed_text() {
+        // Ordinary text with marks (e + U+0301, two marks on a), a keycap
+        // and a VS16 emoji: every row starts with a character of its own.
+        let unit = "cafe\u{301} a\u{301}\u{308}b 1\u{FE0F}\u{20E3} ❤\u{FE0F} ok ";
+        let text = unit.repeat(400);
+        let rows = answer_rows(&text, 58);
+        bounded(&rows, 58);
+        assert!(rows.iter().all(|r| r.chars().next().is_some_and(|c| cells(c) > 0)), "{rows:?}");
+        assert_eq!(rows.join(" ").split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>());
+        // No spaces: the same, broken by cells.
+        let text = "漢e\u{301}\u{301}1\u{FE0F}\u{20E3}".repeat(300);
+        let rows = answer_rows(&text, 58);
+        bounded(&rows, 58);
+        assert!(rows.iter().all(|r| r.chars().next().is_some_and(|c| cells(c) > 0)), "{rows:?}");
+        assert_eq!(rows.concat(), text);
+        // Heavy marks reach the character bound first: the row ends before
+        // a whole character, not inside its marks.
+        let text = format!("a{}", "\u{301}".repeat(10)).repeat(100);
+        let rows = answer_rows(&text, 58);
+        bounded(&rows, 58);
+        assert!(rows.len() > 1 && rows.iter().all(|r| r.starts_with('a') && r.chars().count() % 11 == 0), "{rows:?}");
+        assert_eq!(rows.concat(), text);
+        // A long run of zero-width characters inside ordinary text: the
+        // text around it is all there and every row is bounded.
+        let text = format!("before {} after words here", "\u{301}".repeat(20_000));
+        let rows = answer_rows(&text, 58);
+        bounded(&rows, 58);
+        assert_eq!(rows.concat().replace(' ', ""), text.replace(' ', ""));
+    }
+
     #[test]
     fn the_rows_are_cached_until_the_answer_changes() {
         let cache = AnswerCache::default();
@@ -696,7 +769,9 @@ mod tests {
         d.sent(&row("agent/x"));
         assert!(d.text().is_none());
         d.keep(row("agent/x"), "again");
-        d.clear();
+        d.clear_for(&row("agent/y"));
+        assert_eq!(d.text(), Some("again"), "another agent's line keeps it");
+        d.clear_for(&row("agent/x"));
         assert!(d.text().is_none());
         d.keep(row("agent/x"), "again");
         d.drop_source("staging");

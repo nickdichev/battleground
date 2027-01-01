@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, div, pre
 
 use super::CanvasView;
 use super::arrange::Arrangement;
-use super::ask::AskRow;
+use super::ask::{AskRow, Draft};
 use super::cardedit::Editing;
 use crate::theme;
 
@@ -177,6 +177,38 @@ impl Palette {
         self
     }
 
+    /// Esc on an ask line: back to the list, if there was one. The user
+    /// cleared this agent's question, so its kept draft goes too; another
+    /// agent's draft stays.
+    fn leave_ask_line(&mut self, draft: &mut Draft) {
+        if let Some(t) = &self.target {
+            draft.clear_for(t);
+        }
+        self.asking = None;
+        self.target = None;
+        self.text.clear();
+    }
+
+    /// ⌫ a character, ⌥⌫ a word, ⌘⌫ the whole line. Emptying an agent's ask
+    /// line clears that agent's kept draft, never another's.
+    fn backspace(&mut self, m: &gpui::Modifiers, draft: &mut Draft) {
+        let asking = self.asking.is_some();
+        let line = if asking { &mut self.text } else { &mut self.query };
+        if m.platform {
+            line.clear();
+        } else if m.alt {
+            let keep = line.trim_end().rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+            line.truncate(keep);
+        } else {
+            line.pop();
+        }
+        if !asking {
+            self.move_to(0);
+        } else if let Some(t) = self.target.as_ref().filter(|_| self.text.is_empty()) {
+            draft.clear_for(t);
+        }
+    }
+
     /// Choosing from the agent list (no one chosen yet).
     fn picks_agent(&self) -> bool {
         self.agents.is_some() && self.target.is_none()
@@ -241,36 +273,11 @@ impl CanvasView {
         }
         match ks.key.as_str() {
             // From an agent's ask line: back to the list, if there was one.
-            "escape" if p.asking.is_some() => {
-                // The user cleared an agent's question: a kept draft goes with it.
-                if p.target.is_some() {
-                    self.fleet.ask_draft.clear();
-                }
-                p.asking = None;
-                p.target = None;
-                p.text.clear();
-            }
+            "escape" if p.asking.is_some() => p.leave_ask_line(&mut self.fleet.ask_draft),
             "escape" => self.palette = None,
             "up" => p.move_to(p.cursor.saturating_sub(1)),
             "down" => p.move_to((p.cursor + 1).min(p.len().saturating_sub(1))),
-            // ⌫ a character, ⌥⌫ a word, ⌘⌫ the whole line.
-            "backspace" => {
-                let asking = p.asking.is_some();
-                let line = if asking { &mut p.text } else { &mut p.query };
-                if m.platform {
-                    line.clear();
-                } else if m.alt {
-                    let keep = line.trim_end().rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-                    line.truncate(keep);
-                } else {
-                    line.pop();
-                }
-                if !asking {
-                    p.move_to(0);
-                } else if p.target.is_some() && p.text.is_empty() {
-                    self.fleet.ask_draft.clear();
-                }
-            }
+            "backspace" => p.backspace(m, &mut self.fleet.ask_draft),
             "v" if m.platform => {
                 let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else { return };
                 let t = one_line(&t);
@@ -718,6 +725,48 @@ mod tests {
         assert_eq!(one_line("https://example.com/a?b=1\n"), "https://example.com/a?b=1");
         assert_eq!(one_line("  a\r\nb\tc\u{1b}[0m "), "a b c[0m");
         assert_eq!(one_line("\n\n"), "");
+    }
+
+    fn agent(path: &str) -> AskRow {
+        AskRow { source: "portal".into(), path: path.into(), agent: path.into(), machine: "m".into(), title: path.into() }
+    }
+
+    /// A draft kept for agent/a, and an ask line open for `on` with text.
+    fn draft_and_line(on: &str) -> (Draft, Palette) {
+        let mut d = Draft::default();
+        d.keep(agent("agent/a"), "why?");
+        (d, Palette::asking_agent(agent(on), Some(vec![agent("agent/a"), agent("agent/b")])).with_text("hm"))
+    }
+
+    #[test]
+    fn only_the_drafts_own_ask_line_clears_it() {
+        // Esc on another agent's line keeps the draft; on its own it goes.
+        let (mut d, mut p) = draft_and_line("agent/b");
+        p.leave_ask_line(&mut d);
+        assert!(p.picks_agent() && p.text.is_empty());
+        assert_eq!(d.text(), Some("why?"));
+        let (mut d, mut p) = draft_and_line("agent/a");
+        p.leave_ask_line(&mut d);
+        assert!(d.text().is_none());
+        // Emptying another agent's line keeps it, by ⌫ or ⌘⌫.
+        let cmd = gpui::Modifiers { platform: true, ..Default::default() };
+        let (mut d, mut p) = draft_and_line("agent/b");
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        assert!(p.text.is_empty());
+        assert_eq!(d.text(), Some("why?"));
+        let (mut d, mut p) = draft_and_line("agent/b");
+        p.backspace(&cmd, &mut d);
+        assert_eq!(d.text(), Some("why?"));
+        // On its own line: a line not yet empty keeps it, an empty one clears it.
+        let (mut d, mut p) = draft_and_line("agent/a");
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        assert_eq!(d.text(), Some("why?"));
+        p.backspace(&gpui::Modifiers::default(), &mut d);
+        assert!(d.text().is_none());
+        let (mut d, mut p) = draft_and_line("agent/a");
+        p.backspace(&cmd, &mut d);
+        assert!(d.text().is_none());
     }
 
     #[test]
