@@ -261,8 +261,10 @@ one lock is not, it recovers.
     is the action *and* its exact targets (`Confirm`): leaving the menu's
     list or a target going away disarms it, and a key repeat (holding ⌘W or
     Enter) never confirms. Asking leaves a maximized node maximized; only
-    closing it restores the canvas. A terminal whose program ends is closed
-    at once.
+    closing it restores the canvas. A plain shell whose program ends is closed
+    at once; one with a role or an agent program stays as "exited" (with its
+    exit code) until closed, without a confirm (`attention::keeps_pane_when_exited`).
+    `terminal on-exit="keep"` keeps every one.
 15. **A card's height is not its size.** `fit_cards` grows a card, every
     frame, to hold its text at its text size (⌘= ⌘− ⌘0 and ⋯ → Text size
     work on cards as on terminals; the body scales, the header stays;

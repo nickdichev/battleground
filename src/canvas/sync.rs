@@ -378,7 +378,10 @@ impl CanvasView {
                 let n = &mut self.nodes[ni];
                 n.addr = Some(a.clone());
                 n.accent = crate::theme::Tone::Ok;
-                n.badge = Some(label);
+                n.badge = Some(match &rec {
+                    Some(t) if !t.is_live() => format!("{label} · {}", st::attention::exit_text(t)),
+                    _ => label,
+                });
                 // Its own text size, before anything is sized from its grid.
                 let font = nv.layout.font.map(|f| f as f32);
                 n.saved.font = font;
@@ -393,7 +396,7 @@ impl CanvasView {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "terminal".into());
                     let text = match &rec {
-                        Some(t) if !t.is_live() => "exited · ⌘W removes it".to_string(),
+                        Some(t) if !t.is_live() => format!("{} · ⌘W removes it", st::attention::exit_text(t)),
                         _ => match self.down_word(a) {
                             Some(w) => format!("{} · {w}", self.machine_label(&a.machine)),
                             None => "attaching…".into(),

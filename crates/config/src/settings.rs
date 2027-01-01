@@ -115,8 +115,8 @@ pub const NODES: &[(&str, &str)] = &[
     ),
     (
         "terminal",
-        "on-exit: \"close\" a terminal's pane when its program ends (as ⌘W would) or \"keep\"\n\
-         it to read the last output. focus-new: a terminal you start takes the keyboard.",
+        "on-exit: \"close\" a plain shell's pane when its program ends (as ⌘W would) or\n\
+         \"keep\" it to read the last output. An agent's or role's pane always stays. focus-new: a terminal you start takes the keyboard.",
     ),
     (
         "shell",
