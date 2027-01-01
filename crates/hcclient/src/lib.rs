@@ -235,6 +235,7 @@ mod client;
 mod conn;
 mod error;
 mod events;
+mod fetch;
 mod frame;
 mod sub;
 mod terminal;
@@ -247,6 +248,7 @@ pub use client::Stats;
 pub use client::{Client, Dialer, MIN_VERSION, Options};
 pub use error::{Error, RpcError};
 pub use events::{Change, Event, Filter, Resync};
+pub use fetch::{Cksum, PIECE};
 pub use sub::Subscription;
 pub use terminal::{AttachOptions, Output, Terminal};
 pub use types::{

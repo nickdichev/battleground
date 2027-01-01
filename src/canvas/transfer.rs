@@ -3,13 +3,18 @@
 //! pasted, so a program there can open them (Claude Code attaches an image
 //! whose path is pasted). Files pasted into a terminal on this computer
 //! are already here: only their paths are pasted.
+//!
+//! The other way: files a terminal's program offers (`bgr offer`, the
+//! `bg.offer` label) show as a chip on its header, and a click saves them to
+//! Downloads, read through `machine.exec` in pieces and checked.
 
 use std::path::{Path, PathBuf};
 
 use battleground_hcclient::{self as hc, Addr, Client, Machine, PUT_MAX};
+use battleground_state::labels::{Offer, OfferedFile};
 use gpui::{ClipboardEntry, ClipboardItem, Context, ExternalPaths, ImageFormat, Window};
 
-use super::{CanvasView, panels};
+use super::{CanvasView, panels, writes};
 use crate::remote;
 
 /// The most files one paste sends.
@@ -275,6 +280,153 @@ impl CanvasView {
     }
 }
 
+// ----- fetching offered files -----
+
+/// The most one fetched file may hold, whatever its offer says.
+const MAX_FETCH: u64 = 1 << 30;
+
+/// `1.2 MB`, `340 KB`, `12 bytes`.
+pub(super) fn size_words(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.0} KB", b as f64 / 1024.),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// An offer in a few words, for its chip: `build.tar.gz · 1.2 MB`, `3 files · 4.5 MB`.
+pub(super) fn offer_words(o: &Offer) -> String {
+    let what = match o.files.as_slice() {
+        [one] => {
+            let name = clean_name(one.path.rsplit('/').next().unwrap_or(""));
+            let n = name.chars().count();
+            if n > 28 { format!("…{}", name.chars().skip(n - 27).collect::<String>()) } else { name }
+        }
+        many => format!("{} files", many.len()),
+    };
+    format!("{what} · {}", size_words(o.total_bytes()))
+}
+
+/// Link `tmp` into `dir` as `name`, or `name-2`, `name-3`… before the
+/// extension when that is taken: never over a file that is there.
+fn keep_as(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let (stem, ext) = match name.rfind('.').filter(|&i| i > 0) {
+        Some(i) => name.split_at(i),
+        None => (name, ""),
+    };
+    for n in 1..1000 {
+        let dest = dir.join(if n == 1 { name.to_string() } else { format!("{stem}-{n}{ext}") });
+        match std::fs::hard_link(tmp, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{name} not saved: {e}")),
+        }
+    }
+    Err(format!("{name} not saved: too many files by that name"))
+}
+
+/// Fetch one offered file from `machine` into `dir`: where it was saved,
+/// or the status line that says why not. It is read in pieces into a
+/// hidden file there and checked against the machine's own checksum before
+/// it gets its name, so a half-fetched or changed file is never kept.
+async fn fetch(client: &Client, machine: &Machine, file: &OfferedFile, dir: &Path) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let name = clean_name(file.path.rsplit('/').next().unwrap_or(""));
+    let not = |why: String| format!("{name} not fetched: {why}");
+    let why = |e: &hc::Error| match e {
+        hc::Error::NotFound { message, .. } => remote::clean(message),
+        hc::Error::MachineSilent { machine, .. } => format!("{} is not answering", remote::clean(machine)),
+        hc::Error::MachineUnreachable { machine, .. } | hc::Error::LineLost { machine, .. } => format!("the line to {} dropped", remote::clean(machine)),
+        e => remote::clean(&e.to_string()),
+    };
+    std::fs::create_dir_all(dir).map_err(|e| not(e.to_string()))?;
+    let tmp = dir.join(format!(".{name}.{}.part", std::process::id()));
+    let got = async {
+        let mut out = std::fs::File::create(&tmp).map_err(|e| not(e.to_string()))?;
+        let mut sum = hc::Cksum::default();
+        let mut total = 0u64;
+        for n in 0.. {
+            let piece = client.file_piece(machine, &file.path, n).await.map_err(|e| not(why(&e)))?;
+            total = total.saturating_add(piece.len() as u64);
+            if total > MAX_FETCH {
+                return Err(not(format!("it is over {}", size_words(MAX_FETCH))));
+            }
+            out.write_all(&piece).map_err(|e| not(e.to_string()))?;
+            sum.update(&piece);
+            if piece.len() < hc::PIECE {
+                break;
+            }
+        }
+        out.flush().map_err(|e| not(e.to_string()))?;
+        let there = client.file_cksum(machine, &file.path).await.map_err(|e| not(why(&e)))?;
+        if there != sum.finish() {
+            return Err(not("it changed while it was being fetched; try again".into()));
+        }
+        keep_as(&tmp, dir, &name)
+    }
+    .await;
+    let _ = std::fs::remove_file(&tmp);
+    got
+}
+
+impl CanvasView {
+    /// The files terminal `a`'s program offers now (`bgr offer`): only
+    /// while that program is the one running.
+    pub(super) fn file_offer(&self, a: &Addr) -> Option<Offer> {
+        let t = self.records.get(a).filter(|t| t.is_live())?;
+        Offer::current(&t.labels, t.pid)
+    }
+
+    /// A click on an offer's chip: save its files to Downloads, then take
+    /// the offer off the terminal.
+    pub(super) fn fetch_offer(&mut self, a: &Addr, cx: &mut Context<Self>) {
+        let (Some(offer), Some(client)) = (self.file_offer(a), self.hc.clone()) else { return };
+        if !self.fetching.insert(a.clone()) {
+            return;
+        }
+        let words = offer_words(&offer);
+        self.status = format!("Fetching {words} from {}…", self.addr_name(a));
+        let (addr, dir, machine) = (a.clone(), self.downloads.clone(), a.machine.clone());
+        self.run(
+            cx,
+            async move {
+                let mut saved = Vec::new();
+                for f in &offer.files {
+                    match fetch(&client, &machine, f, &dir).await {
+                        Ok(p) => saved.push(p),
+                        Err(line) => return Err(if saved.is_empty() { line } else { format!("{line} ({} saved before it)", saved.len()) }),
+                    }
+                }
+                Ok(saved)
+            },
+            move |v, r: Result<Vec<PathBuf>, String>, cx| {
+                v.fetching.remove(&addr);
+                match r {
+                    Ok(saved) => {
+                        let names: Vec<String> = saved.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                        v.status = format!("Saved {} to {}", names.join(", "), v.downloads.display());
+                        v.clear_offer(&addr, cx);
+                    }
+                    Err(line) => v.status = line,
+                }
+            },
+        );
+    }
+
+    /// Take the offer off `a` (fetched, or its × pressed).
+    pub(super) fn clear_offer(&mut self, a: &Addr, cx: &mut Context<Self>) {
+        let Some(s) = self.state.clone() else { return };
+        let a = a.clone();
+        let lanes = [writes::terminal_lane(&a)];
+        self.run_write(cx, "a cleared offer", &lanes, async move { s.offer(&a, None).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("offer not cleared: {}", remote::clean(&e.to_string()));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{ClipboardString, Image};
@@ -340,6 +492,38 @@ mod tests {
         assert_eq!(paths_to_type(&["/a/\x1b[201~x".into()]), None);
         assert_eq!(paths_to_type(&[String::new()]), None);
         assert_eq!(paths_to_type(&[]), None);
+    }
+
+    #[test]
+    fn an_offer_in_a_few_words() {
+        let file = |path: &str, bytes: u64| OfferedFile { path: path.into(), bytes };
+        let offer = |files: Vec<OfferedFile>| Offer { files, ms: 0, pid: Some(1) };
+        assert_eq!(offer_words(&offer(vec![file("/srv/out/build.tar.gz", 1_300_000)])), "build.tar.gz · 1.2 MB");
+        assert_eq!(offer_words(&offer(vec![file("/a/x.log", 12), file("/a/y.log", 2048)])), "2 files · 2 KB");
+        // Another machine's name: cleaned, and only its end shown when long.
+        assert_eq!(offer_words(&offer(vec![file("/a/\u{202e}evil name.txt", 1)])), "_evil_name.txt · 1 bytes");
+        let long = offer_words(&offer(vec![file(&format!("/a/{}.tar.gz", "x".repeat(60)), 3 << 30)]));
+        assert_eq!(long, format!("…{}.tar.gz · 3.0 GB", "x".repeat(20)));
+    }
+
+    #[test]
+    fn a_fetched_file_never_replaces_one_that_is_there() {
+        let dir = std::env::temp_dir().join(format!("bg-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".part");
+        for (want, bytes) in [("out.tar.gz", "one"), ("out.tar-2.gz", "two"), ("out.tar-3.gz", "three")] {
+            std::fs::write(&tmp, bytes).unwrap();
+            let kept = keep_as(&tmp, &dir, "out.tar.gz").unwrap();
+            assert_eq!(kept, dir.join(want));
+            // As `fetch` does: the link keeps the bytes, the hidden file goes.
+            std::fs::remove_file(&tmp).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("out.tar.gz")).unwrap(), "one", "the first is untouched");
+        std::fs::write(&tmp, "x").unwrap();
+        assert_eq!(keep_as(&tmp, &dir, "Makefile").unwrap(), dir.join("Makefile"));
+        assert_eq!(keep_as(&tmp, &dir, "Makefile").unwrap(), dir.join("Makefile-2"));
+        assert_eq!(std::fs::read_to_string(dir.join("out.tar-3.gz")).unwrap(), "three");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

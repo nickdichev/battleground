@@ -319,6 +319,10 @@ pub struct CanvasView {
     /// Typed bytes that may not have arrived (`LinkLost { maybe_lost }`).
     /// Typed bytes that may not have arrived, and when the line came back.
     lost_keys: HashMap<Addr, (usize, Option<Instant>)>,
+    /// Terminals whose offered files are being fetched now.
+    fetching: HashSet<Addr>,
+    /// Where fetched files are saved: `~/Downloads`.
+    downloads: std::path::PathBuf,
     /// The status bar says keys were refused.
     refused_shown: bool,
     /// Terminals closed here: not shown again while cleanup runs.
@@ -578,6 +582,8 @@ impl CanvasView {
             attach_failed: HashMap::new(),
             down_terms: HashSet::new(),
             lost_keys: HashMap::new(),
+            fetching: HashSet::new(),
+            downloads: std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Downloads"),
             refused_shown: false,
             killed: HashSet::new(),
             pending_pos: HashMap::new(),
@@ -1650,6 +1656,7 @@ impl CanvasView {
         // An agent's `bgr need-user`: the user can dismiss it.
         let dismiss = attn.as_ref().is_some_and(|a| a.needs_user && a.kind.as_deref() == Some("user")).then(|| n.addr.clone()).flatten();
         let resume = n.addr.clone().filter(|a| self.offered.contains(a));
+        let file_offer = n.addr.as_ref().and_then(|a| Some((a.clone(), self.file_offer(a)?, self.fetching.contains(a))));
         let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|l| l.0).filter(|&b| b > 0);
         let bg: Hsla = if n.card.is_some() {
             // Cards read as sticky notes: tinted by their color.
@@ -1733,6 +1740,32 @@ impl CanvasView {
                                 MouseButton::Left,
                                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                     v.resume(&b, false, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                    }))
+                    .children(file_offer.map(|(a, offer, fetching)| {
+                        // Files its program offers (`bgr offer`): a click saves them to Downloads.
+                        let b = a.clone();
+                        let words = if fetching { "fetching…".to_string() } else { transfer::offer_words(&offer) };
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(4. * z))
+                            .child(Chip::new(format!("↓ {words}"), theme::c(theme::t().ok), Look::Wash).zoom(z).build().cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.fetch_offer(&a, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(IconButton::new("×").scale(z).build().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.clear_offer(&b, cx);
+                                    v.status = "Offer dismissed".into();
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
@@ -2239,7 +2272,7 @@ impl CanvasView {
     }
 
     fn scene_check(&mut self, ok: bool, what: String) {
-        eprintln!("clipboard scene: {} {what}", if ok { "ok  " } else { "FAIL" });
+        eprintln!("scene check: {} {what}", if ok { "ok  " } else { "FAIL" });
         if !ok {
             self.scene_clip.1.push(what);
         }
@@ -2663,6 +2696,68 @@ impl CanvasView {
                 Some(("done", 300))
             }
             ("clipboard", 6) => None,
+            // A file offered with `bgr offer` and fetched, for real: the
+            // chip, the click's fetch into a folder of the scene's own (not
+            // your Downloads), the checksum, and the offer going away.
+            // Needs `bgr` built beside the app. Prints `offer scene: PASS`
+            // or what failed.
+            ("offer", 0) => {
+                self.show_minimap = false;
+                self.scene_clip = (None, Vec::new());
+                self.downloads = std::env::temp_dir().join(format!("bg-scene-offer-{}", std::process::id())).join("Downloads");
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create(Some(point(c.x - 300., c.y - 200.)), battleground_hcclient::Spec { argv: vec!["sh".into()], ..Default::default() }, cx);
+                Some(("start", 5000))
+            }
+            ("offer", 1) => {
+                let (i, _) = self.scene_shell()?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.demo_fit_all(viewport);
+                // Over one piece, so the fetch joins two; a name with a space in it.
+                let from = self.downloads.parent()?.join("the build.bin");
+                let _ = std::fs::create_dir_all(self.downloads.parent()?);
+                let _ = std::fs::write(&from, scene_offer_bytes());
+                let bgr = std::env::current_exe().ok()?.with_file_name("bgr");
+                self.scene_check(bgr.is_file(), format!("bgr is built at {}", bgr.display()));
+                self.scene_type(&format!("'{}' offer '{}'\r", bgr.display(), from.display()));
+                Some(("offered", 3000))
+            }
+            ("offer", 2) => {
+                let (i, _) = self.scene_shell()?;
+                let addr = self.nodes[i].addr.clone()?;
+                let offer = self.file_offer(&addr);
+                let want = scene_offer_bytes().len() as u64;
+                self.scene_check(
+                    offer.as_ref().is_some_and(|o| o.files.len() == 1 && o.total_bytes() == want),
+                    format!("the offer shows: {:?}", offer.as_ref().map(transfer::offer_words)),
+                );
+                // The chip's click.
+                self.fetch_offer(&addr, cx);
+                Some(("fetching", 5000))
+            }
+            ("offer", 3) => {
+                let (i, _) = self.scene_shell()?;
+                let addr = self.nodes[i].addr.clone()?;
+                let saved = std::fs::read(self.downloads.join("the_build.bin")).ok();
+                self.scene_check(
+                    saved.as_deref() == Some(scene_offer_bytes().as_slice()),
+                    format!("fetched whole: {:?} bytes, status {:?}", saved.as_ref().map(Vec::len), self.status),
+                );
+                let left: Vec<String> = std::fs::read_dir(&self.downloads).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                self.scene_check(left == ["the_build.bin"], format!("nothing else is left in the folder: {left:?}"));
+                self.scene_check(self.file_offer(&addr).is_none() && !self.fetching.contains(&addr), "the offer is gone once fetched".into());
+                if let Some(dir) = self.downloads.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                match self.scene_clip.1.as_slice() {
+                    [] => eprintln!("offer scene: PASS"),
+                    failed => eprintln!("offer scene: FAIL\n  {}", failed.join("\n  ")),
+                }
+                Some(("fetched", 300))
+            }
+            ("offer", 4) => None,
             ("links", 0) => {
                 self.show_minimap = false;
                 let (w, h) = self.last_viewport;
@@ -4961,4 +5056,10 @@ fn ask_scene_answer() -> String {
     }
     s.push_str("Suggested next step: roll the pool setting back, then check why the roll changed it.\n\nLast line: this is the end of the answer.");
     s
+}
+
+/// The `offer` scene's file: a little over one fetched piece.
+#[cfg(feature = "screenshot")]
+fn scene_offer_bytes() -> Vec<u8> {
+    (0..(battleground_hcclient::PIECE + 4321) as u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect()
 }

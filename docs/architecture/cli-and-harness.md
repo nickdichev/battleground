@@ -141,6 +141,7 @@ the terminal:
 | Hook report | `bgr hook claude`, `bgr status` | label `bg.hook` |
 | Turn start | `bgr hook` at `UserPromptSubmit` | label `bg.turn` |
 | Declaration | `bgr need-user`, `bgr waiting` | label `bg.decl` |
+| Offered files | `bgr offer` | label `bg.offer` (data only: the app fetches on the user's click) |
 | Seen | the app on focus, `bgr seen` | label `bg.seen` |
 | Parent | hc at start | `parent` on the record |
 
