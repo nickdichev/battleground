@@ -66,7 +66,13 @@ pub fn endpoint(e: &battleground_config::SourceEntry) -> Endpoint {
 
 /// Start a client for a configured source.
 pub fn start(e: &battleground_config::SourceEntry) -> Client {
-    Client::start_on(e.name.clone(), endpoint(e), e.topic(), None)
+    let endpoint = endpoint(e);
+    // Every topic (fleet, queue, deploys) connects here: one wording for a refused token.
+    let hint = match &endpoint {
+        Endpoint::Url { token, .. } => Some(client::TokenHint { env: e.token_env.clone(), sent: token.is_some() }),
+        Endpoint::Command { .. } => None,
+    };
+    Client::start_hinted(e.name.clone(), endpoint, e.topic(), None, hint)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
