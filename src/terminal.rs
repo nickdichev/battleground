@@ -1087,20 +1087,19 @@ mod tests {
     }
 
     /// Finding 3 of the 2026-12-31 scan: a terminal closed on the canvas
-    /// left its Kitty images in gpui's sprite atlas. Dropping the session
-    /// puts them on the list the next render frees (`kitty::drop_orphans`).
+    /// kept its Kitty images. Once the session is dropped nothing of ours
+    /// holds them, and gpui 0.3.0 frees the atlas tiles of an image whose
+    /// last `Arc` is gone by itself (`reap_dropped_images`).
     #[test]
     fn a_dropped_terminal_releases_its_kitty_images() {
         let mut s = offline();
         // A 2x1 RGBA image (red, green), transmitted and placed.
         s.feed(b"\x1b_Ga=T,f=32,s=2,v=1,i=7,q=2;/wAA/wD/AP8=\x1b\\");
-        let shown = s.frame().images.iter().map(|p| p.image.clone()).collect::<Vec<_>>();
+        let shown = s.frame().images.iter().map(|p| std::sync::Arc::downgrade(&p.image)).collect::<Vec<_>>();
         assert_eq!(shown.len(), 1);
-        let _ = crate::kitty::take_orphans();
+        assert!(shown[0].upgrade().is_some(), "held while the session lives");
         drop(s);
-        let orphans = crate::kitty::take_orphans();
-        assert_eq!(orphans.len(), 1);
-        assert!(std::sync::Arc::ptr_eq(&orphans[0], &shown[0]));
+        assert!(shown[0].upgrade().is_none(), "nothing holds the image once the session is dropped");
     }
 
     #[test]

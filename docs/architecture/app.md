@@ -103,9 +103,9 @@ flowchart LR
 
    Sessions live in `CanvasView::terminals` (`src/canvas/sessions.rs`), keyed
    by node id; `remove_node` drops a node's session with it, and attaching
-   again replaces it. A dropped session's Kitty images go on a main-thread
-   list (`kitty::drop_orphans`) that the next `render` frees from gpui's
-   sprite atlas, which frees only images it is told to.
+   again replaces it. Dropping a session drops its Kitty images, and gpui
+   (0.3.0) frees the atlas tiles of an image whose last `Arc` is gone by
+   itself, after every effect flush (`reap_dropped_images`).
 
 ### Input
 

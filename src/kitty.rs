@@ -6,8 +6,6 @@
 //! generation (a retransmission bumps the generation). Replaced images go on
 //! a stale list so the paint code can free them from gpui's sprite atlas;
 //! terminal-browser replaces its frame many times a second.
-//! When a terminal is dropped, all its images go on a list the canvas frees
-//! at its next render (`drop_orphans`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -175,42 +173,6 @@ pub fn drop_stale(stale: &RefCell<Vec<Arc<RenderImage>>>, window: &mut Window) {
     }
 }
 
-thread_local! {
-    /// Images of terminals that are gone, to free from the sprite atlas at
-    /// the next render (`drop_orphans`). Per thread, and caches live on the
-    /// main thread only, so this is the main thread's list.
-    static ORPHANS: RefCell<Vec<Arc<RenderImage>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A terminal session is dropped (its node removed, or replaced when it
-/// attaches again): its images are still in gpui's sprite atlas, which only
-/// frees an image it is told to. There is no window here, so they wait on
-/// `ORPHANS` for the next render.
-impl Drop for Cache {
-    fn drop(&mut self) {
-        let mut gone: Vec<_> = self.images.drain().map(|(_, (_, img))| img).collect();
-        // Shared with the last frame; a frame being painted holds it only
-        // for the moment `drop_stale` runs, never while a node is removed.
-        if let Ok(mut stale) = self.stale.try_borrow_mut() {
-            gone.append(&mut stale);
-        }
-        let _ = ORPHANS.try_with(|o| o.borrow_mut().append(&mut gone));
-    }
-}
-
-/// The images of dropped terminals, taken off the list.
-pub(crate) fn take_orphans() -> Vec<Arc<RenderImage>> {
-    ORPHANS.try_with(|o| std::mem::take(&mut *o.borrow_mut())).unwrap_or_default()
-}
-
-/// Free the images of dropped terminals from the sprite atlas. Called once
-/// per render of the canvas.
-pub fn drop_orphans(window: &mut Window) {
-    for img in take_orphans() {
-        let _ = window.drop_image(img);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use libghostty_vt::Terminal;
@@ -246,27 +208,6 @@ mod tests {
         let p = &placed[0];
         assert_eq!((p.col, p.row, p.pixels), (2, 1, (2, 1)));
         assert_eq!(p.image.as_bytes(0).unwrap(), &[0, 0, 255, 255, 0, 255, 0, 255]);
-    }
-
-    /// Finding 3 of the 2026-12-31 scan: a dropped terminal left its images
-    /// in gpui's sprite atlas. Dropping the cache hands every image it
-    /// holds (shown and stale) to the next render. The render's
-    /// `window.drop_image` itself needs a window and is not tested here.
-    #[test]
-    fn a_dropped_cache_hands_its_images_to_the_next_render() {
-        let b64 = base64(&[255u8, 0, 0, 255, 0, 255, 0, 255]);
-        let seq = format!("\x1b_Ga=T,f=32,s=2,v=1,i=7,q=2;{b64}\x1b\\");
-        let (placed, cache) = placements_after(seq.as_bytes(), 20, 5);
-        assert_eq!(placed.len(), 1);
-        let replaced = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(image::RgbaImage::new(1, 1))]));
-        cache.stale.borrow_mut().push(replaced.clone());
-        let _ = take_orphans();
-        drop(cache);
-        let orphans = take_orphans();
-        assert_eq!(orphans.len(), 2);
-        assert!(orphans.iter().any(|o| Arc::ptr_eq(o, &placed[0].image)));
-        assert!(orphans.iter().any(|o| Arc::ptr_eq(o, &replaced)));
-        assert!(take_orphans().is_empty(), "taken once");
     }
 
     /// BG_KITTY_REPLAY=path/to/session-N.raw: feed a recording through and print what's placed.

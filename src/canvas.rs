@@ -1942,7 +1942,6 @@ impl Render for CanvasView {
             self.frame_stats.paint_ms.push(painted);
         }
         self.frame_stats.last = Some(render_start);
-        crate::kitty::drop_orphans(window);
         if self.canvas_dirty {
             self.sync_from_state(cx);
         }
