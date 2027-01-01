@@ -160,14 +160,44 @@ Nothing is enforced today: there is no CI, no flake `checks` and no
 pre-commit hook. Run these by hand before a pull request.
 
 ```sh
+cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p battleground --features screenshot -- -D warnings   # the feature compiles different code
 cargo test --workspace                                # see testing.md
 ```
 
-**Do not run `cargo fmt`.** There is no `rustfmt.toml` and the code is not
-written to rustfmt's defaults: `cargo fmt` rewrites every file (about 3,100
-hunks). Match the surrounding style by hand.
+`cargo fmt --all --check` must pass; `cargo fmt --all` fixes it. The settings
+are in `rustfmt.toml`. The one commit that formatted the whole tree is listed
+in `.git-blame-ignore-revs`; to make `git blame` skip it, run once per clone:
+
+```sh
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
+
+`spikes/` is outside the workspace and stays unformatted.
+
+### Bringing an open branch over the formatting commit
+
+A branch made before item 2.2 conflicts with the format commit wherever it
+touched a line the formatter rewrote. Format the branch with the same
+`rustfmt.toml` first, then merge `main` with `-X ours`. In the branch, with
+`<fmt-base>` the `rustfmt.toml` commit (`git log --diff-filter=A --format=%H -- rustfmt.toml`):
+
+```sh
+git merge --no-edit <fmt-base>              # adds rustfmt.toml only; no conflicts
+cargo fmt --all && git commit -am "Format branch"
+git merge --no-edit -X ours origin/main     # conflicts in formatted code go to your side
+cargo fmt --all --check                     # must pass
+git diff origin/main --stat                 # must list only your own changes
+```
+
+Tried on a throwaway branch made from the commit before item 2.2 (two
+commits, one on a line the formatter rewrites): a plain `git merge` of the
+format commit had one conflict; this recipe had none, and `git diff` against
+the merged result was exactly the branch's own two edits. `-X ours` also
+settles a real conflict on your side without asking, so read the last
+command's output before you push. Do not rebase the branch over the format
+commit by hand.
 
 Integration tests **skip and pass** when `hc` (or for some, `python3` or
 `script`) is missing, unless `BG_REQUIRE_HC` is on (non-empty and not `0`): then the skip is a

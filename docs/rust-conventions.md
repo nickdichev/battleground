@@ -103,6 +103,9 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
   `version`, `edition`, `publish` in `[workspace.package]`). *One place to
   bump; no drift between crates.*
 - **Gate screenshot-only items** with `#[cfg(feature = "screenshot")]`.
+- **One format:** `rustfmt.toml` at the root; `cargo fmt --all --check` must
+  pass. The commit that formatted the tree is in `.git-blame-ignore-revs`
+  (`git config blame.ignoreRevsFile .git-blame-ignore-revs`).
 - **Give every `#[allow]` and `#[ignore]` a `reason`.** *The lint table
   warns on a bare one.*
 - **Pure decision functions with table tests** for stateful logic: a plain
@@ -112,9 +115,6 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
 
 ## Proposed
 
-- **One format.** Commit a `rustfmt.toml`, format once in a commit that
-  contains nothing else, then enforce `cargo fmt --all --check`. Until then:
-  **do not run `cargo fmt`.**
 - **Say why next to each new dependency**, and remove it with its last use.
 - **`u32::try_from(x)`, not `x as u32`,** for sizes, ids and anything from
   the wire. *`as` silently truncates.*
