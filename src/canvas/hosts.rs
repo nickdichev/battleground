@@ -880,6 +880,9 @@ impl CanvasView {
         let pty = link.pty.clone();
         let Some(ni) = self.terminal_node(addr).and_then(|id| self.node_index(id)) else { return };
         let NodeKind::Terminal { session: s } = self.nodes[ni].kind else { return };
+        // Plain output for a body nobody sees asks for no frame.
+        let mut quiet = batch.iter().all(|o| matches!(o, Output::Data(_)));
+        let title_before = quiet.then(|| self.terminals[s].title());
         let mut data: Vec<u8> = Vec::new();
         for o in batch {
             if let Output::Data(b) = o {
@@ -938,13 +941,45 @@ impl CanvasView {
         }
         match self.terminals[s].take_copy() {
             Some(CopyRequest::Text(text)) => {
+                quiet = false;
                 self.status = format!("Copied {} chars from {addr}", text.chars().count());
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
-            Some(CopyRequest::Refused) => self.status = format!("{addr} tried to copy: only the focused terminal can"),
+            Some(CopyRequest::Refused) => {
+                quiet = false;
+                self.status = format!("{addr} tried to copy: only the focused terminal can");
+            }
             None => {}
         }
-        cx.notify();
+        // A minimized node still shows its title: a new one needs a frame.
+        if quiet && title_before.is_some_and(|t| t != self.terminals[s].title()) {
+            quiet = false;
+        }
+        if !quiet || self.body_seen_anywhere(ni) {
+            cx.notify();
+        }
+    }
+
+    /// Node `ni`'s terminal body is drawn in a split: the view's own or the other one.
+    pub(super) fn body_seen_anywhere(&mut self, ni: usize) -> bool {
+        let mut seen = vec![self.body_seen(ni)];
+        if self.split.is_some() {
+            let other = !self.second_active();
+            seen.extend(self.on_pane(other, |v| v.body_seen(ni)));
+        }
+        output_needs_frame(&seen)
+    }
+
+    /// What the view's own split shows of node `ni`.
+    fn body_seen(&self, ni: usize) -> BodySeen {
+        let n = &self.nodes[ni];
+        BodySeen {
+            shown: self.shown(n),
+            minimized: n.minimized,
+            behind_maximized: self.maximized.as_ref().is_some_and(|m| m.node != n.id),
+            board: self.board.open.is_some(),
+            on_screen: on_screen(&self.camera, n.pos, n.shown_size(), self.last_viewport),
+        }
     }
 
     /// After typing into the focused terminal: say why keys weren't sent,
@@ -1782,6 +1817,41 @@ pub(super) fn takes_keys(s: &KeysSeen) -> bool {
     s.keyboard && s.shown && !s.minimized && !s.behind_maximized && !s.board
 }
 
+/// What one split shows of a node, for deciding whether its output needs a frame.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct BodySeen {
+    /// On the canvas that split shows.
+    pub shown: bool,
+    pub minimized: bool,
+    pub behind_maximized: bool,
+    /// A machine canvas covers that split.
+    pub board: bool,
+    /// Inside that split's viewport (`on_screen`).
+    pub on_screen: bool,
+}
+
+/// The node's terminal body is drawn in that split.
+pub(super) fn body_drawn(s: &BodySeen) -> bool {
+    s.shown && !s.minimized && !s.behind_maximized && !s.board && s.on_screen
+}
+
+/// Output that changes only a terminal's own screen needs a frame when its
+/// body is drawn in at least one split. A body that comes back into view
+/// (scrolled, un-minimized, project or split changed) is drawn from the
+/// terminal's current state: its `dirty` flag stays set until it is drawn,
+/// and whatever brought it back asks for that frame.
+pub(super) fn output_needs_frame(splits: &[BodySeen]) -> bool {
+    splits.iter().any(body_drawn)
+}
+
+/// A box at `pos` of `size` (world units) touches a viewport of `(w, h)`
+/// pixels seen through `cam`. The render loop culls with the same rule.
+pub(super) fn on_screen(cam: &crate::camera::Camera, pos: Point<f32>, size: gpui::Size<f32>, (vw, vh): (f32, f32)) -> bool {
+    let p = cam.world_to_screen(pos);
+    let (w, h) = (size.width * cam.zoom, size.height * cam.zoom);
+    !(p.x > vw || p.y > vh || p.x + w < 0. || p.y + h < 0.)
+}
+
 /// What an attached terminal sees when it might take an empty focus.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct IdleFocusSeen {
@@ -1850,6 +1920,44 @@ mod tests {
         ] {
             assert!(!takes_keys(&s), "{s:?}");
         }
+    }
+
+    /// Output asks for a frame only when the terminal's body is drawn in a
+    /// split: not off screen, minimized, behind a maximized node, under a
+    /// machine canvas or on another project, in both splits.
+    #[test]
+    fn output_asks_for_a_frame_only_for_a_body_drawn_somewhere() {
+        let drawn = BodySeen { shown: true, on_screen: true, ..Default::default() };
+        assert!(output_needs_frame(&[drawn]));
+        for hidden in [
+            BodySeen { shown: false, ..drawn },
+            BodySeen { on_screen: false, ..drawn },
+            BodySeen { minimized: true, ..drawn },
+            BodySeen { behind_maximized: true, ..drawn },
+            BodySeen { board: true, ..drawn },
+        ] {
+            assert!(!output_needs_frame(&[hidden]), "{hidden:?}");
+            assert!(!output_needs_frame(&[hidden, hidden]), "{hidden:?} in both splits");
+            // Seen in the other split: it still draws.
+            assert!(output_needs_frame(&[hidden, drawn]), "{hidden:?}, drawn in the other");
+            assert!(output_needs_frame(&[drawn, hidden]), "drawn, {hidden:?} in the other");
+        }
+        assert!(!output_needs_frame(&[]));
+    }
+
+    /// The viewport rule the render loop culls with, at the edges and zoomed.
+    #[test]
+    fn a_box_is_on_screen_when_it_touches_the_viewport() {
+        use crate::camera::Camera;
+        use gpui::size;
+        let cam = Camera { pos: point(100., 100.), zoom: 0.5 };
+        let (vp, s) = ((800., 600.), size(200., 100.));
+        assert!(on_screen(&cam, point(100., 100.), s, vp));
+        assert!(on_screen(&cam, point(-50., 100.), s, vp), "its right edge reaches into the viewport");
+        assert!(!on_screen(&cam, point(-200., 100.), s, vp), "left of the viewport");
+        assert!(!on_screen(&cam, point(100., 100. + 1300.), s, vp), "below it");
+        assert!(!on_screen(&cam, point(100. + 1700., 100.), s, vp), "right of it");
+        assert!(on_screen(&cam, point(100. + 1500., 100.), s, vp), "inside on the right");
     }
 
     /// ⌘T in split A, then ⌘] to an empty split B before the attach: the new

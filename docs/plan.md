@@ -152,7 +152,7 @@ Each with a regression test that fails before the fix.
 | 4.2 | Merge with the user's own flags | Battleground's hooks are merged into a user `--settings`, and its note appended to a user `--append-system-prompt`; the user's values win on a conflict. On resume too |
 | 4.3 | Exit and ⌘W | A plain shell that exits still closes its pane. A terminal with a role or an agent program stays as "exited" until closed. ~~⌘W on a live agent asks first~~ **Done** (the one confirm rule, `src/ui/confirm.rs`); keeping an exited agent's pane is still to do |
 | 4.4 | `bgr wait` | First reproduce: a real Claude worker, `bgr wait` on it, watch `attention.signal` after it stops. Then: return on `blocked`, or when a turn that was running at or after the wait began has ended |
-| 4.5 | No frame for hidden output | Skip `cx.notify()` when the terminal that produced output is off screen, minimized or on another project in both splits. Measure with `BG_STRESS` before and after |
+| 4.5 | No frame for hidden output | **Done.** Skip `cx.notify()` when the terminal that produced output is off screen, minimized or on another project in both splits. Measure with `BG_STRESS` before and after. Done: `on_output` asks for a frame only when the body is drawn in a split (or the batch was more than data, a copy request, or a new title); the `BG_STRESS` feed follows the same rule, and the run has a fourth position, `stress-away`. Numbers are in the PR |
 
 ## Phase 5: tests
 
