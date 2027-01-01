@@ -123,6 +123,15 @@ flowchart LR
   composition work.
 - Mouse positions go screen → split-local → world → grid-local before they
   reach a terminal.
+- The clipboard belongs to this Mac. ⌘C copies the selection and ⌘V pastes
+  text. A program copies with OSC 52 (or iTerm2's OSC 1337 Copy, Kitty's
+  OSC 5522), which arrives in the terminal's output from any machine:
+  libghostty hands it to `OnClipboardWrite` in `src/terminal.rs`, and
+  `on_output` writes the clipboard from `take_copy`. Only the terminal with
+  keyboard focus may copy; another one's attempt is dropped and named in
+  the status line. A program can never read or clear the clipboard. The
+  plan for images and files is
+  [../plans/clipboard-and-files.md](../plans/clipboard-and-files.md).
 
 ### Writing changes back
 

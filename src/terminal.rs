@@ -10,6 +10,7 @@
 //! converted to a virtual pixel space with integer cell sizes (`VCW`×`VCH`)
 //! because libghostty's mouse and selection APIs take integer cell metrics.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -19,7 +20,8 @@ use libghostty_vt::{
     Terminal,
     color::Rgb as RgbColor,
     effect::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes, OnPtyWrite, OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
+        ClipboardWrite, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnClipboardWrite, OnDeviceAttributes, OnPtyWrite, OnXtversion,
+        PrimaryDeviceAttributes, Replied, SecondaryDeviceAttributes,
     },
     fmt::{Format, Formatter},
     focus,
@@ -39,6 +41,45 @@ use crate::pty::{Offline, PtyBackend};
 /// session answers queries itself (see `TermSession::new`).
 struct QueryReplies {
     backend: Rc<dyn PtyBackend>,
+    /// Whether the terminal has keyboard focus: only then may its program copy.
+    focused: Rc<Cell<bool>>,
+    /// The program's latest copy, until the view takes it.
+    copy: Rc<RefCell<Option<CopyRequest>>>,
+}
+
+/// The most text a program may put on the clipboard in one copy.
+const MAX_COPY: usize = 8 << 20;
+
+/// What a program asked to put on the clipboard (OSC 52, iTerm2's OSC 1337
+/// Copy, Kitty's OSC 5522), as plain data for the view to act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyRequest {
+    /// The focused terminal's program copied this text.
+    Text(String),
+    /// A terminal without keyboard focus tried to copy: nothing is written,
+    /// so a background program cannot replace what the user copied.
+    Refused,
+}
+
+impl OnClipboardWrite for QueryReplies {
+    fn on_clipboard_write<'t>(&mut self, _t: &'t Terminal<'_>, write: ClipboardWrite<'t>) -> Replied {
+        // No representations asks to clear the clipboard: never for a program.
+        if write.contents().len() == 0 {
+            return write.reply(Err(ClipboardWriteError::Denied)).finish();
+        }
+        if !self.focused.get() {
+            *self.copy.borrow_mut() = Some(CopyRequest::Refused);
+            return write.reply(Err(ClipboardWriteError::Denied)).finish();
+        }
+        let text = write.contents().find(|c| c.mime.starts_with(b"text/plain") && c.data.len() <= MAX_COPY).map(|c| String::from_utf8_lossy(c.data).into_owned());
+        match text {
+            Some(text) => {
+                *self.copy.borrow_mut() = Some(CopyRequest::Text(text));
+                write.reply(Ok(())).finish()
+            }
+            None => write.reply(Err(ClipboardWriteError::Unsupported)).finish(),
+        }
+    }
 }
 
 impl OnPtyWrite for QueryReplies {
@@ -229,6 +270,10 @@ pub struct TerminalSession {
     /// Mouse buttons currently pressed and reported to the app.
     app_buttons: u8,
     focused: bool,
+    /// `focused`, shared with the clipboard handler inside libghostty.
+    copy_allowed: Rc<Cell<bool>>,
+    /// The program's latest copy, written by the clipboard handler.
+    copy: Rc<RefCell<Option<CopyRequest>>>,
     kitty: crate::kitty::Cache,
     /// The `theme::generation` its colors are from.
     theme_gen: u64,
@@ -317,12 +362,14 @@ impl TerminalSession {
         term.resize(cols, rows, pw, ph)?;
         crate::kitty::enable(&mut term);
         backend.resize(cols, rows, (cols as u32 * pw) as u16, (rows as u32 * ph) as u16);
+        let copy_allowed = Rc::new(Cell::new(false));
+        let copy = Rc::new(RefCell::new(None));
         {
-            let effects = term.register_effects(QueryReplies { backend: backend.clone() })?;
+            let effects = term.register_effects(QueryReplies { backend: backend.clone(), focused: copy_allowed.clone(), copy: copy.clone() })?;
             if answer_queries {
-                effects.with_on_pty_write()?.with_on_device_attributes()?.with_on_xtversion()?;
+                effects.with_on_pty_write()?.with_on_device_attributes()?.with_on_xtversion()?.with_on_clipboard_write()?;
             } else {
-                effects.with_on_device_attributes()?.with_on_xtversion()?;
+                effects.with_on_device_attributes()?.with_on_xtversion()?.with_on_clipboard_write()?;
             }
         }
 
@@ -358,6 +405,8 @@ impl TerminalSession {
             selecting: false,
             app_buttons: 0,
             focused: false,
+            copy_allowed,
+            copy,
             kitty: Default::default(),
             theme_gen: crate::theme::generation(),
         })
@@ -425,6 +474,7 @@ impl TerminalSession {
             return;
         }
         self.focused = focused;
+        self.copy_allowed.set(focused);
         if self.term.mode(Mode::FOCUS_EVENT).unwrap_or(false) {
             let mut buf = [0u8; 8];
             let ev = if focused { focus::Event::Gained } else { focus::Event::Lost };
@@ -505,6 +555,12 @@ impl TerminalSession {
     }
 
     // ----- clipboard -----
+
+    /// What the program asked to copy since the last call, if anything
+    /// (the latest request wins). The view writes the clipboard.
+    pub fn take_copy(&mut self) -> Option<CopyRequest> {
+        self.copy.borrow_mut().take()
+    }
 
     /// Paste text, using bracketed paste if the app enabled it (mode 2004).
     /// libghostty strips control sequences that could escape the bracket.
@@ -1191,6 +1247,28 @@ mod tests {
         assert_eq!(s.link_at(at(8)), None);
         assert_eq!(s.link_at((-1., 0.)), None);
         assert_eq!(s.link_at((1e6, 1e6)), None);
+    }
+
+    #[test]
+    fn a_program_copies_only_while_focused() {
+        let mut s = offline();
+        // OSC 52 from a terminal without focus: refused, nothing to write.
+        s.feed(b"\x1b]52;c;aGVsbG8gYmc=\x07");
+        assert_eq!(s.take_copy(), Some(CopyRequest::Refused));
+        assert_eq!(s.take_copy(), None, "taken once");
+        s.set_focus(true);
+        s.feed(b"\x1b]52;c;aGVsbG8gYmc=\x1b\\");
+        assert_eq!(s.take_copy(), Some(CopyRequest::Text("hello bg".into())));
+        // The latest copy wins.
+        s.feed(b"\x1b]52;c;b25l\x07\x1b]52;c;dHdv\x07");
+        assert_eq!(s.take_copy(), Some(CopyRequest::Text("two".into())));
+        // An empty payload asks to clear the clipboard, and a "?" to read it: neither happens.
+        s.feed(b"\x1b]52;c;\x07\x1b]52;c;?\x07");
+        assert_eq!(s.take_copy(), None);
+        assert!(!String::from_utf8_lossy(&s.take_sent()).contains("]52;"), "no clipboard reply");
+        s.set_focus(false);
+        s.feed(b"\x1b]52;c;b25l\x07");
+        assert_eq!(s.take_copy(), Some(CopyRequest::Refused));
     }
 
     #[test]
