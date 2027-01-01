@@ -153,5 +153,8 @@
           default = battleground;
         }
       );
+
+      # nixbot builds checks.<system>: every package but the default alias.
+      checks = lib.mapAttrs (_: ps: removeAttrs ps [ "default" ]) self.packages;
     };
 }
