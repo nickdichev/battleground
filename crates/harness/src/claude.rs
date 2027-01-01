@@ -175,8 +175,10 @@ fn runs_command(groups: &[Value], command: &str) -> bool {
 const MAX_SETTINGS_BYTES: u64 = 1 << 20;
 
 /// Why a user's `--settings` was passed as given, without Battleground's
-/// hooks. Said in [`Launch::warnings`].
+/// hooks. Said in [`Launch::warnings`]: a file's path, never inline JSON
+/// (which may hold secrets).
 fn not_merged(value: &str, why: &str) -> String {
+    let value = if value.trim_start().starts_with('{') { "<inline JSON>" } else { value };
     format!("--settings {value} was passed as given, without Battleground's hooks ({why}): this terminal reports no status and gets no mail through hooks")
 }
 
@@ -770,6 +772,8 @@ mod tests {
             assert_eq!(saved, s(&["--settings", v, "--model", "opus"]));
             assert_eq!(l.warnings.len(), 1, "{v}");
             assert!(l.warnings[0].contains("without Battleground's hooks"), "{}", l.warnings[0]);
+            // A path is named; inline JSON (it may hold secrets) is not.
+            assert_eq!(l.warnings[0].contains(v), !v.starts_with('{'), "{}", l.warnings[0]);
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "a FIFO or /dev/stdin must not block");
         assert!(!state(&t).exists(), "no copy for what wasn't merged");
