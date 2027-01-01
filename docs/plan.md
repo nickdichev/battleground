@@ -116,7 +116,7 @@ Each with a regression test that fails before the fix.
 | 3.3 | Terminal sessions never freed | Key sessions by node id (or clear the slot) in `remove_node`; release Kitty images on drop; stop the `killed` set growing |
 | 3.4 | Text attributes not drawn | Carry italic, underline (with style), strikethrough, faint and invisible through `build_frame` to `paint_frame`. Tested by the frame goldens of 5.4, so land after it or with it |
 | 3.5 | Overflow on label numbers | `saturating_add` in `attention.rs`; a test with `ms = u64::MAX` |
-| 3.6 | `bgr` panics on a closed pipe | Restore default `SIGPIPE` at the start of `main`, not in `bgr hook`. Test: `bgr list` into a reader that exits. Then drop the panic log's filter for a failed print to stdout or stderr (`failed_print` in `crates/config/src/panics.rs`, from 2.6) |
+| 3.6 | `bgr` panics on a closed pipe | Restore default `SIGPIPE` at the start of `main`, not in `bgr hook`. Test: `bgr list` into a reader that exits. Then drop the panic log's filter for `bgr`'s failed prints to stdout or stderr (`skipped` and `failed_print` in `crates/config/src/panics.rs`, from 2.6) |
 | 3.7 | Source records vanish silently | Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
 | 3.8 | `Model::runs` grows for ever | Prune finished runs with the history |
 | 3.9 | Small ones, one pull request | Zoom clamp from `MIN_ZOOM`/`MAX_ZOOM`; `strip_prefix` in `watch.rs`; the CLI source test that skips itself and misses the isolation; the `401` token hint; `card_set` size check |

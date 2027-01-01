@@ -15,10 +15,11 @@
 //! The log grows by one entry per panic. Past [`KEEP`] bytes it is moved to
 //! `panic.log.old` (replacing the last one) and a new one started.
 //!
-//! A failed print to stdout or stderr is neither logged nor counted (see
-//! [`failed_print`]): until `bgr` restores the default SIGPIPE (plan item
-//! 3.6), every `bgr … | head` panics that way, and its entries would push
-//! real panics out of the log.
+//! In `bgr` only, a failed print to stdout or stderr is neither logged nor
+//! counted (see [`skipped`]): until `bgr` restores the default SIGPIPE
+//! (plan item 3.6), every `bgr … | head` panics that way, and its entries
+//! would push real panics out of the log. The app logs every panic: its
+//! `eprintln!`s fail only when something is wrong.
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -55,7 +56,7 @@ pub fn install(program: &'static str) {
 fn install_to(program: &'static str, path: PathBuf) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !info.payload_as_str().is_some_and(failed_print) {
+        if !skipped(program, info.payload_as_str()) {
             PANICS.fetch_add(1, Ordering::SeqCst);
             append(&path, &entry(program, info));
         }
@@ -68,6 +69,11 @@ fn install_to(program: &'static str, path: PathBuf) {
 /// to tell the user).
 pub fn count() -> u64 {
     PANICS.load(Ordering::SeqCst)
+}
+
+/// Is this panic left out of the log: in `bgr`, a failed print.
+fn skipped(program: &str, what: Option<&str>) -> bool {
+    program == "bgr" && what.is_some_and(failed_print)
 }
 
 /// Is this std's panic for a failed `print!` or `eprint!`
@@ -151,14 +157,15 @@ mod tests {
         let dir = temp_dir("hook");
         let path = log_path_from(Some(dir.clone().into_os_string()), None);
         let before = count();
-        install_to("test", path.clone());
+        // As `bgr`, the one program whose failed prints are skipped.
+        install_to("bgr", path.clone());
         let joined = std::thread::Builder::new().name("bg-test-panics".into()).spawn(|| panic!("boom \x1b[31m{}", 7)).unwrap().join();
         assert!(joined.is_err(), "the thread panicked");
         // A payload that isn't a string.
         let joined = std::thread::Builder::new().name("bg-test-any".into()).spawn(|| std::panic::panic_any(42_u8)).unwrap().join();
         assert!(joined.is_err());
         assert!(count() >= before + 2);
-        // std's panic for a print to a closed pipe: not logged.
+        // std's panic for a print to a closed pipe: not logged in `bgr`.
         let pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         let joined = std::thread::Builder::new().name("bg-test-pipe".into()).spawn(move || panic!("failed printing to {}: {pipe}", "stdout")).unwrap().join();
         assert!(joined.is_err(), "still a panic");
@@ -166,7 +173,7 @@ mod tests {
         let log = fs::read_to_string(&path).unwrap();
         let first = log.split("\n--- ").next().unwrap();
         assert!(first.starts_with("--- "), "{first}");
-        assert!(first.lines().next().unwrap().contains(" test ") && first.contains("thread 'bg-test-panics'"), "{first}");
+        assert!(first.lines().next().unwrap().contains(" bgr ") &&first.contains("thread 'bg-test-panics'"), "{first}");
         assert!(first.contains("crates/config/src/panics.rs:"), "{first}");
         assert!(first.contains("boom ?[31m7"), "control characters are replaced: {first}");
         assert!(first.contains("backtrace:\n"), "{first}");
@@ -181,8 +188,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_failed_print_to_stdout_or_stderr_is_skipped() {
-        assert!(failed_print("failed printing to stdout: Broken pipe (os error 32)"));
+    fn only_bgrs_failed_print_to_stdout_or_stderr_is_skipped() {
+        let pipe = "failed printing to stdout: Broken pipe (os error 32)";
+        assert!(skipped("bgr", Some(pipe)));
+        // The app logs every panic, a failed print too.
+        assert!(!skipped("app", Some(pipe)));
+        assert!(!skipped("bgr", Some("index out of bounds")));
+        assert!(!skipped("bgr", None));
+        assert!(failed_print(pipe));
         assert!(failed_print("failed printing to stderr: Input/output error (os error 5)"));
         assert!(!failed_print("failed printing to stdout"));
         assert!(!failed_print("failed printing to a file: x"));
