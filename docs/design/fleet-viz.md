@@ -92,7 +92,9 @@ sits right of the region, level with its agent:
 - meters: elapsed against the timeout (amber past 80 %), turns, tool calls,
   tokens in / out, cost when known;
 - actions: **Step in** (the existing gated `step_in` path: on an hc machine
-  it opens there; otherwise the argv is held on the node until **Run here**),
+  it opens there; on another named host, a focused terminal here that
+  `ssh -t`s to it; with no host the argv is held on the node until **Run
+  here**),
   **Pin**, and Send… / Cancel shown disabled (no control in the app);
 - the step-in command: the exact `bgr action … step_in --open`, then the
   reply's argv once there is one (before: the console's launcher, marked as

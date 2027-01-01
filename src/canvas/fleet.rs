@@ -27,9 +27,11 @@
 //! - A failed or interrupted run that is its agent's latest needs the user
 //!   (⌘J) until it is seen: its run node focused, or a toast dismissed.
 //! - "Step in" sends `step_in`; the reply's spawn spec becomes an ordinary
-//!   terminal through the state layer, on its host when hc has that machine.
-//!   A spec whose host isn't one (empty, `local`, unknown) is only shown,
-//!   with its argv, until the user clicks "Run here" on the run node. Only a
+//!   terminal through the state layer, beside the node and focused: on its
+//!   host when hc has that machine, else here running `ssh -t <host>` with
+//!   the argv (then a login shell there). A spec that names no host (empty,
+//!   `local`) or one that isn't a plain host name is only shown, with its
+//!   argv, until the user clicks "Run here" on the run node. Only a
 //!   `step_in` reply's spec is opened at all.
 
 use std::collections::{HashMap, HashSet};
@@ -1276,9 +1278,11 @@ impl CanvasView {
         }
     }
 
-    /// A spawn spec as a terminal, below the node it came from: on its host
-    /// when that is one of hc's machines; on this computer only when the
-    /// user confirmed (`here_ok`), else held on the card with its argv.
+    /// A spawn spec as a terminal, below the node it came from, focused
+    /// once placed: on its host when that is one of hc's machines; else,
+    /// when it names a host, here running `ssh -t` to it ([`ssh_argv`]);
+    /// on this computer only when the user confirmed (`here_ok`), else held
+    /// on the card with its argv.
     fn open_spawn(&mut self, node_id: usize, addr: &NodeAddr, s: &Spawn, here_ok: bool, cx: &mut Context<Self>) {
         let Some(ni) = self.node_index(node_id) else { return };
         let pos = point(self.nodes[ni].pos.x, self.nodes[ni].pos.y + self.nodes[ni].size.height + 40.);
@@ -1288,20 +1292,28 @@ impl CanvasView {
         }
         let argv = crate::remote::clean(&battleground_source::text::command(&s.argv));
         let resolved = self.spawn_machine(s);
-        if resolved.is_none() && !here_ok {
+        // A host hc doesn't have: reach it over ssh from a terminal here.
+        let ssh = if resolved.is_none() { ssh_argv(s) } else { None };
+        if resolved.is_none() && ssh.is_none() && !here_ok {
             let why = if s.host.is_empty() || s.host == "local" { "names no host".to_string() } else { format!("names {}, which isn't one of hc's machines", crate::remote::clean(&s.host)) };
             self.status = format!("{addr}: the spawn spec {why}; it would run on this computer: {argv} · \"Run here\" on the card starts it");
             self.fleet.pending_spawn = Some((node_id, addr.clone(), s.clone()));
             return;
         }
         let machine = resolved.unwrap_or(Machine::Local);
-        let note = format!(" on {}: {argv}", if machine.is_local() { "this computer".to_string() } else { crate::remote::clean(&s.host) });
+        let place = match (&ssh, machine.is_local()) {
+            (Some(_), _) => format!("{} over ssh", crate::remote::clean(&s.host)),
+            (None, true) => "this computer".to_string(),
+            (None, false) => crate::remote::clean(&s.host),
+        };
+        let note = format!(" on {place}: {argv}");
         if self.hc.is_none() {
             self.status = format!("not started: no herdr-core (not connected yet){note}");
             return;
         }
-        let cwd = s.cwd.clone().filter(|d| !machine.is_local() || std::path::Path::new(d).is_dir());
-        let mut spec = Spec { machine, argv: s.argv.clone(), cwd, size: Some((100, 28)), ..Spec::default() };
+        // Over ssh the directory is on the far side (in the command).
+        let cwd = s.cwd.clone().filter(|d| ssh.is_none() && (!machine.is_local() || std::path::Path::new(d).is_dir()));
+        let mut spec = Spec { machine, argv: ssh.unwrap_or_else(|| s.argv.clone()), cwd, size: Some((100, 28)), ..Spec::default() };
         spec.labels.insert("bg.source".into(), addr.to_string());
         spec.labels.insert("bg.role".into(), "step-in".into());
         if !s.title.is_empty() {
@@ -1320,6 +1332,8 @@ pub fn scene_source() -> battleground_source::StaticSource {
     battleground_source::StaticSource::new("portal", demo_model()).with_actions(|m, node, action, _| {
         let mut r = act(m, Control::Refuse, node, action).map_err(battleground_source::Error::Reply)?;
         if let Some(s) = r.spawn.as_mut() {
+            // No host: not ssh to a made-up one; held for "Run here".
+            s.host.clear();
             let real = s.argv.join(" ");
             s.argv = vec!["/bin/sh".into(), "-c".into(), format!("printf '%s\\n' 'stand-in for: {real}' 'same settings, MCP config and system prompt as the headless run'; exec cat")];
         }
@@ -1341,7 +1355,61 @@ pub fn scene_tick(src: &dyn Source, k: u64) -> Option<battleground_source::Updat
     Some(battleground_source::Update::Run(r))
 }
 
+/// A spawn spec whose host isn't one of hc's machines, as the argv of a
+/// terminal here that runs it there over ssh:
+/// `ssh -t -- <host> 'cd <cwd> && <argv>; exec "${SHELL:-/bin/sh}" -l'`.
+/// The agent's command runs on its host, as "Step in" promises, and when it
+/// ends a login shell there keeps the terminal open. `None` when the host
+/// is empty, `local`, or not a plain host name (so it can never be read as
+/// an ssh option), or a word holds a control character (the far shell is
+/// unknown, so it can't be quoted safely).
+pub fn ssh_argv(s: &Spawn) -> Option<Vec<String>> {
+    let h = s.host.as_str();
+    let plain = h != "local" && (1..=253).contains(&h.len()) && !h.starts_with(['-', '.']) && h.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    if !plain || s.argv.is_empty() {
+        return None;
+    }
+    let q = |w: &str| battleground_state::resume::quote(w, false);
+    let cmd = s.argv.iter().map(|w| q(w)).collect::<Option<Vec<_>>>()?.join(" ");
+    let cd = match &s.cwd {
+        Some(d) => format!("cd {} && ", q(d)?),
+        None => String::new(),
+    };
+    Some(vec!["ssh".into(), "-t".into(), "--".into(), h.into(), format!("{cd}{cmd}; exec \"${{SHELL:-/bin/sh}}\" -l")])
+}
+
 /// The first 8 characters of a run id.
 pub fn short_run(path: &str) -> String {
     battleground_source::text::short_id(path, 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(host: &str, argv: &[&str], cwd: Option<&str>) -> Spawn {
+        Spawn { host: host.into(), argv: argv.iter().map(|a| a.to_string()).collect(), cwd: cwd.map(Into::into), ..Spawn::default() }
+    }
+
+    #[test]
+    fn ssh_runs_the_command_on_the_host_then_a_login_shell() {
+        let s = spec("netc-man-staging-private-app-1", &["/nix/store/x-agent/bin/agent-interactive", "--resume", "a62a"], Some("/var/lib/agent o11y"));
+        assert_eq!(
+            ssh_argv(&s).unwrap(),
+            ["ssh", "-t", "--", "netc-man-staging-private-app-1", r#"cd '/var/lib/agent o11y' && /nix/store/x-agent/bin/agent-interactive --resume a62a; exec "${SHELL:-/bin/sh}" -l"#]
+        );
+        let s = spec("box.tail.ts.net", &["it's"], None);
+        assert_eq!(ssh_argv(&s).unwrap()[4], r#"'it'\''s'; exec "${SHELL:-/bin/sh}" -l"#);
+    }
+
+    #[test]
+    fn ssh_only_for_a_plain_host_name() {
+        for host in ["", "local", "-oProxyCommand=touch /tmp/x", ".box", "user@box", "box;rm", "box name", "box\n"] {
+            assert_eq!(ssh_argv(&spec(host, &["a"], None)), None, "{host:?}");
+        }
+        assert_eq!(ssh_argv(&spec(&"a".repeat(254), &["a"], None)), None);
+        assert_eq!(ssh_argv(&spec("box", &[], None)), None);
+        assert_eq!(ssh_argv(&spec("box", &["a\u{1b}[2J"], None)), None);
+        assert_eq!(ssh_argv(&spec("box", &["a"], Some("/x\ny"))), None);
+    }
 }

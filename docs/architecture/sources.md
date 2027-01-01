@@ -104,8 +104,11 @@ websocket upgrade so a refused certificate gives a readable reason.
 
 A `step_in` reply may carry a **spawn spec** (`host`, `argv`, `cwd`,
 `title`). The crate only carries it. The callers turn it into a terminal: on
-the named host only if it is one of hc's machines, on this computer only
-with explicit consent (`--allow-local`, or the "Run here" button).
+the named host if it is one of hc's machines; in the app, a host hc doesn't
+have (a plain host name) is reached with `ssh -t` from a terminal here
+(`ssh_argv` in `src/canvas/fleet.rs`); the agent's command itself on this
+computer only with explicit consent (`--allow-local`, or the "Run here"
+button).
 
 ## Threads
 
