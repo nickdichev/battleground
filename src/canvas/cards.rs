@@ -1,6 +1,7 @@
 //! Archiving and deleting cards. Archived cards leave the canvas but stay in
 //! their machine's `bg-cards`, listed at the bottom of the agents panel,
-//! where they can be restored or deleted for good.
+//! where they can be restored or deleted for good (× asks first: deleting
+//! can't be undone).
 
 use battleground_state::{CardChange, CardRef, keys, ops};
 use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
@@ -8,6 +9,7 @@ use gpui::{AnyElement, Context, Hsla, MouseButton, MouseDownEvent, div, prelude:
 use super::CanvasView;
 use super::cardedit::Editing;
 use super::hosts::card_color;
+use crate::ui::confirm::{self, Act, Press, Target};
 use crate::{remote, theme};
 
 /// Items typed in one go: split on newlines or `;`.
@@ -90,6 +92,18 @@ impl CanvasView {
         self.change_cards(cards.into_iter().map(|c| (c, None)).collect(), cx);
     }
 
+    /// An archived card's ×: deletes it for good after a second click on
+    /// the same card (Esc or a click elsewhere cancels).
+    fn archived_delete_click(&mut self, card: CardRef, cx: &mut Context<Self>) {
+        let asks = confirm::needs_confirm(Act::Delete, &[Target::Card]);
+        if asks && self.archived_confirm.press(Act::Delete, vec![card.clone()], false) == Press::Armed {
+            self.status = "Deleting this card can't be undone · click delete? again, or Esc".into();
+            return;
+        }
+        self.change_cards(vec![(card, None)], cx);
+        self.status = "Card deleted".into();
+    }
+
     /// The agents panel's ARCHIVED section: each card with restore and delete.
     pub(super) fn render_archived(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let dim = theme::c(theme::t().text_faint);
@@ -125,20 +139,25 @@ impl CanvasView {
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                             v.change_cards(vec![(restore.clone(), Some(CardChange::Archived(false)))], cx);
+                            v.archived_confirm.clear();
                             v.status = "Card restored".into();
                             cx.stop_propagation();
                             cx.notify();
                         }),
                     ))
-                    .child(button("×", theme::c(theme::t().err).opacity(0.8)).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            v.change_cards(vec![(delete.clone(), None)], cx);
-                            v.status = "Card deleted".into();
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ))
+                    .child({
+                        // Deleting can't be undone: the first click arms it.
+                        let armed = self.archived_confirm.is(Act::Delete, std::slice::from_ref(&delete));
+                        let x = if armed { button("delete?", theme::c(theme::t().err)) } else { button("×", theme::c(theme::t().err).opacity(0.8)) };
+                        x.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.archived_delete_click(delete.clone(), cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                    })
                     .into_any_element(),
             );
         }

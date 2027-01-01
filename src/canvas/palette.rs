@@ -391,7 +391,7 @@ impl CanvasView {
             Cmd::BlockedCard if text.trim().is_empty() => self.add_card_then("red", super::hosts::BLOCKED_STAND_IN.into(), true, Some(Editing::Body), cx),
             Cmd::BlockedCard => self.add_card("red", text, true, cx),
             Cmd::NewWorkspace => self.create_workspace(text, cx),
-            Cmd::DeleteWorkspace => self.delete_workspace_at_center(cx),
+            Cmd::DeleteWorkspace => self.ask_delete_workspace_at_center(cx),
             Cmd::RemoveExited => self.remove_exited(cx),
             Cmd::ToggleSidebar => {
                 self.show_sidebar = !self.show_sidebar;
@@ -421,7 +421,7 @@ impl CanvasView {
             Cmd::ArrangeTidy => self.apply_arrangement(Arrangement::Tidy),
             Cmd::AddTodoItem => self.add_todo_item(text, cx),
             Cmd::ArchiveCards => self.archive_cards(self.card_targets(), cx),
-            Cmd::DeleteCards => self.delete_cards(self.card_targets(), cx),
+            Cmd::DeleteCards => self.ask_delete_cards(self.card_targets()),
             Cmd::ShowKeys => self.show_help = true,
             Cmd::RenameNode => match focused {
                 Some(id) => self.rename_terminal(id, text, cx),

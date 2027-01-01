@@ -18,6 +18,7 @@ attaches to them.
 | `src/remote.rs` | Config hosts to hc machines (`HostPlan`), `HcPty` (an hc terminal seen as a PTY), `clean` for untrusted text |
 | `src/pty.rs` | `PtyBackend` trait; `LocalPty` (only for `BG_NO_DAEMON`, `BG_STRESS` and unit tests) |
 | `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`) |
+| `src/ui/` | Small pieces shared by menus and lists. `confirm.rs`: the one confirm rule (`needs_confirm`) and the armed-action type (`Confirm`) |
 | `src/settings.rs` | Loads `config.kdl` once into a static |
 | `src/olddaemon.rs` | First run only: counts sessions in the old daemon's database |
 | `nix/launcher.c` | The `.app` bundle's executable: adds Nix profile dirs to `PATH`, then `execv`s the real binary |
@@ -179,8 +180,22 @@ note into `bg-view` and shows it at the next start.
 12. **The config is read once.** A config change needs a restart.
 13. **Which terminals are shown:** those labelled `bg=1`, plus anything they
     started, at any depth.
-14. **Closing is destructive.** ⌘W on a terminal kills its program without
-    asking. A terminal whose program ends is closed at once.
+14. **Closing is destructive, so it asks first.** One rule, in
+    `src/ui/confirm.rs` (`needs_confirm`), for every path: the header's ×,
+    a sidebar row's ×, ⋯ → Close, the selection bar's Close, ⌘W and ⌘K.
+    Closing a terminal whose program is running (an agent, or a program in
+    its shell), or whose foreground is unknown, opens its menu with Close
+    armed ("Click again to close"); the same press again (a click, Enter or
+    ⌘W) closes it, Esc or a click elsewhere cancels. A plain shell at its
+    prompt (`is_bare_shell`), an exited terminal, a card (archived), a run
+    and an opened deploy close at once. Deleting a card, workspace or
+    project for good always asks, the same way (⌘K "Delete cards" and
+    "Delete workspace" too; an archived card's × arms first). What is armed
+    is the action *and* its exact targets (`Confirm`): leaving the menu's
+    list or a target going away disarms it, and a key repeat (holding ⌘W or
+    Enter) never confirms. Asking leaves a maximized node maximized; only
+    closing it restores the canvas. A terminal whose program ends is closed
+    at once.
 
 Names the app depends on: hc labels `bg`, `bg.name`, `bg.role`, `bg.tags`;
 `bg-view` keys `camera`, `cameras`, `minimap`, `sidebar`, `project`, `split`,
