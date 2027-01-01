@@ -504,7 +504,7 @@ it keeps Battleground free of any plugin runtime, and a local plugin loses
 nothing: it is a `command=` source.
 
 **Not replaced:** harness adapters stay in-process (`harness.md` rejected
-external harnesses), transports stay `battleground-net-NAME` commands
+external harnesses), and other machines are reached by herdr-core
 (`transport.md`). The Providers note's interfaces (worktree, tracker,
 review, notifier) are a different thing: Battleground *calls* them during a
 playbook. A tracker provider could be a source as well (its issues as

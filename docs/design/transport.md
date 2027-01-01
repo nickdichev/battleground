@@ -73,7 +73,8 @@ it alive.
 
 - `Error::Config` (an empty command line) and `Error::NotFound` (the
   program isn't installed) are permanent: retrying won't help. `Error::Spawn`
-  is not. Each means nothing was started.
+  is not. With each, nothing was sent to the core and nothing is left
+  running: a command that did start is killed and reaped first.
 - `Backoff` (250 ms doubling to 30 s, ±20 % jitter, reset after 20 s up)
   paces redialling, which `crates/hcclient` drives, because reconnecting
   means redoing hello, subscriptions and terminal sizes.

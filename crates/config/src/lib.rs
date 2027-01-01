@@ -447,9 +447,10 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                     None => None,
                     Some(v) => match v.as_integer().and_then(|i| u16::try_from(i).ok()).or_else(|| v.as_string().and_then(|s| s.parse().ok())) {
                         Some(n) => Some(n),
+                        // Skipped rather than kept without a port: ssh's default port would be a different place.
                         None => {
-                            p.at(node, format!("port {v} isn't a port number"));
-                            None
+                            p.at(node, format!("host {host:?}: port {v} isn't a port number, so the host is skipped"));
+                            continue;
                         }
                     },
                 };
@@ -769,8 +770,12 @@ host "nas" port="22"
         );
         assert_eq!(c.hosts[2].port, Some(22));
 
-        let (_, problems) = parse("host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" port=70000\nhost \"f\" transport=5 bogus=1\n");
-        assert_eq!(problems, ["line 1: host has no setting \"id\"", "line 2: port 70000 isn't a port number", "line 3: transport wants text, got 5"]);
+        let (c, problems) = parse("host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" port=70000\nhost \"f\" transport=5 bogus=1\n");
+        assert_eq!(c.hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            problems,
+            ["line 1: host has no setting \"id\"", "line 2: host \"b\": port 70000 isn't a port number, so the host is skipped", "line 3: transport wants text, got 5"]
+        );
     }
 
     /// The forms before herdr-core: `daemon=` is reported and the host kept

@@ -60,7 +60,9 @@ impl Launch {
     }
 }
 
-/// Why a connection couldn't be made. Each variant means nothing was started.
+/// Why a connection couldn't be made. With each variant nothing was sent
+/// to the core and nothing is left running: a command that did start is
+/// killed and reaped before the error is returned.
 #[derive(Debug)]
 pub enum Error {
     /// The target can't work as written. Retrying won't help.
