@@ -605,7 +605,7 @@ fn the_resume_fallback_types_only_on_a_click() {
 
     // zsh, and an argument with newlines and a control character (an
     // `--append-system-prompt`): typed as one `$'…'` word.
-    let mut spec = battleground_hcclient::Spec { argv: vec!["/bin/zsh".into(), "-f".into()], size: Some((120, 30)), ..Default::default() };
+    let mut spec = battleground_hcclient::Spec { argv: vec![tool_str("zsh"), "-f".into()], size: Some((120, 30)), ..Default::default() };
     spec.labels.insert("bg".into(), "1".into());
     let info = within(T, w.client().create(&spec)).unwrap();
     let z = info.addr.clone();

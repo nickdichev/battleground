@@ -3,46 +3,24 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use battleground_transport::{Connection, Target, Transports};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
-/// A temp dir, removed on drop. Short: the core's unix socket lives here.
-struct Dir(PathBuf);
+use battleground_testkit::{Root as Dir, need_hc, skip, until};
 
-impl Dir {
-    /// A fresh, private (0700) dir with an unguessable name (mkdtemp). Under
-    /// /tmp rather than $TMPDIR, to keep the socket path short.
-    fn new(tag: &str) -> Self {
-        let template = std::ffi::CString::new(format!("/tmp/bgtr-{tag}-XXXXXX")).unwrap();
-        let mut buf = template.into_bytes_with_nul();
-        // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
-        let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
-        assert!(!p.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
-        buf.pop();
-        Dir(PathBuf::from(String::from_utf8(buf).unwrap()))
-    }
-
-    /// An executable script `name` in this dir.
-    fn script(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let p = self.0.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
-    }
-
-    /// Transports that find programs only here (then /bin, /usr/bin).
-    fn transports(&self) -> Transports {
-        Transports { search: vec![self.0.clone(), "/bin".into(), "/usr/bin".into()], grace: Duration::from_millis(300), forward_stderr: false, ..Transports::new() }
-    }
+/// What these tests ask of their temp dir.
+trait DirExt {
+    /// Transports that find programs only here (then /bin, /usr/bin; the test tools are linked here).
+    fn transports(&self) -> Transports;
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+impl DirExt for Dir {
+    fn transports(&self) -> Transports {
+        battleground_testkit::link_tools(&self.0);
+        Transports { search: vec![self.0.clone(), "/bin".into(), "/usr/bin".into()], grace: Duration::from_millis(300), forward_stderr: false, ..Transports::new() }
     }
 }
 
@@ -62,12 +40,8 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-fn wait_until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(secs);
-    while !ok() {
-        assert!(Instant::now() < until, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+fn wait_until(what: &str, secs: u64, ok: impl FnMut() -> bool) {
+    until(Duration::from_secs(secs), &format!("waiting for {what}"), ok);
 }
 
 /// A host command that ignores stdin EOF and SIGTERM (like a tunnel whose
@@ -178,8 +152,7 @@ fn the_command_has_no_terminal_and_leads_its_own_session() {
 /// the command shared it and a prompt stopped it on SIGTTIN.
 #[test]
 fn a_client_with_a_terminal_doesnt_lend_it_to_the_command() {
-    let script = ["/usr/bin/script", "/bin/script"].into_iter().find(|p| Path::new(p).exists());
-    let Some(script) = script else {
+    let Some(script) = battleground_testkit::find_on_path("script") else {
         skip("no script(1) to give the client a terminal");
         return;
     };
@@ -246,35 +219,13 @@ fn killed_client_leaves_nothing_running() {
     wait_until("the orphaned host and its child to die", 5, || pids.iter().all(|p| !alive(*p)));
 }
 
-/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
-fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Says why a test can't run. With `BG_REQUIRE_HC` set to anything but empty or `0` (the dev shell sets `1`) that is a failure, not a skip.
-fn skip(why: &str) {
-    assert!(!hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), "BG_REQUIRE_HC is set, but: {why}");
-    eprintln!("skipped: {why}");
-}
-
 /// `local` against an isolated core (never the user's). Skipped when
 /// herdr-core isn't installed.
 #[test]
 fn local_reaches_an_isolated_core() {
-    let Some(hc) = Transports::new().find("herdr-core") else {
-        skip("herdr-core isn't on PATH");
-        return;
-    };
+    let hc = need_hc!();
     let dir = Dir::new("core");
-    let isolate: Vec<(String, Option<String>)> = vec![
-        ("XDG_STATE_HOME".into(), Some(dir.0.join("state").display().to_string())),
-        ("XDG_CONFIG_HOME".into(), Some(dir.0.join("config").display().to_string())),
-        ("HC_SESSION".into(), Some("bgtransport".into())),
-        ("HC_SOCKET".into(), Some(dir.0.join("hc.sock").display().to_string())),
-        ("XDG_RUNTIME_DIR".into(), None),
-        ("HC_TERMINAL_SOCKET".into(), None),
-        ("HC_TERMINAL_ID".into(), None),
-    ];
+    let isolate = battleground_testkit::isolation_env(&dir.0, "bgtransport");
     let stop = || {
         let mut c = Command::new(&hc);
         c.args(["server", "stop"]).stdout(Stdio::null()).stderr(Stdio::null());

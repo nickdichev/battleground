@@ -8,64 +8,51 @@
 //! starts with the user's login PATH, so stand-ins run by absolute path,
 //! `bgr` inside a terminal is this build's (`CARGO_BIN_EXE_bgr`), and the
 //! isolated config's default agent is `bin/no-agent`, which only says so.
+//! The core, the isolation, the `--via` scripts and the deadlines are the
+//! shared kit's (`battleground-testkit`); a `bgr` that hangs fails the test.
 
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use battleground_testkit::{Root, skip, tool_str, wait_output};
 use serde_json::{Value, json};
 
+/// The directory of `PATH` with `hc` and `herdr-core`, or skip the test.
+macro_rules! need_hc {
+    () => {
+        battleground_testkit::need_hc_dir!()
+    };
+}
+
 /// A private temp dir with one isolated core; stopped and removed on drop.
+/// The kit's [`battleground_testkit::Core`] is behind `Deref`.
 pub struct Core {
-    pub dir: PathBuf,
+    // The core stops first, then the dir goes.
+    core: battleground_testkit::Core,
+    _root: Root,
     hc_dir: PathBuf,
 }
 
-fn hc_dir() -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?).find(|d| d.join("hc").is_file() && d.join("herdr-core").is_file())
-}
-
-/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
-fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Says why a test can't run. With `BG_REQUIRE_HC` set to anything but empty or `0` (the dev shell sets `1`) that is a failure, not a skip.
-fn skip(why: &str) {
-    assert!(!hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), "BG_REQUIRE_HC is set, but: {why}");
-    eprintln!("skipped: {why}");
-}
-
-macro_rules! need_hc {
-    () => {
-        match hc_dir() {
-            Some(d) => d,
-            None => {
-                skip("hc isn't on PATH");
-                return;
-            }
-        }
-    };
+impl std::ops::Deref for Core {
+    type Target = battleground_testkit::Core;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
 }
 
 impl Core {
     pub fn new(tag: &str, hc_dir: PathBuf) -> Core {
-        // Under /tmp, to keep the socket path short.
-        let template = std::ffi::CString::new(format!("/tmp/bgcli-{tag}-XXXXXX")).unwrap();
-        let mut buf = template.into_bytes_with_nul();
-        // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
-        let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
-        assert!(!p.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
-        buf.pop();
-        let dir = PathBuf::from(String::from_utf8(buf).unwrap());
-        std::fs::create_dir_all(dir.join("state")).unwrap();
-        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let root = Root::new(&format!("cli-{tag}"));
+        let core = battleground_testkit::Core::in_dir(root.0.clone(), &hc_dir.join("hc"), tag);
+        let dir = &core.dir;
         std::fs::create_dir_all(dir.join("bin")).unwrap();
+        battleground_testkit::link_tools(&dir.join("bin"));
         // A spawn without a command runs the config's agent: never Claude.
         std::fs::create_dir_all(dir.join("config/battleground")).unwrap();
         std::fs::write(dir.join("config/battleground/config.kdl"), format!("agent {:?}\n", dir.join("bin/no-agent").to_str().unwrap())).unwrap();
-        let c = Core { dir, hc_dir };
+        let c = Core { core, _root: root, hc_dir };
         c.script("no-agent", "echo 'no agent in tests'; exec cat");
         c
     }
@@ -74,38 +61,21 @@ impl Core {
         PathBuf::from(env!("CARGO_BIN_EXE_bgr")).parent().unwrap().to_path_buf()
     }
 
-    /// The isolation, applied to a command.
+    /// The isolation, applied to a command: the kit's, and a `PATH` of this
+    /// core's `bin`, this build's `bgr`, hc, and the system's tools.
     pub fn isolate<'a>(&self, c: &'a mut Command) -> &'a mut Command {
-        let path = std::env::join_paths([self.dir.join("bin"), Self::bgr_dir(), self.hc_dir.clone(), "/bin".into(), "/usr/bin".into()]).unwrap();
-        c.env("XDG_STATE_HOME", self.dir.join("state"))
-            .env("XDG_CONFIG_HOME", self.dir.join("config"))
-            .env("HC_SESSION", "bgcli")
-            .env("HC_SOCKET", self.dir.join("hc.sock"))
-            .env("PATH", path)
-            .env("SHELL", "/bin/sh")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_TERMINAL_SOCKET")
-            .env_remove("HC_TERMINAL_ID")
-            .env_remove("BG_HOST")
-            .env_remove("BG_HOSTS")
-            .env_remove("BG_CONFIG")
-            .env_remove("OSC7577_TOKEN")
-            // A hook's resume command starts with BG_AGENT_PROGRAM (default
-            // `claude`, the user's real one): set it by absolute path where
-            // a test needs a resume.
-            .env_remove("BG_AGENT_PROGRAM")
-            .env_remove("BG_CLAUDE_FLAGS")
-            .stdin(Stdio::null())
+        let dirs = vec![self.dir.join("bin"), Self::bgr_dir(), self.hc_dir.clone(), "/bin".into(), "/usr/bin".into()];
+        self.core.isolate(c).env("PATH", std::env::join_paths(dirs).unwrap()).env("SHELL", "/bin/sh").stdin(Stdio::null())
     }
 
     /// `bgr args...` as the user (outside any terminal).
     pub fn run(&self, args: &[&str]) -> Output {
-        self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(args).output().unwrap()
+        battleground_testkit::output(self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(args))
     }
 
     /// `bgr args...` from inside terminal `me`.
     pub fn run_as(&self, me: &str, args: &[&str]) -> Output {
-        self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).env("HC_TERMINAL_ID", me).args(args).output().unwrap()
+        battleground_testkit::output(self.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).env("HC_TERMINAL_ID", me).args(args))
     }
 
     /// `bgr args...`; panic on failure; stdout.
@@ -141,132 +111,30 @@ impl Core {
     /// An executable script in this core's `bin` (on bgr's PATH; a
     /// terminal's PATH starts with the login shell's, so run it by path).
     pub fn script(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let p = self.dir.join("bin").join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
+        battleground_testkit::write_script(&self.dir.join("bin"), name, body)
     }
 
-    /// Raw `hc`, isolated the same way.
+    /// Raw `hc`, isolated the same way (its PATH too: a core it starts
+    /// gives its terminals that PATH).
     pub fn hc(&self, args: &[&str]) -> Output {
-        self.isolate(&mut Command::new(self.hc_dir.join("hc"))).args(args).output().unwrap()
+        battleground_testkit::output(self.isolate(&mut Command::new(self.hc_dir.join("hc"))).args(args))
     }
-}
 
-impl Core {
-    /// A `--via` command that reaches this core as another machine: it
-    /// records its pids, and with `nohc` in this core's dir it runs the
-    /// remote line without hc on PATH (as on a machine hc isn't installed on).
+    /// A `--via` command that reaches this core as another machine.
     pub fn via(&self) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let d = self.dir.display();
-        let p = self.dir.join("via");
-        let body = format!(
-            "#!/bin/sh\nfor last; do :; done\necho $$ >> '{d}/via.pids'\nexport XDG_STATE_HOME='{d}/state' XDG_CONFIG_HOME='{d}/config' HC_SESSION=bgcli HC_SOCKET='{d}/hc.sock'\nunset XDG_RUNTIME_DIR HC_TERMINAL_SOCKET HC_TERMINAL_ID OSC7577_TOKEN\nif [ -e '{d}/nohc' ]; then PATH=/bin:/usr/bin; else PATH='{}':/bin:/usr/bin; fi\nexport PATH\nexec sh -c \"$last\"\n",
-            self.hc_dir.display()
-        );
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
-    }
-
-    /// The live `herdr-core connect` processes [`Self::via`] started.
-    fn links(&self) -> Vec<i32> {
-        let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap_or_default();
-        pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&pid| is_link(pid)).collect()
-    }
-
-    /// A signal to each of this core's link processes (exact pids).
-    fn signal_links(&self, sig: i32) {
-        for pid in self.links() {
-            // SAFETY: a signal to a link process this test's script started.
-            unsafe { libc::kill(pid, sig) };
-        }
-    }
-
-    /// Freeze the line to this core: hc still calls it connected, but
-    /// nothing comes back.
-    pub fn freeze(&self) {
-        self.signal_links(libc::SIGSTOP);
-    }
-
-    pub fn thaw(&self) {
-        self.signal_links(libc::SIGCONT);
+        self.core.via_in(&self.dir, "via", None)
     }
 
     /// Drop the line (it is dialled again).
     pub fn cut(&self) {
-        self.signal_links(libc::SIGKILL);
+        self.core.drop_links();
     }
-}
 
-/// Relays stdin to `argv[2:]` and its stdout back, holding each chunk for
-/// the seconds in file `argv[1]` (read per chunk; none: 0).
-const DELAY_RELAY: &str = r#"
-import os, queue, subprocess, sys, threading, time
-def delay():
-    try:
-        return float(open(sys.argv[1]).read().strip() or 0)
-    except (OSError, ValueError):
-        return 0.0
-p = subprocess.Popen(sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-def relay(src, dst):
-    q = queue.Queue()
-    def write():
-        while True:
-            due, d = q.get()
-            time.sleep(max(0.0, due - time.monotonic()))
-            if d is None:
-                break
-            m = memoryview(d)
-            try:
-                while m:
-                    m = m[os.write(dst, m):]
-            except OSError:
-                break
-        os.close(dst)
-    w = threading.Thread(target=write)
-    w.start()
-    while True:
-        try:
-            d = os.read(src, 65536)
-        except OSError:
-            d = b""
-        q.put((time.monotonic() + delay(), d or None))
-        if not d:
-            break
-    w.join()
-threading.Thread(target=relay, args=(0, p.stdin.fileno()), daemon=True).start()
-relay(p.stdout.fileno(), 1)
-p.kill()
-p.wait()
-"#;
-
-impl Core {
-    /// Like [`Self::via`], but every chunk each way is held for the
-    /// seconds in file `delay`: a slow machine.
-    pub fn slow_via(&self, python: &std::path::Path, delay: &std::path::Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let d = self.dir.display();
-        std::fs::write(self.dir.join("relay.py"), DELAY_RELAY).unwrap();
-        let p = self.dir.join("slow-via");
-        let body = format!(
-            "#!/bin/sh\nfor last; do :; done\nexport XDG_STATE_HOME='{d}/state' XDG_CONFIG_HOME='{d}/config' HC_SESSION=bgcli HC_SOCKET='{d}/hc.sock'\nunset XDG_RUNTIME_DIR HC_TERMINAL_SOCKET HC_TERMINAL_ID OSC7577_TOKEN\nPATH='{}':/bin:/usr/bin; export PATH\nexec '{}' -I '{d}/relay.py' '{}' sh -c \"$last\"\n",
-            self.hc_dir.display(),
-            python.display(),
-            delay.display()
-        );
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
+    /// What `hc machine ls` says of machine `m`'s line.
+    pub fn machine_state(&self, m: &str) -> String {
+        let v: Value = serde_json::from_slice(&self.hc(&["machine", "ls", "--json"]).stdout).unwrap_or_default();
+        v["machines"].as_array().into_iter().flatten().find(|x| x["name"] == m).and_then(|x| x["state"].as_str()).unwrap_or("").to_string()
     }
-}
-
-fn is_link(pid: i32) -> bool {
-    let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
-    let cmd = String::from_utf8_lossy(&out.stdout);
-    cmd.contains("herdr-core") && cmd.contains("connect")
 }
 
 /// `a`, with `b` added to it as machine `b` (`--via`). Drop order: a's
@@ -278,23 +146,6 @@ pub fn joined(tag: &str, hc: PathBuf) -> (Core, Core) {
     assert!(out.status.success(), "machine add: {}", err(&out));
     wait_for("b connected", || a.machine_state("b") == "connected");
     (a, b)
-}
-
-impl Core {
-    /// What `hc machine ls` says of machine `m`'s line.
-    pub fn machine_state(&self, m: &str) -> String {
-        let v: Value = serde_json::from_slice(&self.hc(&["machine", "ls", "--json"]).stdout).unwrap_or_default();
-        v["machines"].as_array().into_iter().flatten().find(|x| x["name"] == m).and_then(|x| x["state"].as_str()).unwrap_or("").to_string()
-    }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        self.thaw();
-        let _ = std::fs::write(self.dir.join("nohc"), "");
-        let _ = self.hc(&["server", "stop"]);
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 fn ok(out: Output, args: &[&str]) -> String {
@@ -315,19 +166,15 @@ pub fn hook(c: &Core, t: &str, payload: &Value) -> (String, String, Duration) {
     let mut child = cmd.spawn().unwrap();
     use std::io::Write;
     child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = wait_output(child);
     let took = started.elapsed();
     assert!(out.status.success(), "a hook never fails: {}", err(&out));
     let e = err(&out);
     (String::from_utf8(out.stdout).unwrap(), e, took)
 }
 
-pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !f() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+pub fn wait_for(what: &str, f: impl FnMut() -> bool) {
+    battleground_testkit::until(Duration::from_secs(15), &format!("waiting for {what}"), f);
 }
 
 #[test]
@@ -410,9 +257,10 @@ fn bgr_inside_a_terminal_knows_itself_and_its_workers() {
 
     // Workers spawned from inside record their parent, and outlive it by
     // default; a --die-with-parent helper ends with it.
-    let w = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--role", "worker", "--name", "w", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
-    let helper = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--name", "dev", "--die-with-parent", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
-    let orphan = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--name", "free", "--no-parent", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--role", "worker", "--name", "w", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
+    let helper =
+        serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--name", "dev", "--die-with-parent", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
+    let orphan = serde_json::from_str::<Value>(&c.bgr_as(&id, &["spawn", "--name", "free", "--no-parent", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
     assert_eq!(c.info(&w)["parent"], id.as_str());
     assert_eq!(c.info(&helper)["parent"], id.as_str());
     assert_eq!(c.info(&orphan)["parent"], Value::Null);
@@ -450,7 +298,7 @@ fn attention_status_and_declarations() {
     assert_eq!(a["needs_user"], true);
 
     // Hook-style reports, and done → idle once seen.
-    let hooked = c.spawn(&["--name", "hooked", "--", "/bin/cat"]);
+    let hooked = c.spawn(&["--name", "hooked", "--", &tool_str("cat")]);
     c.bgr(&["status", "working", "--on", "hooked"]);
     assert_eq!(c.attention(&hooked)["state"], "working");
     c.bgr(&["status", "done", "-m", "all green", "--on", "hooked"]);
@@ -462,8 +310,8 @@ fn attention_status_and_declarations() {
 
     // An orchestrator whose turn ends while its worker works: waiting, not
     // counted. The worker's done goes to it.
-    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
-    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let orch = c.spawn(&["--name", "orch", "--", &tool_str("cat")]);
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
     c.bgr(&["status", "working", "--on", &w]);
     c.bgr(&["status", "done", "--on", &orch]);
     let a = c.attention(&orch);
@@ -488,7 +336,7 @@ fn attention_status_and_declarations() {
     assert_eq!(c.attention(&orch)["state"], "working");
 
     // A declared wait: waiting until its time or the next turn.
-    let ci = c.spawn(&["--name", "ci", "--", "/bin/cat"]);
+    let ci = c.spawn(&["--name", "ci", "--", &tool_str("cat")]);
     c.bgr(&["status", "done", "--on", &ci]);
     c.bgr_as(&ci, &["waiting", "CI run 123", "--for", "20m"]);
     let a = c.attention(&ci);
@@ -518,7 +366,7 @@ fn wait_ends_when_a_turn_ends() {
     let waits = Waits::new(&c);
 
     // Idle before the wait began, and no turn runs: it times out.
-    let t = c.spawn(&["--name", "w", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "w", "--", &tool_str("cat")]);
     c.bgr(&["status", "idle", "--on", &t]);
     let out = c.run(&["wait", &t, "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
@@ -538,8 +386,8 @@ fn wait_ends_when_a_turn_ends() {
     assert_eq!(waits.ended_as(child), "idle");
 
     // An orchestrator's turn ends while its worker works: waiting.
-    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
-    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w2", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let orch = c.spawn(&["--name", "orch", "--", &tool_str("cat")]);
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w2", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
     c.bgr(&["status", "working", "--on", &w]);
     c.bgr(&["status", "working", "--on", &orch]);
     let child = waits.start(&orch);
@@ -641,7 +489,7 @@ fn ids_with_letters_are_addresses() {
     let c = Core::new("letters", hc);
     // hc counts t1..t19, then t1b (no vowels, no `l`). Use up t1..t18.
     for _ in 0..18 {
-        let out = c.hc(&["run", "--bg", "--rm", "--no-parent", "--json", "--", "/usr/bin/true"]);
+        let out = c.hc(&["run", "--bg", "--rm", "--no-parent", "--json", "--", &tool_str("true")]);
         assert!(out.status.success(), "hc run: {}", String::from_utf8_lossy(&out.stderr));
     }
     // A `bg.name` may look like an id (hc's own names may not): t19 is
@@ -689,7 +537,7 @@ fn ids_with_letters_are_addresses() {
     assert_eq!(out.status.code(), Some(1));
     assert!(err(&out).contains("no terminal \"19\""), "{}", err(&out));
     for (bad, why) in [("t19", "id of a terminal"), ("self", "reserved"), ("all", "reserved"), ("a:b", "':' or '/'"), ("x/y", "':' or '/'")] {
-        let out = c.run(&["spawn", "--name", bad, "--", "/bin/cat"]);
+        let out = c.run(&["spawn", "--name", bad, "--", &tool_str("cat")]);
         assert_eq!(out.status.code(), Some(1), "spawn --name {bad}");
         assert!(err(&out).contains(why), "{bad}: {}", err(&out));
         let out = c.run(&["set", "t19", "--name", bad]);
@@ -698,7 +546,7 @@ fn ids_with_letters_are_addresses() {
     }
     assert_eq!(c.json(&["list"]).as_array().unwrap().len(), 2, "a refused spawn starts nothing");
     // A duplicate name is allowed, with a warning; then the name is ambiguous, for read and mail alike.
-    c.spawn(&["--name", "dup", "--", "/bin/cat"]);
+    c.spawn(&["--name", "dup", "--", &tool_str("cat")]);
     let out = c.run(&["set", "t19", "--name", "dup"]);
     assert!(out.status.success() && err(&out).contains("already named \"dup\""), "{}", err(&out));
     let read = err(&c.run(&["read", "dup"]));
@@ -710,9 +558,9 @@ fn ids_with_letters_are_addresses() {
 fn mail_addressing_inbox_and_injection() {
     let hc = need_hc!();
     let c = Core::new("mail", hc);
-    let o1 = c.spawn(&["--name", "o1", "--role", "orchestrator", "--", "/bin/cat"]);
-    c.spawn(&["--name", "o2", "--role", "orchestrator", "--", "/bin/cat"]);
-    c.spawn(&["--name", "w1", "--role", "worker", "--", "/bin/cat"]);
+    let o1 = c.spawn(&["--name", "o1", "--role", "orchestrator", "--", &tool_str("cat")]);
+    c.spawn(&["--name", "o2", "--role", "orchestrator", "--", &tool_str("cat")]);
+    c.spawn(&["--name", "w1", "--role", "worker", "--", &tool_str("cat")]);
 
     // Role address from o1: reaches the other orchestrator only.
     let sent: Value = serde_json::from_str(&c.bgr_as(&o1, &["mail", "send", "role:orchestrator", "stop pulling new cards"])).unwrap();
@@ -765,7 +613,7 @@ fn mail_addressing_inbox_and_injection() {
     assert!(err(&out).contains("role:nobody"), "{}", err(&out));
 
     // A role or tag may contain `/`: still a group, not machine/terminal.
-    c.spawn(&["--name", "slashed", "--role", "r/1", "--tag", "feat/x", "--", "/bin/cat"]);
+    c.spawn(&["--name", "slashed", "--role", "r/1", "--tag", "feat/x", "--", &tool_str("cat")]);
     for to in ["tag:feat/x", "role:r/1"] {
         let sent = c.json(&["mail", "send", to, "x", "--via", "inbox"]);
         assert_eq!((sent.as_array().map(Vec::len), sent[0]["address"].as_str()), (Some(1), Some(to)), "{sent:#}");
@@ -781,7 +629,7 @@ fn shell_with_a_claude_stand_in(tag: &str, hc: PathBuf, target: &str) -> (Core, 
     let stand_in = c.dir.join("bin/claude");
     std::os::unix::fs::symlink(target, &stand_in).unwrap();
     let sh = c.spawn(&["--name", "sh", "--", "/bin/sh", "-i"]);
-    let from = c.spawn(&["--name", "sender", "--", "/bin/cat"]);
+    let from = c.spawn(&["--name", "sender", "--", &tool_str("cat")]);
     let hostile = format!("bg.name=x$(touch {})", c.dir.join("PWNED_BY_NAME").display());
     assert!(c.hc(&["label", &from, &hostile]).status.success());
     wait_for("prompt", || !c.bgr(&["read", &sh]).trim().is_empty());
@@ -802,7 +650,7 @@ fn fg_argv0(c: &Core, t: &str) -> Option<String> {
 #[test]
 fn mail_types_nothing_into_a_claude_that_does_not_read_the_tty() {
     let hc = need_hc!();
-    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgquiet", hc, "/bin/sleep");
+    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgquiet", hc, &battleground_testkit::system_tool("sleep").display().to_string());
     c.bgr(&["type", "-e", &sh, &format!("{} 6", stand_in.display())]);
     wait_for("claude in the foreground", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str());
 
@@ -838,7 +686,7 @@ fn mail_types_nothing_into_a_claude_that_does_not_read_the_tty() {
 #[test]
 fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
     let hc = need_hc!();
-    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgmail", hc, "/bin/cat");
+    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgmail", hc, &battleground_testkit::system_tool("cat").display().to_string());
     let on_screen = |s: &str| c.bgr(&["read", &sh]).contains(s);
     let send = |body: &str, via: &str| -> Value {
         let out = c.run_as(&from, &["mail", "send", "sh", body, "--via", via]);
@@ -894,7 +742,7 @@ fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
 fn the_fixed_nudge_runs_nothing_at_a_shell_prompt() {
     use battleground_harness::Harness;
     let line = battleground_harness::CLAUDE.fixed_nudge_text();
-    let on_path = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join(name)).find(|p| p.is_file());
+    let on_path = battleground_testkit::find_on_path;
     let Some(zsh) = on_path("zsh") else {
         skip("zsh isn't on PATH");
         return;
@@ -952,7 +800,7 @@ fn the_fixed_nudge_runs_nothing_at_a_shell_prompt() {
 fn mail_send_says_when_nothing_will_tell_the_recipient() {
     let hc = need_hc!();
     let c = Core::new("inboxonly", hc);
-    let plain = c.spawn(&["--name", "plain", "--", "/bin/cat"]);
+    let plain = c.spawn(&["--name", "plain", "--", &tool_str("cat")]);
     let stand_in = c.script("claude", "exec cat");
     c.spawn(&["--name", "ag", "--", stand_in.to_str().unwrap()]);
 
@@ -1148,8 +996,8 @@ fn regions_create_list_set_move() {
     assert!(!c.run(&["region", "create", "bad", "--color", "green"]).status.success());
 
     // A worker straight into the region, and one moved there after.
-    let a = c.spawn(&["--name", "a", "--region", "run 42", "--at", "200,100", "--", "/bin/cat"]);
-    let b = c.spawn(&["--name", "b", "--", "/bin/cat"]);
+    let a = c.spawn(&["--name", "a", "--region", "run 42", "--at", "200,100", "--", &tool_str("cat")]);
+    let b = c.spawn(&["--name", "b", "--", &tool_str("cat")]);
     c.bgr(&["region", "move", "b", "run 42"]);
     let list = c.json(&["region", "list"]);
     let r = list.as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap().clone();
@@ -1189,7 +1037,7 @@ fn a_terminal_finds_its_project_on_another_machine() {
     let hc = need_hc!();
     let (a, b) = joined("proj", hc);
     let pid = serde_json::from_str::<Value>(&b.bgr(&["region", "create", "alpha", "--meta", "kind=project"])).unwrap()["id"].as_str().unwrap().to_string();
-    let me = a.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let me = a.spawn(&["--name", "orch", "--", &tool_str("cat")]);
     let whoami = |id: &str| serde_json::from_str::<Value>(&a.bgr_as(id, &["whoami"])).unwrap();
     assert_eq!((whoami(&me)["region"].clone(), whoami(&me)["project"].clone()), (Value::Null, Value::Null), "unplaced: the Inbox");
 
@@ -1232,7 +1080,7 @@ fn a_terminal_finds_its_project_on_another_machine() {
 fn hooks_report_status_turns_mail_and_resume() {
     let hc = need_hc!();
     let c = Core::new("hook", hc);
-    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "agent", "--", &tool_str("cat")]);
     let hook = |payload: Value| {
         let (stdout, stderr, _) = hook(&c, &t, &payload);
         (stdout, stderr)
@@ -1280,7 +1128,7 @@ fn hooks_report_status_turns_mail_and_resume() {
 
     // Outside a terminal, or with garbage, it does nothing and still exits 0.
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
-    let out = c.isolate(&mut cmd).args(["hook", "claude"]).output().unwrap();
+    let out = battleground_testkit::output(c.isolate(&mut cmd).args(["hook", "claude"]));
     assert!(out.status.success());
     assert!(c.bgr(&["hook", "claude", "--print-settings"]).contains("hook claude"));
     assert!(!c.run(&["hook", "codex"]).status.success(), "an unknown harness is a usage error");
@@ -1365,7 +1213,7 @@ fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
     // A stand-in agent whose `ps comm` is `claude` (a link to bash), so the
     // hook finds it as the agent; it runs the hook as Claude would.
     let claude = c.dir.join("bin/claude");
-    std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+    std::os::unix::fs::symlink(battleground_testkit::tool("bash"), &claude).unwrap();
     let wrapper = c.dir.join("nested.py");
     std::fs::write(&wrapper, NESTED).unwrap();
     std::fs::write(c.dir.join("start.json"), json!({"hook_event_name": "SessionStart", "session_id": "s-9", "cwd": "/tmp"}).to_string()).unwrap();
@@ -1410,7 +1258,7 @@ fn a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label() {
 fn a_silent_unreachable_or_lost_machine_is_said_so() {
     let hc = need_hc!();
     let (a, b) = joined("host", hc);
-    let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
     assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
 
     // The line goes while a kill is out: it may have happened, exit 75.
@@ -1469,11 +1317,11 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     let out = a.hc(&["machine", "add", "--via", b.slow_via(&python, &delay).to_str().unwrap(), "--name", "b"]);
     assert!(out.status.success(), "machine add: {}", err(&out));
     wait_for("b connected", || a.machine_state("b") == "connected");
-    let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
 
     // A local parent, done by its hook, whose worker on b works.
-    let orch = a.spawn(&["--name", "orch", "--", "/bin/cat"]);
-    let spawned = ok(a.run_as(&orch, &["--host", "b", "spawn", "--name", "w", "--", "/bin/cat"]), &["spawn w"]);
+    let orch = a.spawn(&["--name", "orch", "--", &tool_str("cat")]);
+    let spawned = ok(a.run_as(&orch, &["--host", "b", "spawn", "--name", "w", "--", &tool_str("cat")]), &["spawn w"]);
     let w = serde_json::from_str::<Value>(&spawned).unwrap()["id"].as_str().unwrap().to_string();
     a.bgr(&["--host", "b", "status", "working", "--on", &w]);
     a.bgr(&["status", "done", "--on", "orch"]);
@@ -1589,7 +1437,7 @@ fn a_turn_that_starts_during_a_send_is_not_typed_into() {
 fn a_hook_does_not_wait_for_a_silent_machine() {
     let hc = need_hc!();
     let (a, b) = joined("hookfast", hc);
-    let t = a.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let t = a.spawn(&["--name", "agent", "--", &tool_str("cat")]);
     a.bgr(&["mail", "send", &t, "while b sleeps", "--via", "inbox"]);
     let post = json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"});
     let (_, _, warm) = hook(&a, &t, &post);
@@ -1613,7 +1461,7 @@ fn a_hook_does_not_wait_for_a_silent_machine() {
 fn a_hook_out_of_time_still_prints_the_mail_and_keeps_it_unread() {
     let hc = need_hc!();
     let c = Core::new("hookslow", hc);
-    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "agent", "--", &tool_str("cat")]);
     c.bgr(&["mail", "send", &t, "do not lose me", "--via", "inbox"]);
     let hold = c.dir.join("hold");
     std::fs::write(&hold, "").unwrap();
@@ -1640,7 +1488,7 @@ fn a_hook_out_of_time_still_prints_the_mail_and_keeps_it_unread() {
 fn a_hook_does_not_start_a_stopped_core() {
     let hc = need_hc!();
     let c = Core::new("hookdown", hc);
-    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "agent", "--", &tool_str("cat")]);
     let sock = c.dir.join("hc.sock");
     assert!(c.hc(&["server", "stop"]).status.success());
     wait_for("the core stopped", || std::os::unix::net::UnixStream::connect(&sock).is_err());
@@ -1661,7 +1509,7 @@ fn a_worker_trusts_mail_by_default() {
     let args = c.dir.join("args");
     let stand_in = c.script("claude", &format!("printf '%s\\n' \"$@\" > '{0}.new' && mv '{0}.new' '{0}'; exec cat", args.display()));
     let stand_in = stand_in.to_str().unwrap();
-    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let orch = c.spawn(&["--name", "orch", "--", &tool_str("cat")]);
     let started_with = |out: Output, a: &[&str]| {
         ok(out, a);
         wait_for("the stand-in's arguments", || args.exists());
@@ -1689,7 +1537,7 @@ fn a_worker_trusts_mail_by_default() {
 fn untrusted_strings_and_a_missing_core() {
     let hc = need_hc!();
     let c = Core::new("clean", hc);
-    let t = c.spawn(&["--name", "evil\u{1b}]0;owned\u{7}\u{202E}", "--role", "r\u{1b}[31m", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "evil\u{1b}]0;owned\u{7}\u{202E}", "--role", "r\u{1b}[31m", "--", &tool_str("cat")]);
     let list = c.bgr(&["list"]);
     let human = c.bgr(&["list", "-H"]);
     for s in [&list, &human] {
@@ -1713,7 +1561,7 @@ fn untrusted_strings_and_a_missing_core() {
     // No hc at all.
     let started = Instant::now();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
-    let out = c.isolate(&mut cmd).env("PATH", "/bin:/usr/bin").arg("list").output().unwrap();
+    let out = battleground_testkit::output(c.isolate(&mut cmd).env("PATH", "/bin:/usr/bin").arg("list"));
     assert_eq!(out.status.code(), Some(1));
     let e = err(&out);
     assert!(e.contains("herdr-core isn't installed") && e.trim().lines().count() == 1, "{e}");
@@ -1770,7 +1618,7 @@ fn a_closed_output_pipe_kills_bgr_quietly_with_sigpipe() {
     let state = std::env::temp_dir().join(format!("bgr-sigpipe-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     // `guide` prints a long text and needs no core.
-    let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
+    let child = Command::new(env!("CARGO_BIN_EXE_bgr"))
         .arg("guide")
         .env("XDG_STATE_HOME", &state)
         .env_remove("HC_TERMINAL_SOCKET")
@@ -1778,8 +1626,9 @@ fn a_closed_output_pipe_kills_bgr_quietly_with_sigpipe() {
         .stdin(Stdio::null())
         .stdout(closed_pipe())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .unwrap();
+    let out = wait_output(child);
     assert_eq!(out.status.signal(), Some(libc::SIGPIPE), "status {:?}, stderr: {}", out.status, err(&out));
     assert!(out.stderr.is_empty(), "no panic message: {}", err(&out));
     assert!(!state.join("battleground/panic.log").exists(), "no panic log entry");
@@ -1796,7 +1645,7 @@ fn a_hook_with_a_closed_stdout_is_not_killed_by_sigpipe() {
     use std::os::unix::process::ExitStatusExt;
     let hc = need_hc!();
     let c = Core::new("hookpipe", hc);
-    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let t = c.spawn(&["--name", "agent", "--", &tool_str("cat")]);
     let run = |payload: Value| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
         c.isolate(&mut cmd).env("HC_TERMINAL_ID", &t).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(closed_pipe()).stderr(Stdio::piped());
@@ -1868,7 +1717,7 @@ fn a_terminal_knows_its_project_from_its_label() {
 fn offer_sets_and_clears_the_label() {
     let hc = need_hc!();
     let c = Core::new("offer", hc);
-    let id = c.spawn(&["--name", "builder", "--", "/bin/cat"]);
+    let id = c.spawn(&["--name", "builder", "--", &tool_str("cat")]);
     let file = c.script("build one.log", "the build log\n");
     let label = |c: &Core| -> Option<Value> {
         let out = c.hc(&["get", &id, "--json"]);

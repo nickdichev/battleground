@@ -4,9 +4,7 @@
 //! isn't on PATH.
 
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -16,109 +14,17 @@ use battleground_transport::{Target, Transports};
 use futures_lite::future::block_on;
 use serde_json::json;
 
-fn hc_bin() -> Option<PathBuf> {
-    Transports::new().find("herdr-core")
+use battleground_testkit::{Core, Root, need_hc, until, within};
+
+/// What these tests ask of a core that needs the client.
+trait CoreExt {
+    fn transports(&self) -> Transports;
+    fn target(&self) -> Target;
+    fn options(&self) -> Options;
+    fn client(&self) -> Client;
 }
 
-/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
-fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Says why a test can't run. With `BG_REQUIRE_HC` set to anything but empty or `0` (the dev shell sets `1`) that is a failure, not a skip.
-fn skip(why: &str) {
-    assert!(!hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), "BG_REQUIRE_HC is set, but: {why}");
-    eprintln!("skipped: {why}");
-}
-
-macro_rules! need_hc {
-    () => {
-        match hc_bin() {
-            Some(b) => b,
-            None => {
-                skip("herdr-core isn't on PATH");
-                return;
-            }
-        }
-    };
-}
-
-/// A private temp dir, removed on drop (after the cores in it stop).
-struct Root(PathBuf);
-
-impl Root {
-    fn new(tag: &str) -> Self {
-        // Under /tmp, to keep socket paths short.
-        let template = std::ffi::CString::new(format!("/tmp/bghcc-{tag}-XXXXXX")).unwrap();
-        let mut buf = template.into_bytes_with_nul();
-        // SAFETY: a writable, NUL-terminated template ending in XXXXXX.
-        let p = unsafe { libc::mkdtemp(buf.as_mut_ptr().cast()) };
-        assert!(!p.is_null(), "mkdtemp: {}", std::io::Error::last_os_error());
-        buf.pop();
-        Root(PathBuf::from(String::from_utf8(buf).unwrap()))
-    }
-
-    fn script(&self, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let p = self.0.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
-    }
-}
-
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// One isolated core, named `core-NAME` (so its name is never this
-/// machine's host name). Stopped on drop.
-struct Core {
-    dir: PathBuf,
-    hc: PathBuf,
-    session: String,
-}
-
-impl Core {
-    fn new(root: &Root, hc: &Path, tag: &str) -> Self {
-        let dir = root.0.join(tag);
-        let session = format!("bghcc{tag}");
-        // Seed its identity: a name of its own.
-        let state = dir.join("state/herdr-core").join(&session);
-        std::fs::create_dir_all(&state).unwrap();
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let id = format!("{:016x}{:016x}", nanos as u64, (std::process::id() as u64) << 8 | tag.len() as u64);
-        let name = format!("core-{tag}");
-        std::fs::write(state.join("core.json"), json!({"id": id, "name": name}).to_string()).unwrap();
-        Core { dir, hc: hc.into(), session }
-    }
-
-    fn env(&self) -> Vec<(String, Option<String>)> {
-        vec![
-            ("XDG_STATE_HOME".into(), Some(self.dir.join("state").display().to_string())),
-            ("XDG_CONFIG_HOME".into(), Some(self.dir.join("config").display().to_string())),
-            ("HC_SESSION".into(), Some(self.session.clone())),
-            ("HC_SOCKET".into(), Some(self.dir.join("hc.sock").display().to_string())),
-            ("XDG_RUNTIME_DIR".into(), None),
-            ("HC_TERMINAL_SOCKET".into(), None),
-            ("HC_TERMINAL_ID".into(), None),
-        ]
-    }
-
-    fn hc(&self, args: &[&str]) -> std::process::Output {
-        let mut c = Command::new(&self.hc);
-        c.args(args).stdin(Stdio::null());
-        for (k, v) in self.env() {
-            match v {
-                Some(v) => c.env(k, v),
-                None => c.env_remove(k),
-            };
-        }
-        c.output().unwrap()
-    }
-
+impl CoreExt for Core {
     fn transports(&self) -> Transports {
         Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() }
     }
@@ -134,106 +40,6 @@ impl Core {
     fn client(&self) -> Client {
         within(Duration::from_secs(20), Client::connect(self.options())).expect("connect")
     }
-
-    /// A `--via` command that runs hc's remote line against this core.
-    /// While `down` exists in its dir it refuses; it adds its pid to
-    /// `via.pids`, so a test can cut the line.
-    fn via(&self, root: &Root, filter: Option<&str>) -> PathBuf {
-        let mut exports = String::new();
-        for (k, v) in self.env() {
-            match v {
-                Some(v) => exports.push_str(&format!("export {k}='{v}'\n")),
-                None => exports.push_str(&format!("unset {k}\n")),
-            }
-        }
-        let bin = self.hc.parent().unwrap().display();
-        let run = match filter {
-            Some(f) => format!("sh -c \"$last\" | {f}"),
-            None => "exec sh -c \"$last\"".into(),
-        };
-        let d = self.dir.display();
-        root.script(
-            &format!("via-{}", self.session),
-            &format!(
-                "for last; do :; done\n[ -d '{d}' ] || exit 1\n[ -e '{d}/down' ] && {{ echo 'via: down' >&2; exit 1; }}\necho $$ >> '{d}/via.pids'\n{exports}PATH='{bin}':$PATH\n{run}"
-            ),
-        )
-    }
-
-    /// The links the via script started that are still running (hc dials
-    /// more than once: `machine.add` checks, then the line itself).
-    fn links(&self) -> Vec<i32> {
-        let pids = std::fs::read_to_string(self.dir.join("via.pids")).unwrap_or_default();
-        pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|&pid| is_link(pid)).collect()
-    }
-
-    /// Cut the line to this core and keep it down until `up`.
-    fn cut(&self) {
-        std::fs::write(self.dir.join("down"), "").unwrap();
-        let links = self.links();
-        assert!(!links.is_empty(), "no link to cut");
-        for pid in links {
-            // SAFETY: a plain kill of a link process this test's script started.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-
-    /// Freeze the line (a network gone quiet): stop the links, which hc
-    /// can't tell from a slow line. Thawed when the guard goes.
-    fn freeze(&self) -> Frozen {
-        let links = self.links();
-        assert!(!links.is_empty(), "no link to freeze");
-        for &pid in &links {
-            // SAFETY: stops a link process this test's script started.
-            unsafe { libc::kill(pid, libc::SIGSTOP) };
-        }
-        Frozen(links)
-    }
-
-    fn up(&self) {
-        let _ = std::fs::remove_file(self.dir.join("down"));
-    }
-}
-
-/// Still a link (the via script execs into `herdr-core connect`), not a
-/// reused pid.
-fn is_link(pid: i32) -> bool {
-    let out = Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().unwrap();
-    let cmd = String::from_utf8_lossy(&out.stdout);
-    cmd.contains("herdr-core") && cmd.contains("connect")
-}
-
-/// Stopped links, continued on drop (a panicking test must not leave them
-/// stopped).
-struct Frozen(Vec<i32>);
-
-impl Drop for Frozen {
-    fn drop(&mut self) {
-        for &pid in &self.0 {
-            if is_link(pid) {
-                // SAFETY: continues a link process this test stopped.
-                unsafe { libc::kill(pid, libc::SIGCONT) };
-            }
-        }
-    }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        // A core that added this one would dial it again, and `connect`
-        // starts a stopped core: refuse those dials first.
-        let _ = std::fs::write(self.dir.join("down"), "");
-        let _ = self.hc(&["server", "stop"]);
-    }
-}
-
-/// `f`, or a panic after `d`.
-fn within<T>(d: Duration, f: impl Future<Output = T>) -> T {
-    block_on(futures_lite::future::or(async { Some(f.await) }, async {
-        async_io::Timer::after(d).await;
-        None
-    }))
-    .unwrap_or_else(|| panic!("timed out after {d:?}"))
 }
 
 /// The next event matching `want`, skipping others.
@@ -293,14 +99,6 @@ fn next_signal(t: &Terminal, d: Duration) -> Output {
             Some(o) => return o,
             None => panic!("stream ended"),
         }
-    }
-}
-
-fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + d;
-    while !f() {
-        assert!(Instant::now() < end, "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -415,7 +213,7 @@ fn a_machine_through_the_local_core() {
     let root = Root::new("remote");
     let b = Core::new(&root, &hc, "b");
     let a = Core::new(&root, &hc, "a");
-    let via = b.via(&root, None);
+    let via = b.via_filtered(&root, None);
     let client = a.client();
     let sub = within(T, client.subscribe(Filter::all())).unwrap();
     let docs = within(T, client.subscribe(Filter::docs(["bg-*"]))).unwrap();
@@ -465,7 +263,7 @@ fn a_machine_through_the_local_core() {
 
     // The line drops.
     let cut = Instant::now();
-    b.cut();
+    b.cut_live();
     expect(&sub, Duration::from_secs(5), "b unreachable", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. })));
     let noticed = cut.elapsed();
     eprintln!("drop noticed after {noticed:?}");
@@ -511,7 +309,7 @@ fn a_machine_through_the_local_core() {
 
     // Again with nothing attached, so no banner: the poll alone notices.
     let cut = Instant::now();
-    b.cut();
+    b.cut_live();
     expect(
         &sub,
         Duration::from_secs(5),
@@ -535,7 +333,7 @@ fn a_machine_too_old_is_refused() {
     let c = Core::new(&root, &hc, "c");
     let a = Core::new(&root, &hc, "a");
     // c's hello says 0.1.5.
-    let via = c.via(&root, Some(r#"awk '{gsub(/"version":"0\.1\.23"/, "\"version\":\"0.1.5\""); print; fflush()}'"#));
+    let via = c.via_filtered(&root, Some(r#"awk '{gsub(/"version":"0\.1\.23"/, "\"version\":\"0.1.5\""); print; fflush()}'"#));
     let client = a.client();
     let ensured = within(Duration::from_secs(30), client.ensure_machine("c", &Reach::Via(via.display().to_string()), None)).unwrap();
     assert_eq!(ensured.machine().version, "0.1.5");
@@ -633,28 +431,30 @@ fn hello_has_its_own_timeout() {
 
 /// Two joined cores: `a` (the client's) and `b`, added as machine `b`.
 struct Pair {
-    // Fields drop in order: the client first, then a, then b (a stopped
+    // Fields drop in order: the client first, then the cores (a stopped
     // first can't dial b again).
     client: Client,
     sub: Subscription,
-    a: Core,
-    b: Core,
-    _root: Root,
+    cores: battleground_testkit::Pair,
 }
 
-/// `filter`: a command b's output to a passes through (see [`Core::via`]).
+impl std::ops::Deref for Pair {
+    type Target = battleground_testkit::Pair;
+    fn deref(&self) -> &Self::Target {
+        &self.cores
+    }
+}
+
+/// `filter`: a command b's output to a passes through (see [`Core::via_filtered`]).
 fn pair(tag: &str, hc: &Path, filter: Option<&str>, tune: impl FnOnce(&mut Options)) -> Pair {
-    let root = Root::new(tag);
-    let b = Core::new(&root, hc, "b");
-    let a = Core::new(&root, hc, "a");
-    let via = b.via(&root, filter);
-    let mut opts = a.options();
+    let cores = battleground_testkit::pair_with(tag, hc, filter);
+    let mut opts = cores.a.options();
     tune(&mut opts);
     let client = within(Duration::from_secs(20), Client::connect(opts)).expect("connect");
     let sub = within(T, client.subscribe(Filter::all())).unwrap();
-    within(Duration::from_secs(30), client.ensure_machine("b", &Reach::Via(via.display().to_string()), None)).unwrap();
+    within(Duration::from_secs(30), client.ensure_machine("b", &Reach::Via(cores.via.display().to_string()), None)).unwrap();
     until(T, "b connected", || client.machine("b").is_some_and(|m| m.usable()));
-    Pair { client, sub, a, b, _root: root }
+    Pair { client, sub, cores }
 }
 
 fn machine_down(e: &Event, name: &str) -> bool {
@@ -840,7 +640,7 @@ fn a_silent_line_is_noticed() {
     term.input(b"one\r").unwrap();
     output_until(&term, "one", T);
 
-    let frozen = p.b.freeze();
+    let frozen = p.b.freeze_guard();
     let froze = Instant::now();
     term.input(b"typed-into-the-void\r").unwrap();
     // Within T (15 s): well before the 30 s a call out would allow.
@@ -857,7 +657,7 @@ fn a_silent_line_is_noticed() {
     let mut write = Box::pin(p.client.doc_set(&bm, "bg-x", &value, 0));
     assert!(block_on(futures_lite::future::poll_once(&mut write)).is_none());
     // The line is cut while the write is out: it may have happened.
-    p.b.cut();
+    p.b.cut_live();
     drop(frozen);
     match within(T, write) {
         Err(e @ Error::LineLost { .. }) => assert!(e.may_have_happened()),
@@ -870,7 +670,7 @@ fn a_silent_line_is_noticed() {
     output_until(&term, "two", T);
     // Not marked silent again: probes are answered.
     assert!(p.client.machine("b").unwrap().usable());
-    drop(p.a);
+    drop(p.cores.a);
 }
 
 /// Typing into `term` every 100 ms until `deadline`, while `calls` keeps
@@ -926,7 +726,7 @@ fn calls_that_come_and_go_dont_hide_a_frozen_line() {
     let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
     output_until(&term, "ready-mark", T);
 
-    let frozen = p.b.freeze();
+    let frozen = p.b.freeze_guard();
     let froze = Instant::now();
     // Each attempt gives up after 1 s, well inside the cap, and goes again.
     let silent_at = frozen_with_calls(&p, &term, froze, cap + probe + Duration::from_secs(8), Duration::from_secs(15), move |client, stop| {
@@ -943,7 +743,7 @@ fn calls_that_come_and_go_dont_hide_a_frozen_line() {
     eprintln!("silent after {silent_at:?}");
     assert!(silent_at.is_some(), "b never shown silent");
     drop(frozen);
-    drop(p.a);
+    drop(p.cores.a);
 }
 
 /// B1: calls about a frozen machine that the local core answers itself
@@ -960,7 +760,7 @@ fn local_answers_dont_hide_a_frozen_line() {
     output_until(&term, "ready-mark", T);
 
     let addr = info.addr.to_string();
-    let frozen = p.b.freeze();
+    let frozen = p.b.freeze_guard();
     let froze = Instant::now();
     // Silent within probe + poll + slack, well before the 20 s cap.
     let silent_at = frozen_with_calls(&p, &term, froze, probe + Duration::from_secs(3), Duration::from_secs(8), move |client, stop| {
@@ -979,7 +779,7 @@ fn local_answers_dont_hide_a_frozen_line() {
     eprintln!("silent after {silent_at:?}");
     assert!(silent_at.is_some(), "b never shown silent");
     drop(frozen);
-    drop(p.a);
+    drop(p.cores.a);
 }
 
 /// R1-a with the defaults (probe 5 s, cap 20 s) and a plain retry loop: b
@@ -996,7 +796,7 @@ fn the_cap_lands_before_hcs_own_timeout() {
     let term = within(T, p.client.attach(&info.addr, 80, 24)).unwrap();
     output_until(&term, "ready-mark", T);
 
-    let frozen = p.b.freeze();
+    let frozen = p.b.freeze_guard();
     let froze = Instant::now();
     // Watched to 36 s: past hc's 30 s timeout, before its own drop (~45 s).
     let silent_at = frozen_with_calls(&p, &term, froze, Duration::from_secs(28), Duration::from_secs(36), move |client, stop| {
@@ -1008,7 +808,7 @@ fn the_cap_lands_before_hcs_own_timeout() {
     eprintln!("silent after {silent_at:?}");
     assert!(silent_at.is_some(), "b never shown silent");
     drop(frozen);
-    drop(p.a);
+    drop(p.cores.a);
 }
 
 /// R1: a slow but live line with a big reply on it, which holds the probe's
@@ -1018,9 +818,10 @@ fn the_cap_lands_before_hcs_own_timeout() {
 fn a_slow_line_with_a_big_reply_stays_up() {
     let hc = need_hc!();
     // b's output to a at about 50 KB/s.
-    let throttle = "/usr/bin/perl -e '$|=1; while (sysread(STDIN, $b, 1024)) { syswrite(STDOUT, $b); select(undef, undef, undef, 0.02) }'";
+    let throttle =
+        format!("'{}' -e '{}'", battleground_testkit::tool("perl").display(), "$|=1; while (sysread(STDIN, $b, 1024)) { syswrite(STDOUT, $b); select(undef, undef, undef, 0.02) }");
     let probe = Duration::from_millis(1500);
-    let p = pair("slowline", &hc, Some(throttle), |o| o.probe_timeout = Some(probe));
+    let p = pair("slowline", &hc, Some(&throttle), |o| o.probe_timeout = Some(probe));
     let bm = Machine::named("b");
     // ~300 KB that doesn't compress: some 6 s to come back.
     let mut x: u64 = 0x2545_f491_4f6c_dd1d;
@@ -1241,7 +1042,7 @@ fn a_file_read_from_a_machine_in_pieces() {
     let p = pair("fetch", &hc, None, |_| {});
     // Two whole pieces and a bit, with a name a shell would trip on.
     let bytes: Vec<u8> = (0..(2 * PIECE + 12345) as u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
-    let path = p._root.0.join("-out $(x) 'q'.bin");
+    let path = p.root.0.join("-out $(x) 'q'.bin");
     std::fs::write(&path, &bytes).unwrap();
     let path = path.to_str().unwrap();
     for machine in [Machine::Local, Machine::Named("b".into())] {

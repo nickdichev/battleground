@@ -541,6 +541,7 @@ dependencies = [
  "battleground-hcclient",
  "battleground-source",
  "battleground-state",
+ "battleground-testkit",
  "battleground-transport",
  "clap",
  "futures-lite",
@@ -561,6 +562,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "battleground-testkit",
  "libc",
  "serde_json",
  "sha2 0.10.9",
@@ -574,6 +576,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "base64 0.22.1",
+ "battleground-testkit",
  "battleground-transport",
  "event-listener",
  "futures-lite",
@@ -607,6 +610,7 @@ dependencies = [
  "async-io",
  "battleground-harness",
  "battleground-hcclient",
+ "battleground-testkit",
  "battleground-transport",
  "fastrand",
  "futures-lite",
@@ -616,11 +620,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-testkit"
+version = "0.0.1"
+dependencies = [
+ "async-io",
+ "futures-lite",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "battleground-transport"
 version = "0.0.1"
 dependencies = [
  "async-channel",
  "async-io",
+ "battleground-testkit",
  "fastrand",
  "futures-lite",
  "libc",

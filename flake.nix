@@ -212,6 +212,22 @@
             nativeCheckInputs = [ herdr-core pkgs.python3 ];
             BG_REQUIRE_HC = "1";
           };
+          # The programs the herdr-core tests run (crates/testkit's TOOLS): ps, cat,
+          # script, zsh, perl, sleep, true, bash, kill. (python3 is in testArgs.)
+          testTools =
+            [ pkgs.coreutils pkgs.perl pkgs.zsh pkgs.bashInteractive ]
+            ++ (if pkgs.stdenv.isDarwin then [ pkgs.darwin.adv_cmds pkgs.darwin.shell_cmds ] else [ pkgs.procps pkgs.util-linux ]);
+          # Tests the check leaves out, each with its reason.
+          skippedTests =
+            # A unit test that runs /bin/ps by absolute path (crates/transport/src/process.rs): not in the Linux sandbox, not for the build user on macOS.
+            [ "process::tests::a_failed_exec_is_an_error_and_retires_the_watchdog" ]
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              # A stand-in `claude` that is a link to `sleep` or `cat`: in Nix coreutils is one multi-call binary, which does not run under another name (macOS has /bin/sleep and /bin/cat).
+              "mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle"
+              "mail_types_nothing_into_a_claude_that_does_not_read_the_tty"
+              # The sandbox has no CA certificates for the platform verifier to load.
+              "the_platform_verifier_builds"
+            ];
           checks = {
             clippy = craneChecks.cargoClippy (cratesArgs // { cargoArtifacts = cratesDeps; cargoClippyExtraArgs = "--all-targets -- -D warnings"; });
             fmt = craneChecks.cargoFmt {
@@ -224,20 +240,16 @@
               cargoExtraArgs = "--all";
             };
             doc = craneChecks.cargoDoc (cratesArgs // { cargoArtifacts = cratesDeps; env.RUSTDOCFLAGS = "-D warnings"; });
-            # Unit tests only, less one or two (docs/testing.md, "The flake checks"):
-            # the herdr-core tests and the transport one run /bin/ps, which a Nix
-            # build on macOS may not run and the Linux sandbox has not, and the
-            # herdr-core tests also /bin/cat and /usr/bin/script, also missing
-            # there. On Linux the platform-verifier test too: the sandbox has no
-            # CA certificates for it to load.
+            # Every test but the app's (docs/testing.md, "The flake checks"): the
+            # herdr-core tests too, since the test kit (crates/testkit) finds the
+            # tools they run on PATH, which testTools puts there.
             test = craneChecks.cargoTest (
               cratesArgs
               // testArgs
               // {
                 cargoArtifacts = cratesDeps;
-                cargoTestExtraArgs =
-                  "--lib --bins -- --skip process::tests::a_failed_exec_is_an_error_and_retires_the_watchdog"
-                  + lib.optionalString pkgs.stdenv.hostPlatform.isLinux " --skip wire::tests::the_platform_verifier_builds";
+                nativeCheckInputs = testArgs.nativeCheckInputs ++ testTools;
+                cargoTestExtraArgs = "-- ${lib.concatMapStringsSep " " (t: "--skip ${t}") skippedTests}";
               }
             );
           }

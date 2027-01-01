@@ -165,19 +165,36 @@ flowchart LR
   t -. "SIGSTOP / SIGKILL the via script" .-> hcb
 ```
 
-- `Core::new` makes a temp directory under `/tmp` and writes a config whose
-  default agent is a stand-in script.
-- `Core::isolate` sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION`,
-  `HC_SOCKET`, `PATH` and `SHELL`, and removes `HC_TERMINAL_SOCKET`,
-  `HC_TERMINAL_ID` and the `BG_*` variables.
+- `Core::new` (cli's, on the kit's `Core`) makes a `Root` (`mkdtemp` under a short
+  directory: see the rules) and writes a config whose default agent is a
+  stand-in script, with links to the test tools in its `bin`.
+- `testkit::isolate` (the kit's `Core::isolate` adds `PATH` and `SHELL`)
+  sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION` and `HC_SOCKET`, and
+  removes `XDG_RUNTIME_DIR`, `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID`,
+  `HC_SCOPE`, `OSC7577_TOKEN` and the `BG_HOST`, `BG_HOSTS`, `BG_CONFIG`,
+  `BG_AGENT_PROGRAM` and `BG_CLAUDE_FLAGS` variables.
 - A "remote machine" is a second core on the same computer, joined with
   `hc machine add --via SCRIPT`. The script records its pid, so a test can
   freeze the line (`SIGSTOP`) or cut it (`SIGKILL`). A slow machine is the
   same script behind a Python relay that delays every chunk.
 - `Drop` thaws the line, stops the core and removes the directory.
 
-The recipe lives in `crates/cli/tests/cli.rs` and
-`crates/state/tests/common/mod.rs`, and again in four other test files.
+The recipe lives once, in `crates/testkit` (`Root`, `Core`, `Pair`, `via`,
+`slow_via`, `isolate`, `within`, `until`, `output` and `wait_output` with a
+deadline, `tool`). Each test file adds only what needs the crate it tests: the
+typed clients (an extension trait on the kit's `Core`), `expect`, and the
+helpers that know `bgr`'s output. `testkit` is a dev-dependency only; it
+knows no other crate of ours.
+
+A child `bgr` or `hc` runs under a deadline (`testkit::DEADLINE`, 120 s): a
+hang fails the test with what the child had printed, instead of hanging the
+suite. A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
+short (a Nix build's), else `/tmp`; a core whose `hc.sock` path is too long for
+a unix socket fails at once with that said.
+
+The tests run `ps`, `cat`, `script`, `zsh`, `perl` and the like by name, found
+on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. The one
+absolute path left is `/bin/sh`, which every system has (a Nix sandbox too).
 
 ## Writing a harness test
 
@@ -267,7 +284,11 @@ it is merged, to show it is not flaky.
   counts as Claude when its file name is `claude`; tests make a script with
   that name.
 - **Keep socket paths short.** A unix socket path is limited to about 103
-  bytes on macOS. Make temp directories under `/tmp`, not `$TMPDIR`.
+  bytes on macOS. `testkit::Root` makes temp directories for you (under `/tmp`
+  unless `$TMPDIR` is short) and `Core` fails clearly when a path is too long.
+- **Put a deadline on every child.** `testkit::output` and
+  `testkit::wait_output`, not `Command::output()` or `wait_with_output()`.
+- **Run tools by name.** `testkit::tool("cat")`, not `"/bin/cat"`.
 - **Poll with a deadline; do not sleep to wait for something to happen**
   (`wait_for`, `until`, `within`, `expect`). A fixed sleep is right only to
   prove that something did *not* happen.
@@ -303,10 +324,8 @@ computer.
 |---|---|
 | Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation for the herdr-core tests | No CI, and the flake checks cannot run them (below); they run only in `cargo test` by hand |
-| Tests need the host's own tools | The herdr-core tests run `/bin/ps`, `/bin/cat` (23 times), `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by absolute path, so they run only on a Mac outside Nix. A test kit (plan item 2) could look these up on `PATH` and let the flake check run them |
-| A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
-| Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
+| Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
 | Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
 | Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
@@ -408,7 +427,7 @@ been re-checked line by line.
   those crates' unit tests, and Nixbot builds it; the herdr-core
   tests need the test kit first.)
 
-### 2. One shared test kit (half a day)
+### 2. One shared test kit (half a day) — done, plan item 5.1
 
 A `crates/testkit` crate (`publish = false`, a dev-dependency only) holding
 `Root`, `Core`, `Pair`, `via`, `slow_via`, `within` and `until`, with one
