@@ -75,8 +75,6 @@
 //! - **Resume fallback:** [`State::set_restore`] (the hook),
 //!   [`State::resume_offered`], [`State::resume`] (a click: type, or
 //!   dismiss), [`State::resume_all`]. Nothing types by itself.
-//! - **Import:** [`State::import_needed`], [`State::import`]
-//!   ([`ImportSources::defaults`]). Its sources are never changed.
 //!
 //! # Where callers start
 //!
@@ -93,8 +91,8 @@
 //! `bgr waiting [--for]` / `--clear` → [`State::declare`]; `bgr seen` →
 //! [`State::mark_seen`]; `bgr wait` → [`State::wait`]; `bgr mail` →
 //! [`State::send_mail`] / [`State::read_mail`]; `bgr card` →
-//! [`State::add_card`] / [`State::update_card`] / [`State::remove_card`];
-//! `bgr state import` → [`State::import`]. Never [`State::resume`].
+//! [`State::add_card`] / [`State::update_card`] / [`State::remove_card`].
+//! Never [`State::resume`].
 //!
 //! **T6 (the app):** `State::watch`; draw [`State::canvas`] and redraw on
 //! [`Change`]s; count only [`Attention::needs_user`]; draw `waiting`
@@ -105,8 +103,7 @@
 //! "resume all" → [`State::resume_all`]; drags → [`Canvas::drop_target`] then
 //! [`State::place`] (on [`Error::did_not_happen`], move it back); nudges and
 //! resizes → [`State::set_layout`], and [`State::flush`] on quit; camera and
-//! panels → [`State::set_view`] at most once a second; first start →
-//! [`State::import_needed`] / [`State::import`]. Draw attention from the
+//! panels → [`State::set_view`] at most once a second. Draw attention from the
 //! latest [`Change::Attention`] per terminal, not by calling
 //! [`State::attention`] per node per frame (each call clones every record).
 //!
@@ -119,7 +116,6 @@ pub mod canvas;
 pub mod doc;
 mod engine;
 mod error;
-pub mod import;
 pub mod keys;
 pub mod labels;
 pub mod ops;
@@ -134,4 +130,4 @@ pub use error::Error;
 pub use keys::{CardRef, NodeRef, RegionKey};
 pub use labels::Declaration;
 pub use ops::{CardChange, RegionChange};
-pub use state::{Address, Change, clean, invisible, Delivery, Events, ImportReport, ImportSources, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State, typing_if};
+pub use state::{Address, Change, clean, invisible, Delivery, Events, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State, typing_if};

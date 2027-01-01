@@ -683,7 +683,7 @@ impl CanvasView {
 }
 
 impl CanvasView {
-    /// What the first-run import did, above the status bar until dismissed.
+    /// The note, above the status bar until dismissed.
     pub(super) fn render_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let note = self.note.as_ref()?;
         // Wrapped, between the sidebar and the minimap.

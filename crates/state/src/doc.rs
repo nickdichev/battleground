@@ -34,7 +34,6 @@ pub enum Kind {
     Mail,
     Restore,
     View,
-    Import,
 }
 
 impl Kind {
@@ -46,7 +45,6 @@ impl Kind {
             Kind::Mail => "mail",
             Kind::Restore => "restore",
             Kind::View => "view",
-            Kind::Import => "import",
         }
     }
 
@@ -57,7 +55,6 @@ impl Kind {
             "bg-cards" => Kind::Cards,
             "bg-restore" => Kind::Restore,
             "bg-view" => Kind::View,
-            "bg-import" => Kind::Import,
             n if n.starts_with("bg-r-") => Kind::Region,
             n if n.starts_with("bg-mail-") => Kind::Mail,
             _ => return None,

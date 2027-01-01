@@ -133,9 +133,7 @@ tunnel). Nothing that ships depends on them, but `--workspace` builds still
 compile them, including all of tokio and iroh. `docs/plan-state-layer.md` said
 to ask before deleting them; that question is still open (see the scan page).
 
-Live code that still knows about the old world: `src/olddaemon.rs` and
-`crates/state/src/import.rs` (a one-time import of the old `canvas.json` and
-`daemon.db`), `bgr state import`, the `BG_NO_DAEMON` variable, and the
+Live code that still knows about the old world: the `BG_NO_DAEMON` variable, and the
 `command="ssh … battleground-daemon proxy"` host form in the config.
 
 `docs/spike-findings.md` and `docs/plan-state-layer.md` are history. The

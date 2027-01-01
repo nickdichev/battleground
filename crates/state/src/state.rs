@@ -14,7 +14,6 @@ use crate::attention::{self, Attention, Facts, Shown, World};
 use crate::canvas::{self, Canvas, CardView, RegionSrc, RegionView, Snapshot};
 use crate::doc::{self, Kind, Rect};
 use crate::engine::{Cached, Inner, Shared, now_ms, within};
-use crate::import::{self, CanvasJson};
 use crate::keys::{self, CardRef, Cores, NodeRef, RegionKey};
 use crate::labels::{self, Decl, Declaration, Hook, Restore};
 use crate::ops::{self, CardChange, Created, RegionChange};
@@ -272,41 +271,6 @@ pub struct Mail {
 pub struct MailRead {
     pub mail: Vec<Mail>,
     pub marked: Result<(), Error>,
-}
-
-/// What to import from.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct ImportSources {
-    pub canvas_json: Option<PathBuf>,
-    pub daemon_db: Option<PathBuf>,
-}
-
-impl ImportSources {
-    /// `$BG_CANVAS_FILE`, else `~/.local/state/battleground/canvas.json`;
-    /// `daemon.db` beside `$BATTLEGROUND_SOCKET`, else in the same folder.
-    pub fn defaults() -> Self {
-        let state = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".local/state/battleground");
-        let canvas = std::env::var_os("BG_CANVAS_FILE").map(PathBuf::from).unwrap_or_else(|| state.join("canvas.json"));
-        let db = std::env::var_os("BATTLEGROUND_SOCKET").map(|s| PathBuf::from(s).with_file_name("daemon.db")).unwrap_or_else(|| state.join("daemon.db"));
-        ImportSources { canvas_json: Some(canvas), daemon_db: Some(db) }
-    }
-}
-
-/// What the importer did.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct ImportReport {
-    /// Nothing changed since the last import.
-    pub already: bool,
-    /// Region ids made or found from canvas.json.
-    pub regions: Vec<String>,
-    /// Workspaces whose region the user deleted since an earlier import, or
-    /// whose id another region holds.
-    pub skipped: Vec<String>,
-    pub cards: u64,
-    /// Unread daemon messages left behind (old mail is dropped).
-    pub mail_left: u64,
-    /// Sources that were missing or unreadable, with why.
-    pub problems: Vec<String>,
 }
 
 /// Battleground's state on herdr-core. Cheap to clone.
@@ -1212,102 +1176,6 @@ impl State {
             self.inner.lock().terminals.insert(t.addr.clone(), t.clone());
         }
         self.attention(&t.addr, now_ms)
-    }
-
-    // ----- import -----
-
-    /// Whether the sources differ from what the last import recorded (the
-    /// app offers an import again then).
-    pub async fn import_needed(&self, sources: &ImportSources) -> Result<bool, Error> {
-        let rec = self.inner.read(&Machine::Local, keys::IMPORT).await?.value;
-        if let Some(p) = sources.canvas_json.as_ref().filter(|p| p.exists()) {
-            let sha = std::fs::read(p).map(|b| import::sha256_hex(&b)).unwrap_or_default();
-            if rec.pointer("/canvas_json/sha256").and_then(Value::as_str) != Some(sha.as_str()) {
-                return Ok(true);
-            }
-        }
-        Ok(sources.daemon_db.as_ref().is_some_and(|p| p.exists()) && rec.get("daemon_db").is_none())
-    }
-
-    /// The one-shot importer, into this core: `canvas.json`'s workspaces
-    /// become regions saved here, its preferences go into `bg-view` if
-    /// absent, and the old daemon's cards are copied, unplaced. Safe to run
-    /// twice; the sources are never changed.
-    pub async fn import(&self, sources: ImportSources) -> Result<ImportReport, Error> {
-        let here = Machine::Local;
-        let mut report = ImportReport::default();
-        if !self.import_needed(&sources).await? {
-            report.already = true;
-            return Ok(report);
-        }
-        let now = now_ms();
-        let mut record = Map::new();
-        if let Some(path) = sources.canvas_json.as_ref().filter(|p| p.exists()) {
-            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| Ok((import::parse_canvas_json(&b)?, import::sha256_hex(&b)))) {
-                Ok((cj, sha)) => {
-                    self.import_canvas(&cj, now, &mut report).await?;
-                    record.insert("canvas_json".into(), json!({"path": path.display().to_string(), "sha256": sha, "ms": now, "regions": report.regions}));
-                }
-                Err(e) => report.problems.push(format!("{}: {e}", path.display())),
-            }
-        }
-        if let Some(path) = sources.daemon_db.as_ref().filter(|p| p.exists()) {
-            match import::read_daemon_db(path) {
-                Ok(db) => {
-                    for c in &db.cards {
-                        let f = import::card_fields(c);
-                        let tok = import::card_token(c);
-                        // Made here: it wasn't there when first looked at.
-                        let mut new: Option<bool> = None;
-                        self.inner
-                            .update(&here, keys::CARDS, |cur| {
-                                let e = ops::card_add(cur, &tok, &f, now);
-                                new.get_or_insert(matches!(e, ops::Edit::Write(..)));
-                                Ok(e)
-                            })
-                            .await?;
-                        report.cards += new.unwrap_or(false) as u64;
-                    }
-                    report.mail_left = db.unread_mail;
-                    record.insert("daemon_db".into(), json!({"path": path.display().to_string(), "ms": now, "cards": report.cards, "mail_left": db.unread_mail}));
-                }
-                Err(e) => report.problems.push(e),
-            }
-        }
-        if !record.is_empty() {
-            self.inner.update(&here, keys::IMPORT, |c| Ok(ops::import_record(c, &record))).await?;
-        }
-        Ok(report)
-    }
-
-    async fn import_canvas(&self, cj: &CanvasJson, now: u64, report: &mut ImportReport) -> Result<(), Error> {
-        let here = Machine::Local;
-        // A workspace that can't be stored (its document refused, or one
-        // that isn't ours in the way) is a problem, and the rest go on. One
-        // that may yet work (unreachable, unknown outcome, busy) fails the
-        // import, so nothing is recorded and the next start tries again.
-        for (i, w) in cj.workspaces.iter().enumerate() {
-            let id = import::region_id(i, w);
-            let body = import::region_body(w, now);
-            let op = format!("import-{id}");
-            let made = match self.inner.update(&here, &keys::region_doc(&id), |c| Ok(ops::region_create(c, &body, &op))).await {
-                Ok(m) => m,
-                Err(e) if import::lasting(&e) => {
-                    report.problems.push(format!("workspace {i} ({}): {e}", clean(&body["name"].as_str().unwrap_or_default().chars().take(40).collect::<String>())));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            match made {
-                Created::Ours => {
-                    self.inner.update(&here, keys::INDEX, |c| Ok(ops::index_add(c, &id, now, &[]))).await?;
-                    report.regions.push(id);
-                }
-                Created::Taken => report.skipped.push(id),
-            }
-        }
-        let fields: Map<String, Value> = json!({"minimap": cj.minimap, "sidebar": cj.sidebar}).as_object().cloned().unwrap_or_default();
-        self.inner.update(&here, keys::VIEW, |c| Ok(ops::view_init(c, &fields))).await
     }
 
     // ----- view -----

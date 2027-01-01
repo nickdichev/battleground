@@ -1,7 +1,6 @@
 mod camera;
 mod canvas;
 mod kitty;
-mod olddaemon;
 mod pty;
 mod remote;
 mod settings;

@@ -625,7 +625,6 @@ dependencies = [
  "libc",
  "libghostty-vt",
  "portable-pty",
- "rusqlite",
  "serde_json",
  "smallvec",
 ]
@@ -756,10 +755,8 @@ dependencies = [
  "fastrand",
  "futures-lite",
  "libc",
- "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

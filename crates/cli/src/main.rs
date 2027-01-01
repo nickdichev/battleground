@@ -25,7 +25,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, LaunchRequest, State as HState, Status as HStatus};
 use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
 use battleground_state::{
-    self as state, Address, CardChange, CardRef, Declaration, Delivery, ImportSources, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean,
+    self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -325,9 +325,6 @@ enum Cmd {
     Whoami,
     /// How agents work with Battleground: workers, waiting, mail.
     Guide,
-    /// Battleground's state on this machine's core.
-    #[command(subcommand)]
-    State(StateCmd),
 }
 
 #[derive(Subcommand)]
@@ -480,20 +477,6 @@ enum ConfigCmd {
     Default,
     /// Write the default config, unless there already is one.
     Init,
-}
-
-#[derive(Subcommand)]
-enum StateCmd {
-    /// Import the old canvas.json and daemon cards into this core, once
-    /// (safe to run again; the sources are never changed).
-    Import {
-        /// canvas.json (default: $BG_CANVAS_FILE, else the usual place).
-        #[arg(long)]
-        canvas: Option<std::path::PathBuf>,
-        /// The old daemon's database (default: daemon.db beside its socket).
-        #[arg(long)]
-        db: Option<std::path::PathBuf>,
-    },
 }
 
 const GUIDE: &str = include_str!("guide.md");
@@ -1008,24 +991,6 @@ fn run(cli: Cli) -> Result<()> {
             v["project"] = out::region_ref(&canvas, project.as_ref());
             c.warn_unlisted();
             print_json(&v);
-            Ok(())
-        }
-        Cmd::State(StateCmd::Import { canvas, db }) => {
-            if !c.machine.is_local() {
-                bail!("`bgr state import` imports into this machine's core; run it on {}", c.machine);
-            }
-            let mut src = ImportSources::defaults();
-            if canvas.is_some() {
-                src.canvas_json = canvas;
-            }
-            if db.is_some() {
-                src.daemon_db = db;
-            }
-            let r = block(c.state.import(src))?;
-            print_json(&json!({
-                "already": r.already, "regions": r.regions, "skipped": r.skipped, "cards": r.cards, "mail_left": r.mail_left,
-                "problems": r.problems.iter().map(|p| ctx::one_line(p)).collect::<Vec<_>>(),
-            }));
             Ok(())
         }
         Cmd::Hook { .. } | Cmd::Config { .. } | Cmd::Guide | Cmd::Source(_) | Cmd::Send { .. } | Cmd::Action { .. } => unreachable!("handled before connecting"),

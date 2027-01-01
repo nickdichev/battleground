@@ -599,23 +599,6 @@ pub fn view_set(cur: Cur, key: &str, v: &Value) -> Edit<()> {
     write(m, ())
 }
 
-/// `view.init(fields)`: the whole document, only if there is none.
-pub fn view_init(cur: Cur, fields: &Map<String, Value>) -> Edit<()> {
-    if !cur.value.is_null() {
-        return Edit::Keep(());
-    }
-    let mut m = doc::begin(Kind::View, &Value::Null);
-    m.extend(fields.clone());
-    write(m, ())
-}
-
-/// `import.record(fields)`: the record of what the importer did.
-pub fn import_record(cur: Cur, fields: &Map<String, Value>) -> Edit<()> {
-    let mut m = doc::begin(Kind::Import, cur.value);
-    m.extend(fields.clone());
-    write(m, ())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,10 +864,7 @@ mod tests {
         let v = val(restore_unclaim(Cur::new(2, &v), "t1"));
         again(&v, |c| restore_unclaim(c, "t1"));
 
-        let fields = map(json!({"minimap": false, "sidebar": true}));
-        let v = val(view_init(Cur::new(0, &Value::Null), &fields));
-        assert_eq!(v, json!({"bg": "view", "v": 1, "minimap": false, "sidebar": true}));
-        assert!(matches!(view_init(Cur::new(1, &v), &fields), Edit::Keep(())));
+        let v = json!({"bg": "view", "v": 1, "minimap": false, "sidebar": true});
         let v2 = val(view_set(Cur::new(1, &v), "camera", &json!({"x": 1})));
         assert_eq!(v2["minimap"], false);
     }

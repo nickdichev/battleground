@@ -139,7 +139,6 @@ pub const INDEX: &str = "bg-regions";
 pub const CARDS: &str = "bg-cards";
 pub const RESTORE: &str = "bg-restore";
 pub const VIEW: &str = "bg-view";
-pub const IMPORT: &str = "bg-import";
 
 pub fn region_doc(id: &str) -> String {
     format!("bg-r-{id}")

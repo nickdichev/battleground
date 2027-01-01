@@ -333,7 +333,7 @@ pub struct CanvasView {
     /// The canvas as last read, drawn dimmed while the connection is back
     /// being made.
     last_canvas: Option<battleground_state::Canvas>,
-    /// What the first-run import did, until dismissed.
+    /// A note to the user (the view's unsaved-at-quit line), until dismissed.
     note: Option<String>,
     /// Terminals made before the documents were read, to place once they are.
     place_later: HashMap<Addr, Point<f32>>,
