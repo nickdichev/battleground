@@ -583,3 +583,50 @@ fn records_that_dont_parse_are_counted_and_the_rest_arrive() {
     next(&rx, |u| matches!(u, Update::Snapshot));
     assert_eq!(c.model().parse_failures, 6);
 }
+
+#[test]
+fn an_ask_is_a_job_whose_run_streams_and_ends_with_an_answer() {
+    use battleground_source::fake::play_ask_run;
+    let f = fake(None);
+    f.state.set_control(Control::Ask);
+    let c = ws(&f, None);
+    c.wait_connected(T).unwrap();
+    let r = c.action("agent/morning-report", "enqueue_job", json!({"message": "why?"})).wait(T).unwrap();
+    assert!(r.accepted());
+    let job = r.job_id.clone().expect("a job id");
+    assert!(job.starts_with("ask-") && !r.extra.contains_key("job_id"));
+    assert_eq!(f.state.jobs(), [json!({"job_id": job, "agent": "morning-report", "message": "why?"})]);
+    // Only enqueue_job is run under ask control.
+    let no = c.action("agent/morning-report", "run_now", json!({})).wait(T).unwrap();
+    assert_eq!((no.status.as_str(), no.job_id), ("refused", None));
+    // Not askable: the agent does not list it, and the source refuses it.
+    f.state.set_askable("morning-report", false);
+    let t0 = Instant::now();
+    while c.model().agents["agent/morning-report"].actions.iter().any(|a| a == "enqueue_job") {
+        assert!(t0.elapsed() < T);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(c.action("agent/morning-report", "enqueue_job", json!({"message": "x"})).wait(T).is_err());
+    f.state.set_askable("morning-report", true);
+    // Its run carries the job id from the first push (still running) and ends with the answer.
+    let (state, j) = (f.state.clone(), job.clone());
+    let play = std::thread::spawn(move || play_ask_run(&state, "morning-report", &j, "succeeded", Some("it was the deploy"), Duration::from_millis(30)));
+    let t0 = Instant::now();
+    let running = loop {
+        if let Some(r) = c.model().runs.values().find(|r| r.job_id.as_deref() == Some(job.as_str()) && r.is_running()) {
+            break r.clone();
+        }
+        assert!(t0.elapsed() < T, "no running run with the job id");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!((running.trigger_kind.as_deref(), running.answer.as_deref()), (Some("operator"), None));
+    let id = play.join().unwrap();
+    let t0 = Instant::now();
+    while c.model().runs[&format!("run/{id}")].is_running() {
+        assert!(t0.elapsed() < T);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let done = c.model().runs[&format!("run/{id}")].clone();
+    assert_eq!((done.job_id.as_deref(), done.answer.as_deref()), (Some(job.as_str()), Some("it was the deploy")));
+    assert!(c.read(&format!("run/{id}")).wait(T).unwrap().trim_end().ends_with("answer:\nit was the deploy"));
+}

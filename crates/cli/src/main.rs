@@ -160,8 +160,9 @@ enum Cmd {
         /// Message text ("-" = stdin).
         text: String,
         /// For a source agent: then wait until the run the job started has
-        /// finished (a run that began after the send); for an item, until
-        /// it is decided or sent back again. Exit 1 on timeout.
+        /// finished (the run with the reply's job id; without one, a run that
+        /// began after the send) and print its answer, if it has one; for an
+        /// item, until it is decided or sent back again. Exit 1 on timeout.
         #[arg(long)]
         wait: bool,
         /// With --wait: give up after this many seconds.
