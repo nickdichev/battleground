@@ -701,3 +701,18 @@ fn one_app_clicking_twice_types_once() {
     assert!(r1.is_ok() || r2.is_ok(), "{r1:?} {r2:?}");
     settle(2);
 }
+
+/// The watch thread tells its own end: closing the client under a watching
+/// `State` ends hc's event stream, and that arrives as `Change::Ended`
+/// (a panic there arrives the same way; see `watch.rs`'s unit test).
+#[test]
+fn the_watch_threads_end_arrives_as_a_change() {
+    let hc = need_hc!();
+    let root = Root::new("ended");
+    let a = Core::new(&root, &hc, "a");
+    let c = a.client();
+    let (_w, e) = within(T, State::watch(c.clone(), Options::default())).unwrap();
+    c.close();
+    let got = expect(&e, T, "the watch thread's end", |c| matches!(c, Change::Ended { .. } | Change::Failed { .. }));
+    assert!(matches!(&got, Change::Ended { why } if why == "hc's event stream closed"), "{got:?}");
+}

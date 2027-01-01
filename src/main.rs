@@ -18,6 +18,9 @@ actions!(battleground, [Quit]);
 use canvas::CanvasView;
 
 fn main() {
+    // Every panic is logged; one on a background thread is told in the
+    // app's note box (`canvas/panics.rs`) and the app keeps running.
+    battleground_config::panics::install("app");
     // Screenshots run a named scene (or the stress test): refuse before
     // anything starts rather than open a window that does nothing.
     #[cfg(feature = "screenshot")]

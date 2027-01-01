@@ -29,6 +29,7 @@ attaches to them.
 | `hosts.rs` | Connection to herdr-core, the change-event loop, attaching terminals, creating terminals/agents/browsers/cards, ⌘ keys |
 | `sync.rs` | Rebuilds nodes and regions from `State::canvas()`; writes moves and resizes back |
 | `writes.rs` | Ordered write lanes, in-flight counting, quit-waits-for-writes |
+| `panics.rs` | The "something broke, restart" note after a panic |
 | `splits.rs` | Two canvases in one window |
 | `projects.rs`, `workspaces.rs` | Projects (one canvas each) and regions |
 | `fleet.rs`, `fleetviz.rs` | Sources: connect, follow updates, place widgets; drawing of agents, runs, HUD, toasts |
@@ -139,6 +140,36 @@ flowchart LR
 in flight (a second ⌘Q quits at once). The Dock's Quit and logout bypass this:
 gpui gives about 200 ms. For that case the app writes an `unsaved_at_quit`
 note into `bg-view` and shows it at the next start.
+
+### Panics
+
+`main` installs the panic log first (`config::panics`; the file and its
+format are in [cli-and-harness.md](cli-and-harness.md#panics)). Every
+second `panics.rs` compares `panics::count()` with the panics already told
+and, for new ones, adds a line to the note box above the status bar:
+"Something broke inside Battleground (…, logged in <path>). It keeps running
+but may misbehave: restart it when you can." No new chrome: it is the box
+the unsaved-at-quit line uses, dismissed with OK.
+
+When the watch thread ends by itself (`Change::Ended`, after a panic there or
+when hc's event stream closes), the app says "The canvas stopped updating
+(<why>); restart Battleground" in the status bar and the note, and keeps
+its `State`: the `State`'s lock recovers from a panic, and writes don't go
+through the watch thread, so edits, the camera and quit's flush and wait
+keep working (and fail visibly as `WriteFailed` if hc is gone too).
+Terminals stay attached. What others change stops showing up. It does not
+read the documents again by itself: a retry could hit the same panic.
+
+What a panic still takes down: one on the main thread (render, input,
+change handling), or in a task on gpui's executor (`run`, `run_write`, the
+`State` and `Client` calls they make), aborts the app, because gpui runs
+those from `extern "C"` callbacks that cannot unwind. The log still gets
+the entry first. A panic on a named `std::thread` (the watch thread,
+hcclient's and the transport's threads, sources) ends only that thread; but
+if it held a lock, the next `.lock().unwrap()` on it, anywhere, panics too,
+which on the main thread or a gpui task ends the app. hcclient's locks
+(its core lock in `conn.rs` among them) are taken that way; the `State`'s
+one lock is not, it recovers.
 
 ## Things to know before changing it
 

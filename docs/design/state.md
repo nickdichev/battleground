@@ -747,6 +747,7 @@ pub enum Change {
     Resynced,
     View { value },                       // this computer's `bg-view` changed (`bgr open` asks the app to show a node)
     Failed { why },                       // hcclient gave up; nothing follows
+    Ended { why },                        // the watch thread ended by itself (a panic, or hc's stream closed); nothing follows
 }
 
 pub enum Error {

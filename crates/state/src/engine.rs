@@ -101,8 +101,11 @@ enum Outcome {
 }
 
 impl Inner {
+    /// The shared state, even after a panic while it was held (say, in the
+    /// watch thread): what a panic left half-done is at worst stale, and
+    /// the app keeps its `State` after `Change::Ended`.
     pub fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.st.lock().unwrap_or_else(|p| p.into_inner())
+        recover(&self.st)
     }
 
     pub fn emit(&self, c: Change) {
@@ -376,5 +379,30 @@ impl Inner {
 
     pub fn host_name(&self, m: &Machine) -> String {
         self.client.host_name(m).filter(|h| !h.is_empty()).unwrap_or_else(|| m.to_string())
+    }
+}
+
+/// Take `m`, whether or not a panic poisoned it.
+fn recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recover;
+    use std::sync::Mutex;
+
+    /// A panic while the state's lock is held (the watch thread's, caught
+    /// as `Change::Ended`) does not make the next caller panic.
+    #[test]
+    fn the_lock_is_taken_after_a_panic_poisoned_it() {
+        let m = Mutex::new(1);
+        let poisoned = std::panic::catch_unwind(|| {
+            let _g = recover(&m);
+            panic!("while held");
+        });
+        assert!(poisoned.is_err() && m.is_poisoned());
+        *recover(&m) += 1;
+        assert_eq!(*recover(&m), 2);
     }
 }

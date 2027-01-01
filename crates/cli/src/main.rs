@@ -484,6 +484,11 @@ const GUIDE: &str = include_str!("guide.md");
 
 fn main() {
     let cli = Cli::parse();
+    // Panics go to the panic log, except in a hook, which must never fail
+    // and never take over 4 s (a backtrace is slow to capture).
+    if !matches!(cli.cmd, Cmd::Hook { .. }) {
+        battleground_config::panics::install("bgr");
+    }
     if let Err(e) = run(cli) {
         let (code, msg) = ctx::failure(&e);
         eprintln!("bgr: {msg}");

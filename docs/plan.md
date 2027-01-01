@@ -69,7 +69,7 @@ Not fixed in phase 1; each fits a later phase, except the archive note, which re
 | 2.3 | Pin herdr-core | Package it the way the owner's Nix config does (`dotfiles/pkgs/herdr-core`: the release tarball from `releases.herdr.dev/core/<version>/`, installing `herdr-core` with an `hc` link), as `nix/herdr-core.nix` here at the same version, used by `devenv.nix` and the flake's checks. `BG_REQUIRE_HC=1` in the dev shell turns `need_hc!` into a failure; the same for missing `python3` and `script`. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` in the dev shell. **Finished:** the package is `nix/herdr-core.nix` (also `packages.<system>.herdr-core` in the flake); the flake `checks` that use it are item 2.4 |
 | 2.4 | Flake `checks` and `just check` | Below. After 2.1–2.3 |
 | 2.5 | Isolation | **Done.** An explicit `HC_SOCKET` beats `HC_TERMINAL_SOCKET` in `crates/transport`, with a test. Screenshot scenes refuse to start unless the core is isolated. `just shot <scene>` builds a temp core, runs the scene and stops the core. Update `AGENTS.md`, `development.md` and the worktree skill |
-| 2.6 | Panic log | A panic hook in the app and `bgr` (not `bgr hook`) that appends the panic and a backtrace to a log file under the state directory. The app shows a "something broke, restart" notice and keeps running. The watch thread reports its own end as a `Change` so a dead thread is visible |
+| 2.6 | Panic log | **Done.** A panic hook in the app and `bgr` (not `bgr hook`) that appends the panic and a backtrace to a log file under the state directory. The app shows a "something broke, restart" notice and keeps running. The watch thread reports its own end as a `Change` so a dead thread is visible |
 
 ### 2.4 in detail: what Nixbot needs
 
@@ -116,7 +116,7 @@ Each with a regression test that fails before the fix.
 | 3.3 | Terminal sessions never freed | Key sessions by node id (or clear the slot) in `remove_node`; release Kitty images on drop; stop the `killed` set growing |
 | 3.4 | Text attributes not drawn | Carry italic, underline (with style), strikethrough, faint and invisible through `build_frame` to `paint_frame`. Tested by the frame goldens of 5.4, so land after it or with it |
 | 3.5 | Overflow on label numbers | `saturating_add` in `attention.rs`; a test with `ms = u64::MAX` |
-| 3.6 | `bgr` panics on a closed pipe | Restore default `SIGPIPE` at the start of `main`, not in `bgr hook`. Test: `bgr list` into a reader that exits |
+| 3.6 | `bgr` panics on a closed pipe | Restore default `SIGPIPE` at the start of `main`, not in `bgr hook`. Test: `bgr list` into a reader that exits. Then drop the panic log's filter for `bgr`'s failed prints to stdout or stderr (`skipped` and `failed_print` in `crates/config/src/panics.rs`, from 2.6) |
 | 3.7 | Source records vanish silently | Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
 | 3.8 | `Model::runs` grows for ever | Prune finished runs with the history |
 | 3.9 | Small ones, one pull request | Zoom clamp from `MIN_ZOOM`/`MAX_ZOOM`; `strip_prefix` in `watch.rs`; the CLI source test that skips itself and misses the isolation; the `401` token hint; `card_set` size check |

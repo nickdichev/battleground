@@ -38,6 +38,7 @@ mod nav;
 mod nodemenu;
 mod palette;
 mod panels;
+mod panics;
 mod prefs;
 mod projects;
 mod settings;
@@ -350,8 +351,10 @@ pub struct CanvasView {
     /// The canvas as last read, drawn dimmed while the connection is back
     /// being made.
     last_canvas: Option<battleground_state::Canvas>,
-    /// A note to the user (the view's unsaved-at-quit line), until dismissed.
+    /// A note to the user (the view's unsaved-at-quit line, a panic), until dismissed.
     note: Option<String>,
+    /// Panics already told in the note (`panics.rs`).
+    panics_told: u64,
     /// Terminals made before the documents were read, to place once they are.
     place_later: HashMap<Addr, Point<f32>>,
     /// Configured hosts being added (one attempt or retry at a time each).
@@ -578,6 +581,7 @@ impl CanvasView {
             board: machines::Board::default(),
             last_canvas: None,
             note: None,
+            panics_told: 0,
             place_later: HashMap::new(),
             adding: HashSet::new(),
             last_viewport: (1200., 800.),
@@ -637,6 +641,8 @@ impl CanvasView {
         view.init_fleet(cx);
         // config.kdl is read again when it changes (a Nix switch).
         view.watch_config(cx);
+        // A panic on a background thread: a note asks for a restart.
+        view.watch_panics(cx);
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize =

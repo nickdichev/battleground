@@ -37,18 +37,43 @@ pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
     resync(&inner, false).await;
     std::thread::Builder::new()
         .name("bg-state-watch".into())
-        .spawn(move || futures_lite::future::block_on(run(inner, sub)))
+        .spawn(move || {
+            let tell = inner.clone();
+            if let Some(why) = ended(|| futures_lite::future::block_on(run(inner, sub))) {
+                // Not if it was asked to end meanwhile (a panic after that).
+                if !tell.closed.load(Ordering::SeqCst) {
+                    tell.emit(Change::Ended { why });
+                }
+            }
+        })
         .map_err(|e| Error::Client(hc::Error::Protocol(format!("thread: {e}"))))?;
     Ok(())
 }
 
-async fn run(inner: Arc<Inner>, sub: Subscription) {
+/// Run the watch loop; why it ended by itself, if it did without telling
+/// ([`Change::Ended`]). A panic is caught here (the panic hook, where one
+/// is installed, has logged it already). `AssertUnwindSafe`: the `State`
+/// stays in use after it, under `Inner::lock`, which recovers from
+/// poisoning; what the panic left half-done is at worst stale.
+fn ended(run: impl FnOnce() -> Option<String>) -> Option<String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(why) => why,
+        Err(p) => {
+            let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+            Some(format!("panicked: {}", what.as_deref().unwrap_or("(no message)")))
+        }
+    }
+}
+
+/// The loop. `None` when it was asked to end (the last handle went) or
+/// has told why ([`Change::Failed`]); otherwise why it ended.
+async fn run(inner: Arc<Inner>, sub: Subscription) -> Option<String> {
     let mut next_recheck: Option<u64> = None;
     while !inner.closed.load(Ordering::SeqCst) {
         match within(TICK, sub.recv()).await {
             Some(Some(Event::Failed { why })) => {
                 inner.emit(Change::Failed { why });
-                break;
+                return None;
             }
             Some(Some(e)) => {
                 handle(&inner, e).await;
@@ -56,13 +81,14 @@ async fn run(inner: Arc<Inner>, sub: Subscription) {
                 while let Some(e) = sub.try_recv() {
                     if let Event::Failed { why } = e {
                         inner.emit(Change::Failed { why });
-                        return;
+                        return None;
                     }
                     handle(&inner, e).await;
                 }
                 next_recheck = recompute(&inner, true);
             }
-            Some(None) => break,
+            Some(None) if !inner.closed.load(Ordering::SeqCst) => return Some("hc's event stream closed".into()),
+            Some(None) => return None,
             None => {}
         }
         let _ = inner.flush_layout(false).await;
@@ -82,6 +108,7 @@ async fn run(inner: Arc<Inner>, sub: Subscription) {
             look(&inner, gone_too).await;
         }
     }
+    None
 }
 
 /// Read again the documents whose change was heard but whose read failed,
@@ -617,4 +644,18 @@ fn recompute(inner: &Inner, tell: bool) -> Option<u64> {
         }
     }
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ended;
+
+    #[test]
+    fn the_loops_end_is_told_unless_asked_or_told_already() {
+        assert_eq!(ended(|| None), None);
+        assert_eq!(ended(|| Some("hc's event stream closed".into())).as_deref(), Some("hc's event stream closed"));
+        assert_eq!(ended(|| panic!("boom")).as_deref(), Some("panicked: boom"));
+        assert_eq!(ended(|| panic!("boom {}", 7)).as_deref(), Some("panicked: boom 7"));
+        assert_eq!(ended(|| std::panic::panic_any(7_u8)).as_deref(), Some("panicked: (no message)"));
+    }
 }

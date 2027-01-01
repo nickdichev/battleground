@@ -143,6 +143,17 @@ and their hooks call whichever `bgr` spawned them, by absolute path, for as
 long as they live. Spawn real agents with the installed `bgr`; use the dev
 build against an isolated core.
 
+### The panic log
+
+The app and `bgr` (every command but `bgr hook`) append each panic, with
+its thread name and a backtrace, to `$XDG_STATE_HOME/battleground/panic.log`
+(else `~/.local/state/battleground/panic.log`); past 1 MiB it moves to
+`panic.log.old`. The panic still prints to stderr as usual. In an isolated
+run (above) it lands under `$D/state`. After a panic on a background
+thread the app keeps running and shows a "something broke, restart" note.
+Details: [architecture/cli-and-harness.md](architecture/cli-and-harness.md#panics)
+and [architecture/app.md](architecture/app.md#panics).
+
 ## Check
 
 Nothing is enforced today: there is no CI, no flake `checks` and no
