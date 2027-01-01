@@ -169,15 +169,8 @@ impl CanvasView {
             .filter(|(_, r)| lasso_touches(lasso, r.pos, Size { width: r.size.width, height: super::workspaces::LABEL_H }, slack))
             .map(|(k, _)| k)
             .collect();
-        self.selected = self
-            .nodes
-            .iter()
-            .filter(|n| n.pin.is_none() && self.shown(n))
-            .filter(|n| lasso_touches(lasso, n.pos, n.shown_size(), slack))
-            .map(|n| n.id)
-            .collect();
+        self.selected = self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n)).filter(|n| lasso_touches(lasso, n.pos, n.shown_size(), slack)).map(|n| n.id).collect();
     }
-
 
     /// What a layout applies to: the selection, else the focused node's
     /// workers, else the focused worker and its siblings. Returns node ids,
@@ -185,11 +178,7 @@ impl CanvasView {
     fn layout_targets(&self) -> Option<(Vec<Item>, Point<f32>)> {
         let items = self.selected_items();
         if items.len() >= 2 {
-            let (x, y) = items
-                .iter()
-                .filter_map(|&it| self.item_rect(it))
-                .map(|(p, _)| p)
-                .fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
+            let (x, y) = items.iter().filter_map(|&it| self.item_rect(it)).map(|(p, _)| p).fold((f32::MAX, f32::MAX), |(x, y), p| (x.min(p.x), y.min(p.y)));
             return Some((items, point(x, y)));
         }
         let fi = self.node_index(self.focused_node?)?;
@@ -212,11 +201,7 @@ impl CanvasView {
     fn selected_items(&self) -> Vec<Item> {
         let carried: Vec<usize> = self.selected_regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
         let regions = self.selected_regions.iter().filter(|&&k| k < self.regions.len()).map(|&k| Item::Region(k));
-        let nodes = self
-            .selected
-            .iter()
-            .filter(|&&id| self.node_index(id).is_some() && !carried.contains(&id))
-            .map(|&id| Item::Node(id));
+        let nodes = self.selected.iter().filter(|&&id| self.node_index(id).is_some() && !carried.contains(&id)).map(|&id| Item::Node(id));
         regions.chain(nodes).collect()
     }
 
@@ -252,8 +237,7 @@ impl CanvasView {
             self.restore_maximized();
         }
         // Keep the current reading order: rows for a row, columns for a column.
-        let mut order: Vec<(Item, Point<f32>, Size<f32>)> =
-            items.iter().filter_map(|&it| self.item_rect(it).map(|(p, s)| (it, p, s))).collect();
+        let mut order: Vec<(Item, Point<f32>, Size<f32>)> = items.iter().filter_map(|&it| self.item_rect(it).map(|(p, s)| (it, p, s))).collect();
         match a {
             Arrangement::Row => order.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y))),
             _ => order.sort_by(|a, b| a.1.y.total_cmp(&b.1.y).then(a.1.x.total_cmp(&b.1.x))),
@@ -366,13 +350,8 @@ impl CanvasView {
         let steps = (len / (r * 0.5)).ceil().max(1.) as usize;
         let pts: Vec<Point<f32>> = (0..=steps).map(|k| k as f32 / steps as f32).map(|t| point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)).collect();
         let touches = |p: Point<f32>, s: Size<f32>| pts.iter().any(|q| circle_hits(*q, r, p, s));
-        let nodes: Vec<usize> = self
-            .nodes
-            .iter()
-            .filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id))
-            .filter(|n| touches(n.pos, n.shown_size()))
-            .map(|n| n.id)
-            .collect();
+        let nodes: Vec<usize> =
+            self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id)).filter(|n| touches(n.pos, n.shown_size())).map(|n| n.id).collect();
         self.selected.extend(nodes);
         let regions: Vec<usize> = self
             .regions
@@ -470,18 +449,24 @@ impl CanvasView {
         };
         let tool = |label: &'static str, tip: &'static str| tool_in(label, tip, t.text);
         let arrange = |label: &'static str, tip: &'static str, arr: Arrangement| {
-            tool(label, tip).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                v.apply_arrangement(arr);
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            tool(label, tip).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.apply_arrangement(arr);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
         };
         let sizing = |label: &'static str, tip: &'static str, how: Sizing| {
-            tool(label, tip).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                v.size_selection(how);
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            tool(label, tip).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.size_selection(how);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
         };
         let sep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(rgb(t.border));
         let label = |s: &'static str| div().flex_none().px(px(4.)).text_size(px(10.5)).text_color(rgb(t.text_faint)).child(s);
@@ -506,11 +491,14 @@ impl CanvasView {
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
                     .child(c.to_string())
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.apply_arrangement(Arrangement::Columns(c));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.apply_arrangement(Arrangement::Columns(c));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
             }));
         let menu_open = self.node_menu.as_ref().is_some_and(|m| !m.extra.is_empty() || (m.at.is_some() && self.selected.contains(&m.node)));
         let row = || div().flex().items_center().gap(px(2.));
@@ -535,37 +523,45 @@ impl CanvasView {
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
                             .child("×")
-                            .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                                v.clear_selection();
-                                v.node_menu = None;
-                                cx.stop_propagation();
-                                cx.notify();
-                            })),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                    v.clear_selection();
+                                    v.node_menu = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ),
                     ),
             )
             .when(nodes > 0 && self.state.is_some(), |d| {
                 d.child(sep())
-                    .child(tool("▢", "Group").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        v.group_selection(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    })))
-                    .child(
-                        tool("Move", "▸")
-                            .when(menu_open, |d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                                v.toggle_selection_menu(point(v.local(ev.position).x - 20., menu_y));
-                                cx.stop_propagation();
-                                cx.notify();
-                            })),
-                    )
+                    .child(tool("▢", "Group").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.group_selection(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(tool("Move", "▸").when(menu_open, |d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text))).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            v.toggle_selection_menu(point(v.local(ev.position).x - 20., menu_y));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ))
             })
             .when(nodes > 0, |d| {
-                d.child(tool_in("Close", "", t.err).on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.close_selection(point(v.local(ev.position).x - 20., menu_y), cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                })))
+                d.child(tool_in("Close", "", t.err).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.close_selection(point(v.local(ev.position).x - 20., menu_y), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ))
             });
         let tools = two.then(|| {
             row()
@@ -642,7 +638,6 @@ impl CanvasView {
         .size_full()
         .into_any_element()
     }
-
 }
 
 #[cfg(test)]
@@ -761,9 +756,7 @@ pub fn lasso_touches(lasso: &[Point<f32>], p: Point<f32>, s: Size<f32>, slack: f
             near(point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
         })
     });
-    on_line
-        || (n >= 3
-            && [0., 0.5, 1.].iter().any(|&fx| [0., 0.5, 1.].iter().any(|&fy| inside(lasso, point(p.x + s.width * fx, p.y + s.height * fy)))))
+    on_line || (n >= 3 && [0., 0.5, 1.].iter().any(|&fx| [0., 0.5, 1.].iter().any(|&fy| inside(lasso, point(p.x + s.width * fx, p.y + s.height * fy)))))
 }
 
 #[cfg(test)]

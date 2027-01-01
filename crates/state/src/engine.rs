@@ -138,11 +138,7 @@ impl Inner {
             Reach::Unreachable { silent } => Err(Error::DidNotHappen { machine: m.clone(), silent }),
             Reach::TooOld => {
                 let info = m.on().and_then(|n| self.client.machine(n));
-                Err(Error::Client(hc::Error::MachineTooOld {
-                    machine: m.to_string(),
-                    version: info.map(|i| i.version).unwrap_or_default(),
-                    minimum: hc::MIN_VERSION,
-                }))
+                Err(Error::Client(hc::Error::MachineTooOld { machine: m.to_string(), version: info.map(|i| i.version).unwrap_or_default(), minimum: hc::MIN_VERSION }))
             }
             Reach::NotAdded => Err(Error::Client(hc::Error::MachineUnknown { machine: m.to_string(), hint: None })),
             Reach::DuplicateCoreId => Err(Error::Unreadable { doc: format!("{doc} on {m} (its core id isn't unique here)") }),

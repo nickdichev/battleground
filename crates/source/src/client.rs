@@ -399,7 +399,9 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                             if ask {
                                 // The week's runs, to draw history with (protocol addition).
                                 let r = mk_ref();
-                                if let Err(e) = wire.send(&Frame::new(Some(&fleet_ref), Some(&r), topic, "history", json!({"since": (now_secs() - HISTORY_SPAN).floor() as u64})).encode()) {
+                                if let Err(e) =
+                                    wire.send(&Frame::new(Some(&fleet_ref), Some(&r), topic, "history", json!({"since": (now_secs() - HISTORY_SPAN).floor() as u64})).encode())
+                                {
                                     break 'conn Some(e);
                                 }
                                 pending.insert(r, Want::History);
@@ -433,14 +435,19 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                             let _ = tx.try_send(r);
                         }
                         Want::Read(tx) => {
-                            let r = if ok { resp.get("text").and_then(Value::as_str).map(String::from).ok_or_else(|| Error::Reply("no text in the reply".into())) } else { Err(Error::Reply(why())) };
+                            let r = if ok {
+                                resp.get("text").and_then(Value::as_str).map(String::from).ok_or_else(|| Error::Reply("no text in the reply".into()))
+                            } else {
+                                Err(Error::Reply(why()))
+                            };
                             let _ = tx.try_send(r);
                         }
                         Want::RunJoin { topic, join_ref, tx } => {
                             let r = if ok {
                                 match serde_json::from_value::<Run>(resp.get("run").cloned().unwrap_or_default()) {
                                     Ok(run) => {
-                                        let events: Vec<Event> = resp.get("events").and_then(Value::as_array).into_iter().flatten().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
+                                        let events: Vec<Event> =
+                                            resp.get("events").and_then(Value::as_array).into_iter().flatten().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
                                         let mut g = shared.model.lock().unwrap();
                                         let m = Arc::make_mut(&mut g);
                                         m.upsert_run(run.clone());
@@ -490,7 +497,9 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
             {
                 let r = mk_ref();
                 let (frame, want) = match c {
-                    Cmd::Action { path, action, args, tx } => (Frame::new(Some(&fleet_ref), Some(&r), topic, "action", json!({"node": path, "action": action, "args": args})), Want::Action(tx)),
+                    Cmd::Action { path, action, args, tx } => {
+                        (Frame::new(Some(&fleet_ref), Some(&r), topic, "action", json!({"node": path, "action": action, "args": args})), Want::Action(tx))
+                    }
                     Cmd::Read { path, tx } => (Frame::new(Some(&fleet_ref), Some(&r), topic, "read", json!({"node": path})), Want::Read(tx)),
                     Cmd::RunJoin { run_id, tx } => {
                         let topic = format!("run:{run_id}");

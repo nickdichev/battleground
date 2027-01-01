@@ -183,9 +183,7 @@ pub(crate) fn parse(v: &Value) -> Note {
         "removed" => Change::Removed,
         "lost" => Change::Lost(data.clone()),
         "size" => Change::Size { cols: data["cols"].as_u64().unwrap_or(0) as u16, rows: data["rows"].as_u64().unwrap_or(0) as u16 },
-        "labels" => Change::Labels(
-            data["labels"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.into()))).collect()).unwrap_or_default(),
-        ),
+        "labels" => Change::Labels(data["labels"].as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.into()))).collect()).unwrap_or_default()),
         "title" => Change::Title(data["title"].as_str().unwrap_or("").into()),
         "status" => Change::Status(data.get("status").filter(|s| s.is_object()).and_then(|s| serde_json::from_value(s.clone()).ok())),
         "foreground" => Change::Foreground(Some(data).filter(|d| d.is_object()).and_then(|d| serde_json::from_value(d.clone()).ok())),

@@ -281,9 +281,17 @@ fn wait_item(c: &Client, n: &NodeAddr, end: Instant, json: bool) -> Result<()> {
 
 fn wait_line(m: &source::Model, n: &NodeAddr) -> String {
     match n.kind() {
-        "run" => m.runs.get(&n.path).map(|r| format!("{n} {}{}", text::run_status(r), r.failure_reason.as_ref().map(|f| format!(" ({f})")).unwrap_or_default())).unwrap_or_default(),
+        "run" => {
+            m.runs.get(&n.path).map(|r| format!("{n} {}{}", text::run_status(r), r.failure_reason.as_ref().map(|f| format!(" ({f})")).unwrap_or_default())).unwrap_or_default()
+        }
         _ => {
-            let last = m.agent(&n.path).and_then(|a| m.runs_of(&a.name).into_iter().find(|r| !r.is_running()).map(|r| format!("{} {}", text::run_label(r), text::run_status(r))).or_else(|| a.last_run.as_ref().map(|l| format!("{} {}", l.id, l.outcome))));
+            let last = m.agent(&n.path).and_then(|a| {
+                m.runs_of(&a.name)
+                    .into_iter()
+                    .find(|r| !r.is_running())
+                    .map(|r| format!("{} {}", text::run_label(r), text::run_status(r)))
+                    .or_else(|| a.last_run.as_ref().map(|l| format!("{} {}", l.id, l.outcome)))
+            });
             format!("{n} idle{}", last.map(|l| format!("; last run {l}")).unwrap_or_default())
         }
     }
@@ -463,7 +471,12 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
     }
     if !r.accepted() {
         let code = r.extra.get("code").and_then(Value::as_str).map(|c| format!(" ({c})")).unwrap_or_default();
-        let fields = r.extra.get("fields").and_then(Value::as_array).map(|f| f.iter().map(|x| format!("; {}: {}", x["field"].as_str().unwrap_or("?"), x["message"].as_str().unwrap_or(""))).collect::<String>()).unwrap_or_default();
+        let fields = r
+            .extra
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|f| f.iter().map(|x| format!("; {}: {}", x["field"].as_str().unwrap_or("?"), x["message"].as_str().unwrap_or(""))).collect::<String>())
+            .unwrap_or_default();
         bail!("{action} on {n} {}{code}: {}{}", if r.status.is_empty() { "refused" } else { &r.status }, battleground_state::clean(&r.message), battleground_state::clean(&fields));
     }
     Ok(())
@@ -525,7 +538,8 @@ fn send_item(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, 
     }
     // The reply makes it `open` again (the push may come after the reply).
     let updates = c.subscribe();
-    let reopened = until(&c, &updates, Instant::now() + REPLY.min(end.saturating_duration_since(Instant::now())), |m| m.items.get(&n.path).filter(|i| i.state != "sent_back").map(|_| ()));
+    let reopened =
+        until(&c, &updates, Instant::now() + REPLY.min(end.saturating_duration_since(Instant::now())), |m| m.items.get(&n.path).filter(|i| i.state != "sent_back").map(|_| ()));
     if reopened.is_none() {
         bail!("timed out; {n} is still sent back{}", down_note(&c));
     }

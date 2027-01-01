@@ -31,7 +31,7 @@ use gpui::{AnyElement, Context, Point, Size, div, point, prelude::*, px, rgb, si
 
 use super::fleet::{CLABEL, CLUSTER_GAP, CPAD, FLEET_PATH, KPI_H, LABEL_H, PAD, UX, UY};
 use super::wfilter::Filter;
-use super::{CanvasView, Key, Node, NodeKind, desk, deploys, writes};
+use super::{CanvasView, Key, Node, NodeKind, deploys, desk, writes};
 use crate::camera::CameraFlight;
 use crate::theme::Tone;
 
@@ -208,8 +208,7 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, wi
     let avail = width.map(|w| (w - 2. * PAD).max(UX + 2. * CPAD));
     let (mut x, mut y, mut shelf, mut right) = (PAD, row_top, 0f32, PAD);
     for c in &v.clusters {
-        let members: Vec<&AgentViz> =
-            c.agents.iter().map(|&i| &v.agents[i]).filter(|a| !placed.contains(&NodeRef::source(name, a.path.as_str())) && agent_passes(f, a)).collect();
+        let members: Vec<&AgentViz> = c.agents.iter().map(|&i| &v.agents[i]).filter(|a| !placed.contains(&NodeRef::source(name, a.path.as_str())) && agent_passes(f, a)).collect();
         if members.is_empty() {
             continue;
         }
@@ -241,7 +240,12 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, wi
             items.push(ItemSpec { addr: addr.clone(), off, size: None, title: a.name.clone(), tone: super::fleetviz::state_tone(a.state) });
             agents.push(addr);
         }
-        clusters.push(ClusterSpec { label: c.label.clone(), live: members.iter().filter(|a| a.live.is_some()).count(), needs: members.iter().filter(|a| a.needs.is_some()).count(), agents });
+        clusters.push(ClusterSpec {
+            label: c.label.clone(),
+            live: members.iter().filter(|a| a.live.is_some()).count(),
+            needs: members.iter().filter(|a| a.needs.is_some()).count(),
+            agents,
+        });
         shown.extend(members);
         right = right.max(x + cw);
         x += cw + CLUSTER_GAP;
@@ -661,7 +665,11 @@ impl CanvasView {
         let Some(src) = self.fleet_source(source) else {
             self.status = match self.fleet.makers.iter().any(|(n, _)| n == source) {
                 true => format!("{}: off or not connected yet (⌘, Settings)", crate::remote::clean(source)),
-                false => format!("No source called {:?} (configured: {})", crate::remote::clean(source), self.fleet.makers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")),
+                false => format!(
+                    "No source called {:?} (configured: {})",
+                    crate::remote::clean(source),
+                    self.fleet.makers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+                ),
             };
             return;
         };
@@ -719,8 +727,12 @@ impl CanvasView {
     fn free_widget_spot(&self, source: &str) -> Point<f32> {
         let at = self.camera.screen_to_world(point(self.sidebar_width() + 60., 90.));
         let sz = self.fleet.widgets.iter().find(|w| w.addr.source == source).map_or(size(900., 600.), |w| w.size);
-        let mut rects: Vec<(f32, f32, f32, f32)> =
-            self.nodes.iter().filter(|n| self.shown(n) && n.in_widget.is_none() && n.pin.is_none()).map(|n| (n.pos.x, n.pos.y, n.pos.x + n.shown_size().width, n.pos.y + n.shown_size().height)).collect();
+        let mut rects: Vec<(f32, f32, f32, f32)> = self
+            .nodes
+            .iter()
+            .filter(|n| self.shown(n) && n.in_widget.is_none() && n.pin.is_none())
+            .map(|n| (n.pos.x, n.pos.y, n.pos.x + n.shown_size().width, n.pos.y + n.shown_size().height))
+            .collect();
         rects.extend(self.fleet.widgets.iter().filter_map(|w| self.widget_rect(w)).filter(|r| r.2 == self.project).map(|(p, s, _)| (p.x, p.y, p.x + s.width, p.y + s.height)));
         rects.extend(self.regions.iter().map(|g| (g.pos.x, g.pos.y, g.pos.x + g.size.width, g.pos.y + g.size.height)));
         let hits = |x: f32, y: f32| rects.iter().any(|r| x < r.2 + 40. && r.0 < x + sz.width + 40. && y < r.3 + 40. && r.1 < y + sz.height + 40.);

@@ -36,12 +36,7 @@ impl Dir {
 
     /// Transports that find programs only here (then /bin, /usr/bin).
     fn transports(&self) -> Transports {
-        Transports {
-            search: vec![self.0.clone(), "/bin".into(), "/usr/bin".into()],
-            grace: Duration::from_millis(300),
-            forward_stderr: false,
-            ..Transports::new()
-        }
+        Transports { search: vec![self.0.clone(), "/bin".into(), "/usr/bin".into()], grace: Duration::from_millis(300), forward_stderr: false, ..Transports::new() }
     }
 }
 
@@ -79,13 +74,7 @@ fn wait_until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
 /// far end never closes) and has a child of its own. Writes
 /// "PID CHILDPID" to `pidfile` once running.
 fn stubborn_host(dir: &Dir, pidfile: &Path) -> PathBuf {
-    dir.script(
-        "stubborn",
-        &format!(
-            "trap '' TERM\nsleep 300 &\necho \"$$ $!\" > {p}.tmp && mv {p}.tmp {p}\nwhile :; do sleep 1; done",
-            p = pidfile.display()
-        ),
-    )
+    dir.script("stubborn", &format!("trap '' TERM\nsleep 300 &\necho \"$$ $!\" > {p}.tmp && mv {p}.tmp {p}\nwhile :; do sleep 1; done", p = pidfile.display()))
 }
 
 fn read_pids(pidfile: &Path) -> Vec<i32> {

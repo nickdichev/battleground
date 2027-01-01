@@ -24,9 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, LaunchRequest, State as HState, Status as HStatus};
 use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
-use battleground_state::{
-    self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean,
-};
+use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -38,7 +36,12 @@ use out::print_json;
 const PENDING: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
-#[command(name = "bgr", about = "Control Battleground terminals, regions, cards and mail", version, after_help = "Agents: `bgr guide` says how to work with Battleground.\n\nExit codes: 0 ok, 1 failed (or a wait timed out), 2 usage, 3 `bgr wait` on a source run the source removed (it took no job), 75 a write whose outcome is unknown (run it again).")]
+#[command(
+    name = "bgr",
+    about = "Control Battleground terminals, regions, cards and mail",
+    version,
+    after_help = "Agents: `bgr guide` says how to work with Battleground.\n\nExit codes: 0 ok, 1 failed (or a wait timed out), 2 usage, 3 `bgr wait` on a source run the source removed (it took no job), 75 a write whose outcome is unknown (run it again)."
+)]
 struct Cli {
     /// The machine to act on: one this machine's herdr-core added (`hc
     /// machine ls`). Default: this machine.
@@ -537,11 +540,20 @@ fn size_of(s: &str) -> Result<(u16, u16)> {
 }
 
 fn point_of(s: &str) -> Result<(f64, f64)> {
-    s.split_once(',').and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?))).filter(|(x, y): &(f64, f64)| x.is_finite() && y.is_finite()).context("--at must be X,Y")
+    s.split_once(',')
+        .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)))
+        .filter(|(x, y): &(f64, f64)| x.is_finite() && y.is_finite())
+        .context("--at must be X,Y")
 }
 
 fn rect_of(s: &str) -> Result<(f64, f64, f64, f64)> {
-    let v: Vec<f64> = s.split(',').map(|p| p.trim().parse::<f64>()).collect::<Result<_, _>>().ok().filter(|v: &Vec<f64>| v.len() == 4 && v.iter().all(|x| x.is_finite())).context("--rect must be X,Y,W,H")?;
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<Result<_, _>>()
+        .ok()
+        .filter(|v: &Vec<f64>| v.len() == 4 && v.iter().all(|x| x.is_finite()))
+        .context("--rect must be X,Y,W,H")?;
     Ok((v[0], v[1], v[2], v[3]))
 }
 
@@ -715,9 +727,14 @@ fn run(cli: Cli) -> Result<()> {
     }
     // Commands about one terminal (by address) don't list every machine.
     let start = match &cli.cmd {
-        Cmd::Status { .. } | Cmd::NeedUser { .. } | Cmd::Waiting { .. } | Cmd::OnRestart { .. } | Cmd::Mail(MailCmd::Read { .. }) | Cmd::Type { .. } | Cmd::Read { .. } | Cmd::Kill { .. } => {
-            ctx::Start::Bare
-        }
+        Cmd::Status { .. }
+        | Cmd::NeedUser { .. }
+        | Cmd::Waiting { .. }
+        | Cmd::OnRestart { .. }
+        | Cmd::Mail(MailCmd::Read { .. })
+        | Cmd::Type { .. }
+        | Cmd::Read { .. }
+        | Cmd::Kill { .. } => ctx::Start::Bare,
         _ => ctx::Start::Listed,
     };
     let c = Ctx::open(cli.host.as_deref(), PENDING, start)?;
@@ -1011,7 +1028,11 @@ fn spawn_machine(spawn_host: &str, machines: &[&str], allow_local: bool, argv: &
     if !spawn_host.is_empty() && spawn_host != "local" && machines.contains(&spawn_host) {
         return Ok(Machine::named(spawn_host));
     }
-    let why = if spawn_host.is_empty() || spawn_host == "local" { "names no host".to_string() } else { format!("names host {:?}, which isn't one of hc's machines (`hc machine ls`)", clean(spawn_host)) };
+    let why = if spawn_host.is_empty() || spawn_host == "local" {
+        "names no host".to_string()
+    } else {
+        format!("names host {:?}, which isn't one of hc's machines (`hc machine ls`)", clean(spawn_host))
+    };
     if !allow_local {
         bail!("not opened: the spawn spec {why}, so it would run on this computer: {argv}\n  (--allow-local runs it here)");
     }
@@ -1523,12 +1544,9 @@ mod tests {
     fn the_worker_note_is_one_line() {
         let n = worker_note(&Addr::local("t3"));
         assert!(!n.contains('\n') && n.contains("hc send t3") && n.contains("bgr mail send t3"));
-        assert!(battleground_harness::osc7577::encode(
-            &battleground_harness::Resume::Set { argv: vec!["claude".into(), "--append-system-prompt".into(), n], cwd: None },
-            1,
-            "x",
-            1
-        )
-        .is_ok());
+        assert!(
+            battleground_harness::osc7577::encode(&battleground_harness::Resume::Set { argv: vec!["claude".into(), "--append-system-prompt".into(), n], cwd: None }, 1, "x", 1)
+                .is_ok()
+        );
     }
 }

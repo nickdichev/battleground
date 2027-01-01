@@ -28,9 +28,9 @@ use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, d
 use serde_json::{Value, json};
 
 use super::fleetviz::pal;
-use crate::terminal::Mono as _;
 use super::palette::Cmd;
 use super::{CanvasView, Node};
+use crate::terminal::Mono as _;
 use crate::theme::Tone;
 
 /// A card, in world units.
@@ -306,7 +306,15 @@ impl CanvasView {
 
         // Meta: urgency, blocks, deadline, who and when.
         let chip = move |t: String, col: Hsla, solid: bool| {
-            div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).mono().when(solid, |d| d.bg(col.opacity(0.85)).text_color(c(crate::theme::t().on_color))).when(!solid, |d| d.border_1().border_color(col.opacity(0.6)).text_color(col)).child(t)
+            div()
+                .flex_none()
+                .px(u(6.))
+                .rounded(u(4.))
+                .text_size(px(11. * z))
+                .mono()
+                .when(solid, |d| d.bg(col.opacity(0.85)).text_color(c(crate::theme::t().on_color)))
+                .when(!solid, |d| d.border_1().border_color(col.opacity(0.6)).text_color(col))
+                .child(t)
         };
         let mut meta: Vec<AnyElement> = vec![chip(it.urgency.clone(), urgency_color(&it.urgency), it.urgency == "urgent").into_any_element()];
         if it.blocks_orchestrator {
@@ -330,7 +338,9 @@ impl CanvasView {
         let mut opts: Vec<AnyElement> = Vec::new();
         for (k, o) in it.options.iter().enumerate().take(9) {
             let is_rec = rec.as_deref() == Some(o.label.as_str());
-            let chosen = held.as_ref().is_some_and(|h| h.args.get("option").and_then(Value::as_str) == Some(o.label.as_str()) || (is_rec && h.args.get("form").and_then(Value::as_str) == Some("accept_recommendation")));
+            let chosen = held.as_ref().is_some_and(|h| {
+                h.args.get("option").and_then(Value::as_str) == Some(o.label.as_str()) || (is_rec && h.args.get("form").and_then(Value::as_str) == Some("accept_recommendation"))
+            });
             let label = o.label.clone();
             let a = addr.clone();
             let row = div()
@@ -341,7 +351,13 @@ impl CanvasView {
                 .py(u(5.))
                 .rounded(u(6.))
                 .border_1()
-                .border_color(c(if chosen { pal::run() } else if is_rec { pal::accent() } else { pal::line() }))
+                .border_color(c(if chosen {
+                    pal::run()
+                } else if is_rec {
+                    pal::accent()
+                } else {
+                    pal::line()
+                }))
                 .bg(if chosen { chosen_bg() } else { c(pal::panel2()) })
                 .child(mono(11., pal::faint()).flex_none().child(format!("{}", k + 1)))
                 .child(
@@ -374,7 +390,14 @@ impl CanvasView {
             .rev()
             .take(2)
             .rev()
-            .map(|m| mono(11., if m.kind == "question" { pal::timeout() } else { pal::ok() }).flex_none().whitespace_normal().line_clamp(2).child(clean(&format!("{} {}: {}", if m.kind == "question" { "→" } else { "←" }, m.author, m.body))).into_any_element())
+            .map(|m| {
+                mono(11., if m.kind == "question" { pal::timeout() } else { pal::ok() })
+                    .flex_none()
+                    .whitespace_normal()
+                    .line_clamp(2)
+                    .child(clean(&format!("{} {}: {}", if m.kind == "question" { "→" } else { "←" }, m.author, m.body)))
+                    .into_any_element()
+            })
             .collect();
 
         // Buttons.
@@ -484,7 +507,9 @@ impl CanvasView {
                     .gap(u(8.))
                     .child(div().flex_none().text_size(px(13. * z)).text_color(c(pal::text())).whitespace_normal().line_clamp(4).child(clean(&it.question)))
                     .child(div().flex_none().flex().flex_col().gap(u(5.)).children(opts))
-                    .when(!it.recommendation_reason.is_empty(), |d| d.child(mono(11., pal::accent()).flex_none().whitespace_normal().line_clamp(2).child(clean(&format!("why recommended: {}", it.recommendation_reason)))))
+                    .when(!it.recommendation_reason.is_empty(), |d| {
+                        d.child(mono(11., pal::accent()).flex_none().whitespace_normal().line_clamp(2).child(clean(&format!("why recommended: {}", it.recommendation_reason))))
+                    })
                     .when(!it.blocks.is_empty(), |d| d.child(mono(11., pal::dim()).flex_none().truncate().child(clean(&format!("blocks: {}", it.blocks)))))
                     .children(msgs),
             )

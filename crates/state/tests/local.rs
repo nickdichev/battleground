@@ -56,7 +56,11 @@ fn two_clients_see_each_others_changes() {
     until(T, "s1 sees the layout", || s1.canvas().node(&n).is_some_and(|v| v.pos == Some((300.0, 50.0)) && v.layout.cols == Some(120)));
 
     // Cards.
-    let c = within(T, s1.add_card(&Machine::Local, NewCard { text: "[ ] a\n[ ] b".into(), color: "blue".into(), region: Some((r.clone(), Some((500.0, 10.0)))), ..NewCard::default() })).unwrap();
+    let c = within(
+        T,
+        s1.add_card(&Machine::Local, NewCard { text: "[ ] a\n[ ] b".into(), color: "blue".into(), region: Some((r.clone(), Some((500.0, 10.0)))), ..NewCard::default() }),
+    )
+    .unwrap();
     expect(&e2, T, "cards seen", |c| matches!(c, Change::Cards { .. }));
     let cn = s1.card_node(&c).unwrap();
     until(T, "s2 shows the card in the region", || shown_in(&s2, &cn).as_deref() == Some(r.id.as_str()));
@@ -97,7 +101,11 @@ fn a_version_conflict() {
     let handles: Vec<_> = clients
         .into_iter()
         .enumerate()
-        .map(|(i, s)| std::thread::spawn(move || (0..5).map(|k| within(T, s.add_card(&Machine::Local, NewCard { text: format!("{i}-{k}"), ..NewCard::default() })).unwrap().n).collect::<Vec<_>>()))
+        .map(|(i, s)| {
+            std::thread::spawn(move || {
+                (0..5).map(|k| within(T, s.add_card(&Machine::Local, NewCard { text: format!("{i}-{k}"), ..NewCard::default() })).unwrap().n).collect::<Vec<_>>()
+            })
+        })
         .collect();
     let mut ns: Vec<u64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
     ns.sort();
@@ -229,15 +237,25 @@ fn hostile_newer_and_unreadable_documents() {
     let term = cat(&c, here.clone(), "h1");
     let tkey = format!("t/{core}/{}", term.id);
     // A region with unknown fields, unknown kinds, broken entries, absurd numbers.
-    put_raw(&c, &here, "bg-r-hhhhhhhh", json!({"bg": "region", "v": 1, "name": "\u{1b}[31mevil", "rect": {"x": 1e300, "y": 0, "w": -5, "h": 1e300},
+    put_raw(
+        &c,
+        &here,
+        "bg-r-hhhhhhhh",
+        json!({"bg": "region", "v": 1, "name": "\u{1b}[31mevil", "rect": {"x": 1e300, "y": 0, "w": -5, "h": 1e300},
         "future": {"keep": true}, "nodes": {
             "unit/9": {"x": 5, "y": 5, "shape": "hex"},
             "t/zz/t1": {"x": "nope", "y": 1, "placed": 3},
             "c/zz/x": {"x": 1, "y": 1, "placed": 1},
-            tkey.clone(): {"x": 1, "y": 2, "placed": 7, "glow": "blue"}}}));
+            tkey.clone(): {"x": 1, "y": 2, "placed": 7, "glow": "blue"}}}),
+    );
     put_raw(&c, &here, "bg-r-vvvvvvvv", json!({"bg": "region", "v": 9, "name": "from the future", "rect": {"x": 0, "y": 0, "w": 10, "h": 10}, "nodes": {}}));
     put_raw(&c, &here, "bg-r-uuuuuuuu", json!(["not", "an", "object"]));
-    put_raw(&c, &here, "bg-regions", json!({"bg": "regions", "v": 1, "regions": {"hhhhhhhh": {"ms": 1}, "vvvvvvvv": {"ms": 2}, "uuuuuuuu": {"ms": 3}, "NOT-AN-ID": {"ms": 4}, "zzzzzzzz": "junk"}, "extra": 1}));
+    put_raw(
+        &c,
+        &here,
+        "bg-regions",
+        json!({"bg": "regions", "v": 1, "regions": {"hhhhhhhh": {"ms": 1}, "vvvvvvvv": {"ms": 2}, "uuuuuuuu": {"ms": 3}, "NOT-AN-ID": {"ms": 4}, "zzzzzzzz": "junk"}, "extra": 1}),
+    );
     put_raw(&c, &here, "bg-cards", json!({"bg": "something-else", "v": 1, "cards": {}}));
 
     let (s, _e) = within(T, State::watch(c.clone(), Options::default())).unwrap();
@@ -357,7 +375,13 @@ fn a_new_child_goes_into_its_parents_region() {
     let r = within(T, w.create_region(&Machine::Local, new_region("run", 0.0))).unwrap();
     let pn = w.node_of(&parent).unwrap();
     within(T, w.place(&pn, &r, Some((10.0, 10.0)))).unwrap();
-    let mut spec = battleground_hcclient::Spec { argv: vec!["sh".into(), "-c".into(), "exec cat".into()], size: Some((80, 24)), parent: battleground_hcclient::Parent::Of(parent.clone()), outlive_parent: true, ..Default::default() };
+    let mut spec = battleground_hcclient::Spec {
+        argv: vec!["sh".into(), "-c".into(), "exec cat".into()],
+        size: Some((80, 24)),
+        parent: battleground_hcclient::Parent::Of(parent.clone()),
+        outlive_parent: true,
+        ..Default::default()
+    };
     spec.labels.insert("bg".into(), "1".into());
     spec.labels.insert("bg.name".into(), "worker".into());
     let kid = within(T, w.client().create(&spec)).unwrap().addr;
@@ -420,7 +444,8 @@ fn source_nodes_are_entries() {
     let a = Core::new(&root, &hc, "a");
     let (s, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
     let (s2, _e2) = within(T, State::watch(a.client(), Options::default())).unwrap();
-    let dash = within(T, s.create_region(&Machine::Local, NewRegion { name: "Dashboard".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() })).unwrap();
+    let dash =
+        within(T, s.create_region(&Machine::Local, NewRegion { name: "Dashboard".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() })).unwrap();
     let fleet = NodeRef::parse("s/portal/fleet");
     let agent = NodeRef::source("portal", "agent/o11y-triage");
     assert_eq!(fleet, NodeRef::source("portal", "fleet"));

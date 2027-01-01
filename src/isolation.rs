@@ -77,7 +77,13 @@ mod tests {
         vec![PathBuf::from("/tmp"), PathBuf::from("/var/folders/x/T")]
     }
 
-    const ISOLATED: &[(&str, &str)] = &[("HC_SOCKET", "/tmp/bg-a/hc.sock"), ("XDG_STATE_HOME", "/var/folders/x/T/bg-a/state"), ("XDG_CONFIG_HOME", "/tmp/bg-a/config"), ("HOME", "/Users/u"), ("HC_SESSION", "bg-1")];
+    const ISOLATED: &[(&str, &str)] = &[
+        ("HC_SOCKET", "/tmp/bg-a/hc.sock"),
+        ("XDG_STATE_HOME", "/var/folders/x/T/bg-a/state"),
+        ("XDG_CONFIG_HOME", "/tmp/bg-a/config"),
+        ("HOME", "/Users/u"),
+        ("HC_SESSION", "bg-1"),
+    ];
 
     #[test]
     fn the_isolation_block_passes() {

@@ -136,7 +136,6 @@ pub struct ClusterBox {
     pub needs: usize,
 }
 
-
 #[derive(Default)]
 pub struct Fleet {
     /// The sources connected now (the ones configured and not turned off).
@@ -267,7 +266,9 @@ impl CanvasView {
                     let url = f.url();
                     self.fleet.fake = Some(f);
                     // As a configured source: subscribed, so pushes raise toasts.
-                    let make = move || Arc::new(source::Client::start_on("deploy", source::Endpoint::Url { url: url.clone(), token: None, bearer: false }, "deploys", None)) as Arc<dyn Source>;
+                    let make = move || {
+                        Arc::new(source::Client::start_on("deploy", source::Endpoint::Url { url: url.clone(), token: None, bearer: false }, "deploys", None)) as Arc<dyn Source>
+                    };
                     self.fleet.makers.push(("deploy".into(), Arc::new(make)));
                 }
             }
@@ -684,13 +685,8 @@ impl CanvasView {
         self.fleet.unplacing.retain(|_, t| *t > now);
         self.fleet.placing.retain(|_, t| *t > now);
         let unplacing = &self.fleet.unplacing;
-        let mut placed: HashSet<NodeRef> = canvas
-            .regions
-            .iter()
-            .flat_map(|g| &g.nodes)
-            .filter(|n| matches!(n.what, NodeWhat::Source { .. }) && !unplacing.contains_key(&n.r))
-            .map(|n| n.r.clone())
-            .collect();
+        let mut placed: HashSet<NodeRef> =
+            canvas.regions.iter().flat_map(|g| &g.nodes).filter(|n| matches!(n.what, NodeWhat::Source { .. }) && !unplacing.contains_key(&n.r)).map(|n| n.r.clone()).collect();
         placed.extend(self.fleet.placing.keys().cloned());
         self.fleet.placed = placed;
         self.widget_cfg_from(canvas);
@@ -725,10 +721,17 @@ impl CanvasView {
     /// they don't count).
     fn fleet_default_origin(&self) -> Point<f32> {
         let others = || {
-            self.nodes.iter().filter(|n| n.project.is_none() && n.pin.is_none() && !matches!(n.kind, NodeKind::Source { .. }) && !self.record_of(n).is_some_and(|t| t.labels.contains_key("bg.source")))
+            self.nodes.iter().filter(|n| {
+                n.project.is_none() && n.pin.is_none() && !matches!(n.kind, NodeKind::Source { .. }) && !self.record_of(n).is_some_and(|t| t.labels.contains_key("bg.source"))
+            })
         };
         let boxes: Vec<(f32, f32, f32)> = match &self.last_canvas {
-            Some(c) => c.regions.iter().filter(|g| !g.home && !g.is_project() && c.project_of(&g.key).is_none()).map(|g| (g.rect.x as f32 + g.rect.w as f32, g.rect.y as f32, 0.)).collect(),
+            Some(c) => c
+                .regions
+                .iter()
+                .filter(|g| !g.home && !g.is_project() && c.project_of(&g.key).is_none())
+                .map(|g| (g.rect.x as f32 + g.rect.w as f32, g.rect.y as f32, 0.))
+                .collect(),
             None => self.regions.iter().filter(|_| self.project.is_none()).map(|g| (g.pos.x + g.size.width, g.pos.y, 0.)).collect(),
         };
         let right = others().map(|n| n.pos.x + n.shown_size().width).chain(boxes.iter().map(|b| b.0)).fold(0f32, f32::max);
@@ -1123,7 +1126,14 @@ impl CanvasView {
             (None, None) => self.camera.screen_to_world(point(self.sidebar_width() + 60., 90.)).x,
         };
         let mut y = a.map_or_else(|| self.camera.screen_to_world(point(0., 90.)).y, |n| Self::center(n).y - 80.);
-        let others: Vec<(f32, f32)> = self.fleet.open_runs.iter().filter_map(|o| self.node_index(o.node)).filter(|&i| self.nodes[i].project == project).map(|i| (self.nodes[i].pos.y, self.nodes[i].shown_size().height)).collect();
+        let others: Vec<(f32, f32)> = self
+            .fleet
+            .open_runs
+            .iter()
+            .filter_map(|o| self.node_index(o.node))
+            .filter(|&i| self.nodes[i].project == project)
+            .map(|i| (self.nodes[i].pos.y, self.nodes[i].shown_size().height))
+            .collect();
         while let Some((oy, oh)) = others.iter().find(|(oy, oh)| y < oy + oh + 30. && y + RUN_H + 30. > *oy).copied() {
             y = oy + oh + 40.;
         }
@@ -1289,7 +1299,11 @@ impl CanvasView {
         let argv = crate::remote::clean(&battleground_source::text::command(&s.argv));
         let resolved = self.spawn_machine(s);
         if resolved.is_none() && !here_ok {
-            let why = if s.host.is_empty() || s.host == "local" { "names no host".to_string() } else { format!("names {}, which isn't one of hc's machines", crate::remote::clean(&s.host)) };
+            let why = if s.host.is_empty() || s.host == "local" {
+                "names no host".to_string()
+            } else {
+                format!("names {}, which isn't one of hc's machines", crate::remote::clean(&s.host))
+            };
             self.status = format!("{addr}: the spawn spec {why}; it would run on this computer: {argv} · \"Run here\" on the card starts it");
             self.fleet.pending_spawn = Some((node_id, addr.clone(), s.clone()));
             return;
@@ -1321,7 +1335,8 @@ pub fn scene_source() -> battleground_source::StaticSource {
         let mut r = act(m, Control::Refuse, node, action).map_err(battleground_source::Error::Reply)?;
         if let Some(s) = r.spawn.as_mut() {
             let real = s.argv.join(" ");
-            s.argv = vec!["/bin/sh".into(), "-c".into(), format!("printf '%s\\n' 'stand-in for: {real}' 'same settings, MCP config and system prompt as the headless run'; exec cat")];
+            s.argv =
+                vec!["/bin/sh".into(), "-c".into(), format!("printf '%s\\n' 'stand-in for: {real}' 'same settings, MCP config and system prompt as the headless run'; exec cat")];
         }
         Ok(r)
     })

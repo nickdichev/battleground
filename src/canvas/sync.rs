@@ -292,7 +292,14 @@ impl CanvasView {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut n = Node::new(id, String::new(), NodeKind::Placeholder { text: String::new() }, point(0., 0.), size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1), crate::theme::Tone::TextFaint);
+                let mut n = Node::new(
+                    id,
+                    String::new(),
+                    NodeKind::Placeholder { text: String::new() },
+                    point(0., 0.),
+                    size(PLACEHOLDER_SIZE.0, PLACEHOLDER_SIZE.1),
+                    crate::theme::Tone::TextFaint,
+                );
                 n.key = Some(key.clone());
                 self.nodes.push(n);
                 self.node_keys.insert(key, id);
@@ -319,7 +326,11 @@ impl CanvasView {
                     n.font = font;
                 }
                 if !matches!(n.kind, NodeKind::Terminal { .. }) {
-                    n.title = rec.as_ref().map(|t| t.argv.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default()).filter(|s| !s.is_empty()).unwrap_or_else(|| "terminal".into());
+                    n.title = rec
+                        .as_ref()
+                        .map(|t| t.argv.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "terminal".into());
                     let text = match &rec {
                         Some(t) if !t.is_live() => "exited · ⌘W removes it".to_string(),
                         _ => match self.down_word(a) {
@@ -436,9 +447,8 @@ impl CanvasView {
         let mut todo: Vec<(usize, &st::Layout)> = fresh.iter().filter_map(|(id, l)| Some((*id, l.as_ref()?))).collect();
         while !todo.is_empty() {
             let pending: HashSet<usize> = todo.iter().map(|t| t.0).collect();
-            let parent_pending = |v: &Self, id: usize| {
-                v.node_index(id).and_then(|ni| v.parent_of(&v.nodes[ni])).and_then(|p| v.terminal_node(&p)).is_some_and(|p| p != id && pending.contains(&p))
-            };
+            let parent_pending =
+                |v: &Self, id: usize| v.node_index(id).and_then(|ni| v.parent_of(&v.nodes[ni])).and_then(|p| v.terminal_node(&p)).is_some_and(|p| p != id && pending.contains(&p));
             let ready = todo.iter().position(|t| !parent_pending(self, t.0)).unwrap_or(0);
             let (id, l) = todo.remove(ready);
             if let Some(ni) = self.node_index(id) {
@@ -466,7 +476,14 @@ impl CanvasView {
             None => {
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut n = Node::new(id, String::new(), NodeKind::Card { body: String::new(), todo: false }, point(0., 0.), size(CARD_SIZE.0, CARD_SIZE.1), crate::theme::Tone::CardYellow);
+                let mut n = Node::new(
+                    id,
+                    String::new(),
+                    NodeKind::Card { body: String::new(), todo: false },
+                    point(0., 0.),
+                    size(CARD_SIZE.0, CARD_SIZE.1),
+                    crate::theme::Tone::CardYellow,
+                );
                 n.key = Some(key.clone());
                 self.nodes.push(n);
                 self.node_keys.insert(key, id);
@@ -784,7 +801,13 @@ impl CanvasView {
         let n = &self.nodes[ni];
         let sz = n.shown_size();
         let center = (n.pos.x as f64 + sz.width as f64 / 2., n.pos.y as f64 + sz.height as f64 / 2.);
-        let machine = n.addr.as_ref().map(|a| a.machine.clone()).or_else(|| n.card.as_ref().map(|c| c.machine.clone())).or_else(|| n.region.as_ref().map(|r| r.machine.clone())).unwrap_or_default();
+        let machine = n
+            .addr
+            .as_ref()
+            .map(|a| a.machine.clone())
+            .or_else(|| n.card.as_ref().map(|c| c.machine.clone()))
+            .or_else(|| n.region.as_ref().map(|r| r.machine.clone()))
+            .unwrap_or_default();
         let target = s.canvas().drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| RegionKey::home(machine));
         let name = self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone());
         (target, (n.pos.x as f64, n.pos.y as f64), name)

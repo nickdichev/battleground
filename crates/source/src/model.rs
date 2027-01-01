@@ -278,7 +278,11 @@ pub enum HistoryState {
     #[default]
     Unasked,
     Asked,
-    Loaded { since: f64, until: f64, truncated: bool },
+    Loaded {
+        since: f64,
+        until: f64,
+        truncated: bool,
+    },
     /// The source refused or doesn't know `history`: the history is the
     /// snapshot's runs and what was pushed since.
     Unsupported(String),
@@ -895,7 +899,8 @@ impl Model {
     /// [`DECIDED_ITEMS`] of them, the least recently changed going first).
     pub fn upsert_item(&mut self, i: Item) {
         self.items.insert(i.id.clone(), i);
-        let mut decided: Vec<(f64, String)> = self.items.values().filter(|i| !i.is_active()).map(|i| (i.updated_at.as_ref().and_then(Number::as_f64).unwrap_or(0.0), i.id.clone())).collect();
+        let mut decided: Vec<(f64, String)> =
+            self.items.values().filter(|i| !i.is_active()).map(|i| (i.updated_at.as_ref().and_then(Number::as_f64).unwrap_or(0.0), i.id.clone())).collect();
         if decided.len() > DECIDED_ITEMS {
             decided.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let extra = decided.len() - DECIDED_ITEMS;
@@ -1056,7 +1061,14 @@ mod tests {
     #[test]
     fn a_later_run_supersedes_attention() {
         let mut m = Model::default();
-        m.upsert_run(Run { id: "run/1".into(), agent: "a".into(), outcome: "failed".into(), started_at: Some(1.into()), attention: Some(AttentionInfo::default()), ..Run::default() });
+        m.upsert_run(Run {
+            id: "run/1".into(),
+            agent: "a".into(),
+            outcome: "failed".into(),
+            started_at: Some(1.into()),
+            attention: Some(AttentionInfo::default()),
+            ..Run::default()
+        });
         assert_eq!(m.needing_attention().len(), 1);
         // A live run doesn't supersede it; a finished one does.
         m.upsert_run(Run { id: "run/2".into(), agent: "a".into(), outcome: "running".into(), started_at: Some(2.into()), ..Run::default() });
@@ -1078,7 +1090,17 @@ mod tests {
     }
 
     fn ev(seq: u64, kind: &str, turn: Option<u64>, tool: Option<&str>, tokens: Option<(u64, u64)>, cost: Option<f64>) -> Event {
-        Event { seq: Some(seq), at: Some((100 + seq).into()), kind: kind.into(), turn, tool: tool.map(String::from), tokens: tokens.map(|(i, o)| Tokens { input: i, out: o, ..Tokens::default() }), cost_usd: cost, summary: kind.into(), ..Event::default() }
+        Event {
+            seq: Some(seq),
+            at: Some((100 + seq).into()),
+            kind: kind.into(),
+            turn,
+            tool: tool.map(String::from),
+            tokens: tokens.map(|(i, o)| Tokens { input: i, out: o, ..Tokens::default() }),
+            cost_usd: cost,
+            summary: kind.into(),
+            ..Event::default()
+        }
     }
 
     #[test]
@@ -1103,7 +1125,8 @@ mod tests {
         // Live events seen first (the run node opened mid-run)...
         m.add_event("r", ev(300, "tool", Some(101), Some("Read"), None, None));
         // ...then the backlog: 300 events, more than the list keeps.
-        let backlog: Vec<Event> = (0..300).map(|i| if i % 3 == 0 { ev(i, "tool", Some(i / 3), Some("Grep"), None, None) } else { ev(i, "turn", Some(i / 3), None, None, None) }).collect();
+        let backlog: Vec<Event> =
+            (0..300).map(|i| if i % 3 == 0 { ev(i, "tool", Some(i / 3), Some("Grep"), None, None) } else { ev(i, "turn", Some(i / 3), None, None, None) }).collect();
         m.set_backlog("r", backlog);
         let t = m.trace_of("r").unwrap();
         assert_eq!((t.tools, t.events, t.turns), (101, 301, 101));

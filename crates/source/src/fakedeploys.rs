@@ -124,7 +124,17 @@ pub fn staging_deployment(now: f64, done: usize) -> Deployment {
         deployment_kind: "staging".into(),
         state: if finished { "succeeded" } else { "running" }.into(),
         commit: Some(TRAIN_SHA.into()),
-        steps: if finished { staging_steps(now, 7).into_iter().map(|mut s| { s.state = "succeeded".into(); s }).collect() } else { staging_steps(now, done) },
+        steps: if finished {
+            staging_steps(now, 7)
+                .into_iter()
+                .map(|mut s| {
+                    s.state = "succeeded".into();
+                    s
+                })
+                .collect()
+        } else {
+            staging_steps(now, done)
+        },
         requested_by_kind: Some("service".into()),
         requested_by_id: Some("staging-policy".into()),
         inserted_at: n(now - 320.0),
@@ -294,19 +304,33 @@ pub fn act(m: &Model, node: &str, action: &str, args: &Value) -> Result<(Value, 
     }
     if action == "release_start" {
         let target = node.trim_start_matches("target/");
-        return Ok((refused("client_runs_it", &format!("release_start runs `deployctl release prepare --target {target}` in a terminal: it needs your fresh Tailscale identity, which a socket never is")), vec![]));
+        return Ok((
+            refused(
+                "client_runs_it",
+                &format!("release_start runs `deployctl release prepare --target {target}` in a terminal: it needs your fresh Tailscale identity, which a socket never is"),
+            ),
+            vec![],
+        ));
     }
     let attempt = args.get("attempt_id").and_then(Value::as_str).filter(|a| a.len() >= 8);
     let keyed = action != "cancel";
     if keyed && attempt.is_none() {
-        return Ok((json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "attempt_id", "message": "is required"}]}), vec![]));
+        return Ok((
+            json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "attempt_id", "message": "is required"}]}),
+            vec![],
+        ));
     }
     if m.fenced {
         return Ok((refused("mutations_fenced", "A database restore fence holds: nothing is sent, admitted or approved."), vec![]));
     }
     // An attempt already made: the same record again.
     if let Some(a) = attempt {
-        let seen = m.requests.values().map(|r| (&r.id, &r.extra)).chain(m.deployments.values().map(|d| (&d.id, &d.extra))).find(|(_, x)| x.get("idempotency_key").and_then(Value::as_str) == Some(a));
+        let seen = m
+            .requests
+            .values()
+            .map(|r| (&r.id, &r.extra))
+            .chain(m.deployments.values().map(|d| (&d.id, &d.extra)))
+            .find(|(_, x)| x.get("idempotency_key").and_then(Value::as_str) == Some(a));
         if let Some((id, _)) = seen {
             return Ok((accepted(id, "recorded (joined the earlier attempt)"), vec![]));
         }
@@ -321,22 +345,52 @@ pub fn act(m: &Model, node: &str, action: &str, args: &Value) -> Result<(Value, 
         "request_staging" => {
             let commit = args.get("commit").and_then(Value::as_str).unwrap_or("");
             if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
-                return Ok((json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "commit", "message": "must be a full 40-character commit SHA"}]}), vec![]));
+                return Ok((
+                    json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "commit", "message": "must be a full 40-character commit SHA"}]}),
+                    vec![],
+                ));
             }
             let target = node.trim_start_matches("target/").to_string();
             let id = fake_uuid();
-            let mut r = Request { id: format!("request/staging/{id}"), record_id: id, request_kind: "staging".into(), target: target.clone(), state: "requested".into(), commit_sha: Some(commit.into()), requested_by_kind: Some("operator".into()), requested_by_id: Some("nick@example.com".into()), inserted_at: n(t), title: format!("staging request {target}: requested"), ..Request::default() };
+            let mut r = Request {
+                id: format!("request/staging/{id}"),
+                record_id: id,
+                request_kind: "staging".into(),
+                target: target.clone(),
+                state: "requested".into(),
+                commit_sha: Some(commit.into()),
+                requested_by_kind: Some("operator".into()),
+                requested_by_id: Some("nick@example.com".into()),
+                inserted_at: n(t),
+                title: format!("staging request {target}: requested"),
+                ..Request::default()
+            };
             key(&mut r.extra);
             Ok((accepted(&r.id.clone(), &format!("staging request for {} recorded: requested", &commit[..7])), vec![DeployRecord::Request(r)]))
         }
         "promotion_prepare" => {
             let candidate = args.get("candidate_id").and_then(Value::as_str).unwrap_or("");
             if candidate.is_empty() {
-                return Ok((json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "candidate_id", "message": "is required"}]}), vec![]));
+                return Ok((
+                    json!({"status": "refused", "code": "validation_failed", "message": "The input was refused; each field says why.", "fields": [{"field": "candidate_id", "message": "is required"}]}),
+                    vec![],
+                ));
             }
             let target = node.trim_start_matches("target/").to_string();
             let id = fake_uuid();
-            let mut r = Request { id: format!("request/promotion/{id}"), record_id: id, request_kind: "promotion".into(), target: target.clone(), state: "requested".into(), candidate_id: Some(candidate.into()), requested_by_kind: Some("operator".into()), requested_by_id: Some("nick@example.com".into()), inserted_at: n(t), title: format!("promotion preparation {target}: requested"), ..Request::default() };
+            let mut r = Request {
+                id: format!("request/promotion/{id}"),
+                record_id: id,
+                request_kind: "promotion".into(),
+                target: target.clone(),
+                state: "requested".into(),
+                candidate_id: Some(candidate.into()),
+                requested_by_kind: Some("operator".into()),
+                requested_by_id: Some("nick@example.com".into()),
+                inserted_at: n(t),
+                title: format!("promotion preparation {target}: requested"),
+                ..Request::default()
+            };
             key(&mut r.extra);
             Ok((accepted(&r.id.clone(), "promotion preparation recorded: requested"), vec![DeployRecord::Request(r)]))
         }
@@ -346,7 +400,19 @@ pub fn act(m: &Model, node: &str, action: &str, args: &Value) -> Result<(Value, 
             p.actions.clear();
             p.attention = None;
             let id = fake_uuid();
-            let mut d = Deployment { id: format!("deployment/{id}"), record_id: id, target: p.target.clone(), deployment_kind: p.promotion_action.clone(), state: "queued".into(), requested_by_kind: Some("operator".into()), requested_by_id: Some("nick@example.com".into()), inserted_at: n(t), title: format!("{} {}: queued", p.promotion_action, p.target), actions: vec!["cancel".into()], ..Deployment::default() };
+            let mut d = Deployment {
+                id: format!("deployment/{id}"),
+                record_id: id,
+                target: p.target.clone(),
+                deployment_kind: p.promotion_action.clone(),
+                state: "queued".into(),
+                requested_by_kind: Some("operator".into()),
+                requested_by_id: Some("nick@example.com".into()),
+                inserted_at: n(t),
+                title: format!("{} {}: queued", p.promotion_action, p.target),
+                actions: vec!["cancel".into()],
+                ..Deployment::default()
+            };
             key(&mut d.extra);
             Ok((accepted(&d.id.clone(), "production deployment queued"), vec![DeployRecord::Deployment(d), DeployRecord::Promotion(p)]))
         }
