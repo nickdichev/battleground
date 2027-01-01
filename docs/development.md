@@ -8,12 +8,20 @@ see [architecture/](architecture/README.md); for the tests see
 
 The dev shell is [devenv](https://devenv.sh): `devenv shell`, or direnv. It
 provides Rust 1.100.1 (rustc, cargo, clippy, rustfmt, rust-analyzer), Zig
-0.17, python3 and the macOS SDK.
+0.17, python3, the macOS SDK and herdr-core (`hc` and `herdr-core`), pinned
+in `nix/herdr-core.nix` (0.1.23, the release tarball; also the flake's
+`herdr-core` package). It sets two variables:
 
-It does **not** provide herdr-core. `hc` and `herdr-core` come from the
-user's own profile and must be on `PATH` (or named by `BG_HC`) to run the
-app, `bgr` or the integration tests. The minimum version is 0.1.23
+- `BG_REQUIRE_HC=1` (any value but empty or `0` counts): a test that needs
+  `hc`, `python3` or `script` and does not find it fails instead of skipping.
+- `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`, see below.
+
+Outside the dev shell, `hc` and `herdr-core` must come from your own profile
+on `PATH` (or be named by `BG_HC`). The minimum version is 0.1.23
 (`MIN_VERSION` in `crates/hcclient/src/client.rs`).
+
+After a change to `devenv.nix`, rebuild the cached shell (`devenv shell`);
+agents source `.devenv/shell-*.sh`, which is stale until then.
 
 ### From an agent's shell
 
@@ -22,7 +30,7 @@ cached shell in bash:
 
 ```sh
 bash -c 'PS1= source .devenv/shell-*.sh
-export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # hc; libtool for libghostty
+export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # libtool for libghostty; hc until the shell is rebuilt
 cargo build -p battleground-cli'
 ```
 
@@ -78,8 +86,8 @@ macOS `libtool` and `nmedit`. The dev shell supplies `nmedit`; `libtool` is
 **A dev build runs a debug-mode terminal core.** libghostty's build script
 picks Zig `Debug` under cargo's dev profile, which runs integrity checks on
 every scroll. Render and scroll speed under `cargo run` is not the installed
-app's. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` overrides it (one libghostty
-rebuild).
+app's. The dev shell sets `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`, which
+overrides it (one libghostty rebuild); unset it to get the debug core.
 
 ## Run
 
@@ -129,8 +137,11 @@ written to rustfmt's defaults: `cargo fmt` rewrites every file (about 3,100
 hunks). Match the surrounding style by hand.
 
 Integration tests **skip and pass** when `hc` (or for some, `python3` or
-`script`) is missing. A green run does not prove they ran; look for
-`skipped:` lines in the output.
+`script`) is missing, unless `BG_REQUIRE_HC` is on (non-empty and not `0`): then the skip is a
+failure. The dev shell sets it and provides `hc`. In a shell that does not
+(an agent's cached shell from before 2.3, or your own), a green run does not
+prove they ran; look for `skipped:` lines in the output, or set
+`BG_REQUIRE_HC=1` yourself.
 
 ## Pins that move together
 
@@ -156,6 +167,13 @@ with crane:
 - `nix build .#battleground` builds the app and `bgr` together, then a
   `Battleground.app` bundle with `Info.plist` and the compiled
   `nix/launcher.c`. aarch64-darwin only.
+- `nix build .#herdr-core` is the pinned herdr-core (`nix/herdr-core.nix`). The package file supports aarch64-darwin, x86_64-darwin, aarch64-linux and
+  x86_64-linux; the flake exposes it on its three systems (aarch64-darwin,
+  x86_64-linux, aarch64-linux). Its version and the four hashes change
+  together. Unproven from the owner's Mac: the Linux builds (autoPatchelf and
+  the rest). Bump it together with the owner's dotfiles `herdr-core` package:
+  the dev shell's `hc` comes first on `PATH`, so a mismatch tests against a
+  different herdr-core than the one installed.
 - Tests never run in Nix (`doCheck = false`): they need a running herdr-core.
 - The flake patches `gpui_platform_apple`'s build script with
   `substituteInPlace --replace-fail`. A gpui upgrade that changes that line

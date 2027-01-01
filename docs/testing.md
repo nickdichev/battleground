@@ -17,7 +17,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
   `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
 - **Nothing runs it automatically.** No CI; the Nix build sets
   `doCheck = false`; and every herdr-core test passes silently when `hc` is
-  not installed.
+  not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`; the dev shell sets `1`).
 
 ## Three layers
 
@@ -128,8 +128,9 @@ The recipe lives in `crates/cli/tests/cli.rs` and
   unless it is the one test that already does; results would depend on test
   order.
 - **A skipped test is not a passed test.** `need_hc!()` prints `skipped:` and
-  returns, and Rust hides the output of passing tests. If `hc`, `python3` or
-  `script` is missing, say so in your report.
+  returns, and Rust hides the output of passing tests. With `BG_REQUIRE_HC`
+  on (non-empty and not `0`; the dev shell sets `1`) a missing `hc`, `python3` or `script` fails the
+  test instead; without it, say in your report that the test skipped.
 
 Two "tests" are helpers that re-run the test binary as a child
 (`helper_client` in `connect.rs`, `helper` in `osc7577_hc.rs`); they return
@@ -149,7 +150,7 @@ computer.
 
 | Gap | Detail |
 |---|---|
-| Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` |
+| Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation | No CI, no flake check |
 | A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
@@ -245,7 +246,7 @@ been re-checked line by line.
 
 ### 1. Make the suite run, and make skips fail (half a day)
 
-- `need_hc!` panics when `BG_REQUIRE_HC=1`. Put herdr-core in `devenv.nix`.
+- `need_hc!` panics when `BG_REQUIRE_HC=1`. Put herdr-core in `devenv.nix`. (Done, item 2.3.)
 - A `just test` recipe that sets the isolation variables.
 - CI, wherever it runs: clippy with `-D warnings` on all targets and
   features; `cargo check -p battleground --features screenshot`; the tests

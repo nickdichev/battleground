@@ -147,7 +147,7 @@
             $CC -O2 -Wall -Werror '-DAPP="${app}/bin/battleground"' ${./nix/launcher.c} -o $contents/MacOS/Battleground
           '';
         in
-        { inherit bgr; default = bgr; }
+        { inherit bgr; herdr-core = pkgs.callPackage ./nix/herdr-core.nix { }; default = bgr; }
         // lib.optionalAttrs pkgs.stdenv.isDarwin {
           inherit battleground;
           default = battleground;
