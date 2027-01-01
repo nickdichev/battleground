@@ -47,6 +47,13 @@ is the recommended option of every question in `deploys-mockups/`, chosen on
      card and linked to it by a line (6A). A release needs your fresh
      Tailscale identity, which only a request from your device carries; the
      socket never is one. With the terminal open, one press flies there.
+     When herdr-core cannot start it (`deployctl` not installed on this
+     computer) the card says so on its note line, not only the status line.
+   - **Open in browser ↗** (target cards and deployment nodes, no second
+     press: it changes nothing): deploy-control's web page on the source's
+     own host (`wss://host/…` becomes `https://host`): a deployment's
+     `/deployments/<record id>`, else the overview `/`. Only for a source
+     configured with `url=`.
    - **Approving stays in the browser:** **Review and approve ↗** opens the
      promotion's `review_url` (only `https://`), where the passkey ceremony is.
 5. **Labels say only what the records say.** An observation shows its age

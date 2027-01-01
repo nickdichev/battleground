@@ -14,7 +14,10 @@
 //!   `deployctl release prepare --target <target> --wait 600`, beside the
 //!   card and linked to it, because a release needs your fresh Tailscale
 //!   identity, which only a request from your device carries. Pressed again
-//!   while that terminal is open, it flies there instead.
+//!   while that terminal is open, it flies there instead. If herdr-core
+//!   cannot start it (deployctl not installed), the card's note says so.
+//! - **Open in browser** changes nothing, so one press: deploy-control's
+//!   page for the node, on the source's own host.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -77,6 +80,36 @@ pub fn valid_target(t: &str) -> bool {
 pub fn full_sha(s: &str) -> Option<String> {
     let s = s.trim().to_ascii_lowercase();
     (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+}
+
+/// deploy-control's web page for a node, from the source's websocket URL
+/// (the same host): a deployment's own page, else the overview. `None` for
+/// a URL that is not `ws://` or `wss://`.
+pub fn web_page(ws_url: &str, kind: &str, record_id: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(r) = ws_url.strip_prefix("wss://") { ("https", r) } else { ("http", ws_url.strip_prefix("ws://")?) };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    // A record id from the source goes into the path only when it is plainly an id.
+    let id_ok = !record_id.is_empty() && record_id.len() <= 64 && record_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let path = match kind {
+        "deployment" if id_ok => format!("/deployments/{record_id}"),
+        "deployment" => "/deployments".into(),
+        _ => "/".into(),
+    };
+    Some(format!("{scheme}://{host}{path}"))
+}
+
+/// The card's note when the release terminal could not start: herdr-core's
+/// reason (cleaned), with what to do when the program is missing.
+pub fn release_failed(why: &str) -> String {
+    // herdr-core: `cannot start "deployctl": No such file or directory (os error 2)`.
+    if why.contains("deployctl") && why.contains("No such file") {
+        "release not started: deployctl is not installed on this computer (herdr-core could not find it on its PATH)".into()
+    } else {
+        format!("release not started: {why}")
+    }
 }
 
 /// The fixed release command for a target (no shell; the name is one argument).
@@ -200,7 +233,20 @@ impl CanvasView {
         spec.labels.insert("bg.source".into(), target.to_string());
         spec.labels.insert("bg.role".into(), RELEASE_ROLE.into());
         spec.labels.insert("bg.name".into(), format!("release {name}"));
-        self.create(Some(pos), spec, cx);
+        self.deploy_acts.notes.remove(target);
+        let node = target.clone();
+        // A program that cannot start (deployctl not installed) says so on
+        // the card, where the press was, not only in the status line.
+        self.create_or(
+            Some(pos),
+            spec,
+            move |v, why| {
+                let line = release_failed(&why);
+                v.status = format!("{node}: {line}");
+                v.deploy_acts.notes.insert(node, line);
+            },
+            cx,
+        );
         self.status = format!("{target}: running {shown} on this computer (with your Tailscale login)");
     }
 
@@ -300,6 +346,43 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// "Open in browser": the node's page on deploy-control, when its source
+    /// is configured with a URL (not the scene's in-process fake).
+    pub(super) fn web_button(&self, node: &NodeAddr, record_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let settings = crate::settings::get();
+        let ws = settings.sources.iter().find(|s| s.name == node.source)?.url.as_deref()?;
+        let url = web_page(ws, node.kind(), record_id)?;
+        let z = self.camera.zoom;
+        let u = |v: f32| px(v * z);
+        let c = |hex: u32| -> gpui::Hsla { rgb(hex).into() };
+        Some(
+            div()
+                .flex_none()
+                .px(u(9.))
+                .py(u(4.))
+                .rounded(u(6.))
+                .border_1()
+                .border_color(c(pal::line()))
+                .bg(c(pal::panel2()))
+                .text_size(px(11.5 * z))
+                .text_color(c(pal::text()))
+                .mono()
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .child("Open in browser ↗")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        cx.open_url(&url);
+                        v.status = crate::remote::clean(&format!("opened {url}"));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The last reply on a node, if any.
     pub(super) fn deploy_note(&self, node: &NodeAddr) -> Option<String> {
         self.deploy_acts.notes.get(node).cloned()
@@ -340,6 +423,24 @@ mod tests {
         for bad in ["", "-x", "Cms", "a b", "a;rm -rf /", &"a".repeat(64)] {
             assert!(!valid_target(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_web_page_is_on_the_sources_host() {
+        let ws = "wss://deploy-control.example.ts.net/deploy/socket/websocket";
+        assert_eq!(web_page(ws, "target", "").as_deref(), Some("https://deploy-control.example.ts.net/"));
+        assert_eq!(web_page(ws, "deployment", "0193f0b9-0000-7000").as_deref(), Some("https://deploy-control.example.ts.net/deployments/0193f0b9-0000-7000"));
+        // An id that is not plainly an id stays out of the path.
+        assert_eq!(web_page(ws, "deployment", "../x?y").as_deref(), Some("https://deploy-control.example.ts.net/deployments"));
+        assert_eq!(web_page("ws://127.0.0.1:4000/deploy/socket/websocket", "target", "").as_deref(), Some("http://127.0.0.1:4000/"));
+        assert_eq!(web_page("http://x/", "target", ""), None);
+        assert_eq!(web_page("wss:///x", "target", ""), None);
+    }
+
+    #[test]
+    fn a_missing_deployctl_says_so() {
+        assert!(release_failed("cannot start \"deployctl\": No such file or directory (os error 2)").contains("not installed"));
+        assert_eq!(release_failed("boom"), "release not started: boom");
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub const CARD_SIZE: (f32, f32) = (200., 84.);
 // `is_bare_shell`, which knows what it `exec`s).
 use battleground_state::attention::LOGIN_SHELL;
 
+/// What [`CanvasView::create_or`] does when herdr-core could not start the terminal.
+type CreateFailed = Box<dyn FnOnce(&mut CanvasView, String)>;
+
 /// A JSON array of strings.
 fn json_strings(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
@@ -1054,7 +1057,7 @@ impl CanvasView {
                 let project = self.project.clone();
                 self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
                     let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
-                    v.create_on(project, pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+                    v.create_on(project, pos, Spec { machine: m, argv, cwd, ..Default::default() }, None, cx);
                 });
             }
         }
@@ -1073,12 +1076,19 @@ impl CanvasView {
     /// to its parent, if it has one).
     pub(super) fn create(&mut self, pos: Option<Point<f32>>, spec: Spec, cx: &mut Context<Self>) {
         let project = self.project.clone();
-        self.create_on(project, pos, spec, cx);
+        self.create_on(project, pos, spec, None, cx);
+    }
+
+    /// [`create`](Self::create), and `failed` gets the reason (already
+    /// cleaned) if herdr-core could not start it (a program not installed).
+    pub(super) fn create_or(&mut self, pos: Option<Point<f32>>, spec: Spec, failed: impl FnOnce(&mut Self, String) + 'static, cx: &mut Context<Self>) {
+        let project = self.project.clone();
+        self.create_on(project, pos, spec, Some(Box::new(failed)), cx);
     }
 
     /// Start a terminal; one placed at `pos` goes on `project`'s canvas (the
     /// one on screen when it was asked for).
-    fn create_on(&mut self, project: Option<st::RegionKey>, pos: Option<Point<f32>>, mut spec: Spec, cx: &mut Context<Self>) {
+    fn create_on(&mut self, project: Option<st::RegionKey>, pos: Option<Point<f32>>, mut spec: Spec, failed: Option<CreateFailed>, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else {
             self.status = "Not connected to herdr-core yet".into();
             return;
@@ -1128,7 +1138,13 @@ impl CanvasView {
                 v.try_focus_new();
                 v.canvas_dirty = true;
             }
-            Err(e) => v.status = format!("start: {}", remote::clean(&e.to_string())),
+            Err(e) => {
+                let why = remote::clean(&e.to_string());
+                v.status = format!("start: {why}");
+                if let Some(failed) = failed {
+                    failed(v, why);
+                }
+            }
         });
     }
 
