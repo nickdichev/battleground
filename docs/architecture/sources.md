@@ -187,7 +187,8 @@ How the two programs use it:
 14. **No tokio here.**
 
 Bounds, per source, in memory: 200 events per run; 256 runs with events and
-a trace; 7 days of history; 100 decided items; 100 each of finished
+a trace; 7 days of history, and finished runs by the same cut (`Model::prune_history`:
+never a live run, one that ended inside the 7 days, or an agent's newest finished run); 100 decided items; 100 each of finished
 deployments, closed promotions and decided requests.
 
 ## Adding a source kind or node kind

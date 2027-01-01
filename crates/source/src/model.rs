@@ -816,9 +816,33 @@ impl Model {
     }
 
     /// Drop history rows that started before `before` (unix seconds),
-    /// except runs still going.
+    /// except runs still going. Finished runs go by the same rule (and their
+    /// events and trace with them), so `runs` stays bounded too. A run is kept
+    /// when it is live, started since `before`, ended since `before` (a long
+    /// run that just finished: a wait on it must see it end), or is the newest
+    /// finished run of its agent (the agent's attention and its latest run
+    /// read it).
     pub fn prune_history(&mut self, before: f64) {
         self.history.retain(|_, h| h.is_running() || h.started() >= before);
+        let mut newest: BTreeMap<&str, (f64, &str)> = BTreeMap::new();
+        for r in self.runs.values().filter(|r| !r.is_running()) {
+            let e = newest.entry(r.agent.as_str()).or_insert((r.started(), r.id.as_str()));
+            if (r.started(), r.id.as_str()) > *e {
+                *e = (r.started(), r.id.as_str());
+            }
+        }
+        let keep: std::collections::BTreeSet<String> = newest.values().map(|(_, id)| id.to_string()).collect();
+        let gone: Vec<String> = self
+            .runs
+            .values()
+            .filter(|r| !r.is_running() && r.started() < before && r.ended_at.as_ref().and_then(Number::as_f64).is_none_or(|e| e < before) && !keep.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        for k in gone {
+            self.runs.remove(&k);
+            self.traces.remove(&k);
+            self.events.remove(&k);
+        }
     }
 
     /// An agent's history, oldest first.
@@ -1224,6 +1248,38 @@ mod tests {
         // run_removed drops the row and the trace.
         m.remove_run("c");
         assert!(!m.history.contains_key("run/c") && m.trace_of("c").is_none());
+    }
+
+    #[test]
+    fn prune_bounds_runs_and_keeps_live_and_recent_ones() {
+        let run = |id: &str, agent: &str, outcome: &str, started: u64, ended: Option<u64>| Run {
+            id: format!("run/{id}"),
+            run_id: id.into(),
+            agent: agent.into(),
+            outcome: outcome.into(),
+            started_at: Some(started.into()),
+            ended_at: ended.map(Into::into),
+            ..Run::default()
+        };
+        let mut m = Model::default();
+        for i in 0..500u64 {
+            m.upsert_run(run(&format!("old{i:03}"), "x", "succeeded", 10 + i, Some(20 + i)));
+        }
+        m.upsert_run(run("live", "x", "running", 5, None)); // older than the cut, still going
+        m.upsert_run(run("fresh", "x", "succeeded", 2000, Some(2100)));
+        m.upsert_run(run("justended", "x", "succeeded", 5, Some(1500))); // long run, ended since the cut
+        m.upsert_run(run("lonely", "y", "failed", 7, Some(8))); // newest finished run of its agent
+        m.add_event("old000", Event { seq: Some(1), kind: "turn".into(), ..Event::default() });
+        m.prune_history(1000.0);
+        let mut left: Vec<&str> = m.runs.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["run/fresh", "run/justended", "run/live", "run/lonely"]);
+        // The history holds exactly what it did: the live one and the fresh one.
+        assert!(m.history.contains_key("run/live") && m.history.contains_key("run/fresh"));
+        assert!(!m.history.contains_key("run/old000") && m.events_of("old000").is_empty() && m.trace_of("old000").is_none());
+        // Everything the history still holds that is a full run is still a run.
+        assert!(m.history.keys().all(|k| m.runs.contains_key(k)));
+        assert_eq!(m.needing_attention().len(), 0);
     }
 
     #[test]
