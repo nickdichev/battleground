@@ -241,7 +241,10 @@ pub enum Address {
     Terminal(String),
     /// One terminal, already resolved to its id, that the sender wrote as a
     /// name: delivered by id, recorded as the name (`(to w)` for the reader).
-    Named { id: String, name: String },
+    Named {
+        id: String,
+        name: String,
+    },
     /// By `bg.name`.
     Name(String),
     Role(String),
