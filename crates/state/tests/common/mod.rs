@@ -23,9 +23,14 @@ pub fn hc_bin() -> Option<PathBuf> {
     Transports::new().find("herdr-core")
 }
 
-/// Says why a test can't run. With `BG_REQUIRE_HC=1` (the dev shell sets it) that is a failure, not a skip.
+/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
+pub fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Says why a test can't run. With `BG_REQUIRE_HC` set to anything but empty or `0` (the dev shell sets `1`) that is a failure, not a skip.
 pub fn skip(why: &str) {
-    assert!(std::env::var_os("BG_REQUIRE_HC").is_none(), "BG_REQUIRE_HC is set, but: {why}");
+    assert!(!hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), "BG_REQUIRE_HC is set, but: {why}");
     eprintln!("skipped: {why}");
 }
 
@@ -304,4 +309,19 @@ pub fn raw(client: &Client, m: &Machine, name: &str) -> (u64, Value) {
 pub fn put_raw(client: &Client, m: &Machine, name: &str, v: Value) -> u64 {
     let (version, _) = raw(client, m, name);
     within(T, client.doc_set(m, name, &v, version)).unwrap()
+}
+
+#[cfg(test)]
+mod hc_required_tests {
+    use super::hc_required;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn on_only_when_non_empty_and_not_zero() {
+        assert!(!hc_required(None));
+        assert!(!hc_required(Some(OsStr::new(""))));
+        assert!(!hc_required(Some(OsStr::new("0"))));
+        assert!(hc_required(Some(OsStr::new("1"))));
+        assert!(hc_required(Some(OsStr::new("true"))));
+    }
 }

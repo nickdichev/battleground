@@ -17,7 +17,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
   `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
 - **Nothing runs it automatically.** No CI; the Nix build sets
   `doCheck = false`; and every herdr-core test passes silently when `hc` is
-  not installed and `BG_REQUIRE_HC` is unset (the dev shell sets it).
+  not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`; the dev shell sets `1`).
 
 ## Three layers
 
@@ -129,7 +129,7 @@ The recipe lives in `crates/cli/tests/cli.rs` and
   order.
 - **A skipped test is not a passed test.** `need_hc!()` prints `skipped:` and
   returns, and Rust hides the output of passing tests. With `BG_REQUIRE_HC`
-  set (the dev shell does) a missing `hc`, `python3` or `script` fails the
+  on (non-empty and not `0`; the dev shell sets `1`) a missing `hc`, `python3` or `script` fails the
   test instead; without it, say in your report that the test skipped.
 
 Two "tests" are helpers that re-run the test binary as a child
@@ -150,7 +150,7 @@ computer.
 
 | Gap | Detail |
 |---|---|
-| Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC=1` (set by the dev shell; not by a stale cached shell) |
+| Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation | No CI, no flake check |
 | A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |

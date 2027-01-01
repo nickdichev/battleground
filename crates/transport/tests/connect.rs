@@ -257,9 +257,14 @@ fn killed_client_leaves_nothing_running() {
     wait_until("the orphaned host and its child to die", 5, || pids.iter().all(|p| !alive(*p)));
 }
 
-/// Says why a test can't run. With `BG_REQUIRE_HC=1` (the dev shell sets it) that is a failure, not a skip.
+/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
+fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Says why a test can't run. With `BG_REQUIRE_HC` set to anything but empty or `0` (the dev shell sets `1`) that is a failure, not a skip.
 fn skip(why: &str) {
-    assert!(std::env::var_os("BG_REQUIRE_HC").is_none(), "BG_REQUIRE_HC is set, but: {why}");
+    assert!(!hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), "BG_REQUIRE_HC is set, but: {why}");
     eprintln!("skipped: {why}");
 }
 

@@ -32,7 +32,7 @@ than changing it, run `bgr guide`.
    file. Match the surrounding style by hand.
 3. **A green `cargo test` may have tested nothing.** Integration tests skip
    and pass when `hc` (or `python3`, or `script`) is missing, unless
-   `BG_REQUIRE_HC=1`, which the dev shell sets, turns the skip into a failure.
+   `BG_REQUIRE_HC` (non-empty and not `0`; the dev shell sets `1`) turns the skip into a failure.
    The cached shell below may predate that: look for `skipped:` in the output.
 
 ## Build, check, test
