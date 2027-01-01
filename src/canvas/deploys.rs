@@ -304,6 +304,7 @@ impl CanvasView {
                 cx,
             ));
         }
+        buttons.extend(self.web_button(addr, "", cx));
         let note = self.deploy_note(addr);
 
         div()
@@ -471,6 +472,11 @@ impl CanvasView {
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
         let state_col = c(deployment_tone(d).token());
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        if d.actions.iter().any(|a| a == "cancel") {
+            buttons.push(self.deploy_button(addr, "cancel", json!({}), format!("cancel this {} deployment", d.deployment_kind), "Cancel deployment", cx));
+        }
+        buttons.extend(self.web_button(addr, &d.record_id, cx));
         let head = div()
             .flex()
             .gap(u(8.))
@@ -528,16 +534,7 @@ impl CanvasView {
             .child(div().flex_1().min_h_0().overflow_hidden().flex().flex_col().gap(u(3.)).children(steps))
             .child(mono(TextSize::Caption, pal::faint()).flex_none().child("bookkeeping steps (faint) never change the outcome"))
             .when_some(self.deploy_note(addr), |el, n| el.child(mono(TextSize::Small, pal::dim()).flex_none().truncate().child(n)))
-            .when(d.actions.iter().any(|a| a == "cancel"), |el| {
-                el.child(div().flex_none().flex().child(self.deploy_button(
-                    addr,
-                    "cancel",
-                    json!({}),
-                    format!("cancel this {} deployment", d.deployment_kind),
-                    "Cancel deployment",
-                    cx,
-                )))
-            })
+            .when(!buttons.is_empty(), |el| el.child(div().flex_none().flex().flex_wrap().gap(u(6.)).children(buttons)))
             .into_any_element()
     }
 }
