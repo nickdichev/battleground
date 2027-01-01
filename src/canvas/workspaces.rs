@@ -138,12 +138,18 @@ impl CanvasView {
         );
     }
 
-    /// Delete the workspace under the view center (its members stay where they are).
-    pub(super) fn delete_workspace_at_center(&mut self, cx: &mut Context<Self>) {
+    /// ⌘K "Delete workspace": the workspace under the view center, asked
+    /// as the sidebar's × asks (its menu opens with Delete armed, in the
+    /// middle of the view).
+    pub(super) fn ask_delete_workspace_at_center(&mut self, cx: &mut Context<Self>) {
         let (vw, vh) = self.last_viewport;
         let c = self.camera.screen_to_world(point(vw / 2., vh / 2.));
         match self.regions.iter().rposition(|r| r.editable() && contains(r, c)) {
-            Some(k) => self.delete_workspace(k, cx),
+            Some(k) => {
+                let key = self.regions[k].key.clone();
+                let at = point((vw / 2. - 116.).max(8.), (vh / 2. - 60.).max(8.));
+                self.side_delete_click(super::sidemenu::SideItem::Workspace(key), at, None, cx);
+            }
             None => self.status = "No workspace in the middle of the view".into(),
         }
     }

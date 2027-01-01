@@ -11,6 +11,7 @@ use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMov
 use super::sidefold::{self, SECTIONS};
 use super::sideorder::SideDrag;
 use super::{CanvasView, STATUS_H, writes};
+use crate::ui::confirm::{self as rule, Confirm, Press, Target};
 use crate::{remote, theme};
 
 const MENU_W: f32 = 232.;
@@ -78,8 +79,8 @@ pub struct SideMenu {
     place: Option<SideDrag>,
     at: Point<f32>,
     cursor: usize,
-    /// Delete was picked once: the next pick deletes.
-    confirm: bool,
+    /// Delete, armed on this row: the next press deletes.
+    confirm: Confirm<SideItem>,
 }
 
 /// A row being renamed: what is typed so far.
@@ -157,7 +158,7 @@ impl CanvasView {
             Act::Top => ("Move to the top".into(), "", false),
             Act::Bottom => ("Move to the bottom".into(), "", false),
             Act::Reset => ("Usual order".into(), "", false),
-            Act::Delete if m.confirm => ("Click again to delete".into(), "Esc", true),
+            Act::Delete if m.confirm.is_armed() => ("Click again to delete".into(), "Esc", true),
             Act::Delete => (format!("Delete {}", m.item.kind()), "", false),
         }
     }
@@ -168,20 +169,25 @@ impl CanvasView {
             self.side_menu = None;
         } else {
             self.node_menu = None;
-            self.side_menu = Some(SideMenu { item, place, at, cursor: 0, confirm: false });
+            self.side_menu = Some(SideMenu { item, place, at, cursor: 0, confirm: Confirm::default() });
         }
     }
 
     /// ×: delete, after a second click (the menu opens with Delete armed).
+    /// ⌘K "Delete workspace" comes here too.
     pub(super) fn side_delete_click(&mut self, item: SideItem, at: Point<f32>, place: Option<SideDrag>, cx: &mut Context<Self>) {
-        if self.side_menu.as_ref().is_some_and(|m| m.item == item && m.confirm) {
-            self.side_menu = None;
+        // The menu already open on this row keeps what it has armed.
+        let (mut confirm, open_place) = match self.side_menu.take() {
+            Some(m) if m.item == item => (m.confirm, m.place),
+            _ => (Confirm::default(), None),
+        };
+        if !rule::needs_confirm(rule::Act::Delete, &[Target::Region]) || confirm.press(rule::Act::Delete, vec![item.clone()], false) == Press::Confirmed {
             self.delete_side_item(item, cx);
             return;
         }
         self.node_menu = None;
         self.status = self.delete_warning(&item);
-        let mut m = SideMenu { item, place, at, cursor: 0, confirm: true };
+        let mut m = SideMenu { item, place: place.or(open_place), at, cursor: 0, confirm };
         m.cursor = self.side_acts(&m).iter().position(|a| *a == Act::Delete).unwrap_or(0);
         self.side_menu = Some(m);
     }
@@ -304,40 +310,47 @@ impl CanvasView {
         }
     }
 
-    /// Keys while a row's menu is open. It takes them all.
-    pub(super) fn handle_side_menu_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+    /// Keys while a row's menu is open. It takes them all. `held`: a key
+    /// repeat, which never confirms.
+    pub(super) fn handle_side_menu_key(&mut self, ks: &Keystroke, held: bool, cx: &mut Context<Self>) {
         let Some(m) = &self.side_menu else { return };
         let n = self.side_acts(m).len();
         let Some(m) = &mut self.side_menu else { return };
         match ks.key.as_str() {
-            "escape" if m.confirm => m.confirm = false,
+            "escape" if m.confirm.is_armed() => m.confirm.clear(),
             "escape" => self.side_menu = None,
             "up" | "k" => m.cursor = m.cursor.saturating_sub(1),
             "down" | "j" => m.cursor = (m.cursor + 1).min(n.saturating_sub(1)),
             "enter" | "space" => {
                 let k = m.cursor;
-                self.side_menu_pick(k, cx);
+                self.side_menu_pick(k, held, cx);
             }
             _ => {}
         }
     }
 
-    fn side_menu_pick(&mut self, k: usize, cx: &mut Context<Self>) {
+    fn side_menu_pick(&mut self, k: usize, held: bool, cx: &mut Context<Self>) {
         let Some(m) = &self.side_menu else { return };
         let Some(act) = self.side_acts(m).get(k).copied() else { return };
-        let (item, place, confirm) = (m.item.clone(), m.place.clone(), m.confirm);
+        let (item, place) = (m.item.clone(), m.place.clone());
+        // Any other row disarms Delete.
+        if act != Act::Delete
+            && let Some(m) = &mut self.side_menu
+        {
+            m.confirm.clear();
+        }
         // Moves and folds keep the menu open (to press again); the rest close it.
         match act {
             Act::Rename => self.start_side_rename(item),
-            Act::Delete if confirm => {
-                self.side_menu = None;
-                self.delete_side_item(item, cx);
-            }
             Act::Delete => {
-                if let Some(m) = &mut self.side_menu {
-                    m.confirm = true;
+                let asks = rule::needs_confirm(rule::Act::Delete, &[Target::Region]);
+                let Some(m) = &mut self.side_menu else { return };
+                if asks && m.confirm.press(rule::Act::Delete, vec![item.clone()], held) == Press::Armed {
+                    self.status = self.delete_warning(&item);
+                } else {
+                    self.side_menu = None;
+                    self.delete_side_item(item, cx);
                 }
-                self.status = self.delete_warning(&item);
             }
             Act::Fold => {
                 if let Some(f) = item.fold() {
@@ -409,7 +422,7 @@ impl CanvasView {
                     }
                 }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.side_menu_pick(k, cx);
+                    v.side_menu_pick(k, false, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }))

@@ -7,10 +7,10 @@ use battleground_state::{self as st, RegionKey};
 use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, Size, div, point, prelude::*, px, rgb, size};
 
 use super::{CanvasView, HEADER_H, Key, NodeKind, STATUS_H, workspaces};
+use crate::ui::confirm::{self, Act, Confirm, Press, Target};
 use crate::{remote, theme};
 
 const MENU_W: f32 = 232.;
-const CONFIRM_LINE: &str = "Closing ends the program running in this terminal · click Close again, or Esc";
 /// Space kept between a moved node and its new neighbours, in world units.
 const GAP: f32 = 24.;
 /// Space kept between a moved node and its workspace's edge.
@@ -21,8 +21,8 @@ pub struct NodeMenu {
     pub node: usize,
     cursor: usize,
     view: View,
-    /// Close was picked once: the next pick ends the program.
-    confirm_close: bool,
+    /// Close or Delete, armed on its exact targets: the next press does it.
+    confirm: Confirm<usize>,
     /// More nodes a move or close applies to (a selection; `node` is its first).
     pub extra: Vec<usize>,
     /// Where it opens, in screen points (the sidebar, the selection bar);
@@ -32,7 +32,7 @@ pub struct NodeMenu {
 
 impl NodeMenu {
     fn new(node: usize, view: View) -> NodeMenu {
-        NodeMenu { node, cursor: 0, view, confirm_close: false, extra: Vec::new(), at: None }
+        NodeMenu { node, cursor: 0, view, confirm: Confirm::default(), extra: Vec::new(), at: None }
     }
 
     /// Every node it applies to.
@@ -125,27 +125,14 @@ impl CanvasView {
     /// A sidebar row's ×: as the header's, with its menu (if it asks
     /// first) at `at`.
     pub(super) fn close_button_at(&mut self, node_id: usize, at: Point<f32>, cx: &mut Context<Self>) {
-        self.close_button(node_id, cx);
-        if let Some(m) = &mut self.node_menu {
-            m.at = Some(at);
-        }
+        self.close_asking(vec![node_id], Some(at), false, cx);
     }
 
     /// The menu for a selection of nodes (move them all, close them all),
-    /// at `at`; `close`: with Close armed (none of them asks: nothing opens).
-    fn open_selection_menu(&mut self, ids: Vec<usize>, at: Point<f32>, close: bool) {
+    /// at `at`.
+    fn open_selection_menu(&mut self, ids: Vec<usize>, at: Point<f32>) {
         let Some((&first, rest)) = ids.split_first() else { return };
-        let mut m = NodeMenu { at: Some(at), extra: rest.to_vec(), ..NodeMenu::new(first, View::Main) };
-        if close {
-            if !ids.iter().any(|&id| self.close_needs_confirm(id)) {
-                self.node_menu = None;
-                return;
-            }
-            m.confirm_close = true;
-            self.status = format!("Closing ends the programs running in {} terminals · click Close again, or Esc", ids.iter().filter(|&&id| self.close_needs_confirm(id)).count());
-        }
-        m.cursor = if close { self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::Close)).unwrap_or(0) } else { 0 };
-        self.node_menu = Some(m);
+        self.node_menu = Some(NodeMenu { at: Some(at), extra: rest.to_vec(), ..NodeMenu::new(first, View::Main) });
     }
 
     /// The selection bar's Move: a menu of workspaces and projects for the
@@ -156,27 +143,14 @@ impl CanvasView {
             return;
         }
         let ids = self.selected_nodes();
-        self.open_selection_menu(ids, at, false);
+        self.open_selection_menu(ids, at);
     }
 
     /// The selection bar's Close: closes the selected nodes, asking first
     /// when that ends running programs (a second click closes them).
     pub(super) fn close_selection(&mut self, at: Point<f32>, cx: &mut Context<Self>) {
         let ids = self.selected_nodes();
-        let armed = self.node_menu.as_ref().is_some_and(|m| m.confirm_close && m.targets() == ids);
-        if armed || !ids.iter().any(|&id| self.close_needs_confirm(id)) {
-            self.node_menu = None;
-            let n = ids.len();
-            for id in ids {
-                self.close_node(id, cx);
-            }
-            self.clear_selection();
-            if n > 1 {
-                self.status = format!("Closed {n} things");
-            }
-            return;
-        }
-        self.open_selection_menu(ids, at, true);
+        self.close_asking(ids, Some(at), false, cx);
     }
 
     /// Selected nodes that can be moved or closed (not pinned cards).
@@ -184,32 +158,113 @@ impl CanvasView {
         self.selected.iter().copied().filter(|&id| self.node_index(id).is_some_and(|i| self.nodes[i].pin.is_none())).collect()
     }
 
-    /// The header's ×: closes an exited terminal at once; a running one
-    /// asks first (its menu opens with Close armed).
+    /// The header's ×: closes an exited terminal or a plain shell at once;
+    /// a running program asks first (its menu opens with Close armed).
     pub(super) fn close_button(&mut self, node_id: usize, cx: &mut Context<Self>) {
-        if self.node_menu.as_ref().is_some_and(|m| m.node == node_id && m.confirm_close) {
-            self.node_menu = None;
-            self.close_node(node_id, cx);
+        self.close_asking(vec![node_id], None, false, cx);
+    }
+
+    /// ⌘W on the focused node, as its ×. Asking leaves a maximized node
+    /// as it is; only closing it restores the canvas (`close_node`).
+    pub(super) fn close_key(&mut self, held: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.focused_node.filter(|&id| self.node_index(id).is_some()) else { return };
+        self.close_asking(vec![id], None, held, cx);
+    }
+
+    /// Every path that closes (×, the sidebar's ×, ⋯ → Close, the selection
+    /// bar, ⌘W) comes here. What needs no confirm closes at once; the rest
+    /// opens the menu with Close armed on exactly `ids`, and the same press
+    /// again closes them. `held`: a key repeat, which never closes.
+    fn close_asking(&mut self, ids: Vec<usize>, at: Option<Point<f32>>, held: bool, cx: &mut Context<Self>) {
+        let ids = self.present(ids);
+        let Some((&first, rest)) = ids.split_first() else { return };
+        let rest = rest.to_vec();
+        if !self.needs_confirm(Act::Close, &ids) {
+            if !held {
+                self.node_menu = None;
+                self.close_all(ids, cx);
+            }
             return;
         }
-        if !self.close_needs_confirm(node_id) {
-            self.node_menu = None;
-            self.close_node(node_id, cx);
-            return;
+        // The menu already open on these nodes keeps what it has armed (and
+        // where it is); any other is replaced.
+        let (mut confirm, open_at) = match self.node_menu.take() {
+            Some(m) if m.targets() == ids => (m.confirm, m.at),
+            _ => (Confirm::default(), None),
+        };
+        match confirm.press(Act::Close, ids.clone(), held) {
+            Press::Confirmed => self.close_all(ids, cx),
+            Press::Armed => {
+                self.status = self.confirm_line(Act::Close, &ids);
+                let mut m = NodeMenu { at: at.or(open_at), extra: rest, confirm, ..NodeMenu::new(first, View::Main) };
+                m.cursor = self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::Close)).unwrap_or(0);
+                self.node_menu = Some(m);
+            }
         }
-        self.status = CONFIRM_LINE.into();
-        let mut m = NodeMenu { confirm_close: true, ..NodeMenu::new(node_id, View::Main) };
-        m.cursor = self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::Close)).unwrap_or(0);
+    }
+
+    /// ⌘K "Delete cards": the menu opens with Delete armed on them all.
+    pub(super) fn ask_delete_cards(&mut self, ids: Vec<usize>) {
+        let ids = self.present(ids);
+        let Some((&first, rest)) = ids.split_first() else {
+            self.status = "Focus or select a card first".into();
+            return;
+        };
+        let mut m = NodeMenu { extra: rest.to_vec(), ..NodeMenu::new(first, View::Main) };
+        if self.needs_confirm(Act::Delete, &ids) {
+            m.confirm.press(Act::Delete, ids.clone(), false);
+            self.status = self.confirm_line(Act::Delete, &ids);
+        }
+        m.cursor = self.menu_rows(&m).iter().position(|r| matches!(r.item, Item::DeleteCard)).unwrap_or(0);
         self.node_menu = Some(m);
     }
 
-    /// Closing it ends a program that is still running.
-    fn close_needs_confirm(&self, node_id: usize) -> bool {
-        let Some(ni) = self.node_index(node_id) else { return false };
+    /// The nodes of `ids` that are still here, in order.
+    fn present(&self, ids: Vec<usize>) -> Vec<usize> {
+        ids.into_iter().filter(|&id| self.node_index(id).is_some()).collect()
+    }
+
+    /// Close nodes, as one: a selection is cleared afterwards.
+    fn close_all(&mut self, ids: Vec<usize>, cx: &mut Context<Self>) {
+        let n = ids.len();
+        for id in ids {
+            self.close_node(id, cx);
+        }
+        if n > 1 {
+            self.clear_selection();
+            self.status = format!("Closed {n} things");
+        }
+    }
+
+    /// What asking is about, for the confirm rule.
+    fn confirm_target(&self, node_id: usize) -> Target<'_> {
+        let Some(ni) = self.node_index(node_id) else { return Target::Other };
         let n = &self.nodes[ni];
-        match &n.addr {
-            Some(a) if n.card.is_none() => self.records.get(a).is_none_or(|t| t.is_live()),
-            _ => false,
+        match (&n.card, &n.addr) {
+            (Some(_), _) => Target::Card,
+            (None, Some(a)) => Target::Terminal(self.records.get(a)),
+            (None, None) => Target::Other,
+        }
+    }
+
+    /// `act` on these nodes asks first ([`confirm::needs_confirm`]).
+    fn needs_confirm(&self, act: Act, ids: &[usize]) -> bool {
+        let targets: Vec<Target> = ids.iter().map(|&id| self.confirm_target(id)).collect();
+        confirm::needs_confirm(act, &targets)
+    }
+
+    /// The status line while `act` is armed on `ids`.
+    fn confirm_line(&self, act: Act, ids: &[usize]) -> String {
+        match act {
+            Act::Close => {
+                let asking = ids.iter().filter(|&&id| self.needs_confirm(Act::Close, &[id])).count();
+                let what = if asking == 1 && ids.len() == 1 { "the program running in this terminal".to_string() } else if asking == 1 { "the program running in 1 terminal".to_string() } else { format!("the programs running in {asking} terminals") };
+                format!("Closing ends {what} · ⌘W or click Close again, or Esc")
+            }
+            Act::Delete => {
+                let what = if ids.len() == 1 { "this card".to_string() } else { format!("{} cards", ids.len()) };
+                format!("Deleting {what} can't be undone · click Delete again, or Esc")
+            }
         }
     }
 
@@ -366,12 +421,22 @@ impl CanvasView {
                     out.push(row(Item::MoveProject, "Move to project", "▸"));
                 }
                 let mut r = row(Item::Close, &format!("Close {}", targets.len()), "");
-                if m.confirm_close {
+                if m.confirm.is_act(Act::Close) {
                     r.label = format!("Click again to close {}", targets.len());
                     r.right = "Esc".into();
                     r.danger = true;
                 }
                 out.push(r);
+                // Delete only when every one of them is a card.
+                if targets.iter().all(|t| t.card.is_some()) {
+                    let mut r = row(Item::DeleteCard, &format!("Delete {} for good", targets.len()), "");
+                    r.danger = true;
+                    if m.confirm.is_act(Act::Delete) {
+                        r.label = format!("Click again to delete {}", targets.len());
+                        r.right = "Esc".into();
+                    }
+                    out.push(r);
+                }
                 out
             }
             View::Main => {
@@ -397,7 +462,7 @@ impl CanvasView {
                 let closable = n.card.is_some() || n.addr.is_some() || n.key.is_none() || self.source_node_of(n).is_some_and(|a| a.kind() == "run");
                 if closable {
                     let mut r = row(Item::Close, if n.card.is_some() { "Archive" } else { "Close" }, if n.card.is_some() { "⌘W" } else { "" });
-                    if m.confirm_close {
+                    if m.confirm.is_act(Act::Close) {
                         r.label = "Click again to close".into();
                         r.right = "Esc".into();
                         r.danger = true;
@@ -408,7 +473,9 @@ impl CanvasView {
                     out.push(row(Item::WidgetRemove, "Remove widget", ""));
                 }
                 if n.card.is_some() {
-                    out.push(Row { item: Item::DeleteCard, label: "Delete for good".into(), right: String::new(), danger: true });
+                    let armed = m.confirm.is_act(Act::Delete);
+                    let label = if armed { "Click again to delete" } else { "Delete for good" };
+                    out.push(Row { item: Item::DeleteCard, label: label.into(), right: if armed { "Esc".into() } else { String::new() }, danger: true });
                 }
                 out
             }
@@ -451,9 +518,11 @@ impl CanvasView {
     }
 
     /// Open a sub-list (workspaces, projects) in place, on its ✓ row.
+    /// Leaving the list disarms Close or Delete.
     fn menu_view(&mut self, view: View) {
         if let Some(m) = &mut self.node_menu {
             m.view = view;
+            m.confirm.clear();
         }
         let rows = self.node_menu.as_ref().map(|m| self.menu_rows(m)).unwrap_or_default();
         if let Some(m) = &mut self.node_menu {
@@ -461,12 +530,19 @@ impl CanvasView {
         }
     }
 
-    fn menu_pick(&mut self, k: usize, cx: &mut Context<Self>) {
+    /// Pick row `k`. `held`: Enter held down, which never confirms.
+    fn menu_pick(&mut self, k: usize, held: bool, cx: &mut Context<Self>) {
         let Some(m) = &self.node_menu else { return };
         let node = m.node;
         let targets = m.targets();
         let many = targets.len() > 1;
         let Some(row) = self.menu_rows(m).into_iter().nth(k) else { return };
+        // Any other row disarms Close or Delete.
+        if !matches!(row.item, Item::Close | Item::DeleteCard)
+            && let Some(m) = &mut self.node_menu
+        {
+            m.confirm.clear();
+        }
         match row.item {
             Item::Rename => {
                 let ni = self.node_index(node);
@@ -493,26 +569,18 @@ impl CanvasView {
                     self.status = format!("Moved {count} things to {}", self.project_name(p.as_ref()));
                 }
             }
-            Item::Close if !self.node_menu.as_ref().is_some_and(|m| m.confirm_close) && targets.iter().any(|&id| self.close_needs_confirm(id)) => {
-                self.status = CONFIRM_LINE.into();
-                if let Some(m) = &mut self.node_menu {
-                    m.confirm_close = true;
-                    m.cursor = k;
-                }
-            }
-            Item::Close => {
-                self.node_menu = None;
-                for &id in &targets {
-                    self.close_node(id, cx);
-                }
-                if many {
-                    self.clear_selection();
-                    self.status = format!("Closed {} things", targets.len());
-                }
-            }
+            Item::Close => self.close_asking(targets, None, held, cx),
             Item::DeleteCard => {
+                let ids = self.present(targets);
+                let asks = self.needs_confirm(Act::Delete, &ids);
+                let Some(m) = &mut self.node_menu else { return };
+                if asks && m.confirm.press(Act::Delete, ids.clone(), held) == Press::Armed {
+                    m.cursor = k;
+                    self.status = self.confirm_line(Act::Delete, &ids);
+                    return;
+                }
                 self.node_menu = None;
-                self.delete_cards(vec![node], cx);
+                self.delete_cards(ids, cx);
             }
             Item::WidgetFilter => self.ask_widget_filter(node),
             Item::WidgetAdd => {
@@ -544,8 +612,20 @@ impl CanvasView {
         }
     }
 
-    /// Keys while a node's menu is open. It takes them all.
-    pub(super) fn handle_menu_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) {
+    /// Disarm the open menu's Close or Delete if its targets changed (one
+    /// of them went away since it was armed).
+    fn sync_menu_confirm(&mut self) {
+        let Some(m) = &self.node_menu else { return };
+        let present = self.present(m.targets());
+        if let Some(m) = &mut self.node_menu {
+            m.confirm.keep_if(&present);
+        }
+    }
+
+    /// Keys while a node's menu is open. It takes them all. `held`: a key
+    /// repeat, which never confirms.
+    pub(super) fn handle_menu_key(&mut self, ks: &Keystroke, held: bool, cx: &mut Context<Self>) {
+        self.sync_menu_confirm();
         let len = match &self.node_menu {
             Some(m) => self.menu_rows(m).len(),
             None => return,
@@ -577,22 +657,27 @@ impl CanvasView {
             return;
         }
         match ks.key.as_str() {
+            // ⌘W: as pressing Close (the second ⌘W closes what the first armed).
+            "w" if mods.platform && !mods.shift && !mods.control && !mods.alt => {
+                let targets = m.targets();
+                self.close_asking(targets, None, held, cx);
+            }
             "escape" | "left" if matches!(m.view, View::Move | View::Project | View::Text) => {
                 m.view = View::Main;
                 m.cursor = 0;
             }
-            "escape" if m.confirm_close => m.confirm_close = false,
+            "escape" if m.confirm.is_armed() => m.confirm.clear(),
             "escape" => self.node_menu = None,
             "up" => m.cursor = m.cursor.saturating_sub(1),
             "down" => m.cursor = (m.cursor + 1).min(len.saturating_sub(1)),
             "enter" | "space" => {
                 let k = m.cursor;
-                self.menu_pick(k, cx);
+                self.menu_pick(k, held, cx);
             }
             "right" => {
                 let k = m.cursor;
                 if self.menu_rows(self.node_menu.as_ref().expect("open")).get(k).is_some_and(|r| matches!(r.item, Item::Move | Item::MoveProject | Item::TextSize)) {
-                    self.menu_pick(k, cx);
+                    self.menu_pick(k, false, cx);
                 }
             }
             _ => {}
@@ -601,6 +686,7 @@ impl CanvasView {
 
     /// The open menu, under its node's header (right-aligned to it).
     pub(super) fn render_node_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.sync_menu_confirm();
         let m = self.node_menu.as_ref()?;
         let Some(ni) = self.node_index(m.node) else {
             self.node_menu = None;
@@ -725,7 +811,7 @@ impl CanvasView {
                         }
                     }))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.menu_pick(k, cx);
+                        v.menu_pick(k, false, cx);
                         cx.stop_propagation();
                         cx.notify();
                     }))

@@ -381,6 +381,8 @@ pub struct CanvasView {
     card_edit: Option<cardedit::CardEdit>,
     /// A project's or workspace's sidebar menu, when open.
     side_menu: Option<sidemenu::SideMenu>,
+    /// An archived card's ×, armed: a second click deletes it for good.
+    archived_confirm: crate::ui::confirm::Confirm<battleground_state::CardRef>,
     /// A project or workspace being renamed in its sidebar row.
     side_rename: Option<sidemenu::SideRename>,
     /// A card made to be typed into, until it is on the canvas.
@@ -595,6 +597,7 @@ impl CanvasView {
             node_menu: None,
             card_edit: None,
             side_menu: None,
+            archived_confirm: Default::default(),
             side_rename: None,
             card_edit_pending: None,
             show_sidebar: true,
@@ -860,6 +863,8 @@ impl CanvasView {
         window.focus(&self.focus, cx);
         // A click before a new terminal is attached: it no longer takes the focus.
         self.focus_new = None;
+        // A click anywhere but an archived card's armed × cancels it.
+        self.archived_confirm.clear();
         // A click away from a card being typed into saves it.
         self.commit_card_edit(cx);
         // And a row being renamed.
@@ -1353,7 +1358,7 @@ impl CanvasView {
             return;
         }
         if self.side_menu.is_some() {
-            self.handle_side_menu_key(ks, cx);
+            self.handle_side_menu_key(ks, ev.is_held, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1364,7 +1369,15 @@ impl CanvasView {
             return;
         }
         if self.node_menu.is_some() {
-            self.handle_menu_key(ks, cx);
+            self.handle_menu_key(ks, ev.is_held, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // An archived card's armed ×: Esc cancels it.
+        if plain && ks.key == "escape" && self.archived_confirm.is_armed() {
+            self.archived_confirm.clear();
+            self.status.clear();
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1406,7 +1419,7 @@ impl CanvasView {
             cx.notify();
             return;
         }
-        if self.handle_camera_key(ev, cx) || self.handle_node_key(ks, cx) || self.handle_nav_key(ks, cx) {
+        if self.handle_camera_key(ev, cx) || self.handle_node_key(ks, ev.is_held, cx) || self.handle_nav_key(ks, cx) {
             cx.stop_propagation();
             return;
         }
@@ -2747,7 +2760,7 @@ impl CanvasView {
                 self.focus_split(false, cx);
                 let mut ks = Self::synth_key("t", Some("t"), false).keystroke;
                 ks.modifiers.platform = true;
-                self.handle_node_key(&ks, cx);
+                self.handle_node_key(&ks, false, cx);
                 self.focus_split(true, cx);
                 Some(("cmd-t-then-other", 3000))
             }
@@ -3985,15 +3998,15 @@ impl CanvasView {
                 Some(("menu", 600))
             }
             ("nodemenu", 3) => {
-                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, false, cx);
                 for ch in "api-server".chars() {
                     let c = ch.to_string();
-                    self.handle_menu_key(&Self::synth_key(&c, Some(&c), false).keystroke, cx);
+                    self.handle_menu_key(&Self::synth_key(&c, Some(&c), false).keystroke, false, cx);
                 }
                 Some(("rename-typing", 400))
             }
             ("nodemenu", 4) => {
-                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, false, cx);
                 Some(("renamed", 1500))
             }
             ("nodemenu", 5) => {
@@ -4007,10 +4020,13 @@ impl CanvasView {
                 Some(("move-menu", 500))
             }
             ("nodemenu", 6) => {
-                self.handle_menu_key(&Self::synth_key("up", None, false).keystroke, cx);
-                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, cx);
+                self.handle_menu_key(&Self::synth_key("up", None, false).keystroke, false, cx);
+                self.handle_menu_key(&Self::synth_key("enter", None, false).keystroke, false, cx);
                 Some(("moved", 2500))
             }
+            // ⌘W on a running program asks (its menu opens with Close
+            // armed); a held ⌘W doesn't close; ⌘W again closes. A plain
+            // shell at its prompt closes at once.
             ("nodemenu", 7) => {
                 eprintln!("nodemenu moved: status={:?} {}", self.status, self.scene_report());
                 if let (Some(s), Some(r)) = (self.state.clone(), self.regions.iter().find(|r| r.label == "Inbox").map(|r| r.key.clone())) {
@@ -4018,18 +4034,39 @@ impl CanvasView {
                 }
                 self.demo_fit_all(viewport);
                 let i = self.node_named("api-server")?;
-                let id = self.nodes[i].id;
-                self.close_button(id, cx);
-                Some(("close-confirm", 600))
+                let (id, a) = (self.nodes[i].id, self.nodes[i].addr.clone()?);
+                self.set_focused_node(Some(id));
+                let c = self.hc.clone()?;
+                self.run(cx, async move { c.send_text(&a, "less /etc/services", true).await }, |_, _, _| {});
+                Some(("running", 2500))
             }
             ("nodemenu", 8) => {
-                let i = self.node_named("api-server")?;
-                let id = self.nodes[i].id;
-                self.close_button(id, cx);
-                Some(("closed", 2000))
+                eprintln!("nodemenu before ⌘W: {}", self.scene_bare_shells());
+                self.scene_cmd_w(false, cx);
+                let armed = self.node_menu.as_ref().map(|m| m.node);
+                eprintln!("nodemenu ⌘W on a running program: menu on {armed:?} status={:?}", self.status);
+                Some(("cmdw-asks", 600))
             }
             ("nodemenu", 9) => {
+                // Holding ⌘W repeats it: a repeat never confirms.
+                self.scene_cmd_w(true, cx);
+                eprintln!("nodemenu held ⌘W: menu still open={} {}", self.node_menu.is_some(), self.scene_report());
+                self.scene_cmd_w(false, cx);
+                eprintln!("nodemenu second ⌘W: menu open={} status={:?}", self.node_menu.is_some(), self.status);
+                Some(("cmdw-closed", 2000))
+            }
+            ("nodemenu", 10) => {
                 eprintln!("nodemenu closed: status={:?} {}", self.status, self.scene_report());
+                let i = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                eprintln!("nodemenu before ⌘W on a shell: {}", self.scene_bare_shells());
+                self.scene_cmd_w(false, cx);
+                eprintln!("nodemenu ⌘W on a plain shell: menu open={} status={:?}", self.node_menu.is_some(), self.status);
+                Some(("bare-closed", 2000))
+            }
+            ("nodemenu", 11) => {
+                eprintln!("nodemenu bare shell closed: status={:?} {}", self.status, self.scene_report());
                 None
             }
             // A terminal's own text size: bigger (box kept, grid refits), its
@@ -4068,8 +4105,8 @@ impl CanvasView {
                 let rows = self.node_menu.as_ref().map(|m| m.node);
                 eprintln!("textsize menu on {rows:?}");
                 // Down to "Text size", then into it.
-                self.handle_menu_key(&Self::synth_key("down", None, false).keystroke, cx);
-                self.handle_menu_key(&Self::synth_key("right", None, false).keystroke, cx);
+                self.handle_menu_key(&Self::synth_key("down", None, false).keystroke, false, cx);
+                self.handle_menu_key(&Self::synth_key("right", None, false).keystroke, false, cx);
                 Some(("menu", 500))
             }
             ("textsize", 4) => {
@@ -4176,7 +4213,7 @@ impl CanvasView {
                 eprintln!("newfocus: {} cam={:?}", self.nav_report("first"), self.camera.pos);
                 let mut ks = Self::synth_key("t", Some("t"), false).keystroke;
                 ks.modifiers.platform = true;
-                self.handle_node_key(&ks, cx);
+                self.handle_node_key(&ks, false, cx);
                 Some(("cmd-t", 3000))
             }
             ("newfocus", 3) => {
@@ -4419,6 +4456,30 @@ impl CanvasView {
             self.camera.pos.y,
             self.camera.zoom
         )
+    }
+
+    /// ⌘W, routed as `on_key_down` routes it (an open menu takes it).
+    fn scene_cmd_w(&mut self, held: bool, cx: &mut Context<Self>) {
+        let ks = gpui::Keystroke { key: "w".into(), key_char: Some("w".into()), modifiers: gpui::Modifiers { platform: true, ..Default::default() } };
+        if self.node_menu.is_some() {
+            self.handle_menu_key(&ks, held, cx);
+        } else {
+            self.handle_node_key(&ks, held, cx);
+        }
+    }
+
+    /// Each terminal's name, whether it is a plain shell, and its foreground.
+    fn scene_bare_shells(&self) -> String {
+        let out: Vec<String> = self
+            .nodes
+            .iter()
+            .filter_map(|n| n.addr.as_ref())
+            .map(|a| match self.records.get(a) {
+                Some(t) => format!("{}: bare_shell={} pid={:?} argv={:?} fg={:?}", self.addr_name(a), battleground_state::attention::is_bare_shell(t), t.pid, t.argv, t.foreground.as_ref().map(|f| (f.pid, &f.name, &f.argv))),
+                None => format!("{a}: no record"),
+            })
+            .collect();
+        out.join(" · ")
     }
 
     fn scene_report(&self) -> String {

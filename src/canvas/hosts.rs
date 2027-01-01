@@ -31,8 +31,9 @@ const RETRY: Duration = Duration::from_secs(3);
 const ADD_RETRY: Duration = Duration::from_secs(60);
 pub const CARD_SIZE: (f32, f32) = (200., 84.);
 
-/// Run the host user's own login shell, whatever it is.
-const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"];
+// Run the host user's own login shell, whatever it is (shared with
+// `is_bare_shell`, which knows what it `exec`s).
+use battleground_state::attention::LOGIN_SHELL;
 
 /// A JSON array of strings.
 fn json_strings(items: &[String]) -> String {
@@ -1437,7 +1438,9 @@ impl CanvasView {
     }
 
     /// ⌘T: new terminal on the focused node's machine (or this one).
-    /// ⌘W: close the focused terminal (ends its program) or archive the card.
+    /// ⌘W: close the focused node as its × does: a running program asks
+    /// first (its menu opens with Close armed; ⌘W again closes), a plain
+    /// shell or an exited terminal goes at once, a card is archived.
     /// ⌘B: drop a red "blocked" card on the focused terminal.
     /// ⌘J: jump to the next node that needs you.
     /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
@@ -1445,7 +1448,7 @@ impl CanvasView {
     /// ⌘D / ⌘⇧D / ⌘⇧W / ⌘[ ⌘]: split side by side, stacked, close a split,
     /// move between them.
     /// ⌘/: keybindings.
-    pub(super) fn handle_node_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+    pub(super) fn handle_node_key(&mut self, ks: &Keystroke, held: bool, cx: &mut Context<Self>) -> bool {
         let m = &ks.modifiers;
         if !m.platform || m.control || m.alt {
             return false;
@@ -1502,10 +1505,10 @@ impl CanvasView {
                     None => self.status = "Focus a terminal to change its text size".into(),
                 }
             }
-            ("w", false) if fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
-                if let Some(id) = fid {
-                    self.close_run_node(id);
-                }
+            // Asking keeps a maximized node as it is: only closing it leaves
+            // the full-window view (`close_node`). A run needs no core.
+            ("w", false) if self.hc.is_some() || fid.and_then(|id| self.node_index(id)).is_some_and(|i| self.source_node_of(&self.nodes[i]).is_some_and(|a| a.kind() == "run")) => {
+                self.close_key(held, cx);
             }
             (_, true) => return false,
             _ if self.hc.is_none() => return false,
@@ -1515,7 +1518,7 @@ impl CanvasView {
         true
     }
 
-    /// ⌘T, ⌘W, ⌘J, ⌘B: keys that need herdr-core.
+    /// ⌘T, ⌘J, ⌘B: keys that need herdr-core.
     fn handle_host_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         if self.maximized.is_some() {
             // Leave the full-window view before acting on the canvas.
@@ -1528,11 +1531,6 @@ impl CanvasView {
                 let c = self.camera.screen_to_world(point(w / 2., h / 2.));
                 let m = self.current_machine();
                 self.create_session(m, Some(point(c.x - 300., c.y - 200.)), cx);
-            }
-            "w" => {
-                let Some(ni) = focused else { return true };
-                self.node_menu = None;
-                self.close_node(self.nodes[ni].id, cx);
             }
             "j" => self.jump_to_next_attention(cx),
             "b" => {

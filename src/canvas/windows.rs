@@ -64,6 +64,7 @@ pub const KEYS: &[&[(&str, &[KeyRow])]] = &[
             (&["⌘T"], "New terminal"),
             (&["⌘=", "⌘−"], "Text size (⌘0 resets)"),
             (&["⌘W"], "Close · archive card"),
+            (&["⌘W", "⌘W"], "Close a running program"),
             (&["⌘M"], "Minimize"),
             (&["⌘↩"], "Maximize"),
             (&["⌘⇧M"], "Minimize workers"),

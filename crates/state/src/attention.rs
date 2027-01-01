@@ -90,15 +90,21 @@ pub struct Facts {
 
 const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh"];
 
+/// How the app starts the host user's own login shell, whatever it is
+/// (`sh -c` `exec`s it, so the foreground becomes `<shell> -l`).
+pub const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"];
+
 /// The terminal's foreground is a bare shell: `foreground.pid == pid`, its
 /// argv is the terminal's own, and its name is a shell (after a leading
 /// `-`). hc's OSC 7577 launcher is also a root zsh with that pid until it
-/// `exec`s, but its argv differs.
+/// `exec`s, but its argv differs. A terminal started as [`LOGIN_SHELL`]
+/// counts `<shell> -l` (what it `exec`s) as its own argv too.
 pub fn is_bare_shell(t: &TerminalInfo) -> bool {
     let Some(fg) = &t.foreground else { return false };
     let name = fg.name.strip_prefix('-').unwrap_or(&fg.name);
     let name = name.rsplit('/').next().unwrap_or(name);
-    t.pid == Some(fg.pid) && fg.argv == t.argv && SHELLS.contains(&name)
+    let own = fg.argv == t.argv || (t.argv == LOGIN_SHELL && matches!(fg.argv.as_slice(), [_, l] if l == "-l"));
+    t.pid == Some(fg.pid) && own && SHELLS.contains(&name)
 }
 
 /// Which signal on `t`'s own record says it is blocked, if any: hc's OSC
@@ -711,6 +717,25 @@ mod tests {
         assert!(!is_bare_shell(&t), "a program in the shell");
         t.foreground.as_mut().unwrap().pid = 5;
         t.foreground.as_mut().unwrap().name = "claude".into();
+        assert!(!is_bare_shell(&t));
+        // The app's login-shell wrapper, once it has `exec`ed the user's
+        // shell: the foreground is `<shell> -l` with the terminal's pid.
+        t.argv = LOGIN_SHELL.iter().map(|s| s.to_string()).collect();
+        let fg = t.foreground.as_mut().unwrap();
+        (fg.pid, fg.name, fg.argv) = (5, "zsh".into(), vec!["/bin/zsh".into(), "-l".into()]);
+        assert!(is_bare_shell(&t));
+        // Before it `exec`s (still `sh -c`), the same as its own argv.
+        let fg = t.foreground.as_mut().unwrap();
+        (fg.name, fg.argv) = ("sh".into(), t.argv.clone());
+        assert!(is_bare_shell(&t));
+        // Under the wrapper, a shell running a command is not bare.
+        let fg = t.foreground.as_mut().unwrap();
+        (fg.name, fg.argv) = ("zsh".into(), vec!["/bin/zsh".into(), "-lic".into(), "exec \"$1\" __resume".into()]);
+        assert!(!is_bare_shell(&t));
+        // Nor is another root's `<shell> -l` foreground.
+        t.argv = vec!["/bin/sh".into(), "-c".into(), "something else".into()];
+        let fg = t.foreground.as_mut().unwrap();
+        fg.argv = vec!["/bin/zsh".into(), "-l".into()];
         assert!(!is_bare_shell(&t));
     }
 
