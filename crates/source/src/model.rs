@@ -824,6 +824,17 @@ impl Model {
     /// read it).
     pub fn prune_history(&mut self, before: f64) {
         self.history.retain(|_, h| h.is_running() || h.started() >= before);
+        for k in self.prunable_runs(before) {
+            self.runs.remove(&k);
+            self.traces.remove(&k);
+            self.events.remove(&k);
+        }
+    }
+
+    /// The finished runs [`Model::prune_history`] would drop: past the cut,
+    /// not an agent's newest, and without a kept trace (a `run:<id>` join
+    /// just fetched it; bounded by [`TRACED_RUNS`]).
+    pub fn prunable_runs(&self, before: f64) -> Vec<String> {
         let mut newest: BTreeMap<&str, (f64, &str)> = BTreeMap::new();
         for r in self.runs.values().filter(|r| !r.is_running()) {
             let e = newest.entry(r.agent.as_str()).or_insert((r.started(), r.id.as_str()));
@@ -832,17 +843,17 @@ impl Model {
             }
         }
         let keep: std::collections::BTreeSet<String> = newest.values().map(|(_, id)| id.to_string()).collect();
-        let gone: Vec<String> = self
-            .runs
+        self.runs
             .values()
-            .filter(|r| !r.is_running() && r.started() < before && r.ended_at.as_ref().and_then(Number::as_f64).is_none_or(|e| e < before) && !keep.contains(&r.id))
+            .filter(|r| {
+                !r.is_running()
+                    && r.started() < before
+                    && r.ended_at.as_ref().and_then(Number::as_f64).is_none_or(|e| e < before)
+                    && !keep.contains(&r.id)
+                    && !self.traces.get(&r.id).is_some_and(|t| t.kept)
+            })
             .map(|r| r.id.clone())
-            .collect();
-        for k in gone {
-            self.runs.remove(&k);
-            self.traces.remove(&k);
-            self.events.remove(&k);
-        }
+            .collect()
     }
 
     /// An agent's history, oldest first.
@@ -1248,6 +1259,29 @@ mod tests {
         // run_removed drops the row and the trace.
         m.remove_run("c");
         assert!(!m.history.contains_key("run/c") && m.trace_of("c").is_none());
+    }
+
+    #[test]
+    fn prune_keeps_a_run_a_join_just_fetched() {
+        let run = |id: &str, started: u64| Run {
+            id: format!("run/{id}"),
+            run_id: id.into(),
+            agent: "x".into(),
+            outcome: "succeeded".into(),
+            started_at: Some(started.into()),
+            ended_at: Some((started + 1).into()),
+            ..Run::default()
+        };
+        let mut m = Model::default();
+        m.upsert_run(run("newer", 5000));
+        m.upsert_run(run("old", 10)); // past the cut, not the agent's newest
+        m.upsert_run(run("other", 20));
+        m.set_backlog("old", vec![Event { seq: Some(1), kind: "turn".into(), turn: Some(2), ..Event::default() }]);
+        assert_eq!(m.prunable_runs(1000.0), ["run/other"]);
+        m.prune_history(1000.0);
+        assert!(m.runs.contains_key("run/old") && m.runs.contains_key("run/newer") && !m.runs.contains_key("run/other"));
+        assert_eq!(m.trace_of("old").unwrap().turns, 2);
+        assert_eq!(m.events_of("old").len(), 1);
     }
 
     #[test]
