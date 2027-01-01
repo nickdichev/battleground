@@ -251,11 +251,14 @@ impl CanvasView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(side_fold_gap())
-                            .child(side_glyph(div().size(px(6.)).rounded_full().bg(if ok { rgb(theme::t().ok) } else { rgb(theme::t().err) })))
+                            // Once sampled, the rings take the fold and glyph columns (ending at
+                            // the glyph's right edge); until then, or while it can't be used, the dot.
+                            .children(match self.machine_meter(&m).filter(|_| ok) {
+                                Some(meter) => vec![div().flex_none().w(px(SIDE_FOLD_W + 8. + SIDE_GLYPH_W)).flex().justify_end().child(meter)],
+                                None => vec![side_fold_gap(), side_glyph(div().size(px(6.)).rounded_full().bg(if ok { rgb(theme::t().ok) } else { rgb(theme::t().err) }))],
+                            })
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if picked { text } else { soft }).child(name))
                             .children(word.map(|w| div().text_color(rgb(theme::t().err)).child(w)))
-                            .children(if word.is_none() { self.machine_meter(&m) } else { None })
                             .when(usable, |d| d.child(self.new_terminals_pill(&m, &dest, group_name.clone(), cx)))
                             .when(usable, |d| {
                                 d.child(Chip::new("+", theme::c(theme::t().text_faint), Look::Button).build().on_mouse_down(

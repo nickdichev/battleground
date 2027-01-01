@@ -471,6 +471,12 @@ impl CanvasView {
             .into_any_element()
     }
 
+    /// Room for a row's ⋯ and × on a row that has neither (the Inbox), so the
+    /// counts beside it line up with the rows that have them.
+    pub(super) fn side_row_actions_gap() -> AnyElement {
+        div().flex().flex_none().gap(px(2.)).opacity(0.).child(IconButton::new("⋯").build()).child(IconButton::new("×").tone(Tone::Danger).build()).into_any_element()
+    }
+
     /// The new name being typed into a row, with its caret, if this row is
     /// being renamed.
     pub(super) fn side_rename_field(&self, item: &SideItem) -> Option<AnyElement> {

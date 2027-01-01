@@ -2574,6 +2574,49 @@ impl CanvasView {
                 eprintln!("machine unreachable: sampled {} · reason {:?}", self.board.stats.contains_key(&gone), self.unsampled_reason(&gone));
                 None
             }
+            // The sidebar's machine rings, lined up whatever the names: faked
+            // machines and samples (calm, busy, full, no disk), and the Inbox
+            // row's count in the projects' column.
+            ("rings", 0) => {
+                self.show_minimap = false;
+                self.create_project("alpha".into(), cx);
+                self.create_session(battleground_hcclient::Machine::Local, None, cx);
+                Some(("start", 2500))
+            }
+            ("rings", 1) => {
+                use battleground_hcclient::{Compat, Link, Machine, MachineInfo};
+                let fake = [("local", 0.12, 0.45, Some(0.3)), ("devbox", 0.55, 0.78, Some(0.62)), ("a-much-longer-name", 0.97, 0.93, Some(0.95)), ("nas", 0.02, 0.2, None)];
+                for (name, cpu, mem, disk) in fake {
+                    let m = if name == "local" {
+                        Machine::Local
+                    } else {
+                        let info = MachineInfo {
+                            name: name.into(),
+                            host: name.into(),
+                            id: String::new(),
+                            version: String::new(),
+                            compat: Compat::Ok,
+                            link: Link::Connected,
+                            target: name.into(),
+                            via: false,
+                            session: None,
+                            temporary: false,
+                        };
+                        self.machines.insert(name.into(), hosts::MachineRow { info: Some(info), ..Default::default() });
+                        Machine::named(name)
+                    };
+                    let gb = 1u64 << 30;
+                    let frac = |f: f64| ((f * 100.) as u64 * gb / 100, gb);
+                    let st = self.board.stats.entry(m).or_default();
+                    st.cpu = [cpu * 0.6, cpu].into_iter().collect();
+                    st.mem = Some(frac(mem));
+                    st.disk = disk.map(frac);
+                    st.ncpu = 8;
+                    st.os = "Linux".into();
+                }
+                Some(("rings", 400))
+            }
+            ("rings", 2) => None,
             // Folding and moving the sidebar's levels: a workspace opened to
             // what is in it, sections and an agent group folded, a section
             // moved, a section's menu, a terminal dropped on the Inbox and a
