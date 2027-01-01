@@ -113,6 +113,22 @@ pub fn term_font() -> Font {
     .clone()
 }
 
+/// Sets an element's font to the terminal font and its fallbacks, for the
+/// source nodes (fleet, desk, deploys, machines, prefs, settings). Weight and
+/// style are left alone. It reads `term_font()`, so nodes and terminals agree;
+/// a changed `font` needs a restart for both.
+pub trait Mono: gpui::Styled + Sized {
+    fn mono(mut self) -> Self {
+        let f = term_font();
+        let st = self.text_style();
+        st.font_family = Some(f.family);
+        st.font_features = Some(f.features);
+        st.font_fallbacks = f.fallbacks;
+        self
+    }
+}
+impl<T: gpui::Styled> Mono for T {}
+
 /// An OSC 8 hyperlink on screen: cells `start..end` of visible row `row`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {

@@ -16,7 +16,7 @@ use super::fleet::{self, FAR, Level, NEAR, level};
 use super::{CanvasView, STATUS_H};
 use crate::theme::Tone;
 
-pub const MONO: &str = "Menlo";
+use crate::terminal::Mono as _;
 
 /// The fleet's names for the app's colour tokens (`theme.rs`), read from the scheme on screen.
 pub mod pal {
@@ -175,7 +175,7 @@ fn chip(t: impl Into<String>, color: Hsla, fs: f32) -> gpui::Div {
         .border_1()
         .border_color(c(pal::line()))
         .bg(c(pal::panel2()))
-        .font_family(MONO)
+        .mono()
         .text_size(px(fs))
         .text_color(color)
         .whitespace_nowrap()
@@ -231,7 +231,7 @@ impl CanvasView {
                 .items_center()
                 .gap(px(4.))
                 .overflow_hidden()
-                .font_family(MONO)
+                .mono()
                 .text_size(px(10.))
                 .text_color(c(pal::faint()))
                 .child(div().flex_1().min_w_0().truncate().child(format!("{} · not listed", crate::remote::clean(&n.title))))
@@ -262,7 +262,7 @@ impl CanvasView {
                             .rounded(px(8.))
                             .bg(c(pal::fail()))
                             .text_color(c(crate::theme::t().on_color))
-                            .font_family(MONO)
+                            .mono()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(9.5))
                             .line_height(px(15.))
@@ -334,7 +334,7 @@ impl CanvasView {
                     .gap(px(6.))
                     .h(px(15.))
                     .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 8.))
-                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(11.)).text_color(c(pal::text())).child(a.name.clone())),
+                    .child(div().flex_1().min_w_0().truncate().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(11.)).text_color(c(pal::text())).child(a.name.clone())),
             )
             .child(strip_canvas(a.strip24.clone(), 132., 16., 3.))
     }
@@ -342,7 +342,7 @@ impl CanvasView {
     fn agent_card(&self, addr: &NodeAddr, a: &AgentViz, attn: bool, focused: bool, k: f32, cx: &mut Context<Self>) -> gpui::Div {
         let border = Self::agent_border(a, attn, focused);
         let s = |v: f32| px(v * k);
-        let mono = |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * k)).text_color(c(col)).whitespace_nowrap();
+        let mono = |fs: f32, col: u32| div().mono().text_size(px(fs * k)).text_color(c(col)).whitespace_nowrap();
         let inner = 238. * k;
         let foot_row = |l: gpui::Div, r: gpui::Div| div().flex().justify_between().gap(s(8.)).child(l.min_w_0().truncate()).child(r.flex_none());
         let footer: gpui::Div = match &a.live {
@@ -403,7 +403,7 @@ impl CanvasView {
                     .gap(s(7.))
                     .h(s(18.))
                     .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 9. * k))
-                    .child(div().flex_1().min_w_0().truncate().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(12.5 * k)).text_color(c(pal::text())).child(a.name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(12.5 * k)).text_color(c(pal::text())).child(a.name.clone()))
                     .child(chip(a.trigger.clone(), c(pal::dim()), 11. * k).flex_shrink_0().max_w(px(120. * k)).truncate()),
             )
             .child(div().mt(s(8.)).child(strip_canvas(a.strip24.clone(), inner, 30. * k, 5. * k)))
@@ -432,7 +432,7 @@ impl CanvasView {
                     .mt(s(8.))
                     .flex()
                     .gap(px(2.))
-                    .child(div().w(s(12.)).flex().flex_col().gap(px(2.)).children(a.heat_days.iter().map(|d| div().h(px(cell)).flex().items_center().font_family(MONO).text_size(px((cell + 1.5).min(9.5 * k))).text_color(c(pal::faint())).child(d.to_string()))))
+                    .child(div().w(s(12.)).flex().flex_col().gap(px(2.)).children(a.heat_days.iter().map(|d| div().h(px(cell)).flex().items_center().mono().text_size(px((cell + 1.5).min(9.5 * k))).text_color(c(pal::faint())).child(d.to_string()))))
                     .child(heat_canvas(a.heat.clone(), a.heat_now, cell, 2.)),
             )
     }
@@ -476,7 +476,7 @@ impl CanvasView {
                     .flex()
                     .items_center()
                     .gap(px(10. * z))
-                    .font_family(MONO)
+                    .mono()
                     .text_size(px((13. * z).max(9.)))
                     .overflow_hidden()
                     // What it is, its filter as chips, what needs you; the
@@ -492,7 +492,7 @@ impl CanvasView {
                 region = region.child(kpi_row(k, z));
             }
             if let Some(e) = &w.empty {
-                region = region.child(div().px(px(14. * z)).pt(px(20. * z)).font_family(MONO).text_size(px(13. * z)).text_color(c(pal::faint())).child(e.clone()));
+                region = region.child(div().px(px(14. * z)).pt(px(20. * z)).mono().text_size(px(13. * z)).text_color(c(pal::faint())).child(e.clone()));
             }
             // The corner's grip (the canvas's mouse-down starts the resize).
             region = region.child(super::grip(z));
@@ -521,7 +521,7 @@ impl CanvasView {
                                 .bg(c(pal::canvas()))
                                 .flex()
                                 .gap(px(6.))
-                                .font_family(MONO)
+                                .mono()
                                 .text_size(px(fs))
                                 .whitespace_nowrap()
                                 .child(div().text_color(accent).child(cb.label.clone()))
@@ -542,7 +542,7 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col)).whitespace_nowrap();
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col)).whitespace_nowrap();
         let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
         if addr.kind() == "item" {
             return self.item_body(i, cx);
@@ -620,7 +620,7 @@ impl CanvasView {
                     .gap(u(8.))
                     .h(u(22.))
                     .child(dot(st, 9. * z))
-                    .child(div().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(14. * z)).text_color(c(pal::text())).whitespace_nowrap().child(r.agent.clone()))
+                    .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(14. * z)).text_color(c(pal::text())).whitespace_nowrap().child(r.agent.clone()))
                     .child(chip(format!("run {}", fleet::short_run(&r.id)), c(pal::dim()), 11. * z))
                     .child(outcome_chip),
             )
@@ -642,7 +642,7 @@ impl CanvasView {
 
         // Right: meters, actions, the command, the note.
         let meter = |k: &str, v: AnyElement| div().flex_1().min_w_0().bg(c(pal::panel2())).rounded(u(8.)).px(u(10.)).py(u(7.)).child(mono(10.5, pal::dim()).child(k.to_string())).child(v);
-        let big = move |t: String, col: Hsla| div().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(17. * z)).text_color(col).whitespace_nowrap().child(t);
+        let big = move |t: String, col: Hsla| div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(17. * z)).text_color(col).whitespace_nowrap().child(t);
         let bar_col = if pct > 0.8 { pal::timeout() } else { pal::run() };
         let elapsed_meter = div()
             .bg(c(pal::panel2()))
@@ -750,7 +750,7 @@ impl CanvasView {
             .child(div().mt(u(2.)).flex().gap(u(8.)).children(acts))
             .when(!held_acts.is_empty(), |d| d.child(div().flex().items_center().gap(u(8.)).child(mono(11., pal::timeout()).child("not on an hc machine:")).children(held_acts)))
             .child(div().flex_none().bg(c(pal::term())).border_1().border_color(c(pal::line())).rounded(u(8.)).px(u(11.)).py(u(8.)).flex().flex_col().gap(u(3.)).overflow_hidden().children(term_lines))
-            .child(div().font_family(MONO).text_size(px(10.5 * z)).text_color(c(pal::faint())).child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."));
+            .child(div().mono().text_size(px(10.5 * z)).text_color(c(pal::faint())).child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."));
         div()
             .flex_1()
             .w_full()
@@ -815,7 +815,7 @@ impl CanvasView {
                                     .items_center()
                                     .gap(px(5.))
                                     .child(dot(if attn { State::NeedsYou } else { a.state }, 7.))
-                                    .child(div().min_w_0().truncate().font_family(MONO).text_size(px(10.5)).text_color(c(pal::dim())).child(short_name(&a.name, clustered.contains(&ai)))),
+                                    .child(div().min_w_0().truncate().mono().text_size(px(10.5)).text_color(c(pal::dim())).child(short_name(&a.name, clustered.contains(&ai)))),
                             )
                             .child(strip_canvas(a.strip12.clone(), seg_w - 12., 12., 2.))
                             .on_mouse_down(
@@ -840,7 +840,7 @@ impl CanvasView {
             .flex()
             .items_center()
             .gap(px(12.))
-            .font_family(MONO)
+            .mono()
             .text_size(px(11.5))
             .whitespace_nowrap()
             .child(div().text_color(c(pal::run())).child(format!("● {live} live")))
@@ -913,7 +913,7 @@ impl CanvasView {
             .flex()
             .items_center()
             .gap(px(10.))
-            .font_family(MONO)
+            .mono()
             .text_size(px(11.))
             .whitespace_nowrap()
             .cursor_pointer()
@@ -986,13 +986,13 @@ impl CanvasView {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .font_family(MONO)
+                            .mono()
                             .text_size(px(12.))
                             .child(dot(State::NeedsYou, 9.))
                             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::text())).truncate().child(t.head.clone().unwrap_or_else(|| format!("{} {}", t.agent, t.class.word()))))
                             .child(div().flex_none().text_color(c(pal::faint())).child(if ago < 5 { "just now".to_string() } else { format!("{ago}s ago") })),
                     )
-                    .child(div().mt(px(3.)).mb(px(8.)).font_family(MONO).text_size(px(11.)).text_color(c(pal::dim())).truncate().child(crate::remote::clean(&t.line)))
+                    .child(div().mt(px(3.)).mb(px(8.)).mono().text_size(px(11.)).text_color(c(pal::dim())).truncate().child(crate::remote::clean(&t.line)))
                     .when(t.run.kind() != "run", |el| {
                         let (o, d) = (t.run.clone(), t.run.clone());
                         el.child(
@@ -1091,8 +1091,8 @@ fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
             .px(px(12. * z))
             .py(px(6. * z))
             .overflow_hidden()
-            .child(div().font_family(MONO).text_size(px(11. * z)).text_color(c(pal::dim())).whitespace_nowrap().child(label))
-            .child(div().font_family(MONO).font_weight(FontWeight::SEMIBOLD).text_size(px(22. * z)).line_height(px(26. * z)).text_color(c(col)).whitespace_nowrap().child(value))
+            .child(div().mono().text_size(px(11. * z)).text_color(c(pal::dim())).whitespace_nowrap().child(label))
+            .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(22. * z)).line_height(px(26. * z)).text_color(c(col)).whitespace_nowrap().child(value))
     }))
 }
 
@@ -1105,7 +1105,7 @@ fn chevron(glyph: &'static str) -> gpui::Div {
         .flex_none()
         .px(px(5.))
         .rounded(px(4.))
-        .font_family(MONO)
+        .mono()
         .text_size(px(12.))
         .text_color(c(pal::dim()))
         .cursor_pointer()

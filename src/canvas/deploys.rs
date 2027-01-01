@@ -29,7 +29,8 @@ use battleground_source::{DeployRecord, Deployment, NodeAddr, Promotion, Request
 use serde_json::json;
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 
-use super::fleetviz::{MONO, pal};
+use super::fleetviz::pal;
+use crate::terminal::Mono as _;
 use super::{CanvasView, Node};
 use crate::theme::Tone;
 
@@ -220,7 +221,7 @@ impl CanvasView {
     /// A deploy node's body: a target's status card or a deployment's steps.
     pub(super) fn deploy_body(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let Some((addr, m)) = self.deploy_of(&self.nodes[i]) else {
             return div().flex_1().p(px(14. * z)).child(mono(12., pal::dim()).child("no longer in the source's snapshot")).into_any_element();
         };
@@ -234,10 +235,10 @@ impl CanvasView {
     fn target_body(&self, addr: &NodeAddr, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
-        let chip = move |t: String, col: Hsla| div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).font_family(MONO).border_1().border_color(col.opacity(0.6)).text_color(col).child(t);
+        let chip = move |t: String, col: Hsla| div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).mono().border_1().border_color(col.opacity(0.6)).text_color(col).child(t);
         let row = move |k: &str, v: String, col: u32| div().flex().gap(u(8.)).child(mono(11.5, pal::faint()).flex_none().w(u(78.)).child(k.to_string())).child(mono(11.5, col).flex_1().min_w_0().truncate().child(v));
 
         // Chips: environment, freshness, a legacy owner, the fence.
@@ -301,7 +302,7 @@ impl CanvasView {
     fn stepper(&self, addr: &NodeAddr, m: &battleground_source::Model, t: &Target, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let requests = m.requests_of(&t.name);
         let candidate = requests.iter().find(|r| r.request_kind == "candidate");
@@ -405,7 +406,7 @@ impl CanvasView {
     fn request_list(&self, requests: &[&Request]) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let now = now_secs();
         let lines: Vec<AnyElement> = requests
             .iter()
@@ -436,7 +437,7 @@ impl CanvasView {
     fn deployment_body(&self, addr: &NodeAddr, d: &Deployment, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
         let state_col = c(deployment_tone(d).token());
@@ -444,7 +445,7 @@ impl CanvasView {
             .flex()
             .gap(u(8.))
             .items_center()
-            .child(div().flex_none().px(u(6.)).rounded(u(4.)).border_1().border_color(state_col.opacity(0.7)).text_color(state_col).font_family(MONO).text_size(px(11. * z)).child(d.state.clone()))
+            .child(div().flex_none().px(u(6.)).rounded(u(4.)).border_1().border_color(state_col.opacity(0.7)).text_color(state_col).mono().text_size(px(11. * z)).child(d.state.clone()))
             .child(mono(11.5, pal::dim()).flex_1().min_w_0().truncate().child(clean(&format!("{} · asked by {}", d.commit.as_deref().map(short).unwrap_or("—"), d.requested_by_id.as_deref().unwrap_or("?")))));
         let steps: Vec<AnyElement> = d
             .steps

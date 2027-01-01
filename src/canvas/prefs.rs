@@ -13,7 +13,8 @@ use battleground_config::settings::{Kind, Setting, Value};
 use gpui::{AnyElement, ClipboardItem, Context, MouseButton, MouseDownEvent, div, prelude::*, px};
 
 use super::CanvasView;
-use super::fleetviz::{MONO, pal};
+use super::fleetviz::pal;
+use crate::terminal::Mono as _;
 use super::settings::{button, c, switch};
 use super::writes;
 use crate::settings as cfg;
@@ -190,7 +191,7 @@ impl CanvasView {
     /// Settings' rows for the config: a section per heading, then what was
     /// changed here and the file's problems.
     pub(super) fn config_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let section = |t: String| div().pt(px(10.)).pb(px(4.)).text_size(px(10.5)).text_color(c(pal::faint())).font_family(MONO).child(t);
+        let section = |t: String| div().pt(px(10.)).pb(px(4.)).text_size(px(10.5)).text_color(c(pal::faint())).mono().child(t);
         let mut out = Vec::new();
         let mut heading = "";
         for s in battleground_config::SETTINGS {
@@ -207,7 +208,7 @@ impl CanvasView {
             div()
                 .text_size(px(11.))
                 .text_color(c(pal::dim()))
-                .font_family(MONO)
+                .mono()
                 .truncate()
                 .child(cfg::file().path.display().to_string())
                 .into_any_element(),
@@ -316,7 +317,7 @@ impl CanvasView {
                     .items_center()
                     .gap(px(4.))
                     .child(stepper("−", -1., cx))
-                    .child(div().min_w(px(44.)).text_center().font_family(MONO).child(value.show()))
+                    .child(div().min_w(px(44.)).text_center().mono().child(value.show()))
                     .child(stepper("+", 1., cx))
                     .into_any_element()
             }
@@ -324,7 +325,7 @@ impl CanvasView {
                 .flex_none()
                 .max_w(px(170.))
                 .truncate()
-                .font_family(MONO)
+                .mono()
                 .text_size(px(11.))
                 .text_color(c(pal::dim()))
                 .child(if value == Value::Text(String::new()) { "—".to_string() } else { value.show() })
