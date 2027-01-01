@@ -262,6 +262,7 @@ last writer wins, no compare-and-swap; `key=` removes a key.
 | `bg.seen` | the `since_ms` of the `done` the user saw | the app, `bgr seen` |
 | `bg.decl` | `{"v":1,"want":"wait","msg":"CI run 123","ms":1766…,"until_ms":1766…,"pid":48213,"turn":1}` | `bgr need-user`, `bgr waiting` |
 | `bg.restore` | `{"v":1,"argv":["claude","--resume","…"],"cwd":"/src/x","pid":48213}` | `bgr hook` (fallback only), `bgr on-restart` |
+| `bg.project` | the id of the project whose canvas shows T (a region on the app computer's core); absent in the Inbox. `bgr whoami` prints it as `project`, so an agent on a machine that can't read the app computer's core still knows its project | the app, kept in step with where T's node is |
 
 - `bg.hook.ms` is **when (state, kind, msg) last changed**, like hc's
   `status_ms`. `report_hook` reads the terminal first and writes nothing when

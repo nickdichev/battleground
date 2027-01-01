@@ -83,6 +83,7 @@ pub fn terminal_json(t: &TerminalInfo, a: &Attention, unread: u32) -> Value {
         "id": addr(&t.addr),
         "name": name_of(t),
         "role": label(t, "bg.role"),
+        "project": label(t, battleground_state::labels::PROJECT),
         "tags": tags_of(t),
         "parent": parent_of(t),
         "command": clean(&t.argv.join(" ")),

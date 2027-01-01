@@ -140,6 +140,47 @@ impl CanvasView {
         }
     }
 
+    /// Keep each live terminal's `bg.project` label (the project's id;
+    /// removed in the Inbox) the project its node is shown in, so an agent
+    /// finds its project with `bgr whoami`, also on a machine that can't
+    /// read this computer's core. Only from the state as read (the canvas
+    /// shown before it, or while reconnecting, may not say where nodes are).
+    pub(super) fn label_projects(&mut self, cx: &mut Context<Self>) {
+        let (Some(c), Some(_)) = (self.hc.clone(), self.state.as_ref()) else { return };
+        let now = Instant::now();
+        // (terminal, wanted label, already so)
+        let all: Vec<(battleground_hcclient::Addr, String, bool)> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.held(now))
+            .filter_map(|n| {
+                let a = n.addr.as_ref()?;
+                let t = self.records.get(a).filter(|t| t.is_live())?;
+                let want = n.project.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+                let have = t.labels.get(st::labels::PROJECT).map(String::as_str).unwrap_or("");
+                Some((a.clone(), want.clone(), have == want))
+            })
+            .collect();
+        // Settled or gone: forgotten.
+        let records = &self.records;
+        self.project_labels.retain(|a, _| records.contains_key(a) && !all.iter().any(|(b, _, ok)| b == a && *ok));
+        let want: Vec<_> = all.into_iter().filter(|(a, w, ok)| !ok && self.project_labels.get(a) != Some(w)).map(|(a, w, _)| (a, w)).collect();
+        for (a, want) in want {
+            self.project_labels.insert(a.clone(), want.clone());
+            let labels = std::collections::BTreeMap::from([(st::labels::PROJECT.to_string(), want)]);
+            let (c, a2) = (c.clone(), a.clone());
+            let lanes = [writes::terminal_lane(&a)];
+            self.run_write(cx, format!("labelling {a}'s project"), &lanes, async move { c.label(&a2, &labels).await }, move |v, r, _| {
+                if let Ok(labels) = r
+                    && let Some(t) = v.records.get_mut(&a)
+                {
+                    t.labels = labels;
+                }
+                // On an error the entry stays: not retried until the project changes.
+            });
+        }
+    }
+
     /// `project` and `cameras` from `bg-view` (the camera there is the
     /// project's on screen).
     pub(super) fn apply_project_view(&mut self, view: &Value) {

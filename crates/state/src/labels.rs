@@ -14,6 +14,10 @@ pub const TURN: &str = "bg.turn";
 pub const SEEN: &str = "bg.seen";
 pub const DECL: &str = "bg.decl";
 pub const RESTORE: &str = "bg.restore";
+/// `bg.project`: the id of the project whose canvas shows the terminal (on
+/// the app computer's core); absent in the Inbox. The app writes it, so an
+/// agent on a machine that can't read that core still knows its project.
+pub const PROJECT: &str = "bg.project";
 
 /// `bg.hook`: what the hooks last said. `ms` is when (state, kind, msg)
 /// last changed.
