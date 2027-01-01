@@ -15,7 +15,9 @@ use super::sideorder::{self, Carry, SideDrag};
 use super::{CanvasView, STATUS_H, attention, hosts};
 use crate::camera::{Camera, CameraFlight};
 use crate::theme;
+use crate::ui::chip::{Chip, Look};
 use crate::ui::icon_button::{IconButton, Tone};
+use crate::ui::text::{TextSize, TextStyle as _};
 
 pub const SIDEBAR_W: f32 = 270.0;
 pub(super) const MINIMAP: (f32, f32) = (240., 160.);
@@ -176,7 +178,7 @@ impl CanvasView {
             .h(px(16.))
             .rounded(px(4.))
             .border_1()
-            .text_size(px(10.))
+            .text_style(TextSize::Tiny)
             .cursor_pointer()
             .when(locked, |d| d.border_color(rgb(t.accent)).bg(theme::c(t.accent).opacity(0.18)).text_color(rgb(t.accent)))
             .when(!locked, |d| d.border_color(theme::c(t.text_faint).opacity(0.6)).text_color(rgb(t.text_faint)).hover(|d| d.text_color(rgb(t.text)).border_color(rgb(t.text_dim))))
@@ -214,18 +216,6 @@ impl CanvasView {
         self.side_order.sort("machines", &mut rows, |r| key(&r.0));
         let shown: sideorder::Shown = Rc::new(rows.iter().map(|r| key(&r.0)).collect());
         let mut out = Vec::new();
-        // Text buttons: dim until the pointer is on them.
-        let chip = |label: String, color: u32| {
-            div()
-                .flex_none()
-                .px_1()
-                .rounded(px(4.))
-                .text_size(px(11.))
-                .text_color(rgb(color))
-                .cursor_pointer()
-                .hover(|d| d.text_color(rgb(theme::t().text)).bg(rgb(theme::t().border)))
-                .child(label)
-        };
         // Where ⌘T and new agents go now (its row shows the ⌘T pill).
         let dest = self.current_machine();
         for (m, name, word, problem) in rows {
@@ -268,7 +258,7 @@ impl CanvasView {
                             .children(if word.is_none() { self.machine_meter(&m) } else { None })
                             .when(usable, |d| d.child(self.new_terminals_pill(&m, &dest, group_name.clone(), cx)))
                             .when(usable, |d| {
-                                d.child(chip("+".into(), theme::t().text_faint).on_mouse_down(
+                                d.child(Chip::new("+", theme::c(theme::t().text_faint), Look::Button).build().on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                         v.new_terminal_on(new_on.clone(), cx);
@@ -279,7 +269,7 @@ impl CanvasView {
                             })
                             .when(offered > 0, |d| {
                                 let m = m.clone();
-                                d.child(chip(format!("⟲ resume all ({offered})"), theme::t().ok).on_mouse_down(
+                                d.child(Chip::new(format!("⟲ resume all ({offered})"), theme::c(theme::t().ok), Look::Button).build().on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                         v.resume_all(m.clone(), cx);
@@ -290,13 +280,13 @@ impl CanvasView {
                             })
                             .child(actions),
                     )
-                    .children(problem.map(|p| div().pl(px(SIDE_ROW_TEXT)).text_size(px(11.)).text_color(dim).child(p)))
+                    .children(problem.map(|p| div().pl(px(SIDE_ROW_TEXT)).text_style(TextSize::Small).text_color(dim).child(p)))
                     .into_any_element(),
             );
         }
         // A broken config file stays in view (status lines come and go).
         if let Some(note) = &self.config_note {
-            out.push(side_note().text_size(px(11.)).text_color(rgb(theme::t().warn)).child(format!("config: {note}")).into_any_element());
+            out.push(side_note().text_style(TextSize::Small).text_color(rgb(theme::t().warn)).child(format!("config: {note}")).into_any_element());
         }
         out
     }
@@ -372,7 +362,7 @@ impl CanvasView {
                 .bg(rgb(theme::t().panel))
                 .border_r_1()
                 .border_color(rgb(theme::t().border))
-                .text_size(px(12.))
+                .text_style(TextSize::Body)
                 .pb(px(12.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -470,7 +460,7 @@ impl CanvasView {
             self.side_order.sort("ws_members", &mut members, |m| m.1.clone());
             let shown: sideorder::Shown = Rc::new(members.iter().map(|m| m.1.clone()).collect());
             if members.is_empty() {
-                out.push(div().pl(px(SIDE_TEXT_X + SIDE_INDENT)).py(px(2.)).text_size(px(11.)).text_color(dim).child("Empty · drop a terminal here").into_any_element());
+                out.push(div().pl(px(SIDE_TEXT_X + SIDE_INDENT)).py(px(2.)).text_style(TextSize::Small).text_color(dim).child("Empty · drop a terminal here").into_any_element());
             }
             for (node, key, name, color) in members {
                 let focused = self.focused_node == Some(node);
@@ -481,7 +471,7 @@ impl CanvasView {
                     .gap_2()
                     // One step in from its workspace.
                     .pl(px(2. + SIDE_INDENT))
-                    .text_size(px(11.5))
+                    .text_style(TextSize::Meta)
                     .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
                     .child(side_fold_gap())
                     .child(side_glyph(div().size(px(5.)).rounded_full().bg(color)))
@@ -589,9 +579,9 @@ impl CanvasView {
                                 .children(
                                     row.elsewhere
                                         .clone()
-                                        .map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)),
+                                        .map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_style(TextSize::Tiny).text_color(dim).child(p)),
                                 )
-                                .children(row.role.clone().map(|r| div().flex_none().text_size(px(10.5)).text_color(hosts::role_color(&r).opacity(0.85)).child(r)))
+                                .children(row.role.clone().map(|r| div().flex_none().text_style(TextSize::Caption).text_color(hosts::role_color(&r).opacity(0.85)).child(r)))
                                 .child(
                                     div()
                                         .flex()
@@ -617,7 +607,7 @@ impl CanvasView {
                                 ),
                         )
                         .when(!row.detail.is_empty(), |d| {
-                            d.child(div().pl(px(SIDE_ROW_TEXT)).text_size(px(11.)).text_color(dim).overflow_hidden().whitespace_nowrap().child(row.detail.clone()))
+                            d.child(div().pl(px(SIDE_ROW_TEXT)).text_style(TextSize::Small).text_color(dim).overflow_hidden().whitespace_nowrap().child(row.detail.clone()))
                         })
                         .into_any_element(),
                 );
@@ -741,7 +731,7 @@ impl CanvasView {
                 .bg(rgb(theme::t().panel))
                 .border_1()
                 .border_color(rgb(theme::t().border))
-                .text_size(px(12.))
+                .text_style(TextSize::Body)
                 .text_color(rgb(theme::t().text))
                 .flex()
                 .flex_col()

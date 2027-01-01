@@ -19,6 +19,9 @@ use battleground_state::{Access, Attention, CardRef, CardView, NodeRef, RegionKe
 use crate::camera::{Camera, CameraFlight};
 use crate::terminal::{self, TerminalSession};
 use crate::theme;
+use crate::ui::chip::{Chip, Look};
+use crate::ui::icon_button::IconButton;
+use crate::ui::text::{TextSize, TextStyle as _};
 
 mod appearance;
 mod arrange;
@@ -1487,7 +1490,7 @@ impl CanvasView {
             .bg(r.color.opacity(if editable { 0.035 } else { 0.02 }))
             .border_1()
             .border_color(if selected { theme::c(theme::t().accent) } else { r.color.opacity(if editable { 0.22 } else { 0.1 }) })
-            .text_size(px(14. * z))
+            .text_scaled(TextSize::Head, z)
             .text_color(r.color.opacity(if editable { 0.75 } else { 0.45 }))
             .child(
                 // The label strip: drag it to move a workspace and what's in it.
@@ -1600,18 +1603,8 @@ impl CanvasView {
         let role = self.role_of(n);
         let tags = self.tags_of(n);
         let unread = n.addr.as_ref().and_then(|a| self.unread.get(a)).copied().unwrap_or(0);
-        // Flat chips: a state chip is its color's text on a faint wash of
-        // it; the rest are plain dim text.
-        let chip = move |text: String, color: Hsla, solid: bool| {
-            div()
-                .flex_none()
-                .px(px(if solid { 6. } else { 2. } * z))
-                .rounded(px(4. * z))
-                .when(solid, |d| d.bg(color.opacity(0.14)))
-                .text_size(px(11. * z))
-                .text_color(color)
-                .child(text)
-        };
+        // Flat chips (`ui::chip`): a state chip is its color's text on a faint
+        // wash of it; the rest are plain text.
         let minimized = n.minimized;
         let p = self.camera.world_to_screen(n.pos);
         let attn = self.attention_of(n).filter(|_| !self.parked.contains(&n.id)).cloned();
@@ -1668,7 +1661,7 @@ impl CanvasView {
             .border_1()
             .border_color(border)
             .overflow_hidden()
-            .text_size(px(13. * z))
+            .text_scaled(TextSize::Title, z)
             .text_color(rgb(theme::t().text))
             .flex()
             .flex_col()
@@ -1693,17 +1686,22 @@ impl CanvasView {
                             .text_color(if focused || needs_user { theme::c(theme::t().text) } else { theme::c(theme::t().text_dim) })
                             .child(title),
                     )
-                    .when(unread > 0, |d| d.child(chip(format!("✉ {unread}"), theme::c(theme::t().warn), true)))
-                    .children(attn_chip.map(|(t, c, solid)| chip(t, c, solid)))
+                    .when(unread > 0, |d| d.child(Chip::new(format!("✉ {unread}"), theme::c(theme::t().warn), Look::Wash).zoom(z).build()))
+                    .children(attn_chip.map(|(t, c, solid)| Chip::new(t, c, if solid { Look::Wash } else { Look::Plain }).zoom(z).build()))
                     .children(dismiss.map(|a| {
-                        chip("dismiss".into(), theme::c(theme::t().text_dim), false).cursor_pointer().hover(|d| d.text_color(rgb(theme::t().text))).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                v.dismiss_need_user(&a, cx);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        )
+                        Chip::new("dismiss", theme::c(theme::t().text_dim), Look::Plain)
+                            .zoom(z)
+                            .build()
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(rgb(theme::t().text)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.dismiss_need_user(&a, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                     }))
                     .children(resume.map(|a| {
                         let b = a.clone();
@@ -1711,7 +1709,7 @@ impl CanvasView {
                             .flex()
                             .flex_none()
                             .gap(px(4. * z))
-                            .child(chip("⟲ resume".into(), theme::c(theme::t().ok), true).cursor_pointer().on_mouse_down(
+                            .child(Chip::new("⟲ resume", theme::c(theme::t().ok), Look::Wash).zoom(z).build().cursor_pointer().on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                     v.resume(&a, true, cx);
@@ -1719,7 +1717,7 @@ impl CanvasView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(chip("×".into(), theme::c(theme::t().text_dim), false).cursor_pointer().hover(|d| d.text_color(rgb(theme::t().text))).on_mouse_down(
+                            .child(IconButton::new("×").scale(z).build().on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                     v.resume(&b, false, cx);
@@ -1728,9 +1726,9 @@ impl CanvasView {
                                 }),
                             ))
                     }))
-                    .children(role.map(|r| chip(r.clone(), hosts::role_color(&r), false)))
-                    .children(tags.into_iter().map(|t| chip(format!("#{t}"), theme::c(theme::t().text_faint), false)))
-                    .children(badge.map(|b| chip(b, if down.is_some() { theme::c(theme::t().err) } else { theme::c(theme::t().text_faint) }, false)))
+                    .children(role.map(|r| Chip::new(r.clone(), hosts::role_color(&r), Look::Plain).zoom(z).build()))
+                    .children(tags.into_iter().map(|t| Chip::new(format!("#{t}"), theme::c(theme::t().text_faint), Look::Plain).zoom(z).build()))
+                    .children(badge.map(|b| Chip::new(b, if down.is_some() { theme::c(theme::t().err) } else { theme::c(theme::t().text_faint) }, Look::Plain).zoom(z).build()))
                     .children(controls),
             )
             .children(lost.filter(|_| !minimized).map(|bytes| {
@@ -1740,7 +1738,7 @@ impl CanvasView {
                     .py(px(2. * z))
                     .bg(theme::c(theme::t().warn).opacity(0.14))
                     .text_color(rgb(theme::t().warn))
-                    .text_size(px(11. * z))
+                    .text_scaled(TextSize::Small, z)
                     .cursor_pointer()
                     .child(format!("⚠ the last {bytes} typed bytes may not have arrived · check before going on · click to dismiss"))
                     .on_mouse_down(
@@ -1755,10 +1753,12 @@ impl CanvasView {
                     )
             }))
             .children(down.filter(|_| !minimized).map(|w| {
-                div().flex_none().px(px(10. * z)).py(px(2. * z)).bg(theme::c(theme::t().err).opacity(0.1)).text_color(rgb(theme::t().err)).text_size(px(11. * z)).child(match w {
-                    "not answering" => "Not answering: typing is off until it answers again".to_string(),
-                    w => format!("{}: typing is off", capitalized(w)),
-                })
+                div().flex_none().px(px(10. * z)).py(px(2. * z)).bg(theme::c(theme::t().err).opacity(0.1)).text_color(rgb(theme::t().err)).text_scaled(TextSize::Small, z).child(
+                    match w {
+                        "not answering" => "Not answering: typing is off until it answers again".to_string(),
+                        w => format!("{}: typing is off", capitalized(w)),
+                    },
+                )
             }))
             .when(!minimized, |d| d.child(if down.is_some() { div().flex_1().w_full().flex().flex_col().opacity(0.4).child(body).into_any_element() } else { body }))
             .into_any_element()

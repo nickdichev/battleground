@@ -17,7 +17,9 @@ use super::{CanvasView, STATUS_H};
 use crate::theme::Tone;
 
 use crate::terminal::Mono as _;
+use crate::ui::chip::{Chip, Look};
 use crate::ui::icon_button::IconButton;
+use crate::ui::text::{TextSize, TextStyle as _};
 
 /// The fleet's names for the app's colour tokens (`theme.rs`), read from the scheme on screen.
 pub mod pal {
@@ -168,21 +170,6 @@ fn heat_canvas(cells: Vec<Option<Cell>>, now_i: usize, cell: f32, gap: f32) -> i
     .h(px(h))
 }
 
-fn chip(t: impl Into<String>, color: Hsla, fs: f32) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(px(fs * 0.55))
-        .rounded(px(fs * 0.45))
-        .border_1()
-        .border_color(c(pal::line()))
-        .bg(c(pal::panel2()))
-        .mono()
-        .text_size(px(fs))
-        .text_color(color)
-        .whitespace_nowrap()
-        .child(t.into())
-}
-
 /// `pr·backend` for `pr-review-backend` (a clustered name), else the name.
 fn short_name(name: &str, clustered: bool) -> String {
     match name.rsplit_once('-') {
@@ -233,7 +220,7 @@ impl CanvasView {
                 .gap(px(4.))
                 .overflow_hidden()
                 .mono()
-                .text_size(px(10.))
+                .text_style(TextSize::Tiny)
                 .text_color(c(pal::faint()))
                 .child(div().flex_1().min_w_0().truncate().child(format!("{} · not listed", crate::remote::clean(&n.title))))
                 .when(level(z) != Level::Far, |d| d.child(self.agent_menu_button(id, 12., cx)))
@@ -325,13 +312,9 @@ impl CanvasView {
             .gap(px(5.))
             .overflow_hidden()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(15.))
-                    .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 8.))
-                    .child(div().flex_1().min_w_0().truncate().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(11.)).text_color(c(pal::text())).child(a.name.clone())),
+                div().flex().items_center().gap(px(6.)).h(px(15.)).child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 8.)).child(
+                    div().flex_1().min_w_0().truncate().mono().font_weight(FontWeight::SEMIBOLD).text_style(TextSize::Small).text_color(c(pal::text())).child(a.name.clone()),
+                ),
             )
             .child(strip_canvas(a.strip24.clone(), 132., 16., 3.))
     }
@@ -339,7 +322,7 @@ impl CanvasView {
     fn agent_card(&self, addr: &NodeAddr, a: &AgentViz, attn: bool, focused: bool, k: f32, cx: &mut Context<Self>) -> gpui::Div {
         let border = Self::agent_border(a, attn, focused);
         let s = |v: f32| px(v * k);
-        let mono = |fs: f32, col: u32| div().mono().text_size(px(fs * k)).text_color(c(col)).whitespace_nowrap();
+        let mono = |size: TextSize, col: u32| div().mono().text_scaled(size, k).text_color(c(col)).whitespace_nowrap();
         let inner = 238. * k;
         let foot_row = |l: gpui::Div, r: gpui::Div| div().flex().justify_between().gap(s(8.)).child(l.min_w_0().truncate()).child(r.flex_none());
         let footer: gpui::Div = match &a.live {
@@ -352,33 +335,31 @@ impl CanvasView {
                     .flex_col()
                     .gap(s(4.))
                     .child(foot_row(
-                        mono(11.5, pal::run()).child(
+                        mono(TextSize::Meta, pal::run()).child(
                             l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| if l.turn > 0 { format!("turn {} · thinking", l.turn) } else { "starting…".into() }),
                         ),
-                        mono(11.5, pal::dim()).child(format!("t{} · {}", l.turn, viz::fmt_dur(elapsed))),
+                        mono(TextSize::Meta, pal::dim()).child(format!("t{} · {}", l.turn, viz::fmt_dur(elapsed))),
                     ))
                     .child(div().h(s(4.)).w_full().rounded(s(3.)).bg(c(pal::panel2())).child(div().h_full().w(px(inner * pct)).rounded(s(3.)).bg(c(bar))))
                     .child(foot_row(
-                        mono(11.5, pal::dim()).child(format!("{}{}", l.subject, if l.more > 0 { format!(" · +{} more", l.more) } else { String::new() })),
-                        mono(11.5, pal::dim()).child(l.cost.map(|c| format!("${c:.2}")).unwrap_or_default()),
+                        mono(TextSize::Meta, pal::dim()).child(format!("{}{}", l.subject, if l.more > 0 { format!(" · +{} more", l.more) } else { String::new() })),
+                        mono(TextSize::Meta, pal::dim()).child(l.cost.map(|c| format!("${c:.2}")).unwrap_or_default()),
                     ))
             }
             None => {
                 let last = match &a.last {
-                    Some(l) => div().flex().gap(s(5.)).child(mono(11.5, 0).text_color(class_color(l.class)).child(l.class.glyph())).child(mono(11.5, pal::dim()).child(format!(
-                        "{} ago{}",
-                        viz::short(l.ago),
-                        l.duration.map(|d| format!(" · {}", viz::short(d))).unwrap_or_default()
-                    ))),
-                    None => mono(11.5, pal::dim()).child("no runs"),
+                    Some(l) => div().flex().gap(s(5.)).child(mono(TextSize::Meta, 0).text_color(class_color(l.class)).child(l.class.glyph())).child(
+                        mono(TextSize::Meta, pal::dim()).child(format!("{} ago{}", viz::short(l.ago), l.duration.map(|d| format!(" · {}", viz::short(d))).unwrap_or_default())),
+                    ),
+                    None => mono(TextSize::Meta, pal::dim()).child("no runs"),
                 };
                 let rate = a.rate7d().map(|r| format!("7d {:.0}% · {}", r * 100., a.runs7d)).unwrap_or_else(|| "7d —".into());
                 let second = if attn {
-                    foot_row(mono(11.5, pal::fail()).child(format!("{} failed · needs you", a.fails24.max(1))), mono(11.5, pal::dim()).child(a.next.clone()))
+                    foot_row(mono(TextSize::Meta, pal::fail()).child(format!("{} failed · needs you", a.fails24.max(1))), mono(TextSize::Meta, pal::dim()).child(a.next.clone()))
                 } else {
-                    foot_row(mono(11.5, pal::faint()).child(a.model.trim_start_matches("claude-").to_string()), mono(11.5, pal::faint()).child(a.next.clone()))
+                    foot_row(mono(TextSize::Meta, pal::faint()).child(a.model.trim_start_matches("claude-").to_string()), mono(TextSize::Meta, pal::faint()).child(a.next.clone()))
                 };
-                div().flex().flex_col().gap(s(3.)).child(foot_row(last, mono(11.5, pal::dim()).child(rate))).child(second)
+                div().flex().flex_col().gap(s(3.)).child(foot_row(last, mono(TextSize::Meta, pal::dim()).child(rate))).child(second)
             }
         };
         let open = addr.clone();
@@ -402,8 +383,18 @@ impl CanvasView {
                     .gap(s(7.))
                     .h(s(18.))
                     .child(dot(if attn && a.state != State::Live { State::NeedsYou } else { a.state }, 9. * k))
-                    .child(div().flex_1().min_w_0().truncate().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(12.5 * k)).text_color(c(pal::text())).child(a.name.clone()))
-                    .child(chip(a.trigger.clone(), c(pal::dim()), 11. * k).flex_shrink_0().max_w(px(120. * k)).truncate()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .mono()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_scaled(TextSize::Lead, k)
+                            .text_color(c(pal::text()))
+                            .child(a.name.clone()),
+                    )
+                    .child(Chip::new(a.trigger.clone(), c(pal::dim()), Look::Tag).zoom(k).build().flex_shrink_0().max_w(px(120. * k)).truncate()),
             )
             .child(div().mt(s(8.)).child(strip_canvas(a.strip24.clone(), inner, 30. * k, 5. * k)))
             .child(
@@ -411,9 +402,9 @@ impl CanvasView {
                     .flex()
                     .justify_between()
                     .mt(s(2.))
-                    .child(mono(10., pal::faint()).child("−24h"))
-                    .child(mono(10., pal::faint()).child("−12h"))
-                    .child(mono(10., pal::faint()).child("now")),
+                    .child(mono(TextSize::Tiny, pal::faint()).child("−24h"))
+                    .child(mono(TextSize::Tiny, pal::faint()).child("−12h"))
+                    .child(mono(TextSize::Tiny, pal::faint()).child("now")),
             )
             .child(div().mt(s(6.)).cursor_pointer().child(footer).on_mouse_down(
                 MouseButton::Left,
@@ -499,7 +490,7 @@ impl CanvasView {
                 region = region.child(kpi_row(k, z));
             }
             if let Some(e) = &w.empty {
-                region = region.child(div().px(px(14. * z)).pt(px(20. * z)).mono().text_size(px(13. * z)).text_color(c(pal::faint())).child(e.clone()));
+                region = region.child(div().px(px(14. * z)).pt(px(20. * z)).mono().text_scaled(TextSize::Title, z).text_color(c(pal::faint())).child(e.clone()));
             }
             // The corner's grip (the canvas's mouse-down starts the resize).
             region = region.child(super::grip(z));
@@ -549,7 +540,7 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col)).whitespace_nowrap();
+        let mono = move |size: TextSize, col: u32| div().mono().text_scaled(size, z).text_color(c(col)).whitespace_nowrap();
         let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
         if addr.kind() == "item" {
             return self.item_body(i, cx);
@@ -559,7 +550,7 @@ impl CanvasView {
         }
         let Some(m) = self.fleet_model(&addr.source) else { return div().into_any_element() };
         let Some(r) = m.runs.get(&addr.path) else {
-            return div().flex_1().p(u(14.)).child(mono(12., pal::dim()).child("loading the run (run:<id> join)…")).into_any_element();
+            return div().flex_1().p(u(14.)).child(mono(TextSize::Body, pal::dim()).child("loading the run (run:<id> join)…")).into_any_element();
         };
         // Borrowed from the model as of the last update: no copies per frame.
         let agent = m.agents.get(&r.agent_path());
@@ -584,7 +575,11 @@ impl CanvasView {
         let st = if running { State::Live } else { State::Last(class) };
 
         // Left: the title line, meta, and the trace.
-        let outcome_chip = if running { chip("live", c(pal::run()), 11. * z) } else { chip(format!("{} {}", class.glyph(), class.word()), class_color(class), 11. * z) };
+        let outcome_chip = if running {
+            Chip::new("live", c(pal::run()), Look::Tag).zoom(z).build()
+        } else {
+            Chip::new(format!("{} {}", class.glyph(), class.word()), class_color(class), Look::Tag).zoom(z).build()
+        };
         let meta = format!(
             "{host} · {subject} · started {} · session {session}",
             text::time(started + self.fleet.tz_offset as f64)[11..16].to_string() + if self.fleet.tz_offset == 0 { "Z" } else { "" }
@@ -614,9 +609,9 @@ impl CanvasView {
                 .gap(u(10.))
                 .opacity(opacity)
                 .child(div().flex_none().size(u(10.)).rounded_full().bg(c(col)).border_2().border_color(c(pal::panel())))
-                .child(mono(12., pal::faint()).w(u(62.)).flex_none().text_right().child(off))
-                .child(mono(12., pal::dim()).w(u(66.)).flex_none().child(e.kind.clone()))
-                .child(mono(12., pal::text()).flex_1().min_w_0().truncate().child(crate::remote::clean(&label)))
+                .child(mono(TextSize::Body, pal::faint()).w(u(62.)).flex_none().text_right().child(off))
+                .child(mono(TextSize::Body, pal::dim()).w(u(66.)).flex_none().child(e.kind.clone()))
+                .child(mono(TextSize::Body, pal::text()).flex_1().min_w_0().truncate().child(crate::remote::clean(&label)))
         });
         let left = div()
             .flex_1()
@@ -630,12 +625,12 @@ impl CanvasView {
                     .gap(u(8.))
                     .h(u(22.))
                     .child(dot(st, 9. * z))
-                    .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(14. * z)).text_color(c(pal::text())).whitespace_nowrap().child(r.agent.clone()))
-                    .child(chip(format!("run {}", fleet::short_run(&r.id)), c(pal::dim()), 11. * z))
+                    .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_scaled(TextSize::Head, z).text_color(c(pal::text())).whitespace_nowrap().child(r.agent.clone()))
+                    .child(Chip::new(format!("run {}", fleet::short_run(&r.id)), c(pal::dim()), Look::Tag).zoom(z).build())
                     .child(outcome_chip),
             )
-            .child(mono(11., pal::dim()).mt(u(3.)).truncate().child(crate::remote::clean(&meta)))
-            .children(r.attention.as_ref().map(|a| mono(11., pal::fail()).mt(u(3.)).truncate().child(crate::remote::clean(&format!("{}: {}", a.reason, a.text)))))
+            .child(mono(TextSize::Small, pal::dim()).mt(u(3.)).truncate().child(crate::remote::clean(&meta)))
+            .children(r.attention.as_ref().map(|a| mono(TextSize::Small, pal::fail()).mt(u(3.)).truncate().child(crate::remote::clean(&format!("{}: {}", a.reason, a.text)))))
             .child(
                 div()
                     .mt(u(10.))
@@ -647,14 +642,19 @@ impl CanvasView {
                     .overflow_hidden()
                     .child(div().absolute().left(u(4.5)).top_0().bottom_0().w(px(1.)).bg(c(pal::line())))
                     .when(shown.is_empty(), |d| {
-                        d.child(mono(12., pal::faint()).child(if self.fleet.models.get(&addr.source).is_some_and(|m| m.trace_of(&r.id).is_none()) { "no events yet" } else { "" }))
+                        d.child(mono(TextSize::Body, pal::faint()).child(if self.fleet.models.get(&addr.source).is_some_and(|m| m.trace_of(&r.id).is_none()) {
+                            "no events yet"
+                        } else {
+                            ""
+                        }))
                     })
                     .children(trace_rows),
             );
 
         // Right: meters, actions, the command, the note.
-        let meter =
-            |k: &str, v: AnyElement| div().flex_1().min_w_0().bg(c(pal::panel2())).rounded(u(8.)).px(u(10.)).py(u(7.)).child(mono(10.5, pal::dim()).child(k.to_string())).child(v);
+        let meter = |k: &str, v: AnyElement| {
+            div().flex_1().min_w_0().bg(c(pal::panel2())).rounded(u(8.)).px(u(10.)).py(u(7.)).child(mono(TextSize::Caption, pal::dim()).child(k.to_string())).child(v)
+        };
         let big = move |t: String, col: Hsla| div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(17. * z)).text_color(col).whitespace_nowrap().child(t);
         let bar_col = if pct > 0.8 { pal::timeout() } else { pal::run() };
         let elapsed_meter = div()
@@ -662,7 +662,7 @@ impl CanvasView {
             .rounded(u(8.))
             .px(u(10.))
             .py(u(7.))
-            .child(mono(10.5, pal::dim()).child(format!("elapsed / timeout {}", viz::fmt_dur(timeout))))
+            .child(mono(TextSize::Caption, pal::dim()).child(format!("elapsed / timeout {}", viz::fmt_dur(timeout))))
             .child(big(viz::fmt_dur(elapsed), if running { c(pal::run()) } else { c(pal::text()) }))
             .child(div().mt(u(5.)).h(u(4.)).w_full().rounded(u(3.)).bg(c(pal::canvas())).child(div().h_full().w(gpui::relative(pct)).rounded(u(3.)).bg(c(bar_col))));
         let tools = if trace.tool_errors > 0 { format!("{} · {}✗", trace.tools, trace.tool_errors) } else { trace.tools.to_string() };
@@ -679,7 +679,7 @@ impl CanvasView {
                 .border_1()
                 .border_color(c(if primary { pal::run() } else { pal::line() }))
                 .bg(c(if primary { pal::run() } else { pal::panel2() }))
-                .text_size(px(12. * z))
+                .text_scaled(TextSize::Body, z)
                 .text_color(c(if primary { crate::theme::t().on_color } else { pal::text() }))
                 .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .when(!enabled, |d| d.opacity(0.45))
@@ -738,23 +738,31 @@ impl CanvasView {
         let cmd = format!("bgr action {}:run/{} step_in --open", addr.source, r.id.trim_start_matches("run/"));
         let spawn = self.fleet.last_spawn.get(&id).cloned();
         let mut term_lines: Vec<AnyElement> = vec![
-            div().flex().gap(u(7.)).child(mono(11.5, pal::ok()).child("$")).child(mono(11.5, pal::text()).whitespace_normal().flex_1().min_w_0().child(cmd)).into_any_element(),
+            div()
+                .flex()
+                .gap(u(7.))
+                .child(mono(TextSize::Meta, pal::ok()).child("$"))
+                .child(mono(TextSize::Meta, pal::text()).whitespace_normal().flex_1().min_w_0().child(cmd))
+                .into_any_element(),
         ];
         match (&held, &spawn) {
             // In full, wrapped: it is what "Run here" runs.
-            (Some(argv), _) => {
-                term_lines.push(mono(11.5, pal::timeout()).whitespace_normal().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element())
-            }
+            (Some(argv), _) => term_lines
+                .push(mono(TextSize::Meta, pal::timeout()).whitespace_normal().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element()),
             (None, Some(s)) => term_lines.push(
-                mono(11.5, pal::dim())
+                mono(TextSize::Meta, pal::dim())
                     .whitespace_normal()
                     .child(crate::remote::clean(&format!("→ {} -- {}", if s.host.is_empty() { "local" } else { &s.host }, battleground_source::text::command(&s.argv))))
                     .into_any_element(),
             ),
             (None, None) => {
-                term_lines.push(mono(11.5, pal::dim()).truncate().child(crate::remote::clean(&format!("→ {host} -- agent-{}-interactive", r.agent))).into_any_element());
-                term_lines
-                    .push(mono(11.5, pal::dim()).truncate().child(crate::remote::clean(&format!("    --resume {session}   (the reply names the exact argv)"))).into_any_element());
+                term_lines.push(mono(TextSize::Meta, pal::dim()).truncate().child(crate::remote::clean(&format!("→ {host} -- agent-{}-interactive", r.agent))).into_any_element());
+                term_lines.push(
+                    mono(TextSize::Meta, pal::dim())
+                        .truncate()
+                        .child(crate::remote::clean(&format!("    --resume {session}   (the reply names the exact argv)")))
+                        .into_any_element(),
+                );
             }
         }
         let is_held = held.is_some();
@@ -783,7 +791,9 @@ impl CanvasView {
                     )
             })
             .child(div().mt(u(2.)).flex().gap(u(8.)).children(acts))
-            .when(!held_acts.is_empty(), |d| d.child(div().flex().items_center().gap(u(8.)).child(mono(11., pal::timeout()).child("not on an hc machine:")).children(held_acts)))
+            .when(!held_acts.is_empty(), |d| {
+                d.child(div().flex().items_center().gap(u(8.)).child(mono(TextSize::Small, pal::timeout()).child("not on an hc machine:")).children(held_acts))
+            })
             .child(
                 div()
                     .flex_none()
@@ -802,7 +812,7 @@ impl CanvasView {
             .child(
                 div()
                     .mono()
-                    .text_size(px(10.5 * z))
+                    .text_scaled(TextSize::Caption, z)
                     .text_color(c(pal::faint()))
                     .child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."),
             );
@@ -853,14 +863,9 @@ impl CanvasView {
                             .when(attn, |d| d.bg(c(pal::fail()).opacity(0.12)))
                             .cursor_pointer()
                             .hover(|d| d.bg(c(pal::panel2())))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(dot(if attn { State::NeedsYou } else { a.state }, 7.))
-                                    .child(div().min_w_0().truncate().mono().text_size(px(10.5)).text_color(c(pal::dim())).child(short_name(&a.name, clustered.contains(&ai)))),
-                            )
+                            .child(div().flex().items_center().gap(px(5.)).child(dot(if attn { State::NeedsYou } else { a.state }, 7.)).child(
+                                div().min_w_0().truncate().mono().text_style(TextSize::Caption).text_color(c(pal::dim())).child(short_name(&a.name, clustered.contains(&ai))),
+                            ))
                             .child(strip_canvas(a.strip12.clone(), seg_w - 12., 12., 2.))
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -885,7 +890,7 @@ impl CanvasView {
             .items_center()
             .gap(px(12.))
             .mono()
-            .text_size(px(11.5))
+            .text_style(TextSize::Meta)
             .whitespace_nowrap()
             .child(div().text_color(c(pal::run())).child(format!("● {live} live")))
             .child(
@@ -896,7 +901,7 @@ impl CanvasView {
                     .text_color(c(if needs > 0 { pal::fail() } else { pal::dim() }))
                     .cursor_pointer()
                     .child(format!("✗ {needs} need you"))
-                    .child(div().px(px(4.)).border_1().border_color(c(pal::line())).rounded(px(4.)).text_size(px(10.5)).text_color(c(pal::dim())).child("⌘J"))
+                    .child(div().px(px(4.)).border_1().border_color(c(pal::line())).rounded(px(4.)).text_style(TextSize::Caption).text_color(c(pal::dim())).child("⌘J"))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|v, _: &MouseDownEvent, _, cx| {
@@ -958,7 +963,7 @@ impl CanvasView {
             .items_center()
             .gap(px(10.))
             .mono()
-            .text_size(px(11.))
+            .text_style(TextSize::Small)
             .whitespace_nowrap()
             .cursor_pointer()
             .on_mouse_down(
@@ -1001,7 +1006,7 @@ impl CanvasView {
                 .border_1()
                 .border_color(c(if primary { pal::run() } else { pal::line() }))
                 .bg(c(if primary { pal::run() } else { pal::panel2() }))
-                .text_size(px(12.))
+                .text_style(TextSize::Body)
                 .text_color(c(if primary { crate::theme::t().on_color } else { pal::text() }))
                 .when(primary, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .cursor_pointer()
@@ -1031,7 +1036,7 @@ impl CanvasView {
                             .items_center()
                             .gap(px(7.))
                             .mono()
-                            .text_size(px(12.))
+                            .text_style(TextSize::Body)
                             .child(dot(State::NeedsYou, 9.))
                             .child(
                                 div()
@@ -1042,7 +1047,7 @@ impl CanvasView {
                             )
                             .child(div().flex_none().text_color(c(pal::faint())).child(if ago < 5 { "just now".to_string() } else { format!("{ago}s ago") })),
                     )
-                    .child(div().mt(px(3.)).mb(px(8.)).mono().text_size(px(11.)).text_color(c(pal::dim())).truncate().child(crate::remote::clean(&t.line)))
+                    .child(div().mt(px(3.)).mb(px(8.)).mono().text_style(TextSize::Small).text_color(c(pal::dim())).truncate().child(crate::remote::clean(&t.line)))
                     .when(t.run.kind() != "run", |el| {
                         let (o, d) = (t.run.clone(), t.run.clone());
                         el.child(
@@ -1143,7 +1148,7 @@ fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
             .px(px(12. * z))
             .py(px(6. * z))
             .overflow_hidden()
-            .child(div().mono().text_size(px(11. * z)).text_color(c(pal::dim())).whitespace_nowrap().child(label))
+            .child(div().mono().text_scaled(TextSize::Small, z).text_color(c(pal::dim())).whitespace_nowrap().child(label))
             .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(22. * z)).line_height(px(26. * z)).text_color(c(col)).whitespace_nowrap().child(value))
     }))
 }
@@ -1158,7 +1163,7 @@ fn chevron(glyph: &'static str) -> gpui::Div {
         .px(px(5.))
         .rounded(px(4.))
         .mono()
-        .text_size(px(12.))
+        .text_style(TextSize::Body)
         .text_color(c(pal::dim()))
         .cursor_pointer()
         .hover(|d| d.text_color(c(pal::text())).bg(c(pal::panel2())))

@@ -251,6 +251,25 @@ New terminals get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 
 `HC_*`, `XDG_*` and `BG_CONFIG` are read by the transport and config crates.
 
+## UI components (`src/ui/`)
+
+Small pieces every node, the sidebar and the menus draw with, so they can't
+drift apart. They are plain builders that return a gpui `Div`; the caller
+adds its own mouse handler, because that needs the view's `cx.listener`.
+
+| File | What |
+|---|---|
+| `confirm.rs` | The "click again to …" rule for anything that ends a program or deletes for good |
+| `menu.rs` | The one menu: frame, heading, rows, placement inside the window |
+| `icon_button.rs` | The small button: ⋯, ×, –, □ |
+| `chip.rs` | The chip: a short label in a small box. `Look` picks how it is drawn (`Wash`, `Plain` on node headers; `Outline`, `Solid` on desk and deploys; `Tag` in the fleet view; `Button`, `Framed` for text buttons) |
+| `text.rs` | Named text sizes (`TextSize::Small` is 11 points). `.text_scaled(size, zoom)` on a node, `.text_style(size)` in the sidebar and menus |
+
+New menus, buttons, chips and confirms use these; a new look is a new
+variant there, not a local closure in a node file. A size used in several
+places gets a name in `text.rs`; a one-off (a big number) may stay a literal.
+`prefs.rs` and `settings.rs` do not use them yet.
+
 ## Screenshots
 
 Built only with `--features screenshot`. With `BG_SHOT_DIR` set the window is

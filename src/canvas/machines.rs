@@ -25,6 +25,8 @@ use battleground_state::RegionKey;
 use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, Window, canvas, div, fill, point, prelude::*, px, rgb, size};
 
 use super::{CanvasView, STATUS_H, attention};
+use crate::ui::chip::{Chip, Look};
+use crate::ui::text::{TextSize, TextStyle as _};
 use crate::{remote, theme};
 
 /// How often each machine is sampled.
@@ -531,7 +533,7 @@ impl CanvasView {
                     div()
                         .w(px(28.))
                         .text_right()
-                        .text_size(px(10.5))
+                        .text_style(TextSize::Caption)
                         .text_color(if f >= 0.9 {
                             rgb(theme::t().err)
                         } else if f >= 0.8 {
@@ -600,21 +602,21 @@ impl CanvasView {
                 .bg(rgb(t.panel))
                 .border_1()
                 .border_color(rgb(t.border))
-                .child(div().text_size(px(10.5)).text_color(rgb(t.text_faint)).child(label.to_string()))
+                .child(div().text_style(TextSize::Caption).text_color(rgb(t.text_faint)).child(label.to_string()))
                 .child(
                     div()
                         .flex()
                         .items_baseline()
                         .gap(px(8.))
                         .child(div().text_size(px(18.)).text_color(rgb(t.text)).child(value))
-                        .child(div().text_size(px(11.)).text_color(rgb(t.text_dim)).child(sub)),
+                        .child(div().text_style(TextSize::Small).text_color(rgb(t.text_dim)).child(sub)),
                 )
                 .child(div().h(px(28.)).w_full().child(chart))
                 .into_any_element()
         };
         let Some(st) = st.filter(|s| s.mem.is_some() || !s.cpu.is_empty()) else {
             let why = self.unsampled_reason(m).or_else(|| st.and_then(|s| s.error.clone())).unwrap_or_else(|| "sampling…".into());
-            return div().text_size(px(12.)).text_color(rgb(t.text_faint)).child(why).into_any_element();
+            return div().text_style(TextSize::Body).text_color(rgb(t.text_faint)).child(why).into_any_element();
         };
         let cpu_now = st.cpu_now();
         let cpu = tile(
@@ -695,32 +697,18 @@ impl CanvasView {
             groups.push(("(a project)".into(), cards.into_iter().map(|(_, c)| c).collect()));
         }
 
-        let chip = |label: String| {
-            div()
-                .flex_none()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(4.))
-                .text_size(px(11.5))
-                .text_color(rgb(t.text_dim))
-                .border_1()
-                .border_color(rgb(t.border))
-                .cursor_pointer()
-                .hover(|d| d.text_color(rgb(t.text)).bg(rgb(t.surface_hi)))
-                .child(label)
-        };
         let new_on = m.clone();
         let header = div()
             .flex()
             .items_center()
             .gap(px(12.))
             .child(div().text_size(px(20.)).text_color(rgb(t.text)).child(label.clone()))
-            .children(host.map(|h| div().text_size(px(12.)).text_color(rgb(t.text_faint)).child(h)))
-            .children(os.map(|o| div().text_size(px(12.)).text_color(rgb(t.text_faint)).child(o)))
+            .children(host.map(|h| div().text_style(TextSize::Body).text_color(rgb(t.text_faint)).child(h)))
+            .children(os.map(|o| div().text_style(TextSize::Body).text_color(rgb(t.text_faint)).child(o)))
             .child(div().flex_1())
-            .child(div().text_size(px(11.5)).text_color(rgb(t.text_faint)).child(format!("{total} terminal{} · new terminals go here", if total == 1 { "" } else { "s" })))
+            .child(div().text_style(TextSize::Meta).text_color(rgb(t.text_faint)).child(format!("{total} terminal{} · new terminals go here", if total == 1 { "" } else { "s" })))
             .when(self.hc.is_some() && problem.is_none(), |d| {
-                d.child(chip("+ terminal".into()).on_mouse_down(
+                d.child(Chip::new("+ terminal", crate::theme::c(t.text_dim), Look::Framed).build().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.close_machine();
@@ -730,7 +718,7 @@ impl CanvasView {
                     }),
                 ))
             })
-            .child(chip("Esc".into()).on_mouse_down(
+            .child(Chip::new("Esc", crate::theme::c(t.text_dim), Look::Framed).build().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseDownEvent, _, cx| {
                     v.close_machine();
@@ -741,14 +729,16 @@ impl CanvasView {
 
         let mut body: Vec<AnyElement> = vec![header.into_any_element()];
         if let Some(p) = problem {
-            body.push(div().text_size(px(12.)).text_color(rgb(t.err)).child(p).into_any_element());
+            body.push(div().text_style(TextSize::Body).text_color(rgb(t.err)).child(p).into_any_element());
         }
         body.push(self.render_resource_tiles(&m));
         if let Some(e) = stale {
-            body.push(div().text_size(px(11.)).text_color(rgb(t.warn)).child(format!("last sample failed: {e}")).into_any_element());
+            body.push(div().text_style(TextSize::Small).text_color(rgb(t.warn)).child(format!("last sample failed: {e}")).into_any_element());
         }
         if groups.is_empty() {
-            body.push(div().pt(px(12.)).text_size(px(12.)).text_color(rgb(t.text_faint)).child("Nothing running here. ⌘T opens a terminal on this machine.").into_any_element());
+            body.push(
+                div().pt(px(12.)).text_style(TextSize::Body).text_color(rgb(t.text_faint)).child("Nothing running here. ⌘T opens a terminal on this machine.").into_any_element(),
+            );
         }
         let mut cols: Vec<AnyElement> = Vec::new();
         for (gi, (name, items)) in groups.into_iter().enumerate() {
@@ -776,20 +766,20 @@ impl CanvasView {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(div().size(px(7.)).flex_none().rounded_full().bg(c.dot))
-                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(rgb(t.text)).child(c.name))
-                                .children(c.role.map(|r| div().flex_none().text_size(px(10.5)).text_color(super::hosts::role_color(&r)).child(r)))
-                                .children(usage.map(|u| div().flex_none().text_size(px(11.)).mono().text_color(if hot { rgb(t.warn) } else { rgb(t.text_dim) }).child(u))),
+                                .child(div().flex_1().min_w_0().truncate().text_style(TextSize::Lead).text_color(rgb(t.text)).child(c.name))
+                                .children(c.role.map(|r| div().flex_none().text_style(TextSize::Caption).text_color(super::hosts::role_color(&r)).child(r)))
+                                .children(usage.map(|u| div().flex_none().text_style(TextSize::Small).mono().text_color(if hot { rgb(t.warn) } else { rgb(t.text_dim) }).child(u))),
                         )
                         .child(
                             div()
                                 .flex()
                                 .gap(px(8.))
                                 .pl(px(15.))
-                                .text_size(px(11.))
+                                .text_style(TextSize::Small)
                                 .child(div().flex_1().min_w_0().truncate().mono().text_color(rgb(t.text_dim)).child(c.running))
                                 .child(div().flex_none().max_w(px(160.)).truncate().text_color(rgb(t.text_faint)).child(c.cwd)),
                         )
-                        .children(c.detail.map(|d| div().pl(px(15.)).truncate().text_size(px(11.)).text_color(rgb(t.text_faint)).child(d)))
+                        .children(c.detail.map(|d| div().pl(px(15.)).truncate().text_style(TextSize::Small).text_color(rgb(t.text_faint)).child(d)))
                         .when_some(nid, |d, nid| {
                             d.on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                                 v.close_machine();
@@ -817,7 +807,7 @@ impl CanvasView {
                             .px(px(10.))
                             .pt(px(6.))
                             .pb(px(4.))
-                            .text_size(px(10.5))
+                            .text_style(TextSize::Caption)
                             .text_color(rgb(t.text_faint))
                             .child(name.to_uppercase())
                             .when(busy > 0. || rss > 0, |d| d.child(format!("{busy:.0}%  {}", bytes(rss as f64)))),
