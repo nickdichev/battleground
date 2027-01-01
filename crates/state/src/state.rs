@@ -314,8 +314,11 @@ pub struct Sent {
     pub nudged: bool,
     /// Its harness has neither hooks nor a nudge (a plain shell, or a
     /// program Battleground has no harness for): nothing will tell it of
-    /// the mail, which waits until it runs `bgr mail read`. The same for
-    /// every `Delivery`.
+    /// the mail, which waits until it runs `bgr mail read`; the same for
+    /// every `Delivery`. Also an agent that is only the foreground program
+    /// of a shell (no hooks) whenever the fixed nudge was not typed: it was
+    /// not an idle interactive agent by herdr-core's status, or the mail
+    /// was `--via inject` or `inbox`.
     pub inbox_only: bool,
 }
 
@@ -374,11 +377,38 @@ pub fn invisible(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
 }
 
-/// The harness that says how mail reaches `t`: its foreground program's
-/// when a specific harness runs it (a Claude typed into a shell node),
-/// else its root command's ([`harness::for_foreground`]).
-pub(crate) fn mail_harness(t: &TerminalInfo) -> &'static dyn harness::Harness {
-    harness::for_foreground(&t.argv, t.foreground.as_ref().map(|f| (f.name.as_str(), f.argv.as_slice())))
+/// How mail may reach a terminal (plan 3.2; the owner's rule for an agent
+/// that is only a foreground program: "type only a fixed nudge, only at an
+/// idle interactive Claude").
+#[derive(Clone, Copy)]
+pub(crate) struct MailWay {
+    pub(crate) harness: &'static dyn harness::Harness,
+    pub(crate) policy: harness::MailPolicy,
+    /// The agent is only the foreground program of another root command (a
+    /// Claude typed into a shell node): only [`harness::Harness::fixed_nudge_text`]
+    /// may be typed, and `policy.nudge` says whether it may be now.
+    pub(crate) foreground: bool,
+}
+
+/// [`MailWay`] for `t`, from its record alone (pure).
+/// - Root command an agent (`bgr spawn`): that harness's policy, as before
+///   3.2, whatever runs in the foreground.
+/// - Else an agent in the foreground (by `argv[0]` or process name): no
+///   hooks, no inject, and the nudge only while herdr-core's own status
+///   says that agent (`app`, [`harness::Harness::status_app`]) is `idle`.
+///   A `claude -p` or `claude mcp list` has no such status (it does not
+///   read the tty, and a line typed into it would wait for the shell).
+/// - Else the root's (generic: inbox only).
+pub(crate) fn mail_way(t: &TerminalInfo) -> MailWay {
+    let root = harness::for_argv(&t.argv);
+    if root.name() != harness::Harness::name(&harness::GENERIC) {
+        return MailWay { harness: root, policy: root.mail(), foreground: false };
+    }
+    let Some(h) = t.foreground.as_ref().and_then(|f| harness::for_foreground_program(&f.name, &f.argv)) else {
+        return MailWay { harness: root, policy: root.mail(), foreground: false };
+    };
+    let idle = t.status.as_ref().is_some_and(|s| s.state == "idle" && h.status_app().is_some_and(|app| s.app == app));
+    MailWay { harness: h, policy: harness::MailPolicy { inject: false, nudge: idle, hooks: false }, foreground: true }
 }
 
 /// A mail body as typed into a program: without control characters but
@@ -926,15 +956,18 @@ impl State {
             let name = keys::mailbox_doc(&r.addr.id);
             let rid = r.addr.id.clone();
             let result = self.inner.update(on, &name, |c| ops::mail_add(c, &msg, &rid)).await;
-            let policy = mail_harness(r).mail();
-            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false, inbox_only: !policy.nudge && !policy.hooks });
+            // An agent only in the foreground: nothing but the nudge tells
+            // it, and that is typed below or not at all.
+            let way = mail_way(r);
+            let inbox_only = way.foreground || (!way.policy.nudge && !way.policy.hooks);
+            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false, inbox_only });
         }
         // Delivery: only inside the sender's send.
         for s in &mut sent {
             let Ok(n) = s.result else { continue };
             let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
-            let h = mail_harness(t);
-            let policy = h.mail();
+            let way = mail_way(t);
+            let (h, policy) = (way.harness, way.policy);
             let att = self.attention(&t.addr, now_ms());
             // Working, with hooks that run (whichever of the hook and the
             // program's own status is newer): its next hook (PostToolUse,
@@ -944,6 +977,9 @@ impl State {
             let hooked_and_busy = policy.hooks && att.state == Shown::Working && attention::hook_live(t);
             let text = match d {
                 Delivery::Inject if policy.inject && !hooked_and_busy => Some(h.inject_text(&from_name, &typed(body))),
+                // Into a shell-root terminal, no sender-chosen text: if the
+                // agent is gone when it lands, the shell runs the line.
+                Delivery::Auto if policy.nudge && !hooked_and_busy && way.foreground => Some(h.fixed_nudge_text()),
                 Delivery::Auto if policy.nudge && !hooked_and_busy => Some(h.nudge_text(&from_name)),
                 _ => None,
             };
@@ -952,7 +988,14 @@ impl State {
             // The record can be stale: read the recipient again, and type
             // only into the same live program, never into a bare shell.
             let Ok(now) = self.inner.term(&t.addr, self.inner.client.get(&t.addr)).await else { continue };
-            if !now.is_live() || attention::is_bare_shell(&now) || mail_harness(&now).name() != h.name() {
+            let again = mail_way(&now);
+            if !now.is_live() || attention::is_bare_shell(&now) || again.harness.name() != h.name() || again.foreground != way.foreground {
+                continue;
+            }
+            // An agent only in the foreground: still the same process, still
+            // idle by hc's status, and hc types only if it still is.
+            let fg_pid = |t: &TerminalInfo| t.foreground.as_ref().map(|f| f.pid);
+            if way.foreground && (!again.policy.nudge || fg_pid(&now) != fg_pid(t) || typing_if(&now) != Some("idle")) {
                 continue;
             }
             // Never into a blocked recipient, whichever signal says so (the
@@ -978,6 +1021,7 @@ impl State {
                 let _ = self.inner.update(on, &name, |c| Ok(ops::mail_mark_read(c, &[n]))).await;
             } else {
                 s.nudged = true;
+                s.inbox_only = false;
             }
         }
         Ok(sent)
@@ -1490,5 +1534,78 @@ impl Inner {
             self.update(&region.machine, &region.doc(), |c| ops::node_put_if_absent(c, true, &key, &set)).await?;
         }
         self.update(&region.machine, &region.doc(), |c| Ok(ops::node_layout(c, &key, &set))).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use battleground_hcclient::{Foreground, Status};
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn term(root: &[&str], fg: (&str, &[&str]), status: Option<(&str, &str)>) -> TerminalInfo {
+        TerminalInfo {
+            addr: Addr::parse("t1").unwrap(),
+            name: None,
+            labels: Default::default(),
+            argv: v(root),
+            cwd: "/".into(),
+            state: "live".into(),
+            cols: 80,
+            rows: 24,
+            pid: Some(5),
+            title: String::new(),
+            status: status.map(|(app, state)| Status { state: state.into(), app: app.into(), ..Default::default() }),
+            status_ms: status.map(|_| 1),
+            foreground: Some(Foreground { pid: 6, name: fg.0.into(), argv: v(fg.1), cwd: "/".into() }),
+            exit_code: None,
+            signal: None,
+            reason: None,
+            keep: true,
+            created_ms: 0,
+            finished_ms: None,
+            parent: None,
+            die_with_parent: false,
+            turn: 0,
+            reported: status.is_some(),
+            raw: Value::Null,
+        }
+    }
+
+    /// Plan 3.2, the owner's rule: into a Claude typed into a shell, type
+    /// only a fixed nudge, and only while herdr-core's status says it is an
+    /// idle `claude-code`. Never an inject; no hooks. A `bgr spawn`-ed
+    /// Claude (root command `claude`) is as before.
+    #[test]
+    fn mail_types_only_a_fixed_nudge_only_at_an_idle_claude_in_a_shell() {
+        let sh = ["/bin/sh", "-i"];
+        let way = |t: &TerminalInfo| {
+            let w = mail_way(t);
+            (w.harness.name(), w.foreground, w.policy)
+        };
+        let pol = |inject, nudge, hooks| harness::MailPolicy { inject, nudge, hooks };
+        let claude = ("claude", &["claude"][..]);
+        // An idle interactive Claude at a shell's prompt: the nudge only.
+        assert_eq!(way(&term(&sh, claude, Some(("claude-code", "idle")))), ("claude", true, pol(false, true, false)));
+        // Not idle, not claude-code, or no status at all (`claude -p`, a
+        // stand-in): nothing is typed.
+        for status in [Some(("claude-code", "working")), Some(("claude-code", "blocked")), Some(("claude-code", "done")), Some(("x", "idle")), Some(("", "idle")), None] {
+            assert_eq!(way(&term(&sh, claude, status)), ("claude", true, pol(false, false, false)), "{status:?}");
+        }
+        // By argv[0] (hc's name for a Nix wrapper is `.claude-wrapped`).
+        assert_eq!(way(&term(&sh, (".claude-wrapped", &["/nix/store/x/bin/claude", "-p", "hi"]), None)), ("claude", true, pol(false, false, false)));
+        // The shell, or another program, in the foreground: generic.
+        assert_eq!(way(&term(&sh, ("sh", &sh), Some(("claude-code", "idle")))), ("generic", false, pol(false, false, false)));
+        assert_eq!(way(&term(&sh, ("vim", &["vim"]), None)), ("generic", false, pol(false, false, false)));
+        // Root command `claude`: its own policy, whatever the status or
+        // the foreground (hooks; an inject; the nudge with the sender).
+        let root = ["claude", "--settings", "{}"];
+        for status in [None, Some(("claude-code", "working")), Some(("claude-code", "idle"))] {
+            assert_eq!(way(&term(&root, claude, status)), ("claude", false, pol(true, true, true)));
+            assert_eq!(way(&term(&root, ("vim", &["vim"]), status)), ("claude", false, pol(true, true, true)));
+        }
     }
 }

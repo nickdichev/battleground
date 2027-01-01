@@ -237,6 +237,10 @@ impl Harness for Claude {
     fn mail(&self) -> MailPolicy {
         MailPolicy { inject: true, nudge: true, hooks: true }
     }
+
+    fn status_app(&self) -> Option<&'static str> {
+        Some("claude-code")
+    }
 }
 
 #[cfg(test)]
