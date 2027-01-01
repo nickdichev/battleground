@@ -165,23 +165,6 @@ impl CanvasView {
         }
     }
 
-    /// ⌘K → Add widget: `<source> [filter…]` on the canvas on screen. With
-    /// one source configured, the source may be left out.
-    pub(super) fn add_widget_typed(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = text.trim();
-        let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-        let names: Vec<String> = self.fleet.makers.iter().map(|(n, _)| n.clone()).collect();
-        match () {
-            _ if names.iter().any(|n| n == first) => self.add_widget(first, rest, cx),
-            _ if names.len() == 1 => {
-                let only = names[0].clone();
-                self.add_widget(&only, text, cx);
-            }
-            _ if names.is_empty() => self.status = "No sources configured (source \"portal\" url=… in config.kdl)".into(),
-            _ => self.status = format!("Add widget: start with a source ({}), then a filter if you like", names.join(", ")),
-        }
-    }
-
     /// The palette's filter line for a widget: ⋯ → Filter…, or ⌘K with a
     /// widget (or something in one) focused.
     pub(super) fn ask_widget_filter(&mut self, node_id: usize) {
@@ -291,8 +274,9 @@ impl CanvasView {
                     .child(super::panels::side_glyph("+"))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                            v.open_palette_asking(super::palette::Cmd::AddWidget, "Add widget: a source, then a filter if you like");
+                        cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                            let at = v.side_menu_at(ev);
+                            v.open_add_widget(Some(at));
                             cx.stop_propagation();
                             cx.notify();
                         }),

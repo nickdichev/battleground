@@ -69,7 +69,7 @@ impl WKind {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             WKind::Fleet => "fleet",
             WKind::Desk => "decisions",

@@ -39,6 +39,7 @@ attaches to them.
 | `machines.rs` | The per-machine board and CPU/memory sampling |
 | `panels.rs`, `sidefold.rs`, `sidemenu.rs`, `sideorder.rs` | Sidebar and minimap |
 | `palette.rs`, `nodemenu.rs` | ⌘K palette; a node's ⋯ menu |
+| `choose.rs` | Lists opened from ⌘K or a menu: Add widget… (a source, then "Everything", the filters its widgets already show, or "Type a filter…") and Start agent… / Start orchestrator… (the machines, then the prompt). One `Chooser` holds the lists opened, Esc going back one; a choice that needs text opens the palette's ask line with the `Pick` so far (`Palette::then`), and Enter hands both to `chosen_with_text` |
 | `ask.rs` | ⌘K → "Ask agent…": rows of askable agents per connected fleet source (`<agent> · <machine>`), the ask line, `enqueue_job`, and following the reply's `job_id` to its run (opened pinned, flown to once; forgotten after 15 min or on refusal). Pending asks live in `Fleet::asks` (the view's, not a pane's). The run node (`fleetviz.rs`) draws the run's `answer` under the trace, cleaned per line |
 | `cards.rs`, `cardedit.rs` | Cards |
 | `arrange.rs`, `sizes.rs`, `nav.rs` | Multi-select and snapping; sizing; ⌥hjkl and ⌘1–9 |
@@ -300,6 +301,7 @@ adds its own mouse handler, because that needs the view's `cx.listener`.
 |---|---|
 | `confirm.rs` | The "click again to …" rule for anything that ends a program or deletes for good |
 | `menu.rs` | The one menu: frame, heading, rows, placement inside the window |
+| `pick.rs` | A list to choose from: rows (with ▸, ✓, or faint when it can't be used), a cursor and a typed filter, and the keys every such list takes (↑↓ ⌃P ⌃N, typing, ⌫, Enter, → on ▸, Esc and ←). No drawing; `choose.rs` draws it with `menu.rs`. Also `fuzzy` and `one_line`, which ⌘K uses |
 | `icon_button.rs` | The small button: ⋯, ×, –, □ |
 | `chip.rs` | The chip: a short label in a small box. `Look` picks how it is drawn (`Wash`, `Plain` on node headers; `Outline`, `Solid` on desk and deploys; `Tag` in the fleet view; `Button`, `Framed` for text buttons) |
 | `text.rs` | Named text sizes (`TextSize::Small` is 11 points). `.text_scaled(size, zoom)` on a node, `.text_style(size)` in the sidebar and menus |

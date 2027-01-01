@@ -5,6 +5,9 @@
 //! is something under it; a section's menu also folds the other sections,
 //! unfolds them all and puts them back in their usual order. Another
 //! machine's menu also refreshes its connection (`refresh_machine`).
+//! What can be made from a row comes first: WIDGETS' Add widget ▸ and
+//! AGENTS' Start agent ▸ (lists, `choose.rs`), and on a machine that can
+//! be used, a terminal or an agent there.
 
 use battleground_hcclient::Machine;
 use battleground_state::{self as st, RegionChange, RegionKey};
@@ -34,6 +37,14 @@ pub enum SideItem {
 /// What a menu row does.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
+    /// WIDGETS: Add widget ▸ (its sources).
+    AddWidget,
+    /// AGENTS: Start agent ▸ (the machines).
+    StartAgent,
+    /// A machine: a terminal there.
+    NewTerminal,
+    /// A machine: an agent there (its prompt line).
+    StartAgentHere,
     Rename,
     Refresh,
     Fold,
@@ -116,6 +127,13 @@ impl CanvasView {
     /// A menu's rows, in order.
     fn side_acts(&self, m: &SideMenu) -> Vec<Act> {
         let mut out = Vec::new();
+        // What can be made here comes first.
+        match &m.item {
+            SideItem::Section("widgets") if !self.fleet.makers.is_empty() => out.push(Act::AddWidget),
+            SideItem::Section("agents") => out.push(Act::StartAgent),
+            SideItem::Machine(mc) if self.machine_problem(mc).is_none() => out.extend([Act::NewTerminal, Act::StartAgentHere]),
+            _ => {}
+        }
         let editable = self.side_editable(&m.item);
         if editable {
             out.push(Act::Rename);
@@ -150,6 +168,10 @@ impl CanvasView {
     fn act_label(&self, m: &SideMenu, a: Act) -> (String, &'static str, bool) {
         let folded = m.item.fold().is_some_and(|f| self.is_folded(&f));
         match a {
+            Act::AddWidget => ("Add widget".into(), "▸", false),
+            Act::StartAgent => ("Start agent".into(), "▸", false),
+            Act::NewTerminal => ("New terminal here".into(), "", false),
+            Act::StartAgentHere => ("Start agent here…".into(), "", false),
             Act::Rename => ("Rename…".into(), "", false),
             Act::Refresh => ("Refresh connection".into(), "", false),
             Act::Fold => match (&m.item, folded) {
@@ -332,6 +354,14 @@ impl CanvasView {
                 let k = m.cursor;
                 self.side_menu_pick(k, held, cx);
             }
+            // → opens a row's list (▸).
+            "right" => {
+                let k = m.cursor;
+                let opens = self.side_menu.as_ref().and_then(|m| self.side_acts(m).get(k).copied()).is_some_and(|a| matches!(a, Act::AddWidget | Act::StartAgent));
+                if opens {
+                    self.side_menu_pick(k, held, cx);
+                }
+            }
             _ => {}
         }
     }
@@ -339,7 +369,7 @@ impl CanvasView {
     fn side_menu_pick(&mut self, k: usize, held: bool, cx: &mut Context<Self>) {
         let Some(m) = &self.side_menu else { return };
         let Some(act) = self.side_acts(m).get(k).copied() else { return };
-        let (item, place) = (m.item.clone(), m.place.clone());
+        let (item, place, at) = (m.item.clone(), m.place.clone(), m.at);
         // Any other row disarms Delete.
         if act != Act::Delete
             && let Some(m) = &mut self.side_menu
@@ -348,6 +378,21 @@ impl CanvasView {
         }
         // Moves and folds keep the menu open (to press again); the rest close it.
         match act {
+            // Their list opens where this menu is (and closes it).
+            Act::AddWidget => self.open_add_widget(Some(at)),
+            Act::StartAgent => self.open_start_agent(false, Some(at)),
+            Act::NewTerminal => {
+                self.side_menu = None;
+                if let SideItem::Machine(m) = item {
+                    self.new_terminal_on(m, cx);
+                }
+            }
+            Act::StartAgentHere => {
+                self.side_menu = None;
+                if let SideItem::Machine(m) = item {
+                    self.chosen_agent(false, m);
+                }
+            }
             Act::Rename => self.start_side_rename(item),
             Act::Refresh => {
                 self.side_menu = None;

@@ -8,6 +8,7 @@ use super::CanvasView;
 use super::arrange::Arrangement;
 use super::ask::{AskRow, Draft};
 use super::cardedit::Editing;
+use super::choose::Pick;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -46,7 +47,7 @@ pub enum Cmd {
     RenameProject,
     MoveToProject,
     GoToWidget,
-    /// A source's widget on the canvas on screen (`<source> [filter]`).
+    /// A source's widget on the canvas on screen: a list of sources, then filters (`choose.rs`).
     AddWidget,
     /// Ask for the focused widget's filter (the current one filled in).
     AskWidgetFilter,
@@ -77,8 +78,8 @@ const fn e(cmd: Cmd, title: &'static str, keys: &'static str, ask: Option<&'stat
 
 /// In this order, so the tools you use most are 1–9 when nothing's typed.
 pub const ENTRIES: &[Entry] = &[
-    e(Cmd::StartAgent, "Start agent", "", Some("First prompt for the agent (Enter to skip)")),
-    e(Cmd::StartOrchestrator, "Start orchestrator", "", Some("First prompt for the orchestrator (Enter to skip)")),
+    e(Cmd::StartAgent, "Start agent…", "", None),
+    e(Cmd::StartOrchestrator, "Start orchestrator…", "", None),
     e(Cmd::NewTerminal, "New terminal", "⌘T", None),
     e(Cmd::OpenBrowser, "Open browser", "", Some("URL or port (through the focused remote host, if any)")),
     e(Cmd::TodoCard, "Create todo card", "", Some("Items, separated by ;")),
@@ -107,7 +108,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::RenameProject, "Rename project", "", Some("New name for this project")),
     e(Cmd::MoveToProject, "Move focused node to project", "", Some("Project (empty: Inbox)")),
     e(Cmd::GoToWidget, "Go to widget (a source's agent or fleet)", "", Some("Widget name")),
-    e(Cmd::AddWidget, "Add widget to this canvas (a source, then a filter)", "", Some("Add widget: a source, then a filter if you like")),
+    e(Cmd::AddWidget, "Add widget to this canvas…", "", None),
     e(Cmd::AskWidgetFilter, "Filter focused widget", "", None),
     e(Cmd::Settings, "Settings: sources, the fleet HUD and appearance", "⌘,", None),
     e(Cmd::ColorScheme, "Color scheme…", "", None),
@@ -119,19 +120,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::DeployStagingCommit, "Request staging on focused target", "", Some("Request staging: the full commit SHA")),
 ];
 
-/// Every query character appears in the title, in order (case-insensitive).
-pub fn fuzzy(query: &str, title: &str) -> bool {
-    let mut t = title.chars().flat_map(char::to_lowercase);
-    query.chars().flat_map(char::to_lowercase).filter(|c| !c.is_whitespace()).all(|q| t.any(|c| c == q))
-}
-
-/// Pasted text as one line: control characters go, each run of spaces,
-/// tabs and line breaks becomes one space, and the ends are trimmed (a
-/// copied URL often carries a trailing newline).
-fn one_line(t: &str) -> String {
-    let t: String = t.chars().filter(|c| c.is_whitespace() || !c.is_control()).collect();
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
-}
+pub use crate::ui::pick::fuzzy;
+use crate::ui::pick::one_line;
 
 #[derive(Default)]
 pub struct Palette {
@@ -139,6 +129,9 @@ pub struct Palette {
     cursor: usize,
     /// Waiting for text for this command.
     asking: Option<(Cmd, &'static str)>,
+    /// What was chosen from lists before this ask line (the machine for
+    /// an agent, the source for a widget): Enter hands it the text.
+    then: Option<Pick>,
     text: String,
     /// Picking a color scheme (⌘K → Color scheme…): the one shown before,
     /// put back on Esc. The rows are schemes and moving over one shows it.
@@ -186,6 +179,7 @@ impl Palette {
         }
         self.asking = None;
         self.target = None;
+        self.then = None;
         self.text.clear();
     }
 
@@ -250,6 +244,13 @@ impl CanvasView {
         self.palette = Some(Palette { asking: Some((cmd, prompt)), ..Palette::default() });
     }
 
+    /// Open the palette at an ask line for what was chosen from a list
+    /// (`then`): Enter hands it the text (`chosen_with_text`).
+    pub(super) fn open_palette_then(&mut self, cmd: Cmd, prompt: &'static str, then: Pick) {
+        self.chooser = None;
+        self.palette = Some(Palette { asking: Some((cmd, prompt)), then: Some(then), ..Palette::default() });
+    }
+
     /// The same, with the line already holding `text` (a filter to edit).
     pub(super) fn open_palette_asking_with(&mut self, cmd: Cmd, prompt: &'static str, text: String) {
         self.palette = Some(Palette { asking: Some((cmd, prompt)), text, ..Palette::default() });
@@ -295,6 +296,10 @@ impl CanvasView {
                     if self.send_ask(&row, &text, cx) {
                         self.palette = None;
                     }
+                } else if let (Some(_), Some(pick)) = (p.asking, p.then.clone()) {
+                    let text = std::mem::take(&mut p.text);
+                    self.palette = None;
+                    self.chosen_with_text(pick, text, cx);
                 } else if let Some((cmd, _)) = p.asking {
                     let text = std::mem::take(&mut p.text);
                     self.palette = None;
@@ -515,8 +520,8 @@ impl CanvasView {
     pub(super) fn run_command(&mut self, cmd: Cmd, text: String, cx: &mut Context<Self>) {
         let focused = self.focused_node;
         match cmd {
-            Cmd::StartAgent => self.start_agent(false, text, cx),
-            Cmd::StartOrchestrator => self.start_agent(true, text, cx),
+            Cmd::StartAgent => self.open_start_agent(false, None),
+            Cmd::StartOrchestrator => self.open_start_agent(true, None),
             Cmd::OpenBrowser => self.start_browser(text, cx),
             Cmd::NewTerminal => {
                 if self.hc.is_some() {
@@ -585,7 +590,7 @@ impl CanvasView {
                 (Some(id), Ok(p)) => self.move_node_to_project(id, p, cx),
             },
             Cmd::GoToWidget => self.go_to_widget(&text, cx),
-            Cmd::AddWidget => self.add_widget_typed(&text, cx),
+            Cmd::AddWidget => self.open_add_widget(None),
             Cmd::FilterWidget => self.widget_filter_typed(text),
             Cmd::AskWidgetFilter => match focused {
                 Some(id) => self.ask_widget_filter(id),
@@ -710,21 +715,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fuzzy_matches_in_order() {
-        assert!(fuzzy("", "Start agent"));
-        assert!(fuzzy("sta ag", "Start agent"));
-        assert!(fuzzy("todo", "Create todo card"));
+    fn command_names_have_no_digits() {
         assert!(fuzzy("ws", "Create workspace (background area)"));
-        assert!(!fuzzy("agent start", "Start agent"));
         // 1–9 always pick rows, so no command may have a digit in its name.
         assert!(ENTRIES.iter().all(|e| !e.title.chars().any(|c| c.is_ascii_digit())));
-    }
-
-    #[test]
-    fn pasted_text_is_one_clean_line() {
-        assert_eq!(one_line("https://example.com/a?b=1\n"), "https://example.com/a?b=1");
-        assert_eq!(one_line("  a\r\nb\tc\u{1b}[0m "), "a b c[0m");
-        assert_eq!(one_line("\n\n"), "");
     }
 
     fn agent(path: &str) -> AskRow {

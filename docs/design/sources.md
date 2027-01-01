@@ -396,7 +396,7 @@ This replaces "one block per source".
   canvas on screen, with how many things each one shows and how many need
   you. Right-click a row, or use its ⋯, for the widget's menu. ⌘K → "Go to
   widget" still searches every canvas.
-- **Verbs:** ⌘K → "Add widget to this canvas" (`<source> [filter]`), and
+- **Verbs:** ⌘K → "Add widget to this canvas…" (a list: the source, then a filter), and
   ⌘K → "Filter focused widget". On the header's ⋯: Filter…, Add another
   here, Move to project, Remove widget. A source keeps at least one widget:
   turn the source off in Settings to hide it everywhere. Settings → "Add
