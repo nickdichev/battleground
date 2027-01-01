@@ -3,14 +3,16 @@
 //! Every setting is optional; a missing file means the defaults. Mistakes
 //! never stop anything from starting: a bad value is reported (the app shows
 //! it in the status bar, `bgr config check` prints it) and its default used.
-//! `bgr config default` prints a commented starting point ([`TEMPLATE`]).
+//! `bgr config default` prints a commented starting point ([`template`]).
 
 use std::path::PathBuf;
 
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
+pub mod settings;
 pub mod theme;
 
+pub use settings::{SETTINGS, Setting, Value};
 pub use theme::{ColorSet, Colors, Scheme};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +39,98 @@ pub struct Config {
     pub theme_files: Vec<String>,
     /// `colors { accent "#…" }`: tokens changed on top of any scheme.
     pub colors: Vec<ColorSet>,
+    /// Where a new shell starts (`shell cwd=`).
+    pub shell_cwd: ShellCwd,
+    /// What a terminal's pane does when its program ends (`terminal on-exit=`).
+    pub on_exit: OnExit,
+    /// A terminal started here takes the focus (`terminal focus-new=`).
+    pub focus_new: bool,
+    /// What dragging the empty canvas does (`canvas drag=`).
+    pub drag: PointerDrag,
+    /// `project NAME dir=…`: each project's folder, for `shell cwd="project"`.
+    pub projects: Vec<ProjectDir>,
+    /// `managed-by dir=… file=…`: the repository that writes this file (Nix),
+    /// so the app can start an agent there to copy in what was changed in
+    /// the app.
+    pub managed_by: Option<ManagedBy>,
+}
+
+/// A word-valued setting: its names, in order, the first the default.
+macro_rules! choice {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident = $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub enum $name { #[default] $($(#[$vm])* $v),+ }
+
+        impl $name {
+            pub const NAMES: &'static [&'static str] = &[$($s),+];
+
+            pub fn name(self) -> &'static str {
+                match self { $($name::$v => $s),+ }
+            }
+
+            pub fn from_name(s: &str) -> Option<Self> {
+                match s { $($s => Some($name::$v),)+ _ => None }
+            }
+        }
+    };
+}
+
+choice!(
+    /// Where a new shell starts.
+    ShellCwd {
+        /// The home folder (another machine's shell: its own home).
+        Home = "home",
+        /// The focused terminal's folder, when it is on that machine.
+        Focused = "focused",
+        /// The project's `dir` (`project NAME dir=…`), else home.
+        Project = "project",
+    }
+);
+
+choice!(
+    /// A terminal whose program ended.
+    OnExit {
+        /// Its pane closes, as ⌘W would.
+        Close = "close",
+        /// It stays, showing the last output.
+        Keep = "keep",
+    }
+);
+
+choice!(
+    /// Dragging the empty canvas with the left button.
+    PointerDrag {
+        /// The magic wand; right-drag pans.
+        Select = "select",
+        /// Pans; right-drag is the wand.
+        Pan = "pan",
+    }
+);
+
+/// `project "battleground" dir="~/Workspace/personal/battleground"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectDir {
+    pub name: String,
+    /// As written (`~` not expanded).
+    pub dir: String,
+}
+
+/// `managed-by dir="~/src/nix-config" file="modules/battleground.nix"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManagedBy {
+    /// The repository's folder, as written.
+    pub dir: String,
+    /// The file there that writes config.kdl, if named.
+    pub file: Option<String>,
+}
+
+/// `~` or `~/…` as `$HOME/…`.
+pub fn expand_home(path: &str) -> String {
+    match (path.strip_prefix('~'), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => path.to_string(),
+    }
 }
 
 /// `source NAME url=… [token-env=…]` or `source NAME command=…`.
@@ -179,31 +273,36 @@ impl Default for Config {
             theme: None,
             theme_files: Vec::new(),
             colors: Vec::new(),
+            shell_cwd: ShellCwd::default(),
+            on_exit: OnExit::default(),
+            focus_new: true,
+            drag: PointerDrag::default(),
+            projects: Vec::new(),
+            managed_by: None,
         }
     }
 }
 
 /// A commented config with every setting at its default.
-pub const TEMPLATE: &str = r##"// Battleground config (KDL). Every line is optional.
+pub fn template() -> String {
+    format!("{TEMPLATE_HEAD}{}{TEMPLATE_TAIL}", settings::template_part())
+}
 
-// Terminal text. line-height is a multiple of the font size.
-font "Menlo" size=13 line-height=1.3
-// Fonts for characters it lacks (Nerd Font icons), comma-separated, tried
-// before the system's. Default: the common Nerd Font Mono families.
-// font "Menlo" fallbacks="Symbols Nerd Font Mono, FiraCode Nerd Font Mono"
+const TEMPLATE_HEAD: &str = "// Battleground config (KDL). Every line is optional.\n\
+// Settings (⌘,) shows each setting; one changed there is kept on this\n\
+// computer, on top of this file, until it is reset.\n\n";
 
-terminal padding=6 scrollback=10000
-
-// New terminals on this machine. Default: $SHELL.
-// shell "/bin/zsh"
-
-// What ⌘K → Start agent runs; the prompt goes after it. Claude gets
+const TEMPLATE_TAIL: &str = r##"// What ⌘K → Start agent runs; the prompt goes after it. Claude gets
 // Battleground's hooks added, and keeps these flags when it's resumed.
 agent "claude"
 // agent "claude" "--model" "opus"
 
-// Open browser: the page when no URL is given, and the node's size.
-browser home="https://example.com" size="120x38"
+// Projects' folders, for shell cwd="project" (shells on this machine).
+// project "battleground" dir="~/Workspace/personal/battleground"
+
+// The repository that writes this file, if a tool like Nix does. Settings
+// then offers to start an agent there to copy in what you changed in the app.
+// managed-by dir="~/src/nix-config" file="modules/battleground.nix"
 
 // Other machines. A bare name means `ssh NAME battleground-daemon proxy`.
 // host "mini"
@@ -307,28 +406,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
     for node in doc.nodes() {
         let name = node.name().value();
         match name {
-            "font" => {
-                if let Some(f) = p.arg_str(node, 0) {
-                    c.font.family = f.into();
-                }
-                p.number(node, "size", 4.0, 72.0, &mut c.font.size);
-                p.number(node, "line-height", 0.8, 3.0, &mut c.font.line_height);
-                if let Some(list) = p.prop_str(node, "fallbacks") {
-                    c.font.fallbacks = list.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect();
-                }
-                p.only(node, &["size", "line-height", "fallbacks"], 1);
-            }
-            "terminal" => {
-                p.number(node, "padding", 0.0, 64.0, &mut c.padding);
-                let mut lines = c.scrollback as f32;
-                p.number(node, "scrollback", 0.0, 1_000_000.0, &mut lines);
-                c.scrollback = lines as usize;
-                p.only(node, &["padding", "scrollback"], 0);
-            }
-            "shell" => {
-                c.shell = p.arg_str(node, 0).map(String::from);
-                p.only(node, &[], 1);
-            }
+            name if settings::is_node(name) => settings::read_node(node, &mut c, &mut p),
             "agent" => {
                 let argv: Vec<String> = node.entries().iter().filter(|e| e.name().is_none()).filter_map(|e| e.value().as_string()).map(String::from).collect();
                 if argv.is_empty() {
@@ -338,17 +416,25 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 }
                 p.only(node, &[], usize::MAX);
             }
-            "browser" => {
-                if let Some(h) = p.prop_str(node, "home") {
-                    c.browser.home = h.into();
+            "project" => {
+                let Some(pname) = p.arg_str(node, 0) else { continue };
+                let pname = pname.to_string();
+                let dir = p.prop_str(node, "dir").map(String::from);
+                p.only(node, &["dir"], 1);
+                match dir {
+                    None => p.at(node, format!("project {pname:?} needs dir=\"…\"")),
+                    Some(_) if c.projects.iter().any(|q| q.name == pname) => p.at(node, format!("project {pname:?} is listed twice")),
+                    Some(dir) => c.projects.push(ProjectDir { name: pname, dir }),
                 }
-                if let Some(s) = p.prop_str(node, "size") {
-                    match s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
-                        Some((cols, rows)) if cols >= 20 && rows >= 5 => (c.browser.cols, c.browser.rows) = (cols, rows),
-                        _ => p.at(node, format!("browser size {s:?} should be COLSxROWS, e.g. \"120x38\"")),
-                    }
+            }
+            "managed-by" => {
+                let dir = p.prop_str(node, "dir").map(String::from);
+                let file = p.prop_str(node, "file").map(String::from);
+                p.only(node, &["dir", "file"], 0);
+                match dir {
+                    Some(dir) => c.managed_by = Some(ManagedBy { dir, file }),
+                    None => p.at(node, "managed-by needs dir=\"…\" (the repository that writes this file)".into()),
                 }
-                p.only(node, &["home", "size"], 0);
             }
             "host" => {
                 let Some(host) = p.arg_str(node, 0) else { continue };
@@ -447,13 +533,13 @@ fn line_of(text: &str, offset: usize) -> usize {
     text[..offset.min(text.len())].matches('\n').count() + 1
 }
 
-struct Problems<'a> {
+pub(crate) struct Problems<'a> {
     text: &'a str,
     list: Vec<String>,
 }
 
 impl Problems<'_> {
-    fn at(&mut self, node: &KdlNode, msg: String) {
+    pub(crate) fn at(&mut self, node: &KdlNode, msg: String) {
         self.list.push(format!("line {}: {msg}", line_of(self.text, node.span().offset())));
     }
 
@@ -533,17 +619,8 @@ impl Problems<'_> {
         HostTransport { name, options }
     }
 
-    fn number(&mut self, node: &KdlNode, key: &str, min: f32, max: f32, out: &mut f32) {
-        let Some(v) = node.get(key) else { return };
-        match as_f32(v) {
-            Some(n) if (min..=max).contains(&n) => *out = n,
-            Some(n) => self.at(node, format!("{key}={n} is out of range ({min}–{max})")),
-            None => self.at(node, format!("{key} wants a number, got {v}")),
-        }
-    }
-
     /// Complain about properties not in `keys`, and more than `args` arguments.
-    fn only(&mut self, node: &KdlNode, keys: &[&str], args: usize) {
+    pub(crate) fn only(&mut self, node: &KdlNode, keys: &[&str], args: usize) {
         let mut n = 0;
         for e in node.entries() {
             match e.name() {
@@ -564,7 +641,7 @@ impl Problems<'_> {
     }
 }
 
-fn as_f32(v: &KdlValue) -> Option<f32> {
+pub(crate) fn as_f32(v: &KdlValue) -> Option<f32> {
     v.as_float().map(|f| f as f32).or_else(|| v.as_integer().map(|i| i as f32))
 }
 
@@ -574,7 +651,7 @@ mod tests {
 
     #[test]
     fn template_is_the_defaults() {
-        let (c, problems) = parse(TEMPLATE);
+        let (c, problems) = parse(&template());
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(c, Config::default());
     }
@@ -731,6 +808,35 @@ source "deploy" url="wss://deploy.example/deploy/socket/websocket" topic="deploy
                 "line 8: topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)",
                 "line 9: token-in= goes with token-env=",
                 "line 10: token-in= is \"query\" (the default) or \"header\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn new_behaviour_settings_projects_and_managed_by() {
+        let (c, problems) = parse(
+            r#"
+terminal on-exit="keep" focus-new=#false
+shell cwd="project"
+canvas drag="pan"
+project "battleground" dir="~/Workspace/personal/battleground"
+managed-by dir="~/src/nix-config" file="modules/battleground.nix"
+"#,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!((c.on_exit, c.focus_new, c.shell_cwd, c.drag), (OnExit::Keep, false, ShellCwd::Project, PointerDrag::Pan));
+        assert_eq!(c.projects, [ProjectDir { name: "battleground".into(), dir: "~/Workspace/personal/battleground".into() }]);
+        assert_eq!(c.managed_by, Some(ManagedBy { dir: "~/src/nix-config".into(), file: Some("modules/battleground.nix".into()) }));
+        let (c, problems) = parse("shell cwd=\"there\"\nproject \"a\"\nproject \"b\" dir=\"/b\"\nproject \"b\" dir=\"/c\"\nmanaged-by file=\"x\"\nterminal focus-new=\"yes\"\n");
+        assert_eq!((c.shell_cwd, c.projects.len(), c.managed_by.is_none(), c.focus_new), (ShellCwd::Home, 1, true, true));
+        assert_eq!(
+            problems,
+            [
+                "line 1: cwd=\"there\" should be one of \"home\", \"focused\", \"project\"",
+                "line 2: project \"a\" needs dir=\"…\"",
+                "line 4: project \"b\" is listed twice",
+                "line 5: managed-by needs dir=\"…\" (the repository that writes this file)",
+                "line 6: focus-new wants #true or #false, got yes",
             ]
         );
     }

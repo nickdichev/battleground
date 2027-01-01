@@ -511,7 +511,7 @@ fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
     let path = battleground_config::path();
     match cmd {
         ConfigCmd::Path => println!("{}", path.display()),
-        ConfigCmd::Default => print!("{}", battleground_config::TEMPLATE),
+        ConfigCmd::Default => print!("{}", battleground_config::template()),
         ConfigCmd::Init => {
             if path.exists() {
                 bail!("{} already exists", path.display());
@@ -519,7 +519,7 @@ fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&path, battleground_config::TEMPLATE)?;
+            std::fs::write(&path, battleground_config::template())?;
             println!("wrote {}", path.display());
         }
         ConfigCmd::Check => {
@@ -1166,7 +1166,9 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         machine: c.machine.clone(),
         argv: launch.argv,
         cwd,
-        env: launch.env.into_iter().chain(s.env).collect(),
+        // terminal-browser asks the terminal whether it can show Kitty images.
+        // herdr-core answers for the app and says no, but the app draws them.
+        env: [("PIXEL_SKIP_GRAPHICS_CHECK".to_string(), "1".to_string())].into_iter().chain(launch.env).chain(s.env).collect(),
         labels,
         size: Some(s.size),
         // Agents come back after a loss (OSC 7577, else a shell); plain

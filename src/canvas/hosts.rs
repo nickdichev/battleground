@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use battleground_config::ShellCwd;
 use battleground_hcclient::{self as hc, Addr, Client, Machine, MachineInfo, Output, Parent, Spec, TerminalInfo};
 use battleground_state::{self as st, Address, Attention, Change, Delivery, ImportSources, NewCard, Shown, State};
 use battleground_transport::Transports;
@@ -239,6 +240,7 @@ impl CanvasView {
         self.run(cx, async move { s.view().await }, |v, r, cx| {
             if let Ok(view) = r {
                 v.apply_view(&view);
+                v.apply_settings_view(&view, cx);
                 v.apply_theme_view(&view, cx);
                 v.apply_fleet_view(&view, cx);
                 // Left by a quit that outran its writes (any app on this
@@ -688,8 +690,9 @@ impl CanvasView {
                     t.state = "finished".into();
                 }
                 self.canvas_dirty = true;
-                // Its program ended (e.g. `exit` in a shell): the pane goes, as ⌘W would.
-                if self.terminal_node(&addr).is_some() {
+                // Its program ended (e.g. `exit` in a shell): the pane goes, as
+                // ⌘W would, unless `terminal on-exit="keep"` keeps it to read.
+                if crate::settings::get().on_exit == battleground_config::OnExit::Close && self.terminal_node(&addr).is_some() {
                     self.close_terminal(addr, cx);
                 }
             }
@@ -971,9 +974,41 @@ impl CanvasView {
             Some(shell) if m.is_local() => vec![shell.clone(), "-l".into()],
             _ => LOGIN_SHELL.iter().map(|s| s.to_string()).collect(),
         };
-        // In the home folder: `create` gives a local one $HOME, and another
+        // `shell cwd=`. Home: `create` gives a local one $HOME, and another
         // machine's shell starts in its own home.
-        self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx);
+        match crate::settings::get().shell_cwd {
+            ShellCwd::Home => self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx),
+            ShellCwd::Project => {
+                // The project's folder is this machine's: elsewhere, home.
+                let cwd = m.is_local().then(|| self.project_dir()).flatten();
+                self.create(pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+            }
+            ShellCwd::Focused => {
+                // In the folder the focused terminal is in now, when it is on
+                // that machine. Asked fresh: a `cd` in its shell sends no event.
+                let focused = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.record_of(&self.nodes[i])).filter(|t| t.addr.machine == m);
+                let (Some(t), Some(c)) = (focused, self.hc.clone()) else {
+                    self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx);
+                    return;
+                };
+                let (addr, known) = (t.addr.clone(), cwd_of(t));
+                // Onto the canvas on screen now (the keyboard may move to the other split meanwhile).
+                let project = self.project.clone();
+                self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
+                    let cwd = r.ok().as_ref().and_then(cwd_of).or(known);
+                    v.create_on(project, pos, Spec { machine: m, argv, cwd, ..Default::default() }, cx);
+                });
+            }
+        }
+    }
+
+    /// The project on screen's folder (`project NAME dir=…`), by its name
+    /// (exactly, else ignoring case).
+    pub(super) fn project_dir(&self) -> Option<String> {
+        let name = self.project_name(self.project.as_ref());
+        let dirs = &crate::settings::get().projects;
+        let p = dirs.iter().find(|p| p.name == name).or_else(|| dirs.iter().find(|p| p.name.eq_ignore_ascii_case(&name)))?;
+        Some(battleground_config::expand_home(&p.dir))
     }
 
     /// Start a terminal. `pos` None: place it like an agent's spawn (next
@@ -1002,7 +1037,9 @@ impl CanvasView {
         spec.no_notify = true;
         spec.outlive_parent = true;
         spec.size.get_or_insert(DEFAULT_GRID);
-        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "battleground")] {
+        // The last one: terminal-browser asks the terminal whether it can show
+        // Kitty images. herdr-core answers for us and says no, though we draw them.
+        for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "battleground"), ("PIXEL_SKIP_GRAPHICS_CHECK", "1")] {
             spec.env.entry(k.into()).or_insert_with(|| v.into());
         }
         if spec.machine.is_local() {
@@ -1020,8 +1057,11 @@ impl CanvasView {
                 let a = t.addr.clone();
                 v.records.insert(a.clone(), t);
                 // It takes the focus once it is attached and placed (the
-                // attach may have won the race; the placing comes later).
-                v.focus_new = Some((a.clone(), from));
+                // attach may have won the race; the placing comes later),
+                // unless `terminal focus-new=#false`.
+                if crate::settings::get().focus_new {
+                    v.focus_new = Some((a.clone(), from));
+                }
                 if let Some(p) = pos {
                     v.pending_project.insert(a.clone(), project);
                     v.pending_pos.insert(a.clone(), p);
@@ -1102,16 +1142,25 @@ impl CanvasView {
     /// new agent is its worker and goes next to it; otherwise it goes in the
     /// middle of the view.
     pub(super) fn start_agent(&mut self, orchestrator: bool, prompt: String, cx: &mut Context<Self>) {
+        self.start_agent_at(orchestrator, prompt, None, cx);
+    }
+
+    /// An agent on this machine working in `dir`, on its own (no parent).
+    pub(super) fn start_agent_in(&mut self, prompt: String, dir: String, cx: &mut Context<Self>) {
+        self.start_agent_at(false, prompt, Some(dir), cx);
+    }
+
+    fn start_agent_at(&mut self, orchestrator: bool, prompt: String, dir: Option<String>, cx: &mut Context<Self>) {
         if self.hc.is_none() {
             self.status = "No herdr-core (BG_NO_DAEMON is set, or not connected yet)".into();
             return;
         }
-        let m = self.current_machine();
+        let m = if dir.is_some() { Machine::Local } else { self.current_machine() };
         let focused = self.focused_node.and_then(|id| self.node_index(id)).map(|ni| &self.nodes[ni]);
         let focused_rec = focused.filter(|n| n.addr.as_ref().is_some_and(|a| a.machine == m)).and_then(|n| self.record_of(n)).cloned();
         let parent = focused_rec
             .as_ref()
-            .filter(|t| !orchestrator && t.labels.get("bg.role").map(String::as_str) == Some("orchestrator"))
+            .filter(|t| dir.is_none() && !orchestrator && t.labels.get("bg.role").map(String::as_str) == Some("orchestrator"))
             .map(|t| t.addr.clone());
         let role = if orchestrator { "orchestrator" } else if parent.is_some() { "worker" } else { "agent" };
         let count = self.records.values().filter(|t| t.addr.machine == m && t.labels.get("bg.role").map(String::as_str) == Some(role)).count();
@@ -1137,8 +1186,8 @@ impl CanvasView {
         let mut labels = BTreeMap::new();
         labels.insert("bg.name".to_string(), name.clone());
         labels.insert("bg.role".to_string(), role.to_string());
-        // Work where the focused agent works.
-        let cwd = focused_rec.and_then(|t| t.foreground.map(|f| f.cwd).filter(|p| !p.is_empty()).or(Some(t.cwd)).filter(|p| !p.is_empty()));
+        // Work where it was asked to, else where the focused agent works.
+        let cwd = dir.or_else(|| focused_rec.and_then(|t| t.foreground.map(|f| f.cwd).filter(|p| !p.is_empty()).or(Some(t.cwd)).filter(|p| !p.is_empty())));
         let spec = Spec {
             machine: m,
             argv,
@@ -1780,3 +1829,9 @@ mod tests {
 
 /// A blocked card's text until a reason is typed (Esc keeps it).
 pub const BLOCKED_STAND_IN: &str = "Don't touch";
+
+/// Where a terminal is now: its foreground program's folder, else the one it
+/// started in.
+fn cwd_of(t: &TerminalInfo) -> Option<String> {
+    t.foreground.as_ref().map(|f| f.cwd.clone()).filter(|p| !p.is_empty()).or_else(|| Some(t.cwd.clone())).filter(|p| !p.is_empty())
+}

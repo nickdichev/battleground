@@ -37,6 +37,7 @@ mod nav;
 mod nodemenu;
 mod palette;
 mod panels;
+mod prefs;
 mod projects;
 mod settings;
 mod sidefold;
@@ -633,6 +634,8 @@ impl CanvasView {
         }
         // Sources: nodes that are data (docs/design/sources.md).
         view.init_fleet(cx);
+        // config.kdl is read again when it changes (a Nix switch).
+        view.watch_config(cx);
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize =
@@ -898,8 +901,9 @@ impl CanvasView {
                 };
             } else if ev.button == MouseButton::Left && ev.modifiers.alt && self.maximized.is_none() {
                 self.drag = Some(Drag::Lasso { points: vec![world] });
-            } else if ev.button == MouseButton::Left && self.maximized.is_none() {
+            } else if ev.button == wand_button(crate::settings::get().drag) && self.maximized.is_none() {
                 // The magic wand: select what it is dragged over (⇧: add to the selection).
+                // Left-drag, or right-drag with `canvas drag="pan"`.
                 self.set_focused_node(None);
                 if !ev.modifiers.shift {
                     self.clear_selection();
@@ -907,7 +911,7 @@ impl CanvasView {
                 self.wand_touch(world, world);
                 self.drag = Some(Drag::Wand { trail: vec![world] });
             } else if self.maximized.is_none() {
-                // Right or middle drag pans (as do two fingers on a trackpad).
+                // The other buttons pan (as do two fingers on a trackpad).
                 self.drag = Some(Drag::Pan { last: screen });
             }
             cx.notify();
@@ -1850,6 +1854,14 @@ impl InputHandler for TerminalInput {
 impl Focusable for CanvasView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+/// The button that drags the magic wand over the empty canvas; the others pan.
+fn wand_button(drag: battleground_config::PointerDrag) -> MouseButton {
+    match drag {
+        battleground_config::PointerDrag::Select => MouseButton::Left,
+        battleground_config::PointerDrag::Pan => MouseButton::Right,
     }
 }
 
@@ -2978,6 +2990,31 @@ impl CanvasView {
             ("widgets", 8) => {
                 self.toggle_settings();
                 Some(("settings", 800))
+            }
+            // BG_SHOT_SCENE=prefs (its own config.kdl, with managed-by): the
+            // config's rows in Settings, two changed here, then the file
+            // rewritten as a Nix switch would: the one it now says is dropped.
+            ("prefs", 0) => {
+                self.toggle_settings();
+                Some(("settings", 1500))
+            }
+            ("prefs", 1) => {
+                self.set_setting("terminal.on-exit", Some(battleground_config::Value::Text("keep".into())), cx);
+                self.set_setting("shell.cwd", Some(battleground_config::Value::Text("focused".into())), cx);
+                eprintln!("prefs: changed here {:?}\n{}", crate::settings::changes(), self.status);
+                Some(("changed", 800))
+            }
+            ("prefs", 2) => {
+                let path = crate::settings::file().path.clone();
+                let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+                text.push_str("terminal on-exit=\"keep\"\n");
+                std::fs::write(&path, text).ok();
+                // The watch looks every 2 s.
+                Some(("file-caught-up", 3500))
+            }
+            ("prefs", 3) => {
+                eprintln!("prefs: after the file changed: {:?} · status {:?} · on-exit {:?}", crate::settings::changes(), self.status, crate::settings::get().on_exit);
+                None
             }
             ("widgets", 9) => {
                 self.set_source_enabled("portal", false, cx);
