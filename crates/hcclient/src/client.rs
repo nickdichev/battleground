@@ -11,8 +11,8 @@ use crate::conn::{self, Core, Hook};
 use crate::sub::SubShared;
 use crate::terminal::TermShared;
 use crate::{
-    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, ExecOutput, Filter, Listing, Machine, MachineInfo, Parent, Reach, Resync, RpcError, Screen, Spec, Subscription, Terminal,
-    TerminalInfo, Version,
+    Addr, AttachOptions, CoreInfo, Doc, Ensured, Error, ExecOutput, Filter, Listing, Machine, MachineInfo, PUT_MAX, Parent, Put, Reach, Resync, RpcError, Screen, Spec,
+    Subscription, Terminal, TerminalInfo, Version,
 };
 
 /// The oldest hc this client was verified against. Older machines are
@@ -524,6 +524,26 @@ impl Client {
             stderr: bytes("stderr")?,
             timed_out: v.get("timed_out").and_then(Value::as_bool).unwrap_or(false),
         })
+    }
+
+    /// Write `data` to a file beside a live terminal, on its machine
+    /// (`terminal.put`): for its program to read, a pasted image say. It
+    /// lands in a folder of its own that goes with the terminal, under
+    /// `name` (hc adds a suffix when that is taken: it never replaces a
+    /// file), and nothing is typed. At most [`PUT_MAX`] bytes; more is
+    /// refused here and nothing is sent. After an error that
+    /// [`Error::may_have_happened`], the file may be there: putting again is
+    /// safe and may leave a second copy.
+    pub async fn put(&self, addr: &Addr, name: &str, data: &[u8]) -> Result<Put, Error> {
+        use base64::Engine as _;
+        self.check(&addr.machine)?;
+        if data.len() > PUT_MAX {
+            return Err(Error::Rpc(RpcError { kind: "invalid_params".into(), message: format!("terminal.put: {} bytes is over the {PUT_MAX} allowed", data.len()), hint: None }));
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(data);
+        let v = self.terminal_call("terminal.put", addr, json!({"name": name, "data": data})).await?;
+        let path = v.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()).ok_or_else(|| Error::Protocol("terminal.put: no path".into()))?;
+        Ok(Put { path: path.into(), bytes: v.get("bytes").and_then(Value::as_u64).unwrap_or(0) })
     }
 
     /// Add a machine unless one by that name is there already (then it is

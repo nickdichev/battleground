@@ -102,7 +102,7 @@ The `local` launch decides three things:
 
 | File | Job |
 |---|---|
-| `client.rs` | The public `Client` and `Options`: `connect`, `list`, `create`, `kill`, `label`, `read`, `send_text`, `attach`, `doc_get`, `doc_set`, `subscribe`, `machines`, `exec` |
+| `client.rs` | The public `Client` and `Options`: `connect`, `list`, `create`, `kill`, `label`, `read`, `send_text`, `attach`, `put`, `doc_get`, `doc_set`, `subscribe`, `machines`, `exec` |
 | `conn.rs` | The connection: shared state behind one `Mutex`, the conn thread, the supervisor, probes |
 | `frame.rs` | Framed mode: a 9-byte header `channel u32 LE, kind u8, len u32 LE`; kinds DATA, CREDIT, CLOSE, RESIZE, FACTS |
 | `addr.rs` | `Machine` (`Local` or `Named`) and `Addr` (`t7`, `box/t7`) |

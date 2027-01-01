@@ -28,6 +28,7 @@ attaches to them.
 | Module | Job |
 |---|---|
 | `hosts.rs` | Connection to herdr-core, the change-event loop, attaching terminals, creating terminals/agents/browsers/cards, ⌘ keys |
+| `transfer.rs` | ⌘V of an image or copied files: sends them beside the terminal (`terminal.put`) and pastes their paths |
 | `sync.rs` | Rebuilds nodes and regions from `State::canvas()`; writes moves and resizes back |
 | `writes.rs` | Ordered write lanes, in-flight counting, quit-waits-for-writes |
 | `panics.rs` | The "something broke, restart" note after a panic |
@@ -124,13 +125,17 @@ flowchart LR
 - Mouse positions go screen → split-local → world → grid-local before they
   reach a terminal.
 - The clipboard belongs to this Mac. ⌘C copies the selection and ⌘V pastes
-  text. A program copies with OSC 52 (or iTerm2's OSC 1337 Copy, Kitty's
+  text. ⌘V of an image, or of files copied in Finder, sends them beside the
+  terminal on its machine (`Client::put`, at most 8 MB each) and pastes
+  the paths that come back, if the terminal still has the keyboard by
+  then (`src/canvas/transfer.rs`); files pasted into a terminal on this
+  computer are only named. A program copies with OSC 52 (or iTerm2's OSC 1337 Copy, Kitty's
   OSC 5522), which arrives in the terminal's output from any machine:
   libghostty hands it to `OnClipboardWrite` in `src/terminal.rs`, and
   `on_output` writes the clipboard from `take_copy`. Only the terminal with
   keyboard focus may copy; another one's attempt is dropped and named in
-  the status line. A program can never read or clear the clipboard. The
-  plan for images and files is
+  the status line. A program can never read or clear the clipboard. What is
+  still to come (dropping files, fetching one) is in
   [../plans/clipboard-and-files.md](../plans/clipboard-and-files.md).
 
 ### Writing changes back

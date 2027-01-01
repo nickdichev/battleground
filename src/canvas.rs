@@ -51,6 +51,7 @@ mod sideorder;
 mod sizes;
 mod splits;
 mod sync;
+mod transfer;
 mod wfilter;
 mod widgets;
 mod windows;
@@ -1311,11 +1312,7 @@ impl CanvasView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            "v" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.terminals[s].paste(&text);
-                }
-            }
+            "v" => self.paste_clipboard(s, cx),
             "a" => self.terminals[s].select_all(),
             _ => return false,
         }
