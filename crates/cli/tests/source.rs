@@ -9,6 +9,17 @@ use battleground_source::Agent;
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, finished_run};
 use serde_json::{Value, json};
 
+/// Points a `bgr` command at the config in `dir` and away from the user's herdr-core: a private (absent) one that can't start.
+fn isolated(mut c: Command, dir: &std::path::Path) -> Command {
+    c.env("BG_CONFIG", dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
+    c.env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("HC_SESSION", "bgsrc")
+        .env("HC_SOCKET", dir.join("hc.sock"))
+        .env("BG_HC", "/nonexistent/hc");
+    c
+}
+
 struct Env {
     fake: FakeFleet,
     dir: PathBuf,
@@ -30,14 +41,8 @@ impl Env {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
-        c.args(args).env("BG_CONFIG", self.dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
-        // Never the user's herdr-core: a private (absent) one that can't start.
-        c.env("XDG_STATE_HOME", self.dir.join("state"))
-            .env("XDG_CONFIG_HOME", self.dir.join("xdg"))
-            .env("HC_SESSION", "bgsrc")
-            .env("HC_SOCKET", self.dir.join("hc.sock"))
-            .env("BG_HC", "/nonexistent/hc");
-        c
+        c.args(args);
+        isolated(c, &self.dir)
     }
 
     fn bgr(&self, args: &[&str]) -> Output {
@@ -179,6 +184,28 @@ fn step_in_returns_a_spawn_spec() {
     assert!(msg.contains("no action \"explode\""), "{msg}");
     let (_, msg) = err(&e.bgr(&["action", "t7", "step_in"]));
     assert!(msg.contains("isn't a source node"), "{msg}");
+}
+
+/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
+fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Says why a test can't run. When `required`, that is a failure, not a skip.
+fn skip(required: bool, why: &str) {
+    eprintln!("skipped: {why}");
+}
+
+#[test]
+#[should_panic(expected = "BG_REQUIRE_HC")]
+fn a_skip_under_require_is_a_failure() {
+    skip(hc_required(Some("1".as_ref())), "bg-fake-fleet isn't built");
+}
+
+#[test]
+fn require_hc_is_off_when_empty_or_zero() {
+    assert!(!hc_required(None) && !hc_required(Some("".as_ref())) && !hc_required(Some("0".as_ref())));
+    assert!(hc_required(Some("1".as_ref())));
 }
 
 #[test]
