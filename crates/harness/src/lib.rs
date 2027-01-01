@@ -18,8 +18,6 @@ mod generic;
 pub mod osc7577;
 mod status;
 
-use std::path::Path;
-
 use serde_json::Value;
 
 pub use claude::{Claude, TRUST_LINE};
@@ -169,20 +167,6 @@ pub trait Harness: Send + Sync {
     fn hook_settings(&self, hook_command: &str) -> Option<Value> {
         let _ = hook_command;
         None
-    }
-
-    /// Add Battleground's hooks to the settings file at `path`, keeping what
-    /// is there. Returns whether the file changed. The caller picks the path;
-    /// nothing here knows where the user's real settings live.
-    fn install_hooks(&self, path: &Path, hook_command: &str) -> anyhow::Result<bool> {
-        let _ = (path, hook_command);
-        anyhow::bail!("{} has no hooks", self.name())
-    }
-
-    /// Remove what [`Harness::install_hooks`] added. Returns whether the file changed.
-    fn uninstall_hooks(&self, path: &Path) -> anyhow::Result<bool> {
-        let _ = path;
-        Ok(false)
     }
 
     fn mail(&self) -> MailPolicy;
