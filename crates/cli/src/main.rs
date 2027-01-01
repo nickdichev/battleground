@@ -494,12 +494,29 @@ enum ConfigCmd {
 
 const GUIDE: &str = include_str!("guide.md");
 
+/// Rust starts every program with `SIGPIPE` ignored, so a write to a closed
+/// pipe (`bgr list | head -1`) comes back as an error, and `println!` turns
+/// that into a panic (exit 101). Put the system default back: the write
+/// kills `bgr` quietly with the signal, as it does `ls` or `cat`.
+///
+/// Not for `bgr hook`: a hook must never die from a signal, so it keeps
+/// Rust's ignoring (`main` does not call this for it).
+fn default_sigpipe() {
+    // SAFETY: `signal` with `SIG_DFL` only sets the disposition of one
+    // signal; it runs first thing in `main`, before any thread exists, and
+    // touches no Rust data.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     // Panics go to the panic log, except in a hook, which must never fail
     // and never take over 4 s (a backtrace is slow to capture).
     if !matches!(cli.cmd, Cmd::Hook { .. }) {
         battleground_config::panics::install("bgr");
+        default_sigpipe();
     }
     if let Err(e) = run(cli) {
         let (code, msg) = ctx::failure(&e);
