@@ -303,9 +303,15 @@ values, `card.session`, a bare number meaning a terminal.
   there before (Rust's default, which prints to stderr). It never panics
   (a panic inside a panic hook aborts), ignores every write error and takes
   no lock of ours.
+- A failed print to stdout or stderr (std's message starts "failed
+  printing to stdout: " or "failed printing to stderr: ") is neither logged
+  nor counted; the previous hook still runs, so stderr and exit code 101
+  are unchanged. Until `bgr` restores the default SIGPIPE
+  ([plan.md](../plan.md) item 3.6), every `bgr … | head` panics that way,
+  and those entries would push real panics out of the log.
 - Past 1 MiB the log moves to `panic.log.old` (replacing it) before the
   next entry.
-- `panics::count()` is the number of panics so far in this process; the
+- `panics::count()` is the number of panics logged so far in this process; the
   app polls it to show its notice ([app.md](app.md#panics)).
 
 ## Things that break silently
