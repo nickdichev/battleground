@@ -67,7 +67,7 @@ Not fixed in phase 1; each fits a later phase, except the archive note, which re
 | 2.1 | Clippy clean (**finished**) | Fix the 6 warnings on `main` (they were 7 until 1.1 deleted a legacy crate; they include screenshot-only items to gate, a type alias, item orders and a test lint: list them with `cargo clippy --workspace --all-targets`). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs`. Done: both clippy commands pass with `-D warnings`. Five lints of the proposed block (`needless_pass_by_value`, `trivially_copy_pass_by_ref`, `unused_self`, `unnecessary_wraps`, `option_option`) had about 70 hits that change signatures, so they are `allow` in `[workspace.lints]` until phase 6 |
 | 2.2 | Format once (**finished**) | `rustfmt.toml` (`edition = "2024"`, `max_width = 180`, `use_small_heuristics = "Max"`), one commit that is only `cargo fmt --all`, its hash in `.git-blame-ignore-revs`. **Nothing else may be open when this lands.** Then remove "do not run `cargo fmt`" from `AGENTS.md`. **Finished:** the rule is gone; `cargo fmt --all --check` must pass, and `.git-blame-ignore-revs` lists the formatting commit |
 | 2.3 | Pin herdr-core | Package it the way the owner's Nix config does (`dotfiles/pkgs/herdr-core`: the release tarball from `releases.herdr.dev/core/<version>/`, installing `herdr-core` with an `hc` link), as `nix/herdr-core.nix` here at the same version, used by `devenv.nix` and the flake's checks. `BG_REQUIRE_HC=1` in the dev shell turns `need_hc!` into a failure; the same for missing `python3` and `script`. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` in the dev shell. **Finished:** the package is `nix/herdr-core.nix` (also `packages.<system>.herdr-core` in the flake); the flake `checks` that use it are item 2.4 |
-| 2.4 | Flake `checks` and `just check` | Below. After 2.1–2.3 |
+| 2.4 | Flake `checks` and `just check` (**finished**) | Below. After 2.1–2.3. **Finished:** `checks.<system>` for x86_64-linux, aarch64-linux and aarch64-darwin (`clippy`, `fmt`, `doc`, `test`, beside the packages `bgr` and `herdr-core` that `main` already made checks; on aarch64-darwin also the `battleground` package, `clippy-app`, `clippy-app-screenshot`, `test-app`), crane, dev profile. `just check`, `just lint`, `just test`. Sandbox answer: **no**, the herdr-core tests cannot run in a Nix build (below), so `test` runs the unit tests (less one that needs `/bin/ps`) and the herdr-core tests stay in `just test`. The darwin checks were built on the owner's Mac; Nixbot builds the x86_64-linux ones (its first `test` failed one unit test that needs CA certificates, now skipped on Linux); build 15 passed all six; it leaves the aarch64 ones out, and `just check` builds the darwin ones on a Mac (see [development.md](development.md#the-flake-checks)). Eight doc-link warnings fixed and `rustdoc::invalid_html_tags` allowed in `bgr` (its doc comments are `--help` text) so `doc` passes |
 | 2.5 | Isolation | **Done.** An explicit `HC_SOCKET` beats `HC_TERMINAL_SOCKET` in `crates/transport`, with a test. Screenshot scenes refuse to start unless the core is isolated. `just shot <scene>` builds a temp core, runs the scene and stops the core. Update `AGENTS.md`, `development.md` and the worktree skill |
 | 2.6 | Panic log | **Done.** A panic hook in the app and `bgr` (not `bgr hook`) that appends the panic and a backtrace to a log file under the state directory. The app shows a "something broke, restart" notice and keeps running. The watch thread reports its own end as a `Change` so a dead thread is visible |
 
@@ -105,6 +105,29 @@ check runs the unit tests only, and the herdr-core tests stay in `just test`
 until a non-sandboxed runner exists. The item is done when that is known
 either way and written down.
 
+**The answer (2026-12-31): they cannot**, and not because of `/tmp`. Details
+in [testing.md](testing.md#the-flake-checks).
+
+- macOS, proven: the sandbox is off on the owner's Mac, and even an
+  unsandboxed Nix build stops at the first test helper that runs `/bin/ps`,
+  which the build user may not run. A sandboxed build only takes more away.
+- Linux, reasoned: the sandbox has only `/bin/sh` by default; the tests run
+  `/bin/cat`, `/bin/ps`, `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by
+  absolute path. It has a writable `/tmp`, so the hardcoded `/tmp` is not the
+  obstacle.
+- So the `test` check runs `--lib --bins` for every crate but the app (and
+  `test-app` the app's unit tests on a Mac), skipping the one transport unit
+  test that runs `/bin/ps` (and on Linux the platform-verifier test, for want
+  of CA certificates). The way to more: the test kit (5.1) looks its
+  tools up on `PATH`.
+- Nixbot builds `checks.x86_64-linux` (it allows import from derivation);
+  its build 7 passed all but `test`, which then got the Linux skip, and
+  build 15 passed all six.
+  Evaluating the Linux checks on the Mac needs nixpkgs overridden, because
+  the devenv-nixpkgs input patches nixpkgs in a build for the target system
+  (import from derivation); for the same reason Nixbot could not evaluate the
+  aarch64 checks, and since 2027-01-01 it leaves them out.
+
 ## Phase 3: bugs
 
 Each with a regression test that fails before the fix.
@@ -135,7 +158,7 @@ Each with a regression test that fails before the fix.
 
 | # | Item | Notes |
 |---|---|---|
-| 5.1 | `crates/testkit` | One `Root`, `Core`, `Pair`, `via`, `slow_via`, `within`, `until` and one `isolate()` for all six test files; a socket-path length check; a deadline on every child `bgr` so a hang fails instead of hanging |
+| 5.1 | `crates/testkit` | One `Root`, `Core`, `Pair`, `via`, `slow_via`, `within`, `until` and one `isolate()` for all six test files; a socket-path length check; a deadline on every child `bgr` so a hang fails instead of hanging; tools (`ps`, `cat`, `script`, `zsh`, `perl`) found on `PATH` instead of `/bin/…`, so the flake `test` check can run the herdr-core tests (2.4) |
 | 5.2 | Goldens for `bgr` | `insta` snapshots of every command's JSON and text, every error line with its exit code, `bgr guide` and each `--help`. Changes show in review; there is no compatibility promise. After 3.1 |
 | 5.3 | Properties | `proptest` for the frame codecs, OSC 7577, labels, addresses and ids, document parsing, `config::parse`, the cleaners, `ops` (applied twice equals once; every node in one region) and attention. Build `cargo fuzz` targets for the frame readers; do not run them in checks |
 | 5.4 | Frame goldens | `TerminalSession::offline`, `dump(frame)`, and snapshots for SGR attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, cursor, a Kitty image; two or three committed recordings |

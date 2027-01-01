@@ -15,9 +15,13 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 - **Absent where the product is biggest**: the gpui app. No test builds a
   `CanvasView`. `src/canvas.rs`, `sync.rs`, `fleet.rs`, `fleetviz.rs`,
   `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
-- **Nothing runs it automatically.** No CI; the Nix build sets
-  `doCheck = false`; and every herdr-core test passes silently when `hc` is
-  not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`; the dev shell sets `1`).
+- **Only the unit tests run automatically, and only where a Nix build runs
+  them.** The flake `checks` (`just check`; Nixbot builds
+  `checks.x86_64-linux`) run the unit tests but not the herdr-core tests,
+  which cannot run in a Nix build (see [The flake checks](#the-flake-checks)). Those run
+  only in `cargo test` / `just test`, where every one of them passes silently
+  when `hc` is not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`;
+  the dev shell and `just test` set `1`).
 
 ## Three layers
 
@@ -66,6 +70,8 @@ isolates itself from the real core.
 | Purpose | Command |
 |---|---|
 | Fast loop, no core | `cargo test --workspace --lib --bins` (unit tests only, a few seconds) |
+| Everything, a skip failing | `just test` (`BG_REQUIRE_HC=1 cargo test --workspace`; arguments replace `--workspace`) |
+| What Nix checks | `just check` (below) |
 | One crate | `cargo test -p battleground-state` |
 | One integration file | `cargo test -p battleground-cli --test cli` |
 | One test | `cargo test -p battleground-cli --test cli mail_addressing` |
@@ -76,6 +82,61 @@ isolates itself from the real core.
 
 The usual loop: unit tests, then the one integration file for the crate you
 changed, then everything before a pull request.
+
+## The flake checks
+
+`flake.nix` has a `checks` output: each check is a Nix build of its own,
+built with crane on top of a dependency build it shares with the others.
+`just check` (`nix flake check -L`) builds this computer's checks;
+[development.md](development.md#check) has the list and timings. The `test`
+check runs the **unit tests only** (`--lib --bins` for every crate but the
+app, less one test, two on Linux; `test-app` runs the app's on a Mac), with
+the pinned herdr-core on `PATH` and `BG_REQUIRE_HC=1`. The herdr-core tests
+stay in `cargo test` / `just test`.
+
+Why: **the herdr-core tests cannot run in a Nix build, sandboxed or not.**
+Found out on 2026-12-31 (item 2.4):
+
+- **macOS, proven here.** The sandbox is off on the owner's Mac
+  (`nix config show sandbox` prints `false`), so a build there runs
+  unsandboxed, as the `_nixbld` user, with none of the caller's environment
+  (no `HC_*`, `BG_*` or `XDG_*` variables; `HOME=/homeless-shelter`; the
+  owner's herdr-core state directory is not even readable). Built that way,
+  the whole suite stopped at the first test that ran `/bin/ps`: the build user
+  may not run it (`Operation not permitted`). The helpers in
+  `crates/cli/tests/cli.rs`, `crates/state/tests/common/mod.rs` and
+  `crates/hcclient/tests/client.rs` run it, and so does one unit test in
+  `crates/transport/src/process.rs`
+  (`a_failed_exec_is_an_error_and_retires_the_watchdog`), which the `test`
+  check skips for that reason. A sandbox only takes more away, so the darwin
+  sandbox cannot run them either; it was not tried.
+- **Linux, reasoned, not tried.** By default the Linux sandbox has `/bin/sh`
+  and nothing else in `/bin` or `/usr/bin`, and the tests run `/bin/cat` (23
+  times), `/bin/ps`, `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by
+  absolute path. Temp directories are not the obstacle: the Linux sandbox has
+  a writable `/tmp` of its own, and `/private/tmp` is open to a build on the
+  Mac.
+- **Linux unit tests, built by Nixbot.** Its first build of
+  `checks.x86_64-linux.test` (build 7) failed one unit test,
+  `battleground-source`'s `wire::tests::the_platform_verifier_builds`: "No CA
+  certificates were loaded from the system". The sandbox has no
+  `/etc/ssl/certs`; a Linux machine has them, and on the Mac the test passes
+  (the macOS verifier asks the keychain). So `test` skips it on Linux only.
+  Cargo stopped at that crate, so the `battleground-state` and
+  `battleground-transport` unit tests had not run on Linux before this skip.
+- **`/tmp`.** The helpers make their directories with `mkdtemp` under a
+  hardcoded `/tmp` (`/tmp/bgcli-…` in `cli.rs`, `/tmp/bgst-…` in
+  `state/tests/common/mod.rs`, `/tmp/bghcc-…` in `hcclient/tests/client.rs`,
+  `/tmp/bgtr-…` in `transport/tests/connect.rs`); `osc7577_hc.rs` uses
+  `tempfile` (`$TMPDIR`). A build's `$TMPDIR` on the Mac is
+  `/nix/var/nix/builds/nix-<pid>-<n>`, about 42 bytes, so moving them there
+  would keep socket paths short; it was not done, because it would not make
+  the tests runnable.
+
+What would let the check run them: tests that find `ps`, `cat`, `script`
+and the rest on `PATH` (from the Nix store in a build), which belongs to the
+shared test kit (plan item 2 below, `docs/plan.md` item 5.1), and a `ps`
+that works for the build user.
 
 ## How a herdr-core test is wired
 
@@ -151,7 +212,8 @@ computer.
 | Gap | Detail |
 |---|---|
 | Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
-| No automation | No CI, no flake check |
+| No automation for the herdr-core tests | No CI, and the flake checks cannot run them (below); they run only in `cargo test` by hand |
+| Tests need the host's own tools | The herdr-core tests run `/bin/ps`, `/bin/cat` (23 times), `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by absolute path, so they run only on a Mac outside Nix. A test kit (plan item 2) could look these up on `PATH` and let the flake check run them |
 | A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
 | Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
@@ -247,12 +309,14 @@ been re-checked line by line.
 ### 1. Make the suite run, and make skips fail (half a day)
 
 - `need_hc!` panics when `BG_REQUIRE_HC=1`. Put herdr-core in `devenv.nix`. (Done, item 2.3.)
-- A `just test` recipe that sets the isolation variables.
+- A `just test` recipe. (Done, item 2.4: it sets `BG_REQUIRE_HC=1`; the tests isolate themselves.)
 - CI, wherever it runs: clippy with `-D warnings` on all targets and
   features; `cargo check -p battleground --features screenshot`; the tests
   with `BG_REQUIRE_HC=1`.
 - A Linux job: `nix build .#bgr` and the tests of the crates that do not need
-  gpui. The README says `bgr` supports Linux; nothing checks it.
+  gpui. (Partly done, item 2.4: `checks.x86_64-linux` builds `bgr` and runs
+  those crates' unit tests, and Nixbot builds it; the herdr-core
+  tests need the test kit first.)
 
 ### 2. One shared test kit (half a day)
 

@@ -7,7 +7,7 @@
 //! value (`font "Menlo"`). Lists and blocks (`host`, `source`, `project`,
 //! `colors`, ...) are read in `lib.rs` as before.
 //!
-//! Adding a setting: a field on [`Config`](crate::Config) with its default,
+//! Adding a setting: a field on [`Config`] with its default,
 //! and one [`Setting`] here (in the order it should be listed). Reading,
 //! checking, the template and the Settings row follow from it.
 

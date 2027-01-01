@@ -50,14 +50,20 @@ cargo build -p battleground-cli'
 |---|---|
 | Build `bgr` | `cargo build -p battleground-cli` (fast: no Zig, no gpui) |
 | Build the app | `cargo build` (aarch64-darwin, needs Zig 0.17) |
-| Lint | `cargo fmt --all --check` (must pass; `cargo fmt --all` fixes it), `cargo clippy --workspace --all-targets -- -D warnings`, then `cargo clippy -p battleground --features screenshot -- -D warnings` |
+| Lint | `just lint`: `cargo fmt --all --check` (must pass; `cargo fmt --all` fixes it), `cargo clippy --workspace --all-targets -- -D warnings`, then `cargo clippy -p battleground --features screenshot -- -D warnings` |
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli`, and `-p battleground` for the app) |
-| Test everything | `cargo test --workspace` (about 4 minutes) |
+| Test everything | `just test` (`BG_REQUIRE_HC=1 cargo test --workspace`, about 4 minutes) |
+| The flake checks | `just check` (`nix flake check -L`: this computer's checks in Nix builds, the app's too on a Mac; about 2 minutes after a code change, 16 from cold). Unit tests only: the herdr-core tests cannot run in a Nix build |
 | Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are the arms of `scene_step` in `src/canvas.rs` |
 
-There is no CI. Run lint and the tests of the crates you touched before a
-pull request, and say in the PR what you ran. More in
+Nixbot, the owner's CI, builds `checks.x86_64-linux` (`bgr`, `herdr-core`,
+clippy, fmt, doc, unit tests). It leaves the aarch64 systems' checks out
+("not part of this build"); the darwin ones are built only by `just check` on
+a Mac. Run `just lint` and
+the tests of the crates you touched before a pull request (`just check` too
+when you change `flake.nix`, `nix/` or dependencies), and say in the PR what
+you ran. More in
 [docs/development.md](docs/development.md) and
 [docs/testing.md](docs/testing.md).
 

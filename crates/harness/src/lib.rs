@@ -107,7 +107,7 @@ pub struct HookContext {
     pub hook_command: String,
     /// Flags the program was launched with, saved at launch in its environment.
     pub launch_flags: Vec<String>,
-    /// The program as launched (argv[0], maybe a path), saved at launch.
+    /// The program as launched (`argv[0]`, maybe a path), saved at launch.
     /// None: the harness's own name.
     pub program: Option<String>,
 }
@@ -126,7 +126,7 @@ impl HookContext {
 /// Kept for every harness, not just Claude.
 pub const ENV_LAUNCH_FLAGS: &str = "BG_CLAUDE_FLAGS";
 
-/// Set at launch: argv[0] as given (`/opt/claude`), so a resume command runs
+/// Set at launch: `argv[0]` as given (`/opt/claude`), so a resume command runs
 /// the same program. New; sessions started by the old daemon don't have it.
 pub const ENV_LAUNCH_PROGRAM: &str = "BG_AGENT_PROGRAM";
 
@@ -147,7 +147,7 @@ pub trait Harness: Send + Sync {
     /// `claude`, `generic`, ...: the name in config and in `bgr hook <name>`.
     fn name(&self) -> &'static str;
 
-    /// Whether this harness runs `program` (argv[0], a name or a path).
+    /// Whether this harness runs `program` (`argv[0]`, a name or a path).
     fn runs(&self, program: &str) -> bool;
 
     fn launch(&self, req: &LaunchRequest) -> Launch;

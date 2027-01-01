@@ -465,9 +465,9 @@ impl Client {
 
     // ----- events -----
 
-    /// Hear about changes. The first event is a [`Event::Resync`] with
+    /// Hear about changes. The first event is a [`crate::Event::Resync`] with
     /// [`Resync::Start`] and the snapshot; subscriptions are made again
-    /// after a reconnect. See [`Event`] for what can arrive.
+    /// after a reconnect. See [`crate::Event`] for what can arrive.
     ///
     /// Dropping the future before it finishes leaves nothing behind.
     pub async fn subscribe(&self, filter: Filter) -> Result<Subscription, Error> {

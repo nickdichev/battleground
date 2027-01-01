@@ -156,15 +156,86 @@ and [architecture/app.md](architecture/app.md#panics).
 
 ## Check
 
-Nothing is enforced today: there is no CI, no flake `checks` and no
-pre-commit hook. Run these by hand before a pull request.
+There is no CI and no pre-commit hook. Run these before a pull request, in
+the dev shell:
+
+```sh
+just lint     # cargo fmt --all --check, and both clippy runs with -D warnings (below)
+just test     # BG_REQUIRE_HC=1 cargo test --workspace: about 4 minutes, see testing.md
+just check    # nix flake check -L: this computer's flake checks, in Nix builds
+```
+
+`just lint` and `just test` run cargo directly, for a fast loop. `just lint`
+is:
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p battleground --features screenshot -- -D warnings   # the feature compiles different code
-cargo test --workspace                                # see testing.md
 ```
+
+On Linux both recipes leave the app out (`--exclude battleground`) and the
+screenshot clippy run is skipped.
+
+### The flake checks
+
+`just check` builds the flake's `checks` for the current system, each a Nix
+build of its own, with crane. "The crates" below are every crate but the app:
+they need neither gpui nor Zig.
+
+| Check | What it runs | Systems |
+|---|---|---|
+| `bgr`, `herdr-core` | the packages of the same names (every package but `default` is a check) | all |
+| `clippy` | `cargo clippy --workspace --exclude battleground --all-targets -- -D warnings` | all |
+| `fmt` | `cargo fmt --all -- --check` | all |
+| `doc` | `cargo doc --no-deps` for the crates, `RUSTDOCFLAGS=-D warnings` | all |
+| `test` | the crates' unit tests (`--lib --bins`), the pinned herdr-core on `PATH`, `BG_REQUIRE_HC=1` | all |
+| `battleground` | the app package (`nix build .#battleground`) | aarch64-darwin |
+| `clippy-app` | `cargo clippy -p battleground --all-targets -- -D warnings` | aarch64-darwin |
+| `clippy-app-screenshot` | `cargo clippy -p battleground --features screenshot -- -D warnings` | aarch64-darwin |
+| `test-app` | `cargo test -p battleground` (the app's unit tests) | aarch64-darwin |
+
+- The checks use cargo's dev profile, as `cargo test` in the dev shell does
+  (crane's default is release), so debug assertions and the `BGR_TEST_HOLD`
+  test hook are in. Their dependencies build once per system in a `-deps`
+  build (one for the crates, one for the app) that every check reuses until
+  `Cargo.lock` or a `Cargo.toml` changes. The toolchain is the pinned Rust
+  with clippy and rustfmt; the packages keep the minimal one, so adding the
+  checks did not change their hashes.
+- The `test` check runs unit tests only (`--lib --bins`). It leaves out
+  every integration test (`crates/*/tests/`): the herdr-core tests, which
+  cannot run in a Nix build, and about 48 that need no herdr-core
+  (`source/tests/client.rs` and `tls.rs`, `cli/tests/source.rs`,
+  `transport/tests/connect.rs`). It leaves out the doctests too. Of the unit
+  tests it skips one transport test that runs `/bin/ps`, and on Linux
+  `wire::tests::the_platform_verifier_builds` in `battleground-source` (the
+  sandbox has no CA certificates for it to load).
+  [testing.md](testing.md#the-flake-checks) says why. All of these run in
+  `just test` / `cargo test --workspace`.
+- How long, measured on the owner's Mac (aarch64-darwin) on 2026-12-31:
+  about **2 minutes** after a change to our code (the dependency builds
+  cached); about **16 minutes** from cold (everything built or fetched
+  afresh, the vendored crates and the dependency builds included); under a
+  second when nothing changed (Nix caches the evaluation).
+- **Nixbot**, the owner's CI for Nix flakes, builds `checks.x86_64-linux`
+  (the first five rows above) in the Linux sandbox, and reports them in one
+  GitHub check, `nixbot/nix-build`, with a row per check. It leaves the
+  aarch64-darwin and aarch64-linux checks out ("not part of this build";
+  before 2027-01-01 it tried them and failed to evaluate them, for the import
+  from derivation below). The darwin checks are built
+  only by `just check` on a Mac.
+- Evaluating anything for Linux on the Mac fails: the flake's nixpkgs input
+  (`cachix/devenv-nixpkgs`) patches nixpkgs in a build for the target system
+  (import from derivation), which needs a Linux builder. Nixbot evaluates on
+  x86_64-linux, where that works if it allows import from derivation. To
+  check on the Mac that the Linux checks evaluate, override the input with
+  plain nixpkgs at the same revision (the `test` derivation came out the
+  same as the one Nixbot built):
+
+  ```sh
+  nix eval .#checks.x86_64-linux --apply builtins.attrNames \
+    --override-input nixpkgs github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c
+  ```
 
 `cargo fmt --all --check` must pass; `cargo fmt --all` fixes it. The settings
 are in `rustfmt.toml`. The one commit that formatted the whole tree is listed
@@ -224,8 +295,8 @@ sandboxed build cannot fetch.
 
 ## The Nix build
 
-`flake.nix` builds packages only (no `checks`, `devShells` or `formatter`),
-with crane:
+`flake.nix` builds packages, and the checks above (no `devShells` or
+`formatter`), with crane:
 
 - Dependencies build in one derivation and the workspace crates in a second.
 - `nix build .#bgr` is `cargo build --locked -p battleground-cli`, on Linux
@@ -240,7 +311,8 @@ with crane:
   the rest). Bump it together with the owner's dotfiles `herdr-core` package:
   the dev shell's `hc` comes first on `PATH`, so a mismatch tests against a
   different herdr-core than the one installed.
-- Tests never run in Nix (`doCheck = false`): they need a running herdr-core.
+- The packages run no tests (`doCheck = false`); the `test` and `test-app`
+  checks run the unit tests.
 - The flake patches `gpui_platform_apple`'s build script with
   `substituteInPlace --replace-fail`. A gpui upgrade that changes that line
   fails the Nix build loudly.
