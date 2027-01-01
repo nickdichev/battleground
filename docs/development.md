@@ -185,12 +185,12 @@ they need neither gpui nor Zig.
 
 | Check | What it runs | Systems |
 |---|---|---|
-| `package-bgr` | the `bgr` package (`nix build .#bgr`) | all |
+| `bgr`, `herdr-core` | the packages of the same names (every package but `default` is a check) | all |
 | `clippy` | `cargo clippy --workspace --exclude battleground --all-targets -- -D warnings` | all |
 | `fmt` | `cargo fmt --all -- --check` | all |
 | `doc` | `cargo doc --no-deps` for the crates, `RUSTDOCFLAGS=-D warnings` | all |
 | `test` | the crates' unit tests (`--lib --bins`), the pinned herdr-core on `PATH`, `BG_REQUIRE_HC=1` | all |
-| `package-battleground` | the app package (`nix build .#battleground`) | aarch64-darwin |
+| `battleground` | the app package (`nix build .#battleground`) | aarch64-darwin |
 | `clippy-app` | `cargo clippy -p battleground --all-targets -- -D warnings` | aarch64-darwin |
 | `clippy-app-screenshot` | `cargo clippy -p battleground --features screenshot -- -D warnings` | aarch64-darwin |
 | `test-app` | `cargo test -p battleground` (the app's unit tests) | aarch64-darwin |

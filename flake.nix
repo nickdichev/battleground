@@ -208,7 +208,6 @@
             BG_REQUIRE_HC = "1";
           };
           checks = {
-            package-bgr = bgr;
             clippy = craneChecks.cargoClippy (cratesArgs // { cargoArtifacts = cratesDeps; cargoClippyExtraArgs = "--all-targets -- -D warnings"; });
             fmt = craneChecks.cargoFmt {
               inherit (common) version;
@@ -227,7 +226,6 @@
             test = craneChecks.cargoTest (cratesArgs // testArgs // { cargoArtifacts = cratesDeps; cargoTestExtraArgs = "--lib --bins -- --skip process::tests::a_failed_exec_is_an_error_and_retires_the_watchdog"; });
           }
           // lib.optionalAttrs pkgs.stdenv.isDarwin {
-            package-battleground = battleground;
             clippy-app = craneChecks.cargoClippy (appCheckArgs // { cargoArtifacts = appDeps; cargoClippyExtraArgs = "--all-targets -- -D warnings"; });
             clippy-app-screenshot = craneChecks.cargoClippy (appCheckArgs // { cargoArtifacts = appDeps; cargoClippyExtraArgs = "--features screenshot -- -D warnings"; });
             test-app = craneChecks.cargoTest (appCheckArgs // testArgs // { cargoArtifacts = appDeps; });
