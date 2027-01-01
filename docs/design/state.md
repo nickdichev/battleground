@@ -725,7 +725,6 @@ impl State {
     pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error>; // `bgr wait`
     pub async fn view(&self) -> Result<Value, Error>;                      // this computer's `bg-view`: minimap, sidebar, camera, `open`
     pub async fn set_view(&self, key: &str, v: Value) -> Result<(), Error>; // one field
-    pub async fn import(&self, sources: ImportSources) -> Result<ImportReport, Error>;
 }
 
 pub struct Canvas { regions: Vec<RegionView> /* draw order */, unplaced: Vec<NodeView>, pinned: Vec<CardView> }
