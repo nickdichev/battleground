@@ -1303,24 +1303,23 @@ impl CanvasView {
         );
     }
 
-    /// Start Claude Code in a login shell. With an orchestrator focused, the
-    /// new agent is its worker and goes next to it; otherwise it goes in the
-    /// middle of the view.
-    pub(super) fn start_agent(&mut self, orchestrator: bool, prompt: String, cx: &mut Context<Self>) {
-        self.start_agent_at(orchestrator, prompt, None, cx);
+    /// Start Claude Code in a login shell on `m` (Start agent ▸ picks it).
+    /// With an orchestrator on `m` focused, the new agent is its worker and
+    /// goes next to it; otherwise it goes in the middle of the view.
+    pub(super) fn start_agent_on(&mut self, orchestrator: bool, prompt: String, m: Machine, cx: &mut Context<Self>) {
+        self.start_agent_at(orchestrator, prompt, None, m, cx);
     }
 
     /// An agent on this machine working in `dir`, on its own (no parent).
     pub(super) fn start_agent_in(&mut self, prompt: String, dir: String, cx: &mut Context<Self>) {
-        self.start_agent_at(false, prompt, Some(dir), cx);
+        self.start_agent_at(false, prompt, Some(dir), Machine::Local, cx);
     }
 
-    fn start_agent_at(&mut self, orchestrator: bool, prompt: String, dir: Option<String>, cx: &mut Context<Self>) {
+    fn start_agent_at(&mut self, orchestrator: bool, prompt: String, dir: Option<String>, m: Machine, cx: &mut Context<Self>) {
         if self.hc.is_none() {
             self.status = "No herdr-core (not connected yet)".into();
             return;
         }
-        let m = if dir.is_some() { Machine::Local } else { self.current_machine() };
         let focused = self.focused_node.and_then(|id| self.node_index(id)).map(|ni| &self.nodes[ni]);
         let focused_rec = focused.filter(|n| n.addr.as_ref().is_some_and(|a| a.machine == m)).and_then(|n| self.record_of(n)).cloned();
         let parent = focused_rec.as_ref().filter(|t| dir.is_none() && !orchestrator && t.labels.get("bg.role").map(String::as_str) == Some("orchestrator")).map(|t| t.addr.clone());

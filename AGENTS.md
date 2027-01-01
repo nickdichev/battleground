@@ -176,6 +176,7 @@ The reasons, and more rules, are in
 | A source kind | The nine places listed in [docs/architecture/sources.md](docs/architecture/sources.md) |
 | A color token | The `tokens!` macro in `crates/config/src/theme.rs` and each built-in scheme |
 | A screenshot scene | An arm in `scene_step` (`src/canvas.rs`), behind the `screenshot` feature |
+| Something the user makes or starts in the app | A ⌘K entry in `src/canvas/palette.rs`, **and** a row in the menu of where it belongs (`sidemenu.rs` `side_acts`, `nodemenu.rs` `menu_rows`). If it picks from things the app already knows (sources, machines, projects), a list in `src/canvas/choose.rs`, not a typed name |
 
 ## When you finish
 

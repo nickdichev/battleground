@@ -29,6 +29,7 @@ mod ask;
 mod attention;
 mod cardedit;
 mod cards;
+mod choose;
 mod deploys;
 mod deploys_act;
 mod desk;
@@ -398,6 +399,8 @@ pub struct CanvasView {
     card_edit: Option<cardedit::CardEdit>,
     /// A project's or workspace's sidebar menu, when open.
     side_menu: Option<sidemenu::SideMenu>,
+    /// A list to choose from (Add widget…, Start agent…), when open.
+    chooser: Option<choose::Chooser>,
     /// An archived card's ×, armed: a second click deletes it for good.
     archived_confirm: crate::ui::confirm::Confirm<battleground_state::CardRef>,
     /// A project or workspace being renamed in its sidebar row.
@@ -622,6 +625,7 @@ impl CanvasView {
             node_menu: None,
             card_edit: None,
             side_menu: None,
+            chooser: None,
             archived_confirm: Default::default(),
             side_rename: None,
             card_edit_pending: None,
@@ -871,7 +875,7 @@ impl CanvasView {
         if !self.over_other_split(ev.position) {
             return;
         }
-        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.side_menu.is_some() || self.fleet.settings_open {
+        if self.overlay_open() {
             self.on_mouse_down(ev, window, cx);
             cx.stop_propagation();
             return;
@@ -880,6 +884,13 @@ impl CanvasView {
         self.commit_side_rename(cx);
         self.activate_other_split(cx);
         cx.notify();
+    }
+
+    /// An overlay is open (keys and clicks go to it; a click outside
+    /// closes it). A new overlay goes here and in the closing list in
+    /// `on_mouse_down`.
+    fn overlay_open(&self) -> bool {
+        self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.side_menu.is_some() || self.chooser.is_some() || self.fleet.settings_open
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -892,12 +903,13 @@ impl CanvasView {
         self.commit_card_edit(cx);
         // And a row being renamed.
         self.commit_side_rename(cx);
-        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.side_menu.is_some() || self.fleet.settings_open {
+        if self.overlay_open() {
             // A click outside an overlay closes it.
             self.show_help = false;
             self.palette = None;
             self.node_menu = None;
             self.side_menu = None;
+            self.chooser = None;
             self.fleet.settings_open = false;
             cx.notify();
             return;
@@ -1351,6 +1363,12 @@ impl CanvasView {
         self.pending_keystroke = None;
         let ks = &ev.keystroke;
         let plain = !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt;
+        if self.chooser.is_some() {
+            self.handle_chooser_key(ks, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.palette.is_some() {
             self.handle_palette_key(ks, cx);
             cx.stop_propagation();
@@ -1579,7 +1597,13 @@ impl CanvasView {
                 let paint_acc = self.frame_stats.paint_acc.clone();
                 let preedit = if focused { self.marked_text.clone() } else { None };
                 // Text goes to the palette, not the terminal, while an overlay is open.
-                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && self.card_edit.is_none() && self.side_rename.is_none() && !self.show_help)
+                let input = (focused
+                    && self.palette.is_none()
+                    && self.chooser.is_none()
+                    && self.node_menu.is_none()
+                    && self.card_edit.is_none()
+                    && self.side_rename.is_none()
+                    && !self.show_help)
                     .then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
@@ -2168,6 +2192,7 @@ impl CanvasView {
             .children(if active { self.render_node_menu(cx) } else { None })
             .children(if active { self.render_side_menu(cx) } else { None })
             .children(if active { self.render_palette(cx) } else { None })
+            .children(if active { self.render_chooser(cx) } else { None })
             .children(if active { self.render_settings(cx) } else { None })
             .into_any_element()
     }
@@ -3349,6 +3374,24 @@ impl CanvasView {
                 self.node_menu = None;
                 self.lock_machine(Some(battleground_hcclient::Machine::Local), cx);
                 Some(("machine-locked", 800))
+            }
+            ("widgets", 20) => {
+                // ⌘K → Add widget…: one source, so its filters straight away
+                // (everything, the ones in use, or one typed).
+                self.open_add_widget(None);
+                Some(("add-widget-filters", 800))
+            }
+            ("widgets", 21) => {
+                // The WIDGETS section's menu: Add widget ▸ first.
+                self.chooser = None;
+                self.toggle_side_menu(sidemenu::SideItem::Section("widgets"), point(panels::SIDEBAR_W + 4., 200.), None);
+                Some(("widgets-section-menu", 800))
+            }
+            ("widgets", 22) => {
+                // A machine's menu: New terminal here, Start agent here….
+                self.side_menu = None;
+                self.toggle_side_menu(sidemenu::SideItem::Machine(battleground_hcclient::Machine::Local), point(panels::SIDEBAR_W + 4., 120.), None);
+                Some(("machine-menu", 800))
             }
             ("widgets2", 0) => {
                 self.size_fleet_nodes();
