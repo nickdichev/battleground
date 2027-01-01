@@ -84,7 +84,14 @@ fn app_agent_spec(
         login_shell: true,
         ..Default::default()
     };
-    agent_spec(launch).map(|(spec, _)| spec)
+    agent_spec(launch).map(|(spec, _, warnings)| {
+        // What `bgr spawn` prints on stderr (a `--settings` in the config's
+        // `agent` passed without Battleground's hooks), the app logs.
+        for w in warnings {
+            eprintln!("agent launch: {}", battleground_state::clean(&w));
+        }
+        spec
+    })
 }
 
 /// The status line after a machine is refreshed: its line now and, when it

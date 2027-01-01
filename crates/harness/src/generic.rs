@@ -30,7 +30,7 @@ impl Harness for Generic {
         if let (Some(p), false) = (in_argv, argv.is_empty()) {
             argv.insert(1, p);
         }
-        Launch { argv, env: Vec::new(), type_prompt: typed }
+        Launch { argv, env: Vec::new(), type_prompt: typed, warnings: Vec::new() }
     }
 
     fn mail(&self) -> MailPolicy {
@@ -52,6 +52,8 @@ mod tests {
             trust_mail: true,
             note: None,
             type_prompt: false,
+            cwd: None,
+            local: true,
         };
         let l = Generic.launch(&req);
         assert_eq!(l.argv, ["codex", "make test", "--model", "x"]);

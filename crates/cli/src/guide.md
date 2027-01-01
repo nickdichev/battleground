@@ -10,6 +10,10 @@ Workers
   Workers outlive you (closing or losing you doesn't stop them).
   --die-with-parent for helpers that should end with you (a dev server);
   --no-parent for a terminal that isn't your worker.
+  A claude given its own --settings FILE gets Battleground's hooks merged in
+  (the file is read on this machine only, at most 1 MiB). If it can't be,
+  stderr says "bgr: warning: <id>: ... without Battleground's hooks": the
+  worker then reports no status and gets no mail through hooks.
   bgr list -H                     who is working, waiting, blocked, done
   bgr wait t7                     until t7 is blocked or done, or a turn of it that runs
                                   while you wait ends (then it may show idle or waiting)

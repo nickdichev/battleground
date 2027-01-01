@@ -91,8 +91,10 @@ pub fn worker_note(parent: &Addr) -> String {
 /// `PATH` even when the app was started from the Dock.
 const LOGIN_OUTER: &str = r#"exec "${SHELL:-/bin/sh}" -lc 'exec "$0" "$@"' "$@""#;
 
-/// The terminal to create, and the prompt to type into it (`type_prompt`).
-pub fn agent_spec(a: AgentLaunch) -> Result<(Spec, Option<String>), LaunchError> {
+/// The terminal to create, the prompt to type into it (`type_prompt`), and
+/// the launch's warnings ([`harness::Launch::warnings`]: one line each, for
+/// the caller to show; the terminal still starts).
+pub fn agent_spec(a: AgentLaunch) -> Result<(Spec, Option<String>, Vec<String>), LaunchError> {
     if a.argv.is_empty() {
         return Err(LaunchError::NoCommand);
     }
@@ -103,9 +105,11 @@ pub fn agent_spec(a: AgentLaunch) -> Result<(Spec, Option<String>), LaunchError>
     // A worker's note (Claude): who its parent is and how to tell it it's
     // done, on one line (a multi-line system prompt can't be resumed by OSC
     // 7577). The harness appends it, and the trust line, to a system prompt
-    // of the user's own, and merges its hooks into their `--settings`.
+    // of the user's own, and merges its hooks into their `--settings` (a
+    // file only when it is on this machine, a relative path from `cwd`).
     let note = a.parent.as_ref().filter(|_| local && h.name() == "claude").map(worker_note);
-    let launch = h.launch(&LaunchRequest { argv: a.argv, prompt: a.prompt, hook_command: a.hook_command, trust_mail: trust, note, type_prompt: a.type_prompt });
+    let launch =
+        h.launch(&LaunchRequest { argv: a.argv, prompt: a.prompt, hook_command: a.hook_command, trust_mail: trust, note, type_prompt: a.type_prompt, cwd: a.cwd.clone(), local });
     let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string())]);
     if let Some(n) = a.name.filter(|n| !n.is_empty()) {
         labels.insert("bg.name".into(), n);
@@ -140,7 +144,7 @@ pub fn agent_spec(a: AgentLaunch) -> Result<(Spec, Option<String>), LaunchError>
         outlive_parent: !a.die_with_parent,
         ..Spec::default()
     };
-    Ok((spec, launch.type_prompt))
+    Ok((spec, launch.type_prompt, launch.warnings))
 }
 
 /// A word for `sh -c`: as is when plain, else single-quoted.
@@ -192,8 +196,8 @@ mod tests {
     /// login shell around the program and how the parent is given.
     #[test]
     fn an_app_launch_and_a_spawn_of_one_request_agree() {
-        let (spawned, _) = agent_spec(worker(false, ParentKind::Caller)).unwrap();
-        let (app, _) = agent_spec(worker(true, ParentKind::Of)).unwrap();
+        let (spawned, _, _) = agent_spec(worker(false, ParentKind::Caller)).unwrap();
+        let (app, _, _) = agent_spec(worker(true, ParentKind::Of)).unwrap();
         assert_eq!(app.argv[..4], s(&["/bin/sh", "-c", LOGIN_OUTER, "sh"])[..]);
         assert_eq!(app.argv[4..], spawned.argv[..]);
         assert_eq!((&app.env, &app.labels, app.keep, app.outlive_parent), (&spawned.env, &spawned.labels, spawned.keep, spawned.outlive_parent));
@@ -217,7 +221,7 @@ mod tests {
 
     #[test]
     fn an_app_agent_gets_hooks_and_a_prompt_in_argv() {
-        let (spec, typed) =
+        let (spec, typed, _) =
             agent_spec(AgentLaunch { argv: s(&["claude"]), prompt: Some("hi".into()), hook_command: Some("bgr hook claude".into()), login_shell: true, ..Default::default() })
                 .unwrap();
         assert_eq!(typed, None);
@@ -241,13 +245,14 @@ mod tests {
     fn a_launch_with_the_users_own_flags_merges_both_and_the_record_keeps_theirs() {
         let mut a = worker(false, ParentKind::Caller);
         a.argv = s(&["claude", "--settings={\"model\":\"mine\"}", "--append-system-prompt", "be brief", "--model", "opus"]);
-        let (spec, _) = agent_spec(a).unwrap();
+        let (spec, _, warnings) = agent_spec(a).unwrap();
         let argv = &spec.argv;
         assert_eq!((argv[1].as_str(), argv[3].as_str()), ("--settings", "--append-system-prompt"));
         let merged: serde_json::Value = serde_json::from_str(&argv[2]).unwrap();
         assert_eq!(merged["model"], "mine");
         assert!(merged["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().contains("hook claude"));
         assert!(argv[4].starts_with("be brief ") && argv[4].contains("started by terminal t3") && !argv[4].contains(TRUST_LINE), "{}", argv[4]);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(argv[4].matches("--append-system-prompt").count(), 0);
         assert_eq!(argv[5..], s(&["fix it", "--model", "opus"])[..]);
         assert_eq!(argv.iter().filter(|x| *x == "--settings" || *x == "--append-system-prompt").count(), 2, "{argv:?}");
@@ -267,12 +272,39 @@ mod tests {
                 let mut a = worker(false, ParentKind::Caller);
                 a.argv = std::iter::once("claude".to_string()).chain(form.iter().map(|x| x.to_string())).collect();
                 a.trust_mail = asked;
-                let (spec, _) = agent_spec(a).unwrap();
+                let (spec, _, _) = agent_spec(a).unwrap();
                 let i = spec.argv.iter().position(|x| x == "--append-system-prompt").unwrap();
                 let prompt = &spec.argv[i + 1];
                 assert!(prompt.starts_with("be brief ") && prompt.contains("started by terminal t3"), "{prompt}");
                 assert_eq!(prompt.contains(TRUST_LINE), asked, "{form:?} asked={asked}: {prompt}");
             }
         }
+    }
+
+    /// Review B2: a settings file is read only on the machine the agent runs
+    /// on, and a relative one from the launch's `cwd`; otherwise it is passed
+    /// as given and the caller gets a warning. (No file is written here: each
+    /// case is one that isn't merged.)
+    #[test]
+    fn a_settings_file_is_read_only_locally_and_from_the_launch_cwd() {
+        let launch = |machine: Machine, cwd: Option<&str>| {
+            let a = AgentLaunch {
+                machine,
+                argv: s(&["claude", "--settings", "rel-bg-test.json"]),
+                cwd: cwd.map(String::from),
+                hook_command: Some("bgr hook claude".into()),
+                ..Default::default()
+            };
+            agent_spec(a).unwrap()
+        };
+        let (remote, _, w) = launch(Machine::Named("box".into()), Some("/work"));
+        assert_eq!(remote.argv, s(&["claude", "--settings", "rel-bg-test.json"]));
+        assert!(w.len() == 1 && w[0].contains("another machine"), "{w:?}");
+        let (_, _, w) = launch(Machine::Local, None);
+        assert!(w.len() == 1 && w[0].contains("directory is not known"), "{w:?}");
+        let (local, _, w) = launch(Machine::Local, Some("/no-such-bg-dir"));
+        assert!(w.len() == 1 && w[0].contains("can't be read"), "{w:?}");
+        let saved = serde_json::from_str::<Vec<String>>(&local.env[ENV_LAUNCH_FLAGS]).unwrap();
+        assert_eq!(saved, s(&["--settings", "/no-such-bg-dir/rel-bg-test.json"]), "the path the launch looked at");
     }
 }

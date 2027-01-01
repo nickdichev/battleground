@@ -55,6 +55,13 @@ pub struct LaunchRequest {
     /// Type the prompt into the running program (herdr-core `terminal.send`)
     /// instead of putting it in argv. For `bgr spawn --type`.
     pub type_prompt: bool,
+    /// The directory the program starts in (`--cwd`): a relative path in the
+    /// user's flags (Claude's `--settings FILE`) is read from there. None:
+    /// not known, so such a path is not read.
+    pub cwd: Option<String>,
+    /// The program runs on this machine, so a path in the user's flags names
+    /// a file here that may be read. False (the default): nothing is read.
+    pub local: bool,
 }
 
 /// What to run.
@@ -67,6 +74,10 @@ pub struct Launch {
     /// Type this as the first message once the program is ready (herdr-core's
     /// `terminal.send` waits for quiet). None when it went into `argv`.
     pub type_prompt: Option<String>,
+    /// One line each about what the launch could not do as asked (Claude: a
+    /// user `--settings` passed without Battleground's hooks). `bgr spawn`
+    /// prints them on stderr; the app logs them.
+    pub warnings: Vec<String>,
 }
 
 /// A change to the command that brings a lost program back.

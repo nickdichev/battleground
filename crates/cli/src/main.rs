@@ -1232,7 +1232,7 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
     };
     // A remote machine may not have the caller's directory; an explicit --cwd is kept.
     let cwd = s.cwd.or_else(|| c.machine.is_local().then(|| std::env::current_dir().ok()).flatten().map(|d| d.display().to_string()));
-    let (spec, type_prompt) = state::launch::agent_spec(state::launch::AgentLaunch {
+    let (spec, type_prompt, warnings) = state::launch::agent_spec(state::launch::AgentLaunch {
         machine: c.machine.clone(),
         argv: s.argv,
         prompt: s.prompt,
@@ -1252,6 +1252,10 @@ fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
         login_shell: false,
     })?;
     let info = block(c.client.create(&spec)).map_err(CallError::write)?;
+    // On stderr only: stdout's JSON and the exit code are what they were.
+    for w in warnings {
+        eprintln!("bgr: warning: {}: {}", info.addr, ctx::one_line(&w));
+    }
     Ok((info.addr, type_prompt))
 }
 

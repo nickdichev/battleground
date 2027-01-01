@@ -1917,24 +1917,56 @@ fn spawn_merges_its_hooks_into_the_users_own_settings_and_prompt() {
     let stand_in = c.script("claude", &format!("printf '%s\\n' \"$@\" > '{0}.new' && mv '{0}.new' '{0}'; exec cat", args.display()));
     let stand_in = stand_in.to_str().unwrap();
     let file = c.dir.join("user-settings.json");
-    std::fs::write(&file, r#"{"model":"mine","hooks":{"Stop":[{"hooks":[{"type":"command","command":"/u/stop.sh"}]}]}}"#).unwrap();
+    let secret = "sk-SECRET-in-the-users-file";
+    let user_json = r#"{"model":"mine","env":{"TOKEN":"SECRET"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/u/stop.sh"}]}]}}"#;
+    std::fs::write(&file, user_json.replace("SECRET", secret)).unwrap();
+    // Merged copies go in the (isolated) state directory.
+    let copies = c.dir.join("state/battleground/settings");
     let file_flag = format!("--settings={}", file.display());
     let inline = r#"{"model":"inline"}"#;
     for (user, model) in [(vec!["--settings", file.to_str().unwrap()], "mine"), (vec![file_flag.as_str()], "mine"), (vec!["--settings", inline], "inline")] {
         let mut a = vec!["spawn", "--", stand_in];
         a.extend(user);
         a.extend(["--append-system-prompt", "be brief"]);
-        ok(c.run(&a), &a);
+        let out = c.run(&a);
+        assert!(!err(&out).contains("warning"), "{}", err(&out));
+        ok(out, &a);
         wait_for("the stand-in's arguments", || args.exists());
         let got = std::fs::read_to_string(&args).unwrap();
         std::fs::remove_file(&args).unwrap();
         let lines: Vec<&str> = got.lines().collect();
         assert_eq!(lines.iter().filter(|l| l.starts_with("--settings")).count(), 1, "{got}");
         let i = lines.iter().position(|l| *l == "--settings").unwrap();
-        let merged: Value = serde_json::from_str(lines[i + 1]).unwrap();
+        // A file's merge is passed as the path of a private copy (review
+        // B1), never its contents; inline JSON stays inline.
+        let value = lines[i + 1];
+        let text = if model == "mine" {
+            assert!(value.starts_with(copies.to_str().unwrap()), "{got}");
+            std::fs::read_to_string(value).unwrap()
+        } else {
+            value.to_string()
+        };
+        assert!(!got.contains(secret), "{got}");
+        let merged: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(merged["model"], model);
         assert!(merged["hooks"]["Stop"].as_array().unwrap().len() == if model == "mine" { 2 } else { 1 }, "{merged}");
         assert!(merged["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap().ends_with("hook claude"), "{merged}");
         assert!(lines.contains(&"be brief"), "{got}");
     }
+    // Nothing from the file reaches herdr-core's record of the terminals.
+    let listed = c.bgr(&["list", "--all"]);
+    assert!(listed.contains(copies.to_str().unwrap()) && !listed.contains(secret) && !listed.contains("/u/stop.sh"), "{listed}");
+    // A file that can't be merged: passed as given, one warning on stderr,
+    // stdout's JSON and the exit code as ever (review N1).
+    let bad = c.dir.join("not-json.json");
+    std::fs::write(&bad, "{ nope").unwrap();
+    let a = ["spawn", "--", stand_in, "--settings", bad.to_str().unwrap()];
+    let out = c.run(&a);
+    let stderr = err(&out);
+    assert_eq!(stderr.lines().filter(|l| l.starts_with("bgr: warning: ") && l.contains("without Battleground's hooks")).count(), 1, "{stderr}");
+    let spawned: Value = serde_json::from_str(&ok(out, &a)).unwrap();
+    assert!(spawned["id"].is_string(), "{spawned}");
+    wait_for("the stand-in's arguments", || args.exists());
+    let got = std::fs::read_to_string(&args).unwrap();
+    assert_eq!(got.lines().collect::<Vec<_>>(), ["--settings", bad.to_str().unwrap()], "{got}");
 }

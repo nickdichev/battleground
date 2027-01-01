@@ -4,7 +4,9 @@
 //!   to the user's settings), the prompt right after them, before the user's
 //!   flags (a variadic flag such as `--allowedTools a b` would swallow it).
 //!   The user's own `--settings` and `--append-system-prompt` are merged with
-//!   ours, not replaced: see `merge_settings` and `Claude::launch`.
+//!   ours, not replaced: see `merge_settings` and `Claude::launch`. A
+//!   settings *file* is merged into a copy in Battleground's state directory
+//!   (`write_merged`), so its contents never go into argv.
 //! - Status: OSC 7501 (Claude Code 2.1.295+, herdr-core parses it) and hooks.
 //! - Resume: the SessionStart hook knows the session id; it becomes
 //!   `claude <flags> --resume <id>`. Claude Code 2.1.333 sends no OSC 7577
@@ -12,6 +14,8 @@
 //! - Mail: typed text is a user turn; hook-delivered mail is followed only
 //!   with the trust line in the system prompt (spike §12). The line is off
 //!   unless the caller asks (`LaunchRequest.trust_mail`).
+
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -167,23 +171,115 @@ fn runs_command(groups: &[Value], command: &str) -> bool {
     groups.iter().any(|g| g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str() == Some(command))))
 }
 
-/// The user's `--settings` value (inline JSON, or a file path) as a JSON
-/// object. None: a file that can't be read, text that isn't JSON, or JSON
-/// that isn't an object.
-fn read_user_settings(value: &str) -> Option<Value> {
-    let text = if value.trim_start().starts_with('{') {
-        value.to_string()
-    } else {
-        let path = match value.strip_prefix("~/") {
-            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest),
-            None => std::path::PathBuf::from(value),
-        };
-        std::fs::read_to_string(path).ok()?
-    };
-    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+/// The largest user settings file read (1 MiB): a bigger one is not merged.
+const MAX_SETTINGS_BYTES: u64 = 1 << 20;
+
+/// Why a user's `--settings` was passed as given, without Battleground's
+/// hooks. Said in [`Launch::warnings`].
+fn not_merged(value: &str, why: &str) -> String {
+    format!("--settings {value} was passed as given, without Battleground's hooks ({why}): this terminal reports no status and gets no mail through hooks")
 }
 
-/// The user's settings with Battleground's hooks added.
+/// A user's `--settings` file path resolved where the program runs: `~/`
+/// with `$HOME`, a relative path joined onto the launch's directory. Err:
+/// why it can't be resolved.
+fn resolve_settings_path(value: &str, cwd: Option<&str>) -> Result<PathBuf, &'static str> {
+    if let Some(rest) = value.strip_prefix("~/") {
+        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest)).ok_or("no $HOME for ~/");
+    }
+    let p = PathBuf::from(value);
+    if p.is_absolute() {
+        return Ok(p);
+    }
+    match cwd.filter(|c| c.starts_with('/')) {
+        Some(c) => Ok(Path::new(c).join(p)),
+        None => Err("a relative path, and the agent's directory is not known"),
+    }
+}
+
+/// A user settings file as a JSON object. Only a regular file of at most
+/// [`MAX_SETTINGS_BYTES`] is read: it is opened without blocking and checked
+/// before reading, so a FIFO, `/dev/stdin` or a huge file cannot stall a
+/// spawn or the 4 s hook.
+fn read_settings_file(path: &Path) -> Result<Value, &'static str> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).map_err(|_| "the file can't be read")?;
+    let meta = file.metadata().map_err(|_| "the file can't be read")?;
+    if !meta.is_file() {
+        return Err("not a regular file");
+    }
+    if meta.len() > MAX_SETTINGS_BYTES {
+        return Err("larger than 1 MiB");
+    }
+    let mut text = String::new();
+    file.take(MAX_SETTINGS_BYTES + 1).read_to_string(&mut text).map_err(|_| "the file can't be read")?;
+    parse_settings(&text)
+}
+
+/// Settings text as a JSON object.
+fn parse_settings(text: &str) -> Result<Value, &'static str> {
+    serde_json::from_str::<Value>(text).ok().filter(Value::is_object).ok_or("not a JSON object")
+}
+
+/// `$XDG_STATE_HOME/battleground/settings`, else
+/// `~/.local/state/battleground/settings`: where merged copies of users'
+/// settings files go. None without either (never `/tmp`).
+fn settings_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()).map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("battleground/settings"))
+}
+
+/// Temp names in one process differ by this counter (tests run in threads).
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `merged`, the merge of the user's settings file at `user_path`,
+/// to its copy in `dir` and return the copy's path.
+///
+/// One copy per user path (`claude-<hash of the path>.json`), replaced by
+/// every launch and resume that merges that path, so it always holds the
+/// latest merge and files do not pile up. It is created with mode 0600 (set
+/// at creation, never widened by a chmod) under a temp name and renamed
+/// into place, so a reader never sees half of it and no other user can read
+/// it. The name hashes the path, never the contents.
+fn write_merged(dir: &Path, user_path: &Path, merged: &Value) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let digest = Sha256::digest(user_path.as_os_str().as_encoded_bytes());
+    let name = format!("claude-{}.json", digest.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>());
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(merged.to_string().as_bytes())?;
+        f.sync_all()
+    };
+    let path = dir.join(name);
+    match write().and_then(|()| std::fs::rename(&tmp, &path)) {
+        Ok(()) => Ok(path),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Where a launch or resume reads and writes a user's settings file.
+struct Place<'a> {
+    /// The program runs on this machine, so a file path names a file here.
+    local: bool,
+    /// The program's directory, for a relative path.
+    cwd: Option<&'a str>,
+    /// Where merged copies go ([`settings_dir`]).
+    dir: Option<&'a Path>,
+}
+
+/// The user's `--settings` value with Battleground's hooks added.
 ///
 /// What a "conflict" is:
 /// - **Hooks** do not conflict: for an event both name, the user's hook
@@ -194,15 +290,10 @@ fn read_user_settings(value: &str) -> Option<Value> {
 ///   Battleground sets nothing but hooks.
 /// - If the user's `hooks` (or one event's list) is not the shape Claude
 ///   expects, the user's value stays and ours is left out for that part.
-///
-/// None when the user's value can't be read as a JSON object (a missing file,
-/// not JSON): the caller keeps the user's flag as it is, without our hooks.
-pub(crate) fn merge_settings(user: &str, ours: &Value) -> Option<Value> {
-    let mut merged = read_user_settings(user)?;
-    let our_events = ours["hooks"].as_object()?;
-    let root = merged.as_object_mut()?;
+pub(crate) fn merge_settings(mut merged: Value, ours: &Value) -> Value {
+    let (Some(our_events), Some(root)) = (ours["hooks"].as_object(), merged.as_object_mut()) else { return merged };
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
-    let Some(hooks) = hooks.as_object_mut() else { return Some(merged) };
+    let Some(hooks) = hooks.as_object_mut() else { return merged };
     for (event, groups) in our_events {
         let Some(groups) = groups.as_array() else { continue };
         match hooks.get_mut(event) {
@@ -221,30 +312,72 @@ pub(crate) fn merge_settings(user: &str, ours: &Value) -> Option<Value> {
             Some(_) => {}
         }
     }
-    Some(merged)
+    merged
 }
 
-/// The `--settings` value to launch with: Battleground's hooks, merged into
-/// the user's own value if there is one. The user's value as given when it
-/// can't be merged (or there are no hooks to add).
-fn settings_value(user: Option<&str>, ours: Option<Value>) -> Option<String> {
-    match (user, ours) {
-        (None, Some(o)) => Some(o.to_string()),
-        (Some(u), Some(o)) => Some(merge_settings(u, &o).map_or_else(|| u.to_string(), |m| m.to_string())),
-        (Some(u), None) => Some(u.to_string()),
-        (None, None) => None,
+/// The `--settings` value to launch with, and a warning when the user's
+/// could not be merged.
+///
+/// - No value of the user's: Battleground's hooks as inline JSON.
+/// - The user's inline JSON (already in argv): merged, inline.
+/// - The user's file, on this machine: merged into a copy in `place.dir`
+///   ([`write_merged`]), and that copy's **path** is passed. The file's
+///   contents never go into argv, so not into herdr-core's record of it,
+///   `bgr list`, the resume command or `ps`.
+/// - Otherwise (a file on another machine, one that can't be read or isn't
+///   a JSON object, a copy that can't be written): the user's value as
+///   given, without our hooks, and the warning says why.
+fn settings_value(user: Option<&str>, ours: Option<Value>, place: &Place) -> (Option<String>, Option<String>) {
+    let (u, o) = match (user, ours) {
+        (None, o) => return (o.map(|o| o.to_string()), None),
+        (Some(u), None) => return (Some(u.to_string()), None),
+        (Some(u), Some(o)) => (u, o),
+    };
+    let merged = if u.trim_start().starts_with('{') {
+        parse_settings(u).map(|v| merge_settings(v, &o).to_string())
+    } else if !place.local {
+        Err("a file on another machine: Battleground reads only this machine's files")
+    } else {
+        resolve_settings_path(u, place.cwd).and_then(|path| {
+            let merged = merge_settings(read_settings_file(&path)?, &o);
+            let dir = place.dir.ok_or("no state directory ($XDG_STATE_HOME or $HOME) for the merged copy")?;
+            write_merged(dir, &path, &merged).map(|p| p.display().to_string()).map_err(|_| "the merged copy could not be written")
+        })
+    };
+    match merged {
+        Ok(v) => (Some(v), None),
+        Err(why) => (Some(u.to_string()), Some(not_merged(u, why))),
     }
+}
+
+/// The user's `--settings` value as the resume record keeps it: as given,
+/// except that a relative file path on this machine is joined onto the
+/// launch's directory, so a resume (which runs where the agent's hook runs)
+/// reads the same file.
+fn settings_to_record(user: String, place: &Place) -> String {
+    if !place.local || user.trim_start().starts_with('{') || user.starts_with("~/") || Path::new(&user).is_absolute() {
+        return user;
+    }
+    resolve_settings_path(&user, place.cwd).map(|p| p.display().to_string()).unwrap_or(user)
 }
 
 impl Claude {
     /// `claude <flags> --resume <id>` for a session, with Battleground's hooks
-    /// merged again into the user's own `--settings` (the launch saved theirs
-    /// as given, so a moved `bgr` or a changed file is picked up).
+    /// merged again into the user's own `--settings` (the launch saved theirs,
+    /// never a merged copy, so a moved `bgr` or a changed file is picked up).
+    /// It runs in the agent's hook, on the agent's machine.
     pub fn resume_argv(&self, session_id: &str, ctx: &HookContext) -> Vec<String> {
+        self.resume_argv_in(session_id, ctx, None, settings_dir().as_deref())
+    }
+
+    /// [`Self::resume_argv`], with the session's directory (for a relative
+    /// path in an old record) and where merged copies go.
+    fn resume_argv_in(&self, session_id: &str, ctx: &HookContext, cwd: Option<&str>, dir: Option<&Path>) -> Vec<String> {
         let mut argv = vec![ctx.program.clone().unwrap_or_else(|| "claude".to_string())];
         let (user_settings, rest) = take_flag(&drop_session_flags(&ctx.launch_flags), "--settings");
         argv.extend(rest);
-        if let Some(s) = settings_value(user_settings.as_deref(), self.hook_settings(&ctx.hook_command)) {
+        let place = Place { local: true, cwd, dir };
+        if let (Some(s), _) = settings_value(user_settings.as_deref(), self.hook_settings(&ctx.hook_command), &place) {
             argv.extend(["--settings".into(), s]);
         }
         argv.extend(["--resume".into(), session_id.into()]);
@@ -256,44 +389,27 @@ impl Claude {
             return None;
         }
         match v["hook_event_name"].as_str()? {
-            "SessionStart" => Some(Resume::Set { argv: self.resume_argv(v["session_id"].as_str()?, ctx), cwd: v["cwd"].as_str().filter(|c| c.starts_with('/')).map(String::from) }),
+            "SessionStart" => {
+                let cwd = v["cwd"].as_str().filter(|c| c.starts_with('/'));
+                Some(Resume::Set { argv: self.resume_argv_in(v["session_id"].as_str()?, ctx, cwd, settings_dir().as_deref()), cwd: cwd.map(String::from) })
+            }
             // Quitting on purpose forgets the conversation.
             "SessionEnd" if matches!(v["reason"].as_str(), Some("prompt_input_exit" | "logout")) => Some(Resume::Clear),
             _ => None,
         }
     }
-}
 
-impl Harness for Claude {
-    fn name(&self) -> &'static str {
-        "claude"
-    }
-
-    fn runs(&self, program: &str) -> bool {
-        program_name(program) == "claude"
-    }
-
-    /// Battleground's hooks and note go in *with* the user's own flags.
-    ///
-    /// - `--settings`: ours is merged into the user's (file or inline JSON,
-    ///   either flag form) as `merge_settings` says. If the user's can't be
-    ///   read (a missing file, not JSON) their flag is passed untouched, with
-    ///   no hooks of ours (status and mail then come from the program's own
-    ///   status only).
-    /// - `--append-system-prompt`: the worker note and the trust line, when
-    ///   asked for, are appended to the user's text on one line.
-    ///
-    /// The resume record (`ENV_LAUNCH_FLAGS`) keeps the user's `--settings` as
-    /// given (a resume merges the hooks in again) and the final
-    /// `--append-system-prompt`.
-    fn launch(&self, req: &LaunchRequest) -> Launch {
+    /// [`Harness::launch`], with where merged settings copies go.
+    fn launch_in(&self, req: &LaunchRequest, dir: Option<&Path>) -> Launch {
         let program = req.argv.first().cloned().unwrap_or_else(|| "claude".into());
         let user_flags = req.argv.get(1..).unwrap_or_default();
         let (user_settings, rest) = take_flag(user_flags, "--settings");
         let (user_prompt, rest) = take_flag(&rest, "--append-system-prompt");
         let hooks = req.hook_command.as_deref().and_then(|h| self.hook_settings(h));
+        let place = Place { local: req.local, cwd: req.cwd.as_deref(), dir };
         let mut ours: Vec<String> = Vec::new();
-        if let Some(s) = settings_value(user_settings.as_deref(), hooks) {
+        let (settings, warning) = settings_value(user_settings.as_deref(), hooks, &place);
+        if let Some(s) = settings {
             ours.extend(["--settings".into(), s]);
         }
         let add = [req.note.as_deref().map(str::trim), req.trust_mail.then_some(TRUST_LINE)].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
@@ -310,9 +426,40 @@ impl Harness for Claude {
         let (in_argv, typed) = if req.type_prompt { (None, prompt) } else { (prompt, None) };
         let argv = std::iter::once(program.clone()).chain(ours).chain(in_argv).chain(rest.iter().cloned()).collect();
         // Everything but the prompt and our hooks, so a resume command repeats it.
-        let saved: Vec<String> = user_settings.into_iter().flat_map(|s| ["--settings".to_string(), s]).chain(prompt_flag).chain(rest).collect();
+        let saved: Vec<String> =
+            user_settings.map(|s| settings_to_record(s, &place)).into_iter().flat_map(|s| ["--settings".to_string(), s]).chain(prompt_flag).chain(rest).collect();
         let env = vec![(ENV_LAUNCH_FLAGS.to_string(), serde_json::to_string(&saved).unwrap_or_default()), (ENV_LAUNCH_PROGRAM.to_string(), program)];
-        Launch { argv, env, type_prompt: typed }
+        Launch { argv, env, type_prompt: typed, warnings: warning.into_iter().collect() }
+    }
+}
+
+impl Harness for Claude {
+    fn name(&self) -> &'static str {
+        "claude"
+    }
+
+    fn runs(&self, program: &str) -> bool {
+        program_name(program) == "claude"
+    }
+
+    /// Battleground's hooks and note go in *with* the user's own flags.
+    ///
+    /// - `--settings`: ours is merged into the user's as [`merge_settings`]
+    ///   says, and passed as [`settings_value`] says: inline JSON stays
+    ///   inline; a file on this machine (read where the program runs: a
+    ///   relative path joined onto `req.cwd`) becomes the path of a merged
+    ///   copy (mode 0600, in Battleground's state directory), never its
+    ///   contents. What can't be merged (a remote file, one that can't be
+    ///   read, not a JSON object) is passed untouched, with no hooks of
+    ///   ours, and [`Launch::warnings`] says so.
+    /// - `--append-system-prompt`: the worker note and the trust line, when
+    ///   asked for, are appended to the user's text on one line.
+    ///
+    /// The resume record (`ENV_LAUNCH_FLAGS`) keeps the user's `--settings`
+    /// (a relative path made absolute; a resume merges the hooks in again)
+    /// and the final `--append-system-prompt`.
+    fn launch(&self, req: &LaunchRequest) -> Launch {
+        self.launch_in(req, settings_dir().as_deref())
     }
 
     fn on_hook(&self, v: &Value, ctx: &HookContext) -> HookOutcome {
@@ -447,20 +594,38 @@ mod tests {
         Claude.hook_settings("/bin/bgr hook claude").unwrap()
     }
 
-    fn launch_with(user: &[&str]) -> Launch {
-        let argv: Vec<String> = std::iter::once("claude".to_string()).chain(user.iter().map(|x| x.to_string())).collect();
-        Claude.launch(&LaunchRequest { argv, hook_command: Some("/bin/bgr hook claude".into()), ..Default::default() })
+    /// A temp directory of its own: `dir` for user files, `dir/state` for
+    /// merged copies (never the real state directory).
+    fn temp() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
     }
 
+    fn state(t: &tempfile::TempDir) -> std::path::PathBuf {
+        t.path().join("state")
+    }
+
+    /// A local launch in `t`'s directory, with merged copies in its `state`.
+    fn launch_in(t: &tempfile::TempDir, user: &[&str]) -> Launch {
+        let argv: Vec<String> = std::iter::once("claude".to_string()).chain(user.iter().map(|x| x.to_string())).collect();
+        let req = LaunchRequest { argv, hook_command: Some("/bin/bgr hook claude".into()), local: true, cwd: Some(t.path().display().to_string()), ..Default::default() };
+        Claude.launch_in(&req, Some(&state(t)))
+    }
+
+    fn launch_with(user: &[&str]) -> Launch {
+        launch_in(&temp(), user)
+    }
+
+    /// The `--settings` value launched with, as JSON: inline, or read from
+    /// the merged copy it names.
     fn settings_of(l: &Launch) -> Value {
         let i = l.argv.iter().position(|a| a == "--settings").expect("a --settings");
-        serde_json::from_str(&l.argv[i + 1]).expect("inline JSON")
+        let v = &l.argv[i + 1];
+        let text = if v.starts_with('{') { v.clone() } else { std::fs::read_to_string(v).expect("a merged copy") };
+        serde_json::from_str(&text).expect("JSON")
     }
 
-    fn temp_file(name: &str, text: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("bg-claude-test-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("settings.json");
+    fn temp_file(t: &tempfile::TempDir, name: &str, text: &str) -> String {
+        let p = t.path().join(name);
         std::fs::write(&p, text).unwrap();
         p.display().to_string()
     }
@@ -486,17 +651,82 @@ mod tests {
             let l = launch_with(user);
             assert_eq!(l.argv.iter().filter(|a| a.starts_with("--settings")).count(), 1, "{:?}", l.argv);
             assert_merged(&settings_of(&l));
+            assert!(l.warnings.is_empty());
         }
     }
 
+    /// Review B1: a settings file is merged into a copy (mode 0600, in the
+    /// state directory) whose path is passed. Nothing from the file (its
+    /// `env`, where secrets live) is in argv or in the resume record, which
+    /// keeps the user's path.
     #[test]
-    fn a_users_settings_file_gets_our_hooks_in_both_flag_forms() {
-        let path = temp_file("file", USER_JSON);
+    fn a_users_settings_file_is_merged_into_a_private_copy_and_its_contents_stay_out_of_argv() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let t = temp();
+        let secret = "sk-SECRET-from-the-file";
+        let path = temp_file(&t, "s.json", &USER_JSON.replace(r#""A":"1""#, &format!(r#""A":"1","TOKEN":"{secret}""#)));
+        let mut copies = Vec::new();
         for user in [vec!["--settings".to_string(), path.clone()], vec![format!("--settings={path}")]] {
             let user: Vec<&str> = user.iter().map(String::as_str).collect();
-            assert_merged(&settings_of(&launch_with(&user)));
+            let l = launch_in(&t, &user);
+            let copy = l.argv[2].clone();
+            assert_eq!(l.argv[1], "--settings");
+            assert!(copy.starts_with(&state(&t).display().to_string()) && copy.ends_with(".json"), "{copy}");
+            let merged = settings_of(&l);
+            assert_merged(&merged);
+            assert_eq!(merged["env"]["TOKEN"], secret);
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(!l.argv.iter().chain(l.env.iter().map(|(_, v)| v)).any(|a| a.contains(secret) || a.contains("/u/stop.sh")), "{:?} {:?}", l.argv, l.env);
+            assert_eq!(crate::parse_json_strings(&l.env[0].1).unwrap(), s(&["--settings", &path]), "the record keeps their path");
+            assert!(l.warnings.is_empty());
+            copies.push(copy);
         }
-        let _ = std::fs::remove_file(&path);
+        // One copy per user file, replaced by each launch; no temp files left.
+        assert_eq!(copies[0], copies[1]);
+        assert_eq!(std::fs::read_dir(state(&t)).unwrap().count(), 1);
+    }
+
+    /// Review B2: a relative path is read from the launch's directory, not
+    /// this process's; without a known directory it is not read.
+    #[test]
+    fn a_relative_settings_path_is_read_from_the_launch_directory() {
+        let t = temp();
+        temp_file(&t, "rel.json", USER_JSON);
+        let l = launch_in(&t, &["--settings", "rel.json"]);
+        assert_merged(&settings_of(&l));
+        let abs = t.path().join("rel.json").display().to_string();
+        assert_eq!(crate::parse_json_strings(&l.env[0].1).unwrap(), s(&["--settings", &abs]), "the record names the file the launch read");
+        let req = LaunchRequest { argv: s(&["claude", "--settings", "rel.json"]), hook_command: Some("/bin/bgr hook claude".into()), local: true, ..Default::default() };
+        let l = Claude.launch_in(&req, Some(&state(&t)));
+        assert_eq!(l.argv, s(&["claude", "--settings", "rel.json"]));
+        assert_eq!(l.warnings.len(), 1, "{:?}", l.warnings);
+    }
+
+    /// Review B2: on another machine a path is passed as given (the remote
+    /// reads its own file), never read here, and a warning says our hooks
+    /// are not in. Inline JSON, already in argv, is still merged.
+    #[test]
+    fn a_remote_launch_passes_a_settings_file_as_given_and_warns() {
+        let t = temp();
+        let path = temp_file(&t, "s.json", USER_JSON);
+        for value in [path.as_str(), "~/.claude/mine.json", "rel.json"] {
+            let req = LaunchRequest {
+                argv: s(&["claude", "--settings", value]),
+                hook_command: Some("bgr hook claude".into()),
+                cwd: Some(t.path().display().to_string()),
+                ..Default::default()
+            };
+            let l = Claude.launch_in(&req, Some(&state(&t)));
+            assert_eq!(l.argv, s(&["claude", "--settings", value]), "{value}");
+            assert_eq!(crate::parse_json_strings(&l.env[0].1).unwrap(), s(&["--settings", value]));
+            assert_eq!(l.warnings.len(), 1);
+            assert!(l.warnings[0].contains("another machine") && l.warnings[0].contains("without Battleground's hooks"), "{}", l.warnings[0]);
+        }
+        assert!(!state(&t).exists(), "nothing written for a remote launch");
+        let req = LaunchRequest { argv: s(&["claude", "--settings", USER_JSON]), hook_command: Some("bgr hook claude".into()), ..Default::default() };
+        let l = Claude.launch_in(&req, None);
+        assert!(l.warnings.is_empty());
+        assert_eq!(serde_json::from_str::<Value>(&l.argv[2]).unwrap()["hooks"]["Stop"].as_array().unwrap().len(), 2);
     }
 
     #[test]
@@ -511,26 +741,70 @@ mod tests {
 
     #[test]
     fn merging_twice_is_merging_once() {
-        let once = merge_settings(USER_JSON, &ours()).unwrap();
-        assert_eq!(merge_settings(&once.to_string(), &ours()), Some(once));
+        let once = merge_settings(serde_json::from_str(USER_JSON).unwrap(), &ours());
+        assert_eq!(merge_settings(once.clone(), &ours()), once);
     }
 
-    /// A settings file that is missing, or not JSON, or not an object: the
-    /// user's flag is passed as given, no hooks of ours, no panic.
+    /// A settings file that is missing, not JSON, not an object, not a
+    /// regular file (review N2: a FIFO, `/dev/stdin`) or over 1 MiB: the
+    /// user's flag is passed as given, no hooks of ours, a warning, no panic
+    /// and no wait.
     #[test]
     fn an_unreadable_settings_file_keeps_the_users_flag_and_drops_our_hooks() {
-        let bad = temp_file("bad", "{ not json");
-        let list = temp_file("list", "[1]");
-        for v in ["/no/such/file.json", bad.as_str(), list.as_str(), "{\"truncated\":", "~/no-such-bg-file.json"] {
-            let l = launch_with(&["--settings", v, "--model", "opus"]);
+        let t = temp();
+        let bad = temp_file(&t, "bad", "{ not json");
+        let list = temp_file(&t, "list", "[1]");
+        let huge = temp_file(&t, "huge", &format!("{{\"k\":\"{}\"}}", "x".repeat(MAX_SETTINGS_BYTES as usize)));
+        let fifo = t.path().join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let fifo = fifo.display().to_string();
+        let started = std::time::Instant::now();
+        for v in
+            ["/no/such/file.json", bad.as_str(), list.as_str(), huge.as_str(), fifo.as_str(), "/dev/stdin", t.path().to_str().unwrap(), "{\"truncated\":", "~/no-such-bg-file.json"]
+        {
+            let l = launch_in(&t, &["--settings", v, "--model", "opus"]);
             assert_eq!(l.argv, s(&["claude", "--settings", v, "--model", "opus"]), "{v}");
             let saved = crate::parse_json_strings(&l.env[0].1).unwrap();
             assert_eq!(saved, s(&["--settings", v, "--model", "opus"]));
+            assert_eq!(l.warnings.len(), 1, "{v}");
+            assert!(l.warnings[0].contains("without Battleground's hooks"), "{}", l.warnings[0]);
         }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "a FIFO or /dev/stdin must not block");
+        assert!(!state(&t).exists(), "no copy for what wasn't merged");
         let c = ctx(&["--settings", "/no/such/file.json"]);
-        assert_eq!(Claude.resume_argv("s-1", &c), s(&["claude", "--settings", "/no/such/file.json", "--resume", "s-1"]));
-        // A flag with no value is left for Claude to refuse.
-        assert_eq!(launch_with(&["--settings"]).argv[..2], s(&["claude", "--settings"])[..2]);
+        assert_eq!(Claude.resume_argv_in("s-1", &c, None, Some(&state(&t))), s(&["claude", "--settings", "/no/such/file.json", "--resume", "s-1"]));
+        // A flag with no value is left, last, for Claude to refuse; ours stays.
+        let l = launch_with(&["--settings"]);
+        assert_eq!(l.argv.len(), 4, "{:?}", l.argv);
+        assert_eq!((l.argv[1].as_str(), l.argv[3].as_str()), ("--settings", "--settings"));
+        assert_eq!(serde_json::from_str::<Value>(&l.argv[2]).unwrap(), ours());
+    }
+
+    /// A resume merges the user's file again (an edit takes effect), into
+    /// the same private copy, whose path is in the resume argv: not the
+    /// contents, and not a stale copy.
+    #[test]
+    fn resume_merges_a_users_settings_file_again_into_its_copy() {
+        let t = temp();
+        let path = temp_file(&t, "s.json", USER_JSON);
+        let l = launch_in(&t, &["--settings", &path]);
+        let mut c = ctx(&[]);
+        c.launch_flags = crate::parse_json_strings(&l.env[0].1).unwrap();
+        c.hook_command = "/new/bgr hook claude".into();
+        std::fs::write(&path, USER_JSON.replace("mine", "edited")).unwrap();
+        let argv = Claude.resume_argv_in("s-1", &c, Some("/elsewhere"), Some(&state(&t)));
+        assert_eq!((argv[1].as_str(), argv[2].as_str(), argv[3].as_str()), ("--settings", l.argv[2].as_str(), "--resume"));
+        let got: Value = serde_json::from_str(&std::fs::read_to_string(&argv[2]).unwrap()).unwrap();
+        assert_eq!(got["model"], "edited");
+        assert_eq!(got["hooks"]["Stop"][1]["hooks"][0]["command"], "/new/bgr hook claude");
+        assert!(!argv.iter().any(|a| a.contains("/u/stop.sh")));
+        // An old record's relative path is read from the session's directory.
+        let mut old = ctx(&["--settings", "s.json"]);
+        old.hook_command = "/bin/bgr hook claude".into();
+        let argv = Claude.resume_argv_in("s-1", &old, t.path().to_str(), Some(&state(&t)));
+        assert!(argv[2].starts_with(&state(&t).display().to_string()), "{argv:?}");
     }
 
     #[test]
