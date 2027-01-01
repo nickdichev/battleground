@@ -334,9 +334,55 @@ A source that is **down** shows its nodes dimmed from the last snapshot,
 with `portal · unreachable` on the region, like an unreachable host. Its
 runs don't raise new attention while it is down.
 
+## Widgets
+
+**Built** (2026-12-31; code in `src/canvas/widgets.rs` and `wfilter.rs`).
+This replaces "one block per source".
+
+- **A widget is an entry** `s/<source>/widget/<id>` (8 of `[a-z0-9]`) in
+  a region document on this computer's core. The older `s/<source>/fleet`
+  is a widget too, so saved layouts carry over. A source may have any
+  number of widgets, on any canvas, several on one. A source with no
+  entry gets a stand-in on the Inbox. The stand-in is saved the first
+  time it is moved, resized or filtered.
+- **The entry holds the frame and the filter**: `w` and `h` (world units)
+  and `filter` (≤ 200 chars), next to the usual `x`/`y`. `place` copies
+  them, so they survive a move. `LayoutChange::Extent` and
+  `LayoutChange::Filter` write them.
+- **Reflow:** the width is the user's (drag the corner). What is inside is
+  laid out again to fit: fleet clusters take as many columns as fit and
+  wrap, desk cards fill columns, and deployments wrap under one another
+  beside their target. The height never drops below what that layout
+  needs. With no saved width, a widget is as wide as the old block was.
+- **Filter** (`wfilter.rs`): terms separated by spaces or commas. A bare
+  word matches the name; `key:value` matches a field. `*` is a wildcard,
+  otherwise a value matches as a substring. `a|b` means either. Terms on
+  the same key are alternatives, different keys must all match, and a
+  leading `-` excludes. An unknown key matches nothing. The keys:
+  - fleet: `host:`, `state:` (live, needs, failed, ok, timeout,
+    interrupted, idle), `model:`
+  - desk: `urgency:`, `from:` (filer, origin, acting for), `state:`
+  - deploys: `env:`, `owner:`, `state:` (deploying, flagged, idle),
+    `observed:`, and `kind:`, which picks the deployments shown in each
+    target's row rather than the targets
+- **Items are nodes per widget**, placed from the widget's corner each
+  frame (`Node::in_widget`), so a thing in two widgets has two nodes. ⌘J
+  queues it once, preferring the node on the canvas on screen. Dragging
+  an agent out of a fleet widget places it on its own, as before. Other
+  items go back to their slot.
+- **Sidebar WIDGETS** lists only the widgets (and loose agents) on the
+  canvas on screen, with how many things each one shows and how many need
+  you. Right-click a row, or use its ⋯, for the widget's menu. ⌘K → "Go to
+  widget" still searches every canvas.
+- **Verbs:** ⌘K → "Add widget to this canvas" (`<source> [filter]`), and
+  ⌘K → "Filter focused widget". On the header's ⋯: Filter…, Add another
+  here, Move to project, Remove widget. A source keeps at least one widget:
+  turn the source off in Settings to hide it everywhere. Settings → "Add
+  to this canvas" also adds one.
+
 ## Layout
 
-**Built** (2026-12-29, issue #4: widgets saved per canvas). Below the
+**Built** (2026-12-29, issue #4: widgets saved per canvas; see Widgets above for what replaced the block). Below the
 proposal, then what was built and how it differs.
 
 **Proposal:** an agent node is an entry in a region document under a new

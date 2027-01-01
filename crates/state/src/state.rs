@@ -142,6 +142,10 @@ pub enum LayoutChange {
     LockWorkers(bool),
     /// Text size in points; `None` takes it out (the viewer's own size).
     Font(Option<f64>),
+    /// A source widget's frame, in world units.
+    Extent { w: f64, h: f64 },
+    /// A source widget's filter; `None` (or empty) takes it out.
+    Filter(Option<String>),
 }
 
 /// A region to make.
@@ -1400,7 +1404,7 @@ impl Inner {
     pub(crate) fn label_for(&self, n: &NodeRef) -> Option<String> {
         if let NodeRef::Source { source, path } = n {
             // `o11y-triage · portal`; the block: `fleet · portal`.
-            let what = path.rsplit('/').next().unwrap_or(path);
+            let what = if path.starts_with("widget/") { "widget" } else { path.rsplit('/').next().unwrap_or(path) };
             let l = clean(&format!("{what} · {source}"));
             return Some(l.chars().take(doc::MAX_LABEL).collect());
         }
@@ -1517,6 +1521,15 @@ impl Inner {
                 }
                 LayoutChange::Font(f) => {
                     set.insert("font".into(), f.map(|f| f.clamp(4.0, 72.0)).map(Value::from).unwrap_or(Value::Null));
+                }
+                LayoutChange::Extent { w, h } => {
+                    let dim = |v: f64| if v.is_finite() { v.round().clamp(1.0, doc::MAX_SIZE) } else { 1.0 };
+                    set.insert("w".into(), dim(*w).into());
+                    set.insert("h".into(), dim(*h).into());
+                }
+                LayoutChange::Filter(f) => {
+                    let f: Option<String> = f.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(|f| f.chars().take(doc::MAX_FILTER).collect());
+                    set.insert("filter".into(), f.map(Value::from).unwrap_or(Value::Null));
                 }
             }
         }

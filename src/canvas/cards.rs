@@ -118,7 +118,8 @@ impl CanvasView {
                     .cursor_default()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(6.)).flex_none().rounded(px(2.)).bg(color.opacity(0.6)))
+                    .child(super::panels::side_fold_gap())
+                    .child(super::panels::side_glyph(div().size(px(6.)).rounded(px(2.)).bg(color.opacity(0.6))))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(line))
                     .child(button("restore", theme::c(theme::t().text_faint)).on_mouse_down(
                         MouseButton::Left,

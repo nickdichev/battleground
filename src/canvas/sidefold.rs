@@ -62,9 +62,6 @@ pub fn section_fold(key: &str) -> (String, bool) {
 pub fn group_fold(title: &str) -> (String, bool) {
     (format!("g:{title}"), false)
 }
-pub fn fleet_fold(source: &str) -> (String, bool) {
-    (format!("f:{source}"), false)
-}
 pub fn workspace_fold(key: &battleground_state::RegionKey) -> (String, bool) {
     (format!("w:{key}"), true)
 }
@@ -162,9 +159,9 @@ impl CanvasView {
             .group(group.clone())
             .flex()
             .items_center()
-            .gap_1()
+            .gap_2()
             .mx_2()
-            .pl(px(if h.sub { 12. } else { 2. }))
+            .pl(px(2.))
             .pr_2()
             .pt(px(if h.sub { 8. } else { 14. }))
             .pb(px(3.))
@@ -173,7 +170,10 @@ impl CanvasView {
             .text_color(h.color)
             .cursor_pointer()
             .hover(|d| d.text_color(rgb(theme::t().text_dim)))
-            .child(div().flex_none().w(px(12.)).flex().justify_center().text_size(px(9.)).child(if folded { "▸" } else { "▾" }))
+            // The fold column; a section's title in the glyph column, a
+            // group's (under a section) in the text column (`panels::side_row`).
+            .child(div().flex_none().w(px(super::panels::SIDE_FOLD_W)).flex().justify_center().text_size(px(9.)).child(if folded { "▸" } else { "▾" }))
+            .when(h.sub, |d| d.child(super::panels::side_glyph(div())))
             .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(title))
             .children(extra)
             .child(self.side_row_actions(item, group, Some(place), cx))

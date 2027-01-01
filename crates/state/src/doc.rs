@@ -175,7 +175,16 @@ pub struct Entry {
     /// When the move that put it here was made; `0`: an automatic entry.
     pub placed: u64,
     pub label: Option<String>,
+    /// A source widget's frame in world units (`s/<source>/widget/<id>`,
+    /// `s/<source>/fleet`); `None`: its own size.
+    pub w: Option<f64>,
+    pub h: Option<f64>,
+    /// A source widget's filter (untrusted text); `None`: everything.
+    pub filter: Option<String>,
 }
+
+/// The longest widget filter kept.
+pub const MAX_FILTER: usize = 200;
 
 impl Entry {
     /// `None` when unusable: a known field of the wrong type, a
@@ -202,6 +211,9 @@ impl Entry {
             font: field(o, "font", |v| v.as_f64().filter(|f| f.is_finite()).map(|f| f.clamp(4.0, 72.0)))?,
             placed,
             label: field(o, "label", |v| v.as_str().map(|s| s.chars().take(MAX_LABEL).collect()))?,
+            w: field(o, "w", |v| num(v).map(|n| n.clamp(1.0, MAX_SIZE)))?,
+            h: field(o, "h", |v| num(v).map(|n| n.clamp(1.0, MAX_SIZE)))?,
+            filter: field(o, "filter", |v| v.as_str().map(|s| s.chars().take(MAX_FILTER).collect()))?,
         })
     }
 }
@@ -459,6 +471,11 @@ mod tests {
         assert_eq!(Entry::parse(&json!({"placed": 1, "font": "big"})), None);
         assert_eq!(Entry::parse(&json!({"x": 1e300, "y": -1e300, "placed": 0})).unwrap().pos, Some((MAX_POS, -MAX_POS)));
         assert_eq!(Entry::parse(&json!({"placed": MAX_STAMP})).unwrap().placed, MAX_STAMP);
+        // A widget's frame and filter.
+        let w = Entry::parse(&json!({"placed": 1, "w": 900, "h": 0, "filter": "x".repeat(300)})).unwrap();
+        assert_eq!((w.w, w.h, w.filter.map(|f| f.len())), (Some(900.0), Some(1.0), Some(MAX_FILTER)));
+        assert_eq!(Entry::parse(&json!({"placed": 1, "w": "wide"})), None);
+        assert_eq!(Entry::parse(&json!({"placed": 1, "filter": 3})), None);
         for bad in [
             json!({"x": 1, "placed": 1}),
             json!({"x": "1", "y": 1, "placed": 1}),

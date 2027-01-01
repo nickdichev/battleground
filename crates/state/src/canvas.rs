@@ -44,6 +44,10 @@ pub struct Layout {
     pub lock_workers: Option<bool>,
     /// Text size in points; `None`: the viewer's own.
     pub font: Option<f64>,
+    /// A source widget's frame (world units) and filter.
+    pub w: Option<f64>,
+    pub h: Option<f64>,
+    pub filter: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,7 +314,7 @@ pub fn build(s: &Snapshot) -> Canvas {
             r: r.clone(),
             region: Some(view.key.clone()),
             pos: f.entry.pos.map(|p| abs(view.rect, p)),
-            layout: Layout { cols: f.entry.cols, rows: f.entry.rows, min: f.entry.min, min_workers: f.entry.min_workers, lock_workers: f.entry.lock_workers, font: f.entry.font },
+            layout: Layout { cols: f.entry.cols, rows: f.entry.rows, min: f.entry.min, min_workers: f.entry.min_workers, lock_workers: f.entry.lock_workers, font: f.entry.font, w: f.entry.w, h: f.entry.h, filter: f.entry.filter.clone() },
             label: f.entry.label.clone(),
             placed: f.entry.placed,
             what,

@@ -291,6 +291,13 @@ impl CanvasView {
         if let Some(b) = view.get("sidebar").and_then(Value::as_bool) {
             self.show_sidebar = b;
         }
+        if let Some(v) = view.get("new_terminals") {
+            self.locked_machine = match v.as_str() {
+                Some("local") => Some(Machine::Local),
+                Some(n) if !n.is_empty() => Some(Machine::Named(n.into())),
+                _ => None,
+            };
+        }
         let c = &view["camera"];
         if let (Some(x), Some(y), Some(z)) = (c["x"].as_f64(), c["y"].as_f64(), c["zoom"].as_f64())
             && x.is_finite()
@@ -1337,6 +1344,10 @@ impl CanvasView {
         if let Some(m) = &self.target_machine {
             return m.clone();
         }
+        // Locked: there, while hc still knows that machine.
+        if let Some(m) = self.locked_machine.as_ref().filter(|m| m.on().is_none_or(|n| self.machines.contains_key(n))) {
+            return m.clone();
+        }
         let focused = self.focused_node.and_then(|id| self.node_index(id));
         let (w, h) = self.last_viewport;
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
@@ -1344,6 +1355,29 @@ impl CanvasView {
             .and_then(|ni| self.nodes[ni].addr.as_ref().map(|a| a.machine.clone()).or_else(|| self.nodes[ni].card.as_ref().map(|c| c.machine.clone())))
             .or_else(|| self.regions.iter().rev().find(|r| super::workspaces::contains(r, c)).map(|r| r.key.machine.clone()))
             .unwrap_or(Machine::Local)
+    }
+
+    /// The ⌘T pill on a MACHINES row: new terminals always go to that
+    /// machine (`None`: back to following the focused node). Saved in
+    /// `bg-view` as `new_terminals`.
+    pub(super) fn lock_machine(&mut self, m: Option<Machine>, cx: &mut Context<Self>) {
+        self.status = match &m {
+            Some(m) => format!("New terminals and agents: always on {} (click its ⌘T again to follow the focused node)", self.machine_label(m)),
+            None => "New terminals and agents: on the focused node's machine".into(),
+        };
+        self.locked_machine = m.clone();
+        self.target_machine = None;
+        let Some(s) = self.state.clone() else { return };
+        let v = match &m {
+            None => Value::Null,
+            Some(Machine::Local) => Value::from("local"),
+            Some(Machine::Named(n)) => Value::from(n.as_str()),
+        };
+        self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("new_terminals", v).await }, |v, r, _| {
+            if let Err(e) = r {
+                v.status = format!("Not saved: {}", remote::clean(&e.to_string()));
+            }
+        });
     }
 
     /// A MACHINES row clicked: new terminals and agents go there.

@@ -198,8 +198,8 @@ impl CanvasView {
 
     /// Beside the target's row: right of its card and deployments.
     fn release_spot(&self, target: &NodeAddr) -> Option<Point<f32>> {
-        let id = *self.fleet.nodes.get(target)?;
-        let card = &self.nodes[self.node_index(id)?];
+        let ci = self.source_node_index(target)?;
+        let (card, id) = (&self.nodes[ci], self.nodes[ci].id);
         let row_y = card.pos.y;
         let right = self
             .nodes
@@ -302,12 +302,11 @@ impl CanvasView {
     pub(super) fn render_release_links(&self) -> Vec<AnyElement> {
         let z = self.camera.zoom;
         let mut out = Vec::new();
-        for (addr, card_id) in &self.fleet.nodes {
-            if addr.kind() != "target" {
-                continue;
-            }
-            let (Some(term), Some(ci)) = (self.release_terminal(addr), self.node_index(*card_id)) else { continue };
-            let Some(ti) = self.node_index(term) else { continue };
+        // Target cards on this canvas (a target in two widgets here: from each).
+        for (ci, card) in self.nodes.iter().enumerate() {
+            let Some(addr) = self.source_node_of(card).filter(|a| a.kind() == "target" && self.shown(card)) else { continue };
+            let Some(term) = self.release_terminal(addr) else { continue };
+            let Some(ti) = self.node_index(term).filter(|&ti| self.shown(&self.nodes[ti])) else { continue };
             let (card, t) = (&self.nodes[ci], &self.nodes[ti]);
             let a = self.camera.world_to_screen(point(card.pos.x + card.size.width, card.pos.y + 20.));
             let b = self.camera.world_to_screen(point(t.pos.x, t.pos.y + 20.));

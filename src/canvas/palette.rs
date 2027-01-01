@@ -45,6 +45,12 @@ pub enum Cmd {
     RenameProject,
     MoveToProject,
     GoToWidget,
+    /// A source's widget on the canvas on screen (`<source> [filter]`).
+    AddWidget,
+    /// Ask for the focused widget's filter (the current one filled in).
+    AskWidgetFilter,
+    /// The filter typed for a widget (only from that ask line).
+    FilterWidget,
     Settings,
     SplitRow,
     SplitColumn,
@@ -98,6 +104,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::RenameProject, "Rename project", "", Some("New name for this project")),
     e(Cmd::MoveToProject, "Move focused node to project", "", Some("Project (empty: Inbox)")),
     e(Cmd::GoToWidget, "Go to widget (a source's agent or fleet)", "", Some("Widget name")),
+    e(Cmd::AddWidget, "Add widget to this canvas (a source, then a filter)", "", Some("Add widget: a source, then a filter if you like")),
+    e(Cmd::AskWidgetFilter, "Filter focused widget", "", None),
     e(Cmd::Settings, "Settings: sources, the fleet HUD and appearance", "⌘,", None),
     e(Cmd::ColorScheme, "Color scheme…", "", None),
     e(Cmd::RemoveExited, "Remove exited terminals", "", None),
@@ -166,6 +174,11 @@ impl CanvasView {
     /// Open the palette straight at a command's ask line.
     pub(super) fn open_palette_asking(&mut self, cmd: Cmd, prompt: &'static str) {
         self.palette = Some(Palette { asking: Some((cmd, prompt)), ..Palette::default() });
+    }
+
+    /// The same, with the line already holding `text` (a filter to edit).
+    pub(super) fn open_palette_asking_with(&mut self, cmd: Cmd, prompt: &'static str, text: String) {
+        self.palette = Some(Palette { asking: Some((cmd, prompt)), text, ..Palette::default() });
     }
 
     /// Keys while the palette is open. It takes them all.
@@ -403,6 +416,12 @@ impl CanvasView {
                 (Some(id), Ok(p)) => self.move_node_to_project(id, p, cx),
             },
             Cmd::GoToWidget => self.go_to_widget(&text, cx),
+            Cmd::AddWidget => self.add_widget_typed(&text, cx),
+            Cmd::FilterWidget => self.widget_filter_typed(text),
+            Cmd::AskWidgetFilter => match focused {
+                Some(id) => self.ask_widget_filter(id),
+                None => self.status = "Focus a widget (its header) or something in one first".into(),
+            },
             Cmd::Settings => self.toggle_settings(),
             Cmd::ColorScheme => {
                 let now = crate::theme::current();

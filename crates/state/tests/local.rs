@@ -450,6 +450,24 @@ fn source_nodes_are_entries() {
     within(T, s.delete_region(&dash)).unwrap();
     until(T, "fleet home", || shown_in(&s, &fleet).as_deref() == Some("home"));
     assert_eq!(s.canvas().node(&fleet).unwrap().pos, Some((40.0, 60.0)));
+    // Widgets: another of the same source, its frame and filter kept on a move.
+    let ops = within(T, s.create_region(&Machine::Local, NewRegion { name: "Ops".into(), rect: (0.0, 0.0, 1.0, 1.0), meta: project_meta(), ..NewRegion::default() })).unwrap();
+    let widget = NodeRef::source("portal", "widget/ab12cd34");
+    within(T, s.place(&widget, &ops, Some((10.0, 10.0)))).unwrap();
+    s.set_layout(&widget, LayoutChange::Extent { w: 812.4, h: 300.0 });
+    s.set_layout(&widget, LayoutChange::Filter(Some("  host:box pr-*  ".into())));
+    within(T, s.flush()).unwrap();
+    let l = s.canvas().node(&widget).unwrap().layout.clone();
+    assert_eq!((l.w, l.h, l.filter.as_deref()), (Some(812.0), Some(300.0), Some("host:box pr-*")));
+    assert_eq!(s.canvas().node(&widget).unwrap().label.as_deref(), Some("widget · portal"));
+    within(T, s.place(&widget, &RegionKey::home(Machine::Local), Some((70.0, 80.0)))).unwrap();
+    let l = s.canvas().node(&widget).unwrap().layout.clone();
+    assert_eq!((l.w, l.filter.as_deref()), (Some(812.0), Some("host:box pr-*")), "a move keeps the frame and filter");
+    assert!(s.canvas().node(&fleet).is_some(), "the first widget is still there");
+    // An empty filter takes it out.
+    s.set_layout(&widget, LayoutChange::Filter(Some(" ".into())));
+    within(T, s.flush()).unwrap();
+    assert_eq!(s.canvas().node(&widget).unwrap().layout.filter, None);
 }
 
 #[test]
