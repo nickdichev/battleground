@@ -446,8 +446,8 @@ impl Harness for Claude {
 
     /// Battleground's hooks and note go in *with* the user's own flags.
     ///
-    /// - `--settings`: ours is merged into the user's as [`merge_settings`]
-    ///   says, and passed as [`settings_value`] says: inline JSON stays
+    /// - `--settings`: ours is merged into the user's as `merge_settings`
+    ///   says, and passed as `settings_value` says: inline JSON stays
     ///   inline; a file on this machine (read where the program runs: a
     ///   relative path joined onto `req.cwd`) becomes the path of a merged
     ///   copy (mode 0600, in Battleground's state directory), never its
