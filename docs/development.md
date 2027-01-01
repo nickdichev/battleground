@@ -218,11 +218,12 @@ they need neither gpui nor Zig.
   afresh, the vendored crates and the dependency builds included); under a
   second when nothing changed (Nix caches the evaluation).
 - **Nixbot**, the owner's CI for Nix flakes, builds `checks.x86_64-linux`
-  (the first five rows above), each as its own GitHub check, in the Linux
-  sandbox. It fails to evaluate the aarch64-darwin and aarch64-linux checks
-  (the import from derivation below, for a system it cannot build), on
-  `main` too, and where the Mac checks should live is an open decision. The
-  darwin checks are built only by `just check` on a Mac.
+  (the first five rows above) in the Linux sandbox, and reports them in one
+  GitHub check, `nixbot/nix-build`, with a row per check. It leaves the
+  aarch64-darwin and aarch64-linux checks out ("not part of this build";
+  before 2027-01-01 it tried them and failed to evaluate them, for the import
+  from derivation below). The darwin checks are built
+  only by `just check` on a Mac.
 - Evaluating anything for Linux on the Mac fails: the flake's nixpkgs input
   (`cachix/devenv-nixpkgs`) patches nixpkgs in a build for the target system
   (import from derivation), which needs a Linux builder. Nixbot evaluates on

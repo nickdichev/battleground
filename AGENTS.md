@@ -58,9 +58,9 @@ cargo build -p battleground-cli'
 | Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are the arms of `scene_step` in `src/canvas.rs` |
 
 Nixbot, the owner's CI, builds `checks.x86_64-linux` (`bgr`, `herdr-core`,
-clippy, fmt, doc, unit tests). Its evaluation of the aarch64 systems' checks
-fails today, on `main` too, and where the Mac checks belong is not decided;
-the darwin ones are built only by `just check` on a Mac. Run `just lint` and
+clippy, fmt, doc, unit tests). It leaves the aarch64 systems' checks out
+("not part of this build"); the darwin ones are built only by `just check` on
+a Mac. Run `just lint` and
 the tests of the crates you touched before a pull request (`just check` too
 when you change `flake.nix`, `nix/` or dependencies), and say in the PR what
 you ran. More in
