@@ -220,8 +220,11 @@ repairs and cleans up.
 goes, and after telling `Change::Failed`. Otherwise (it panicked, caught
 with `catch_unwind`, or hc's event stream closed without a `Failed`) it
 sends `Change::Ended { why }` as its last change, `why` starting
-"panicked: " for a panic. After a panic the `State`'s lock may be
-poisoned: the receiver drops that `State`.
+"panicked: " for a panic. The `State` still works after it: its lock
+recovers from a panic (`Inner::lock`), and writes go straight to hc, not
+through the thread. Only what the thread kept current (documents others
+write, terminal records, attention) stops changing. The app keeps its
+`State` and asks for a restart ([app.md](app.md#panics)).
 
 **Gone has a strict meaning.** Only `terminal.get` answering `not_found`
 while the machine is usable proves a terminal is gone. A `removed` event or a

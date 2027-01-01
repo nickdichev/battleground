@@ -153,10 +153,12 @@ the unsaved-at-quit line uses, dismissed with OK.
 
 When the watch thread ends by itself (`Change::Ended`, after a panic there or
 when hc's event stream closes), the app says "The canvas stopped updating
-(<why>); restart Battleground" in the status bar and the note, drops its
-`State` (a panic may have poisoned its lock), and keeps the canvas as last
-read, dimmed, with terminals still attached. It does not read the
-documents again by itself: a retry could hit the same panic.
+(<why>); restart Battleground" in the status bar and the note, and keeps
+its `State`: the `State`'s lock recovers from a panic, and writes don't go
+through the watch thread, so edits, the camera and quit's flush and wait
+keep working (and fail visibly as `WriteFailed` if hc is gone too).
+Terminals stay attached. What others change stops showing up. It does not
+read the documents again by itself: a retry could hit the same panic.
 
 What a panic still takes down: one on the main thread (render, input,
 change handling), or in a task on gpui's executor (`run`, `run_write`, the
@@ -165,7 +167,9 @@ those from `extern "C"` callbacks that cannot unwind. The log still gets
 the entry first. A panic on a named `std::thread` (the watch thread,
 hcclient's and the transport's threads, sources) ends only that thread; but
 if it held a lock, the next `.lock().unwrap()` on it, anywhere, panics too,
-which on the main thread or a gpui task ends the app.
+which on the main thread or a gpui task ends the app. hcclient's locks
+(its core lock in `conn.rs` among them) are taken that way; the `State`'s
+one lock is not, it recovers.
 
 ## Things to know before changing it
 
