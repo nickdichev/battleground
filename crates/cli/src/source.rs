@@ -108,6 +108,7 @@ pub fn list(json: bool) -> Result<()> {
     let mut rows = Vec::new();
     for (e, c) in &clients {
         let r = c.wait_connected(end.saturating_duration_since(Instant::now()));
+        let connected = r.is_ok();
         let m = c.model();
         let token = e.token_env.as_ref().map(|v| json!({"env": v, "set": std::env::var(v).is_ok_and(|t| !t.is_empty())}));
         let mut row = json!({
@@ -140,6 +141,11 @@ pub fn list(json: bool) -> Result<()> {
             }
             Err(err) => row["reason"] = json!(err_text(&err, e)),
         }
+        // Records the source sent that didn't parse (every kind of source).
+        if connected {
+            row["parse_failures"] = json!(m.parse_failures);
+            row["last_parse_error"] = json!(m.last_parse_error.as_deref().map(battleground_state::clean));
+        }
         rows.push(row);
     }
     if json {
@@ -159,11 +165,18 @@ pub fn list(json: bool) -> Result<()> {
         } else {
             r["reason"].as_str().unwrap_or("").to_string()
         };
+        let dropped = match r["parse_failures"].as_u64() {
+            Some(n) if n > 0 => {
+                let last = r["last_parse_error"].as_str().map(|e| format!("; last: {e}")).unwrap_or_default();
+                format!("  {n} record{} didn't parse{last}", if n == 1 { "" } else { "s" })
+            }
+            _ => String::new(),
+        };
         let token = match &r["token"] {
             Value::Null => String::new(),
             t => format!("  token ${}{}", t["env"].as_str().unwrap_or(""), if t["set"] == true { "" } else { " (not set)" }),
         };
-        println!("{:<10} {:<11} {:<52} {counts}{token}", r["name"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""), r["where"].as_str().unwrap_or(""));
+        println!("{:<10} {:<11} {:<52} {counts}{token}{dropped}", r["name"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""), r["where"].as_str().unwrap_or(""));
     }
     Ok(())
 }

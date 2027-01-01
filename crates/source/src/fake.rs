@@ -49,6 +49,9 @@ pub struct Inner {
     /// Every `action` payload received.
     pub actions: Vec<Value>,
     pub joins: u64,
+    /// Raw records the snapshot lists carry besides the model's: `(list, record)`.
+    /// For a record that won't parse (fleet topic only).
+    pub raw_snapshot: Vec<(String, Value)>,
     /// The topic served: `fleet`, or `queue` (a Desk).
     pub topic: String,
     /// A Desk's connected actor.
@@ -72,6 +75,7 @@ impl FakeState {
             history_close: 0,
             actions: Vec::new(),
             joins: 0,
+            raw_snapshot: Vec::new(),
             topic: "fleet".into(),
             desk_actor: DeskActor::Person,
             conns: Vec::new(),
@@ -160,6 +164,18 @@ impl FakeState {
 
     pub fn joins(&self) -> u64 {
         self.0.lock().unwrap().joins
+    }
+
+    /// Make the next fleet snapshots carry `record` in `list` (`"agents"`,
+    /// `"runs"`) as sent, parsed or not.
+    pub fn add_raw_snapshot_record(&self, list: &str, record: Value) {
+        self.0.lock().unwrap().raw_snapshot.push((list.into(), record));
+    }
+
+    /// Push a frame as is (`event`, `payload`), whatever it holds: a record
+    /// that won't parse, say. Not added to the model.
+    pub fn push_raw(&self, event: &str, payload: Value) {
+        self.broadcast(event, payload);
     }
 
     fn broadcast(&self, event: &str, payload: Value) {
@@ -279,7 +295,13 @@ impl FakeState {
             ("phoenix", "heartbeat") => reply("ok", json!({})),
             ("fleet", "phx_join") => {
                 g.joins += 1;
-                reply("ok", g.model.to_snapshot())
+                let mut snap = g.model.to_snapshot();
+                for (list, rec) in &g.raw_snapshot {
+                    if let Some(a) = snap.get_mut(list).and_then(Value::as_array_mut) {
+                        a.push(rec.clone());
+                    }
+                }
+                reply("ok", snap)
             }
             (_, "phx_leave") => reply("ok", json!({})),
             ("fleet", "history") => {

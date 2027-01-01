@@ -548,3 +548,37 @@ fn deploys_actions_name_their_record_and_join_a_resent_attempt() {
     let fenced = c.action("target/cms-staging", "request_staging", json!({"commit": TRAIN_SHA, "attempt_id": "bg-test-0002"})).wait(T).unwrap();
     assert_eq!(fenced.extra["code"].as_str(), Some("mutations_fenced"));
 }
+
+#[test]
+fn records_that_dont_parse_are_counted_and_the_rest_arrive() {
+    let state = FakeState::new(demo_model());
+    // A snapshot record with no `id`, and one with a wrong type.
+    state.add_raw_snapshot_record("agents", json!({"name": "no id"}));
+    state.add_raw_snapshot_record("runs", json!({"id": 5}));
+    let f = FakeFleet::serve("127.0.0.1:0", state).unwrap();
+    let c = ws(&f, None);
+    c.wait_connected(T).unwrap();
+    let m = c.model();
+    assert_eq!((m.agents.len(), m.runs.len()), (3, 4), "the good records still arrive");
+    assert_eq!(m.parse_failures, 2);
+    let last = m.last_parse_error.clone().unwrap();
+    assert!(last.starts_with("runs: "), "{last}");
+    assert!(m.parse_note().unwrap().starts_with("2 records didn't parse, last: runs: "));
+
+    // A bad push is counted too, and the next good one is applied.
+    let rx = c.subscribe();
+    f.state.push_raw("agent", json!({"agent": {"name": "no id either"}}));
+    f.state.push_raw("agent", json!({"agent": "not an object"}));
+    let mut a = demo_model().agents.values().next().unwrap().clone();
+    a.name = "after".into();
+    f.state.push_agent(a);
+    next(&rx, |u| matches!(u, Update::Agent(a) if a.name == "after"));
+    let m = c.model();
+    assert_eq!(m.parse_failures, 4);
+    assert!(m.last_parse_error.as_deref().unwrap().starts_with("agent: "), "{:?}", m.last_parse_error);
+
+    // A rejoin keeps the count.
+    f.state.drop_all();
+    next(&rx, |u| matches!(u, Update::Snapshot));
+    assert_eq!(c.model().parse_failures, 6);
+}

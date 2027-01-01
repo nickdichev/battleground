@@ -152,10 +152,16 @@ How the two programs use it:
 ## Rules for changing it
 
 1. **The record `id` is the key and the address.** A record without `id`
-   fails to parse and is skipped.
+   fails to parse and is dropped (and counted: see rule 2).
 2. **Unknown fields survive; a wrong type does not.** Every record keeps
    unnamed fields in `extra`. But a named field arriving with another type
-   fails the whole record, and it is dropped without a message.
+   fails the whole record, and it is dropped. It is **counted**, with the
+   last reason: `Model::parse_failures` and `last_parse_error`, from
+   snapshots, pushes and `history` rows, summed over the client's life (a
+   rejoin adds to it). `bgr source list` shows them (`--json`:
+   `parse_failures`, `last_parse_error`) and so does the source's row in the
+   app's Settings. The reason is the source's own text: clean it before
+   printing or drawing.
 3. **A new field always gets `#[serde(default)]`** (or is an `Option`).
    Without it the field is required, and every record from a source that
    does not send it vanishes.

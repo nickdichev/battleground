@@ -140,13 +140,15 @@ impl DeployRecord {
     }
 
     /// A push's record: `event` is its kind, `payload` `{"<kind>": record}`.
-    pub fn from_push(event: &str, payload: &Value) -> Option<DeployRecord> {
+    /// `None`: not a record push (no such key or kind). `Some(Err)`: the
+    /// record didn't parse.
+    pub fn from_push(event: &str, payload: &Value) -> Option<Result<DeployRecord, serde_json::Error>> {
         let v = payload.get(event).cloned()?;
         match event {
-            "target" => serde_json::from_value(v).ok().map(DeployRecord::Target),
-            "deployment" => serde_json::from_value(v).ok().map(DeployRecord::Deployment),
-            "promotion" => serde_json::from_value(v).ok().map(DeployRecord::Promotion),
-            "request" => serde_json::from_value(v).ok().map(DeployRecord::Request),
+            "target" => Some(serde_json::from_value(v).map(DeployRecord::Target)),
+            "deployment" => Some(serde_json::from_value(v).map(DeployRecord::Deployment)),
+            "promotion" => Some(serde_json::from_value(v).map(DeployRecord::Promotion)),
+            "request" => Some(serde_json::from_value(v).map(DeployRecord::Request)),
             _ => None,
         }
     }
