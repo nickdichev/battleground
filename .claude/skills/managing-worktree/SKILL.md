@@ -52,7 +52,9 @@ user's herdr terminals, so `HC_TERMINAL_SOCKET` is inherited and wins over
 `HC_SESSION` (only an `HC_SOCKET` you set wins over it). Before running the
 app, `bgr` or an `hc` core from a worktree:
 
-- `unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET`
+- `unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET BG_CONFIG BG_HOSTS`
+  (a `BG_CONFIG` beats `XDG_CONFIG_HOME`, and the hosts in a real config or
+  in `BG_HOSTS` are machines the core would reach)
 - point `XDG_STATE_HOME` and `XDG_CONFIG_HOME` at a temp dir (with an empty
   `battleground/config.kdl`), set `HC_SOCKET` to `hc.sock` in it and a unique
   `HC_SESSION`, as `Core::isolate` in `crates/cli/tests/cli.rs` does

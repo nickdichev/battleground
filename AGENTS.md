@@ -21,7 +21,7 @@ than changing it, run `bgr guide`.
    ```sh
    D=$(mktemp -d /tmp/bg-XXXXXX)
    mkdir -p $D/config/battleground && : > $D/config/battleground/config.kdl
-   unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN
+   unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN BG_CONFIG BG_HOSTS
    export XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bg-$$ HC_SOCKET=$D/hc.sock
    ```
 

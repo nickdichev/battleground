@@ -56,7 +56,7 @@ Before running anything by hand:
 ```sh
 D=$(mktemp -d /tmp/bg-XXXXXX)            # keep it short: unix socket paths are limited to about 104 bytes
 mkdir -p $D/config/battleground && : > $D/config/battleground/config.kdl
-unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN
+unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN BG_CONFIG BG_HOSTS
 export XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bg-$$ HC_SOCKET=$D/hc.sock
 # start the isolated core, check its socket is under $D, then run
 # …
@@ -109,7 +109,7 @@ just shot <scene> <dir>
 Scenes are the arms of `scene_step` in `src/canvas.rs`. Each run saves
 `<dir>/<scene>-<step>-<name>.png` and quits. Scenes create and delete real
 projects, terminals and cards, so `just shot` makes a temp core the way the
-block above does (also unsetting `BG_HC`, `BG_CONFIG` and `BG_HOSTS`),
+block above does (also unsetting `BG_HC`),
 checks its socket is under the temp directory, runs `BG_SHOT_DIR=<dir>
 BG_SHOT_SCENE=<scene> cargo run --features screenshot`, and stops the core
 when the run ends, also when it fails. The temp directory is kept and its
