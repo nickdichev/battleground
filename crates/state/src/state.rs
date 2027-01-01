@@ -111,6 +111,13 @@ pub enum Change {
     Resynced,
     /// The client gave up (see `hcclient::Event::Failed`); nothing follows.
     Failed { why: String },
+    /// The watch thread (`bg-state-watch`) ended by itself: it panicked
+    /// (`why` starts "panicked: "), or hc's event stream closed without a
+    /// `Failed`. Nothing follows, and nothing keeps this `State` current
+    /// any more. After a panic its lock may be poisoned (the next call that
+    /// takes it panics): drop it. Not sent when the last handle was
+    /// dropped, nor after [`Change::Failed`].
+    Ended { why: String },
     /// This computer's `bg-view` changed (its value): `bgr open` asks the
     /// app to show a node there (`"open": {"node", "ms"}`).
     View { value: serde_json::Value },

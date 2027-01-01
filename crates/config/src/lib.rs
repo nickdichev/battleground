@@ -4,12 +4,16 @@
 //! never stop anything from starting: a bad value is reported (the app shows
 //! it in the status bar, `bgr config check` prints it) and its default used.
 //! `bgr config default` prints a commented starting point ([`template`]).
+//!
+//! [`panics`] is the panic log the app and `bgr` write under the state
+//! folder.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
+pub mod panics;
 pub mod settings;
 pub mod theme;
 

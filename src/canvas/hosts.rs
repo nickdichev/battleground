@@ -367,7 +367,7 @@ impl CanvasView {
     }
 
     /// A line for the dismissable box (under any already there).
-    fn add_note(&mut self, line: String) {
+    pub(super) fn add_note(&mut self, line: String) {
         self.note = Some(match self.note.take() {
             Some(n) => format!("{n}\n{line}"),
             None => line,
@@ -598,6 +598,17 @@ impl CanvasView {
                     // Drawn from the last read, dimmed, until it is read again.
                     self.canvas_dirty = true;
                     self.later(cx, RETRY, |v, cx| v.connect(cx));
+                }
+                Change::Ended { why } => {
+                    // The watch thread is gone (a panic is in the panic log
+                    // too): nothing follows the documents now. The state
+                    // goes, as its lock may be poisoned; the canvas stays as
+                    // last read, dimmed, and terminals stay attached. Only a
+                    // restart reads it again (a retry could panic again).
+                    self.status = format!("The canvas stopped updating ({}); restart Battleground", remote::clean(&why));
+                    self.add_note(self.status.clone());
+                    self.state = None;
+                    self.canvas_dirty = true;
                 }
             }
         }

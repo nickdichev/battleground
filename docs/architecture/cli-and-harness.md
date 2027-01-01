@@ -26,6 +26,7 @@ the harness.
 | `crates/harness/src/status.rs` | `State`, `Status`, `pick` (newer of hook report and program report wins) |
 | `crates/harness/src/osc7577.rs` | Encode, decode and send herdr-core's resume frame |
 | `crates/config/src/lib.rs`, `theme.rs` | `Config`, `parse`, `load`, `TEMPLATE`; color tokens and schemes |
+| `crates/config/src/panics.rs` | The panic log: the hook the app and `bgr` install, `log_path`, `count` |
 
 ## One command, start to finish
 
@@ -46,6 +47,11 @@ timeout.
 
 On error `main` prints `bgr: <one line>` to stderr and exits with the code
 from `ctx::failure`.
+
+Before `run`, `main` installs the panic log (`config::panics`, see
+[Panics](#panics)) for every command but `hook`: a hook must never fail and
+never take over 4 s, and capturing a backtrace is slow. A panic still
+prints to stderr and exits 101, as before.
 
 ### Finding "self" and a target
 
@@ -282,6 +288,25 @@ values, `card.session`, a bare number meaning a terminal.
 - Themes: five built-in schemes compiled in; the token list comes from one
   macro (`tokens!`), so a new color is one line there plus one in each
   built-in scheme. Reference: `docs/design/themes.md`.
+
+## Panics
+
+- Path: `$XDG_STATE_HOME/battleground/panic.log`, else
+  `~/.local/state/battleground/panic.log` (`config::panics::log_path`).
+- The app and `bgr` (not `bgr hook`) call `panics::install` first thing in
+  `main`. Each panic appends one entry: a `---` line with the UTC time, the
+  program (`app` or `bgr`), the version, the pid and the thread name; then
+  `panicked at <file:line:col>:`, the message (control characters but line
+  breaks replaced by `?`), and a backtrace captured whatever
+  `RUST_BACKTRACE` says.
+- The hook **chains**: it writes the log, then calls the hook that was
+  there before (Rust's default, which prints to stderr). It never panics
+  (a panic inside a panic hook aborts), ignores every write error and takes
+  no lock of ours.
+- Past 1 MiB the log moves to `panic.log.old` (replacing it) before the
+  next entry.
+- `panics::count()` is the number of panics so far in this process; the
+  app polls it to show its notice ([app.md](app.md#panics)).
 
 ## Things that break silently
 
