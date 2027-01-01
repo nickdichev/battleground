@@ -27,7 +27,8 @@ use battleground_source::{Item, NodeAddr, text};
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
 use serde_json::{Value, json};
 
-use super::fleetviz::{MONO, pal};
+use super::fleetviz::pal;
+use crate::terminal::Mono as _;
 use super::palette::Cmd;
 use super::{CanvasView, Node};
 use crate::theme::Tone;
@@ -292,7 +293,7 @@ impl CanvasView {
     pub(super) fn item_body(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let z = self.camera.zoom;
         let u = |v: f32| px(v * z);
-        let mono = move |fs: f32, col: u32| div().font_family(MONO).text_size(px(fs * z)).text_color(c(col));
+        let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let Some((addr, it)) = self.item_of(&self.nodes[i]) else {
             return div().flex_1().p(u(14.)).child(mono(12., pal::dim()).child("no longer on the desk")).into_any_element();
         };
@@ -305,7 +306,7 @@ impl CanvasView {
 
         // Meta: urgency, blocks, deadline, who and when.
         let chip = move |t: String, col: Hsla, solid: bool| {
-            div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).font_family(MONO).when(solid, |d| d.bg(col.opacity(0.85)).text_color(c(crate::theme::t().on_color))).when(!solid, |d| d.border_1().border_color(col.opacity(0.6)).text_color(col)).child(t)
+            div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).mono().when(solid, |d| d.bg(col.opacity(0.85)).text_color(c(crate::theme::t().on_color))).when(!solid, |d| d.border_1().border_color(col.opacity(0.6)).text_color(col)).child(t)
         };
         let mut meta: Vec<AnyElement> = vec![chip(it.urgency.clone(), urgency_color(&it.urgency), it.urgency == "urgent").into_any_element()];
         if it.blocks_orchestrator {

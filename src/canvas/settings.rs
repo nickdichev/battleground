@@ -13,7 +13,8 @@ use gpui::{AnyElement, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, d
 
 use super::CanvasView;
 use super::sideorder::{Shown, SideDrag};
-use super::fleetviz::{MONO, pal};
+use super::fleetviz::pal;
+use crate::terminal::Mono as _;
 use crate::theme;
 
 const PANEL_W: f32 = 440.;
@@ -326,7 +327,7 @@ impl CanvasView {
         let (vw, _) = self.last_viewport;
         let left = ((vw - PANEL_W) / 2.).max(8.);
         let here = self.project_name(self.project.as_ref());
-        let section = |t: String| div().pt(px(10.)).pb(px(4.)).text_size(px(10.5)).text_color(c(pal::faint())).font_family(MONO).child(t);
+        let section = |t: String| div().pt(px(10.)).pb(px(4.)).text_size(px(10.5)).text_color(c(pal::faint())).mono().child(t);
         let mut body: Vec<AnyElement> = Vec::new();
         body.push(
             div()
@@ -362,7 +363,7 @@ impl CanvasView {
                     .gap(px(8.))
                     .py(px(4.))
                     .child(div().size(px(7.)).flex_none().rounded_full().bg(c(color)))
-                    .child(div().flex_none().font_family(MONO).text_color(c(pal::text())).child(crate::remote::clean(&name)))
+                    .child(div().flex_none().mono().text_color(c(pal::text())).child(crate::remote::clean(&name)))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c(if color == pal::ok() { pal::dim() } else { color })).child(word))
                     .child(switch(on).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                         v.set_source_enabled(&toggle_name, !on, cx);

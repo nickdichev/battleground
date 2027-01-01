@@ -25,7 +25,8 @@ use gpui::{AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, Point, 
 use serde_json::{Value, json};
 
 use super::CanvasView;
-use super::fleetviz::{MONO, pal};
+use super::fleetviz::pal;
+use crate::terminal::Mono as _;
 use super::palette::Cmd;
 
 /// How long a first press stays armed.
@@ -268,7 +269,7 @@ impl CanvasView {
             .bg(c(bg))
             .text_size(px(11.5 * z))
             .text_color(c(fg))
-            .font_family(MONO)
+            .mono()
             .when(armed.is_some(), |d| d.font_weight(FontWeight::SEMIBOLD))
             .whitespace_nowrap()
             .child(crate::remote::clean(&shown));

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use battleground_hcclient::{Machine, TerminalInfo};
 use battleground_state::RegionKey;
+use crate::terminal::Mono as _;
 use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, Window, canvas, div, fill, point, prelude::*, px, rgb, size};
 
 use super::{CanvasView, STATUS_H, attention};
@@ -762,7 +763,7 @@ impl CanvasView {
                                 .child(div().size(px(7.)).flex_none().rounded_full().bg(c.dot))
                                 .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(rgb(t.text)).child(c.name))
                                 .children(c.role.map(|r| div().flex_none().text_size(px(10.5)).text_color(super::hosts::role_color(&r)).child(r)))
-                                .children(usage.map(|u| div().flex_none().text_size(px(11.)).font_family(super::fleetviz::MONO).text_color(if hot { rgb(t.warn) } else { rgb(t.text_dim) }).child(u))),
+                                .children(usage.map(|u| div().flex_none().text_size(px(11.)).mono().text_color(if hot { rgb(t.warn) } else { rgb(t.text_dim) }).child(u))),
                         )
                         .child(
                             div()
@@ -770,7 +771,7 @@ impl CanvasView {
                                 .gap(px(8.))
                                 .pl(px(15.))
                                 .text_size(px(11.))
-                                .child(div().flex_1().min_w_0().truncate().font_family(super::fleetviz::MONO).text_color(rgb(t.text_dim)).child(c.running))
+                                .child(div().flex_1().min_w_0().truncate().mono().text_color(rgb(t.text_dim)).child(c.running))
                                 .child(div().flex_none().max_w(px(160.)).truncate().text_color(rgb(t.text_faint)).child(c.cwd)),
                         )
                         .children(c.detail.map(|d| div().pl(px(15.)).truncate().text_size(px(11.)).text_color(rgb(t.text_faint)).child(d)))
