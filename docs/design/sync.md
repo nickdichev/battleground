@@ -39,7 +39,7 @@ below).
 |---|---|---|
 | 1. Three copies, random interleavings, duplicated and reordered delivery | converge (5,000 random cases each, v1 and v2) | converge (5,000 random cases) |
 | 2. 100,000 edits, one copy offline throughout | **1.6 MiB** of base64 (v2), over the 1 MiB hard limit; passes 512 KiB after about 21,000 edits; cannot be trimmed; every terminal that ever existed costs 202 B for ever | **5.5 MiB** untrimmed through the real write loop (passes 512 KiB after 7,450 edits); **348 KiB** trimmed, but only by leaving the offline copy behind, which then fails to merge with an error both ways |
-| 3. Truncated, corrupted, hostile bytes | **a deeply nested value aborts the process** (uncatchable stack overflow, about 100 KB of input), contained only by decoding on a thread with a huge stack; and about 3 in 26,000 corrupted v1 blobs are **accepted, then the next save panics or silently loses a key** | no panic and no bad round trip in about 53,000 blobs (with and without a valid checksum); the deep value is accepted and round-trips. One known open panic (#1487) needs a subscription, which the design does not use; it is catchable |
+| 3. Truncated, corrupted, hostile bytes | **a deeply nested value aborts the process** (uncatchable stack overflow, about 40 to 100 KB of input), guardable by decoding on a big-stack thread with a depth check; and a few corrupted blobs are **accepted, then the next save panics or silently loses a key** (3 in 26,000 for v1; v2 1 panic and 2 lost keys in 110,207 at 30,000 cases), guardable by refusing pending data | no panic and no bad round trip in about 53,000 blobs (with and without a valid checksum); the deep value is accepted and round-trips. One known open panic (#1487) needs a subscription, which the design does not use; it is catchable |
 | 4. Previous release's bytes load, and the reverse | yes, 0.28.1 and 0.27.4, both encodings, both directions, including merges | yes, 1.21.3 and 1.20.0, both directions, including merges |
 | 5. Fixed peer id under compare-and-swap | a lost writer leaves nothing; **a real collision merges silently and diverges** (caught only by our own two-way check) | a lost writer leaves nothing; **a real collision is an import error** (`UsedOpID`), both ways |
 | 6. Builds, tokio, size | Nix sandbox build and tests pass (x86_64-linux); compiles for aarch64-darwin; no tokio; **+0.54 MB** stripped `bgr`, 34 crates | same; no tokio; **+5.31 MB** stripped `bgr`, 103 crates |
@@ -207,12 +207,21 @@ step returns an error. In the write loop the first would fail every later
 write on that core until its stored copy is replaced; the second silently
 drops a value. The three blobs are in `fixtures/hostile/`,
 `yrs_v1_accepts_blobs_that_break_the_next_save` pins the behavior, and
-`examples/yrsbad.rs` replays one. v2 showed neither in these runs, but its
-save path (`merge_pending_v2`) has the same `unwrap`. A guard exists for
-the design's use: the relay sends whole snapshots, and a good snapshot
-never leaves anything pending, so a Yrs-based S2 could refuse any import
-that leaves pending data. Loro showed neither problem, with or without a
-valid checksum.
+`examples/yrsbad.rs` replays one. **v2 has it too, only rarer.** At the
+default 6,000 cases v2 showed neither, but a 30,000-case run
+(`HOSTILE_CASES=30000 cargo test --release yrs_v2_hostile`, 110,207 blobs)
+found **1 save panic** (`merge_pending_v2`, `transaction.rs:408`, the same
+`unwrap`) and **2 lost keys**. The bad state is in Yrs's memory, not in one
+byte format: saving the same accepted state as v1 or v2 panics or loses the
+key either way. Two guards contain all three fixtures (each checked against
+them in review, not built in the spike): (a) refuse any import that leaves
+`has_pending()`: O(1), and valid here because the relay only imports whole
+snapshots, and a good snapshot never leaves anything pending; or (b) after
+the import, save, reload and compare the view inside `catch_unwind` (the
+panic unwinds; the lost key shows in the comparison), at one save and one
+load per import, about 30 to 90 ms for a large Yrs document. Loro showed
+neither problem in its runs, with or without a valid checksum (but see the
+limit on its snapshot fuzz below).
 
 Hand-made hostile updates, each in a child process with 2 GiB of address
 space (so an abort is seen, not suffered), `hostile_cases_in_a_child_process`:
