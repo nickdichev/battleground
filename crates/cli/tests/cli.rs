@@ -1650,23 +1650,9 @@ fn a_hook_does_not_start_a_stopped_core() {
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
-/// N6: `--trust-mail` with the user's own `--append-system-prompt` would
-/// be dropped without a word: it is an error, and nothing is started.
-#[test]
-fn trust_mail_with_an_own_system_prompt_is_refused() {
-    let hc = need_hc!();
-    let c = Core::new("trust", hc);
-    // A stand-in, by absolute path: never the real Claude Code.
-    let stand_in = c.script("claude", "exec cat");
-    let out = c.run(&["spawn", "--trust-mail", "--", stand_in.to_str().unwrap(), "--append-system-prompt", "mine"]);
-    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
-    assert!(err(&out).contains("--trust-mail can't be combined") && err(&out).trim().lines().count() == 1, "{}", err(&out));
-    assert!(c.json(&["list", "--all"]).as_array().unwrap().is_empty(), "nothing started");
-}
-
 /// A worker (spawned from another terminal) is told to act on Battleground
-/// mail; an agent the user starts isn't, and a worker with a system prompt
-/// of its own still starts, without the line.
+/// mail; an agent the user starts isn't, nor is a worker with a system prompt
+/// of its own unless `--trust-mail` asks (then the line is appended to theirs).
 #[test]
 fn a_worker_trusts_mail_by_default() {
     let hc = need_hc!();
@@ -1692,6 +1678,9 @@ fn a_worker_trusts_mail_by_default() {
     let own = ["spawn", "--", stand_in, "--append-system-prompt", "mine"];
     let own = started_with(c.run_as(&orch, &own), &own);
     assert!(own.contains("mine") && !own.contains(line), "{own}");
+    let asked = ["spawn", "--trust-mail", "--", stand_in, "--append-system-prompt", "mine"];
+    let asked = started_with(c.run_as(&orch, &asked), &asked);
+    assert!(asked.contains("mine ") && asked.contains(line), "{asked}");
 }
 
 /// Strings from labels and documents are printed without control
@@ -1914,4 +1903,70 @@ fn offer_sets_and_clears_the_label() {
     // --clear takes it back.
     c.bgr_as(&id, &["offer", "--clear"]);
     assert_eq!(label(&c), None);
+}
+
+/// Plan 4.2: `bgr spawn` with the user's own `--settings` (file or inline) and
+/// `--append-system-prompt` starts the agent with Battleground's hooks merged
+/// into them, once, and the user's own keys kept.
+#[test]
+fn spawn_merges_its_hooks_into_the_users_own_settings_and_prompt() {
+    let hc = need_hc!();
+    let c = Core::new("mergeflags", hc);
+    // A stand-in, by absolute path: never the real Claude Code.
+    let args = c.dir.join("args");
+    let stand_in = c.script("claude", &format!("printf '%s\\n' \"$@\" > '{0}.new' && mv '{0}.new' '{0}'; exec cat", args.display()));
+    let stand_in = stand_in.to_str().unwrap();
+    let file = c.dir.join("user-settings.json");
+    let secret = "sk-SECRET-in-the-users-file";
+    let user_json = r#"{"model":"mine","env":{"TOKEN":"SECRET"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/u/stop.sh"}]}]}}"#;
+    std::fs::write(&file, user_json.replace("SECRET", secret)).unwrap();
+    // Merged copies go in the (isolated) state directory.
+    let copies = c.dir.join("state/battleground/settings");
+    let file_flag = format!("--settings={}", file.display());
+    let inline = r#"{"model":"inline"}"#;
+    for (user, model) in [(vec!["--settings", file.to_str().unwrap()], "mine"), (vec![file_flag.as_str()], "mine"), (vec!["--settings", inline], "inline")] {
+        let mut a = vec!["spawn", "--", stand_in];
+        a.extend(user);
+        a.extend(["--append-system-prompt", "be brief"]);
+        let out = c.run(&a);
+        assert!(!err(&out).contains("warning"), "{}", err(&out));
+        ok(out, &a);
+        wait_for("the stand-in's arguments", || args.exists());
+        let got = std::fs::read_to_string(&args).unwrap();
+        std::fs::remove_file(&args).unwrap();
+        let lines: Vec<&str> = got.lines().collect();
+        assert_eq!(lines.iter().filter(|l| l.starts_with("--settings")).count(), 1, "{got}");
+        let i = lines.iter().position(|l| *l == "--settings").unwrap();
+        // A file's merge is passed as the path of a private copy (review
+        // B1), never its contents; inline JSON stays inline.
+        let value = lines[i + 1];
+        let text = if model == "mine" {
+            assert!(value.starts_with(copies.to_str().unwrap()), "{got}");
+            std::fs::read_to_string(value).unwrap()
+        } else {
+            value.to_string()
+        };
+        assert!(!got.contains(secret), "{got}");
+        let merged: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(merged["model"], model);
+        assert!(merged["hooks"]["Stop"].as_array().unwrap().len() == if model == "mine" { 2 } else { 1 }, "{merged}");
+        assert!(merged["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str().unwrap().ends_with("hook claude"), "{merged}");
+        assert!(lines.contains(&"be brief"), "{got}");
+    }
+    // Nothing from the file reaches herdr-core's record of the terminals.
+    let listed = c.bgr(&["list", "--all"]);
+    assert!(listed.contains(copies.to_str().unwrap()) && !listed.contains(secret) && !listed.contains("/u/stop.sh"), "{listed}");
+    // A file that can't be merged: passed as given, one warning on stderr,
+    // stdout's JSON and the exit code as ever (review N1).
+    let bad = c.dir.join("not-json.json");
+    std::fs::write(&bad, "{ nope").unwrap();
+    let a = ["spawn", "--", stand_in, "--settings", bad.to_str().unwrap()];
+    let out = c.run(&a);
+    let stderr = err(&out);
+    assert_eq!(stderr.lines().filter(|l| l.starts_with("bgr: warning: ") && l.contains("without Battleground's hooks")).count(), 1, "{stderr}");
+    let spawned: Value = serde_json::from_str(&ok(out, &a)).unwrap();
+    assert!(spawned["id"].is_string(), "{spawned}");
+    wait_for("the stand-in's arguments", || args.exists());
+    let got = std::fs::read_to_string(&args).unwrap();
+    assert_eq!(got.lines().collect::<Vec<_>>(), ["--settings", bad.to_str().unwrap()], "{got}");
 }

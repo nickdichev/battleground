@@ -84,7 +84,14 @@ fn app_agent_spec(
         login_shell: true,
         ..Default::default()
     };
-    agent_spec(launch).map(|(spec, _)| spec)
+    agent_spec(launch).map(|(spec, _, warnings)| {
+        // What `bgr spawn` prints on stderr (a `--settings` in the config's
+        // `agent` passed without Battleground's hooks), the app logs.
+        for w in warnings {
+            eprintln!("agent launch: {}", battleground_state::clean(&w));
+        }
+        spec
+    })
 }
 
 /// The status line after a machine is refreshed: its line now and, when it
@@ -1935,9 +1942,9 @@ mod tests {
         assert_eq!(prog[0], "claude");
         assert_eq!(prog[1], "--settings");
         assert!(prog[2].contains("hook claude"), "{}", prog[2]);
-        assert_eq!(prog[3], "fix it");
-        assert_eq!(prog[4], "--append-system-prompt");
-        assert!(prog[5].contains("started by terminal t3") && prog[5].ends_with(battleground_harness::TRUST_LINE));
+        assert_eq!(prog[3], "--append-system-prompt");
+        assert!(prog[4].contains("started by terminal t3") && prog[4].ends_with(battleground_harness::TRUST_LINE));
+        assert_eq!(prog[5], "fix it");
         assert_eq!(prog[6..], s(&["--model", "opus"])[..]);
         assert_eq!(spec.parent, hc::Parent::Of(Addr::local("t3")));
         assert_eq!((spec.cwd.as_deref(), spec.keep, spec.outlive_parent), (Some("/work"), true, true));
