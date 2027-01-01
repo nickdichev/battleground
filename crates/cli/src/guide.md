@@ -11,8 +11,9 @@ Workers
   --die-with-parent for helpers that should end with you (a dev server);
   --no-parent for a terminal that isn't your worker.
   bgr list -H                     who is working, waiting, blocked, done
-  bgr wait t7                     until t7 is blocked or done
-  bgr wait t7 --until idle,done   other states: working, waiting, blocked, done, idle, unknown
+  bgr wait t7                     until t7 is blocked or done, or a turn of it that runs
+                                  while you wait ends (then it may show idle or waiting)
+  bgr wait t7 --until idle,done   only these states: working, waiting, blocked, done, idle, unknown
   bgr read t7 -n 40               its screen
   A terminal is its id (t7, t2q; box/t7 on machine box), its name, or "self".
   A token that is exactly a terminal's id is that terminal, else it is a

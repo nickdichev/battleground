@@ -226,8 +226,15 @@ What is shown, first match wins:
 is refused. A declaration ends when the next turn begins, and a wait also at
 its deadline (24 h at most).
 
-`bgr wait T` polls attention until it is one of `--until` (default
-`blocked,done`), then prints the terminal JSON. `waiting` is not `done`.
+`bgr wait T` polls attention, then prints the terminal JSON. With `--until`,
+until it shows one of those states (`waiting` is not `done`). Without it
+(`attention::Until::TurnEnd`), until it shows `blocked` or `done`, or a turn
+that was running when the wait began, or began after, has ended, whatever it
+shows then: `idle` after an interrupted turn (Esc fires no `Stop` hook, and
+hc's status says `idle`), `waiting` on workers or a declaration. A turn is
+seen to run by a read that shows `working`, or, for one no read caught, by
+hc's `turn` going up, a newer `bg.turn`, or a newer `done` report; no clocks
+are compared. An ended terminal is still an error (exit 1).
 
 ## The Claude hooks
 

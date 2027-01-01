@@ -125,7 +125,7 @@ pub mod resume;
 mod state;
 mod watch;
 
-pub use attention::{Attention, Shown, WaitingOn};
+pub use attention::{Attention, Shown, TurnEnd, Until, WaitingOn};
 pub use canvas::{Access, Canvas, CardView, KIND_PROJECT, Layout, META_KIND, META_PROJECT, NodeView, NodeWhat, RegionView, Why, project_meta};
 pub use error::Error;
 pub use keys::{CardRef, NodeRef, RegionKey};

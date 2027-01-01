@@ -507,6 +507,50 @@ fn attention_status_and_declarations() {
     assert_eq!((aw["state"].as_str(), aw["needs_user"].as_bool()), (Some("done"), Some(true)), "{aw:#}");
 }
 
+/// `bgr wait`'s default (4.4): a turn that runs while it waits ends it,
+/// whatever is shown then. Reproduced with a real Claude: Esc ends a turn
+/// with no `Stop` hook, hc's status says `idle`, and `--until blocked,done`
+/// never ends.
+#[test]
+fn wait_ends_when_a_turn_ends() {
+    let hc = need_hc!();
+    let c = Core::new("turnend", hc);
+    let wait =
+        |t: &str| c.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(["wait", t, "--timeout", "20"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let ended_as = |child: std::process::Child| {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", err(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["attention"]["state"].as_str().unwrap().to_string()
+    };
+
+    // Idle before the wait began, and no turn runs: it times out.
+    let t = c.spawn(&["--name", "w", "--", "/bin/cat"]);
+    c.bgr(&["status", "idle", "--on", &t]);
+    let out = c.run(&["wait", &t, "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains(&format!("timed out; {t} is idle")), "{}", err(&out));
+
+    // A turn runs while it waits and ends in idle (the interrupted Claude).
+    c.bgr(&["status", "working", "--on", &t]);
+    let child = wait(&t);
+    std::thread::sleep(Duration::from_secs(1));
+    c.bgr(&["status", "idle", "--on", &t]);
+    assert_eq!(ended_as(child), "idle");
+
+    // An orchestrator's turn ends while its worker works: waiting.
+    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w2", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    c.bgr(&["status", "working", "--on", &w]);
+    c.bgr(&["status", "working", "--on", &orch]);
+    let child = wait(&orch);
+    std::thread::sleep(Duration::from_secs(1));
+    c.bgr(&["status", "done", "--on", &orch]);
+    assert_eq!(ended_as(child), "waiting");
+    // `--until` is as before: waiting isn't done.
+    let out = c.run(&["wait", &orch, "--until", "blocked,done", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+}
+
 #[test]
 fn ids_with_letters_are_addresses() {
     let hc = need_hc!();
