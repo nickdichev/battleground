@@ -507,6 +507,134 @@ fn attention_status_and_declarations() {
     assert_eq!((aw["state"].as_str(), aw["needs_user"].as_bool()), (Some("done"), Some(true)), "{aw:#}");
 }
 
+/// `bgr wait`'s default (4.4): a turn that runs while it waits ends it,
+/// whatever is shown then. Reproduced with a real Claude: Esc ends a turn
+/// with no `Stop` hook, hc's status says `idle`, and `--until blocked,done`
+/// never ends.
+#[test]
+fn wait_ends_when_a_turn_ends() {
+    let hc = need_hc!();
+    let c = Core::new("turnend", hc);
+    let waits = Waits::new(&c);
+
+    // Idle before the wait began, and no turn runs: it times out.
+    let t = c.spawn(&["--name", "w", "--", "/bin/cat"]);
+    c.bgr(&["status", "idle", "--on", &t]);
+    let out = c.run(&["wait", &t, "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert!(err(&out).contains(&format!("timed out; {t} is idle")), "{}", err(&out));
+
+    // A turn runs while it waits and ends in idle (the interrupted Claude).
+    c.bgr(&["status", "working", "--on", &t]);
+    let child = waits.start(&t);
+    c.bgr(&["status", "idle", "--on", &t]);
+    assert_eq!(waits.ended_as(child), "idle");
+
+    // A turn no read showed, known only from its hooks: `bg.turn` moved
+    // and the report is newer.
+    let child = waits.start(&t);
+    c.bgr(&["status", "working", "--on", &t]);
+    c.bgr(&["status", "idle", "--on", &t]);
+    assert_eq!(waits.ended_as(child), "idle");
+
+    // An orchestrator's turn ends while its worker works: waiting.
+    let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
+    let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w2", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
+    c.bgr(&["status", "working", "--on", &w]);
+    c.bgr(&["status", "working", "--on", &orch]);
+    let child = waits.start(&orch);
+    c.bgr(&["status", "done", "--on", &orch]);
+    assert_eq!(waits.ended_as(child), "waiting");
+    // `--until` is as before: waiting isn't done.
+    let out = c.run(&["wait", &orch, "--until", "blocked,done", "--timeout", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+}
+
+/// The review of 4.4: after an interrupt (the hook still says `working`,
+/// hc's newer status `idle`), the next prompt's `UserPromptSubmit` moves
+/// `bg.turn` but leaves the report alone. A default wait started on that
+/// `idle` waits on through the turn's start and ends at its end.
+#[test]
+fn a_turn_beginning_after_an_interrupt_doesnt_end_the_wait() {
+    let hc = need_hc!();
+    let c = Core::new("turnbegin", hc);
+    let waits = Waits::new(&c);
+    let d = c.dir.display();
+    let osc = |s: &str| format!("printf '\\033]7501;state={s}:app=x\\007'");
+    let until = |f: &str| format!("while [ ! -e '{d}/{f}' ]; do sleep 0.05; done");
+    let script = [osc("working"), until("esc"), osc("idle"), until("working"), osc("working"), until("end"), osc("idle"), "exec cat".into()].join("; ");
+    let t = c.spawn(&["--name", "ag", "--", "/bin/sh", "-c", &script]);
+    wait_for("its own working", || c.attention(&t)["state"] == "working");
+    hook(&c, &t, &json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}));
+    std::fs::write(c.dir.join("esc"), "").unwrap();
+    wait_for("interrupted: idle", || c.attention(&t)["state"] == "idle");
+
+    let mut child = waits.start_held(&t);
+    hook(&c, &t, &json!({"hook_event_name": "UserPromptSubmit", "prompt": "more"}));
+    assert_eq!(c.attention(&t)["state"], "idle");
+    // A whole read after the hook, and the wait goes on.
+    waits.release_and_mark();
+    wait_for("a read after the hook", || waits.at().exists() || child.try_wait().unwrap().is_some());
+    assert!(child.try_wait().unwrap().is_none(), "ended as the turn began: {}", waits.ended_as(child));
+
+    std::fs::write(c.dir.join("working"), "").unwrap();
+    wait_for("its own working", || c.attention(&t)["state"] == "working");
+    std::fs::write(c.dir.join("end"), "").unwrap();
+    let got = waits.ended_as(child);
+    assert_eq!(got, "idle");
+}
+
+/// Default `bgr wait`s, each started only once its first read is done
+/// (`BGR_TEST_HOLD`), so what follows comes after that read.
+struct Waits<'a> {
+    c: &'a Core,
+    hold: PathBuf,
+}
+
+impl<'a> Waits<'a> {
+    fn new(c: &'a Core) -> Self {
+        Waits { c, hold: c.dir.join("wait-hold") }
+    }
+
+    fn at(&self) -> PathBuf {
+        self.hold.with_extension("at")
+    }
+
+    /// Started, its first read done, and held there.
+    fn start_held(&self, t: &str) -> std::process::Child {
+        std::fs::write(&self.hold, "").unwrap();
+        let _ = std::fs::remove_file(self.at());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+        let child = self.c.isolate(&mut cmd).env("BGR_TEST_HOLD", &self.hold).args(["wait", t, "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        wait_for("the wait's first read", || self.at().exists());
+        child
+    }
+
+    /// Started, its first read done; it goes on at once.
+    fn start(&self, t: &str) -> std::process::Child {
+        let child = self.start_held(t);
+        self.release();
+        child
+    }
+
+    fn release(&self) {
+        let _ = std::fs::remove_file(&self.hold);
+    }
+
+    /// Let it go on: it writes `.at` again after its next whole read
+    /// that doesn't end it (at most 2 s later).
+    fn release_and_mark(&self) {
+        std::fs::remove_file(self.at()).unwrap();
+        self.release();
+    }
+
+    fn ended_as(&self, child: std::process::Child) -> String {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", err(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["attention"]["state"].as_str().unwrap().to_string()
+    }
+}
+
 #[test]
 fn ids_with_letters_are_addresses() {
     let hc = need_hc!();

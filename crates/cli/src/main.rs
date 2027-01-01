@@ -317,16 +317,19 @@ enum Cmd {
         #[arg(long)]
         print_settings: bool,
     },
-    /// Wait until a terminal reaches one of the given states (prints its
-    /// info), until a source's run finishes / agent has no live run, or
-    /// until an item is decided or changes state (sent back: reply to it).
+    /// Wait until a terminal is blocked or done, or a turn of it that ran
+    /// while waiting ends (prints its info), until a source's run finishes /
+    /// agent has no live run, or until an item is decided or changes state
+    /// (sent back: reply to it).
     Wait {
         /// Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>,
         /// <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>.
         target: String,
-        /// Terminal states to wait for, comma-separated: working, waiting,
-        /// blocked, done, idle, unknown (default: blocked,done). `waiting`
-        /// isn't done. Not for source nodes.
+        /// Terminal states to wait for instead, comma-separated: working,
+        /// waiting, blocked, done, idle, unknown. Without it: blocked or
+        /// done, or the end of a turn that was running when the wait began
+        /// or began after, whatever it shows then (idle after an interrupt,
+        /// waiting on its workers). Not for source nodes.
         #[arg(long = "until", value_delimiter = ',')]
         until: Vec<String>,
         /// Give up after this many seconds (exit 1).
@@ -1050,14 +1053,17 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Wait { target, until, timeout, json: _, ok: _ } => {
             let a = c.resolve(&target)?;
-            let until: Vec<Shown> = if until.is_empty() { vec![Shown::Blocked, Shown::Done] } else { until.iter().map(|s| shown_of(s)).collect::<Result<_>>()? };
+            let mut until =
+                if until.is_empty() { state::Until::TurnEnd(state::TurnEnd::default()) } else { state::Until::States(until.iter().map(|s| shown_of(s)).collect::<Result<_>>()?) };
             let end = Instant::now() + Duration::from_secs(timeout);
             loop {
                 let left = end.saturating_duration_since(Instant::now());
-                let att = block(c.state.wait(&a, &until, left.min(Duration::from_secs(2))))?;
-                if until.contains(&att.state) && c.state.settled(&a, &att) {
+                let (att, met) = block(c.state.wait(&a, &mut until, left.min(Duration::from_secs(2))))?;
+                if met && c.state.settled(&a, &att) {
                     return print_terminal(&c, &a);
                 }
+                // Tests: the reads so far are done (`BGR_TEST_HOLD`).
+                ctx::test_hold();
                 let info = c.get(&a)?;
                 if !info.is_live() {
                     bail!("{a} has ended");
@@ -1067,7 +1073,7 @@ fn run(cli: Cli) -> Result<()> {
                     // children may be on wasn't listed.
                     let slow = if c.state.unlisted(&a.machine) {
                         vec![a.machine.clone()]
-                    } else if until.contains(&att.state) {
+                    } else if met {
                         c.state.unlisted_machines()
                     } else {
                         vec![]

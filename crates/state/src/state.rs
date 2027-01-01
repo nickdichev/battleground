@@ -10,7 +10,7 @@ use battleground_harness::{self as harness, State as HState, Status as HStatus};
 use battleground_hcclient::{self as hc, Addr, Client, Link, Machine, TerminalInfo};
 use serde_json::{Map, Value, json};
 
-use crate::attention::{self, Attention, Facts, Shown, World};
+use crate::attention::{self, Attention, Facts, Shown, Until, World};
 use crate::canvas::{self, Canvas, CardView, RegionSrc, RegionView, Snapshot};
 use crate::doc::{self, Kind, Rect};
 use crate::engine::{Cached, Inner, Shared, now_ms, within};
@@ -1268,11 +1268,12 @@ impl State {
         Ok(out)
     }
 
-    /// Until `t`'s attention is one of `until` (`bgr wait`; `waiting` isn't
-    /// done), or `timeout`: the attention then. While any machine is
-    /// [`State::unlisted`], `done` and `idle` don't count (`t`'s children
-    /// there can't be seen; [`State::settled`]).
-    pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error> {
+    /// Until `until` is met for `t` (`bgr wait`; every read is fed to it),
+    /// or `timeout`: the attention then, and whether it met `until`. While
+    /// any machine is [`State::unlisted`], a `done` or `idle` that meets it
+    /// doesn't end the wait (`t`'s children there can't be seen;
+    /// [`State::settled`]).
+    pub async fn wait(&self, t: &Addr, until: &mut Until, timeout: Duration) -> Result<(Attention, bool), Error> {
         let end = Instant::now() + timeout;
         let sub = self.inner.client.subscribe(hc::Filter::all()).await.map_err(Error::Client)?;
         loop {
@@ -1281,8 +1282,10 @@ impl State {
                 self.read_unlisted(t).await?;
             }
             let a = self.attention(t, now_ms());
-            if (until.contains(&a.state) && self.settled(t, &a)) || Instant::now() >= end {
-                return Ok(a);
+            let facts = self.inner.lock().terminals.get(t).map(Facts::of);
+            let met = until.met(facts.as_ref(), &a);
+            if (met && self.settled(t, &a)) || Instant::now() >= end {
+                return Ok((a, met));
             }
             let left = end.saturating_duration_since(Instant::now());
             let tick = a.recheck_ms.map(|r| Duration::from_millis(r.saturating_sub(now_ms()))).unwrap_or(left).min(left).min(Duration::from_secs(2));

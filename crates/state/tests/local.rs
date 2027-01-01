@@ -525,8 +525,8 @@ fn labels_status_and_attention() {
     expect(&e, T, "seen: idle", |c| matches!(c, Change::Attention { attention, .. } if attention.state == Shown::Idle));
     // `bgr wait` treats waiting as not done.
     let bgr = within(T, State::once(a.client(), Options::default())).unwrap();
-    let got = within(T, bgr.wait(&t, &[Shown::Idle, Shown::Done], Duration::from_secs(5))).unwrap();
-    assert_eq!(got.state, Shown::Idle);
+    let (got, met) = within(T, bgr.wait(&t, &mut Until::States(vec![Shown::Idle, Shown::Done]), Duration::from_secs(5))).unwrap();
+    assert_eq!((got.state, met), (Shown::Idle, true));
 }
 
 /// B1: a resume click types nothing into a terminal that a signal calls

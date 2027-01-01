@@ -207,6 +207,86 @@ pub fn ended_at(f: &Facts) -> Option<u64> {
     World::ended(f)
 }
 
+/// What `bgr wait` waits for on a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Until {
+    /// Until it shows one of these (`--until`).
+    States(Vec<Shown>),
+    /// The default: until it shows `blocked` or `done`, or a turn that was
+    /// running when the wait began, or began after, has ended, whatever it
+    /// shows then (`idle` after an interrupted turn, `waiting` on its
+    /// workers or a declared wait).
+    TurnEnd(TurnEnd),
+}
+
+impl Until {
+    /// One read of the terminal (`f`: its facts; `None` if it wasn't
+    /// read) and its attention `a`: whether the wait is over. Feed it
+    /// every read, in order.
+    pub fn met(&mut self, f: Option<&Facts>, a: &Attention) -> bool {
+        match self {
+            Until::States(s) => s.contains(&a.state),
+            Until::TurnEnd(t) => f.is_some_and(|f| t.over(f, a)),
+        }
+    }
+}
+
+/// [`Until::TurnEnd`]'s memory: the turn markers of the first read, and
+/// whether a read showed `working`. No time is compared with this
+/// machine's clock: a report's time is the terminal's machine's, compared
+/// only with `bg.turn`, written there too.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TurnEnd {
+    first: Option<Marks>,
+    ran: bool,
+}
+
+/// What moves when a turn begins or ends.
+#[derive(Clone, Debug, PartialEq)]
+struct Marks {
+    /// hc's count of the program's status leaving `working`.
+    hc_turn: u64,
+    /// `bg.turn`: a hook saw a turn begin.
+    turn_began: Option<u64>,
+    /// The time of a `done` report.
+    done_ms: Option<u64>,
+}
+
+impl Marks {
+    fn of(f: &Facts) -> Marks {
+        let done = f.report().status.state == HState::Done;
+        Marks { hc_turn: f.hc_turn, turn_began: f.turn_began, done_ms: done.then(|| f.report_since()) }
+    }
+}
+
+impl TurnEnd {
+    fn over(&mut self, f: &Facts, a: &Attention) -> bool {
+        let now = Marks::of(f);
+        let first = self.first.get_or_insert_with(|| now.clone());
+        // An ended terminal is `bgr wait`'s own error, not a turn's end.
+        if !f.live {
+            return false;
+        }
+        match a.state {
+            Shown::Working => {
+                self.ran = true;
+                false
+            }
+            Shown::Blocked | Shown::Done => true,
+            // A turn ran since the first read: one read showed it, hc
+            // counted a `working` that ended, a hook saw one begin and the
+            // report shown is newer than that, or a new `done` came
+            // (turned into `waiting` or `idle`). A newer `bg.turn` alone
+            // is a turn beginning: after an interrupt the hook's `working`
+            // isn't rewritten, so hc's older `idle` is still shown.
+            _ => {
+                let began = now.turn_began > first.turn_began && now.turn_began.is_some_and(|t| f.report_since() > t);
+                self.ran || now.hc_turn > first.hc_turn || began || (now.done_ms.is_some() && now.done_ms != first.done_ms)
+            }
+        }
+    }
+}
+
 /// The terminals one client can see, for [`attention`].
 #[derive(Clone, Debug, Default)]
 pub struct World {
@@ -802,5 +882,99 @@ mod tests {
             world([Facts { decl: Some(Decl { want: "wait".into(), msg: "CI".into(), ms: u64::MAX, until_ms: Some(0), pid: Some(100), turn: 0 }), ..agent("t1", HState::Done, 1) }]);
         let o = attention(&w, &a("t1"), NOW);
         assert!(o.needs_user);
+    }
+
+    // ----- `bgr wait`'s default -----
+
+    /// Feed `reads` (one world each, with `t1` in it) to a fresh default
+    /// wait: whether each read ends it.
+    fn turn_end(reads: &[World]) -> Vec<bool> {
+        let mut u = Until::TurnEnd(TurnEnd::default());
+        reads.iter().map(|w| u.met(w.terms.get(&a("t1")), &attention(w, &a("t1"), NOW))).collect()
+    }
+
+    fn program(f: Facts, state: HState, ms: u64, hc_turn: u64) -> Facts {
+        Facts { program: Some((HStatus::new(state), ms)), reported: true, hc_turn, ..f }
+    }
+
+    /// The hang reproduced with a real Claude: Esc ends its turn with no
+    /// `Stop` hook, so the hook still says `working` while hc's status (the
+    /// newer) says `idle`. `--until blocked,done` never ends.
+    #[test]
+    fn an_interrupted_turn_ends_the_default_wait() {
+        let working = world([program(agent("t1", HState::Working, NOW - 500), HState::Working, NOW - 400, 1)]);
+        let interrupted = world([program(agent("t1", HState::Working, NOW - 500), HState::Idle, NOW - 10, 2)]);
+        assert_eq!(attention(&interrupted, &a("t1"), NOW).state, Shown::Idle);
+        assert_eq!(turn_end(&[working.clone(), interrupted.clone()]), [false, true]);
+        let mut old = Until::States(vec![Shown::Blocked, Shown::Done]);
+        assert!(!old.met(interrupted.terms.get(&a("t1")), &attention(&interrupted, &a("t1"), NOW)));
+        // A turn too short for any read to show `working`: hc counted it.
+        let before = world([program(agent("t1", HState::Working, NOW - 500), HState::Idle, NOW - 900, 1)]);
+        assert_eq!(turn_end(&[before, interrupted]), [false, true]);
+    }
+
+    /// The review of 4.4: after an interrupt the hook still says `working`
+    /// and hc's newer `idle` is shown. The next prompt's
+    /// `UserPromptSubmit` leaves that report alone but moves `bg.turn`; a
+    /// turn beginning isn't one ending, until hc says `working` and then
+    /// not.
+    #[test]
+    fn a_turn_beginning_after_an_interrupt_doesnt_end_the_default_wait() {
+        let interrupted = |turn_began: u64, st: HState, ms: u64, hc_turn: u64| {
+            world([program(Facts { turn_began: Some(turn_began), ..agent("t1", HState::Working, NOW - 900) }, st, ms, hc_turn)])
+        };
+        let before = interrupted(NOW - 900, HState::Idle, NOW - 800, 2);
+        let submitted = interrupted(NOW - 300, HState::Idle, NOW - 800, 2);
+        assert_eq!(attention(&submitted, &a("t1"), NOW).state, Shown::Idle);
+        let working = interrupted(NOW - 300, HState::Working, NOW - 200, 2);
+        let ended = interrupted(NOW - 300, HState::Idle, NOW - 10, 3);
+        assert_eq!(turn_end(&[before.clone(), submitted.clone(), working, ended.clone()]), [false, false, false, true]);
+        // hc counted it, though no read showed `working`.
+        assert_eq!(turn_end(&[before, submitted, ended]), [false, false, true]);
+    }
+
+    /// A turn no read showed, known only from hooks (`bgr status working`,
+    /// then `idle`): `bg.turn` moved, and the report shown is newer.
+    #[test]
+    fn a_hook_turn_no_read_showed_ends_the_default_wait() {
+        let idle = |turn_began: u64, ms: u64| world([Facts { turn_began: Some(turn_began), ..agent("t1", HState::Idle, ms) }]);
+        assert_eq!(turn_end(&[idle(NOW - 900, NOW - 800), idle(NOW - 300, NOW - 10)]), [false, true]);
+        // The report from the moment the turn began: that's its start.
+        assert_eq!(turn_end(&[idle(NOW - 900, NOW - 800), idle(NOW - 300, NOW - 300)]), [false, false]);
+    }
+
+    #[test]
+    fn a_turn_that_ends_in_waiting_ends_the_default_wait() {
+        let orch = |state: HState, ms: u64| agent("t1", state, ms);
+        let worker = child(agent("t2", HState::Working, NOW - 900), "t1");
+        let working = world([orch(HState::Working, NOW - 800), worker.clone()]);
+        let waiting = world([orch(HState::Done, NOW - 100), worker.clone()]);
+        assert_eq!(attention(&waiting, &a("t1"), NOW).state, Shown::Waiting);
+        assert_eq!(turn_end(&[working, waiting.clone()]), [false, true]);
+        // A turn no read showed: a hook saw it begin, and its `done` is new.
+        let earlier = world([Facts { turn_began: Some(NOW - 5000), ..orch(HState::Done, NOW - 4000) }, worker.clone()]);
+        let later = world([Facts { turn_began: Some(NOW - 300), ..orch(HState::Done, NOW - 100) }, worker]);
+        assert_eq!(turn_end(&[earlier.clone(), later]), [false, true]);
+        // Waiting when the wait began, and nothing ran since: not over.
+        assert_eq!(turn_end(&[earlier.clone(), earlier]), [false, false]);
+    }
+
+    #[test]
+    fn the_default_wait_still_ends_on_blocked_or_done() {
+        assert_eq!(turn_end(&[world([agent("t1", HState::Done, NOW - 100)])]), [true]);
+        assert_eq!(turn_end(&[world([agent("t1", HState::Blocked, NOW - 100)])]), [true]);
+        assert_eq!(turn_end(&[world([need_user(agent("t1", HState::Working, NOW - 100), "pick", NOW - 50)])]), [true]);
+        // Idle (a `done` seen) before the wait began: nothing ran since.
+        let seen = world([Facts { seen: Some(NOW - 100), ..agent("t1", HState::Done, NOW - 100) }]);
+        assert_eq!(attention(&seen, &a("t1"), NOW).state, Shown::Idle);
+        assert_eq!(turn_end(&[seen.clone(), seen]), [false, false]);
+    }
+
+    #[test]
+    fn an_ended_terminal_is_not_a_turn_end() {
+        let working = world([agent("t1", HState::Working, NOW - 500)]);
+        let gone = world([Facts { live: false, finished_ms: Some(NOW - 5), ..agent("t1", HState::Working, NOW - 500) }]);
+        assert_eq!(turn_end(&[working, gone]), [false, false]);
+        assert!(!Until::TurnEnd(TurnEnd::default()).met(None, &Attention::default()));
     }
 }
