@@ -123,7 +123,7 @@ pub fn keeps_pane_when_exited(t: &TerminalInfo) -> bool {
 /// signal when hc knows it.
 pub fn exit_text(t: &TerminalInfo) -> String {
     match (t.exit_code, t.signal) {
-        (Some(c), _) if c != 0 => format!("exited with code {c}"),
+        (Some(c), _) => format!("exited with code {c}"),
         (_, Some(s)) => format!("ended by signal {s}"),
         _ => "exited".to_string(),
     }
@@ -890,7 +890,7 @@ mod tests {
         let mut t = ended(&["claude"], None, None);
         assert_eq!(exit_text(&t), "exited");
         t.exit_code = Some(0);
-        assert_eq!(exit_text(&t), "exited");
+        assert_eq!(exit_text(&t), "exited with code 0");
         t.exit_code = Some(2);
         assert_eq!(exit_text(&t), "exited with code 2");
         t.exit_code = None;
