@@ -283,15 +283,23 @@ spec is opened; one in the reply to any other action is shown and ignored
    "netc-man-agents-1" "agents" }`, proposal, not built). Found: the
    terminal is made there (`terminal.run on=<machine>`), and the status
    bar (app) or stderr (`bgr`) says where and the whole argv.
-2. Not found, or `host` empty or `local`: **not opened**. The app shows
+2. Not found, but a plain host name (letters, digits, `-`, `.`, `_`; not
+   starting with `-` or `.`): the app opens a terminal **here** that runs
+   `ssh -t -- <host> 'cd <cwd> && <argv>; exec "${SHELL:-/bin/sh}" -l'`,
+   so the agent's command runs on its host and a login shell there is
+   left when it ends. It is placed and focused like any new terminal.
+   `bgr action … step_in --open` does not do this (yet): it refuses, as
+   below.
+3. Not found and not a plain host name, or `host` empty or `local`:
+   **not opened**. The app shows
    the argv on the node's card (`would run on this computer: …`) and in
    the status bar, with "Run here" and "Dismiss" buttons; only "Run here"
    starts it, on this computer. `bgr action … step_in --open` refuses
    (exit 1, the argv in the message) unless given `--allow-local`.
-3. The terminal gets `argv`, `cwd`, the name from `title` (made hc-safe),
+4. The terminal gets `argv`, `cwd`, the name from `title` (made hc-safe),
    and labels `bg=1`, `bg.name`, **`bg.source=portal:run/<id>`**,
    `bg.role=step-in`. It is placed beside the node it came from.
-4. From then on it is an ordinary terminal: harness detection, attention,
+5. From then on it is an ordinary terminal: harness detection, attention,
    mail and resume work as for any other. `bg.source` lets the node draw a
    link to it, and lets a later "Step in" focus it instead of making a
    second one.
@@ -304,7 +312,8 @@ computer the app runs on. So:
 
 - Battleground runs a spawn spec only after a user's act that **saw its
   argv**: "Step in" opens a spec on its host (a machine the user added to
-  hc), and the status bar names the host and the argv; a spec for this
+  hc, or any other host over `ssh` from here), and the status bar names
+  the host and the argv; a spec for this
   computer needs a second click, "Run here", on a card that shows the
   argv. `bgr action … step_in --open` prints the argv on stderr and runs
   a spec here only with `--allow-local`. Clicking "Step in" is consent to
@@ -319,7 +328,11 @@ computer the app runs on. So:
 This is decision 11 of `state.md` in another form: a source can't start
 programs on its own. It does not protect a machine in hc's list from the
 source: a spec for `netc-man-agents-1` runs there once "Step in" is
-clicked, as the agent's own runs do.
+clicked, as the agent's own runs do. The same holds for any host this
+computer can `ssh` to: a source can name one, and "Step in" runs its argv
+there as the user. The host name is checked to be a plain name and passed
+after `--`, so it can't be read as an ssh option (such as `-oProxyCommand`,
+which would run on this computer).
 
 ## Attention
 
