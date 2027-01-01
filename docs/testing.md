@@ -141,7 +141,7 @@ builds.
 
 ## What is deliberately not tested
 
-Real ssh, real iroh, a real remote machine, the real Claude Code, and the
+Real ssh, a real remote machine, the real Claude Code, and the
 real fleet, desk and deploy services. "Remote" always means two cores on one
 computer.
 

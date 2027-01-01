@@ -4,8 +4,8 @@
 //! Battleground connects to **this machine's core only**, and that core
 //! reaches the other machines (`hc machine add`, terminals as `box/t7`,
 //! `on: "box"` for documents): option B in `docs/design/transport.md`.
-//! [`Options::new`] takes any transport target, so a host could still get a
-//! direct client of its own later.
+//! [`Options::new`] takes another command in place of `hc connect` (the
+//! tests reach an isolated core that way).
 //!
 //! # For T4 (and anyone else on top)
 //!

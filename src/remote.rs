@@ -42,60 +42,29 @@ impl HostPlan {
     }
 
     pub fn from_config(h: &battleground_config::Host) -> Self {
-        let name = h.name.clone();
-        let mut ssh = None;
-        let mut note = None;
-        let reach = match &h.transport {
-            Some(t) => match t.name.as_str() {
-                "ssh" => {
-                    let dest = t.get("target").unwrap_or(&h.name).to_string();
-                    if !dest.starts_with('-') {
-                        ssh = Some((dest.clone(), t.get("port").map(String::from)));
-                    }
-                    if t.get("service").is_some() {
-                        note = Some(SERVICE_NOTE.to_string());
-                    }
-                    let target = match t.get("port") {
-                        Some(p) => format!("{dest}:{p}"),
-                        None => dest,
-                    };
-                    Ok((Reach::Ssh(target), t.get("session").map(String::from)))
-                }
-                "local" => Err("a second core on this machine can't be shown here; remove the entry or add it to hc yourself".into()),
-                "iroh" => Err("iroh hosts can't be reached through herdr-core yet; use transport=\"ssh\"".into()),
-                other => Err(format!("transport \"{other}\" isn't supported by the app yet; use transport=\"ssh\", or add it yourself with `hc machine add {} --via CMD`", h.name)),
-            },
-            None => {
-                ssh = ssh_of_command(&h.command);
-                Self::from_command(&h.name, &h.command)
-            }
+        let dest = h.target.clone().unwrap_or_else(|| h.name.clone());
+        let port = h.port.map(|p| p.to_string());
+        let ssh = (!dest.starts_with('-')).then(|| (dest.clone(), port.clone()));
+        let note = h.service.is_some().then(|| SERVICE_NOTE.to_string());
+        let target = match &port {
+            Some(p) => format!("{dest}:{p}"),
+            None => dest,
         };
-        HostPlan { name, reach, ssh, note }
+        HostPlan { name: h.name.clone(), reach: Ok((Reach::Ssh(target), h.session.clone())), ssh, note }
     }
 
-    /// An old `command=` entry. One that runs the old daemon over ssh
-    /// becomes that ssh command as hc's `--via` (hc gives it the remote line
-    /// as its last argument, like ssh); anything else can't be used.
-    fn from_command(name: &str, command: &[String]) -> Result<(Reach, Option<String>), String> {
-        let ends_in_daemon = command.len() >= 3 && command[command.len() - 2].ends_with("battleground-daemon") && command[command.len() - 1] == "proxy";
-        match command.first().map(String::as_str) {
-            Some(p) if p.ends_with("ssh") && ends_in_daemon => Ok((Reach::Via(command[..command.len() - 2].join(" ")), None)),
-            Some(p) if p.ends_with("battleground-link") => Err("iroh hosts can't be reached through herdr-core yet; use transport=\"ssh\"".into()),
-            _ => Err(format!("a command= host can't be used with herdr-core: use transport=\"ssh\", or add it yourself with `hc machine add {name} --via CMD`")),
-        }
-    }
-
-    /// `BG_HOSTS="mini; nas=ssh nas battleground-daemon proxy"`. A bare name is an ssh host.
+    /// `BG_HOSTS="mini; nas"`: ssh hosts by name.
     fn parse_env(spec: &str) -> Vec<Self> {
         spec.split(';')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|entry| match entry.split_once('=') {
-                Some((name, cmd)) => {
-                    let name = name.trim().to_string();
-                    let command: Vec<String> = cmd.split_whitespace().map(String::from).collect();
-                    HostPlan { reach: Self::from_command(&name, &command), ssh: ssh_of_command(&command), note: None, name }
-                }
+                Some((name, _)) => HostPlan {
+                    name: name.trim().to_string(),
+                    reach: Err("BG_HOSTS takes host names only (the NAME=COMMAND form is gone); use a host entry in the config for target= and port=".into()),
+                    ssh: None,
+                    note: None,
+                },
                 None => HostPlan { name: entry.into(), reach: Ok((Reach::Ssh(entry.into()), None)), ssh: Some((entry.into(), None)), note: None },
             })
             .collect()
@@ -104,21 +73,6 @@ impl HostPlan {
 
 /// `service=` on an ssh host: hc starts herdr-core itself.
 pub const SERVICE_NOTE: &str = "(service= isn't used: hc runs herdr-core from the non-interactive PATH; ~/.local/bin works)";
-
-/// The destination and port of `ssh … HOST battleground-daemon proxy`:
-/// the last argument before the daemon, and `-p PORT` if given.
-fn ssh_of_command(command: &[String]) -> Option<(String, Option<String>)> {
-    if !command.first().is_some_and(|p| p.ends_with("ssh")) || command.len() < 4 {
-        return None;
-    }
-    let args = &command[1..command.len() - 2];
-    let dest = args.last()?.clone();
-    if dest.starts_with('-') {
-        return None;
-    }
-    let port = args.windows(2).find(|w| w[0] == "-p").map(|w| w[1].clone()).or_else(|| args.iter().find_map(|a| a.strip_prefix("-p").filter(|p| !p.is_empty()).map(String::from)));
-    Some((dest, port))
-}
 
 /// One clear line, with what to do, for a host hc couldn't add.
 pub fn add_problem(name: &str, e: &hc::Error) -> String {
@@ -260,35 +214,24 @@ impl PtyBackend for HcPty {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use battleground_config::{Host, HostTransport};
-
-    fn host(name: &str, command: &[&str], transport: Option<(&str, &[(&str, &str)])>) -> Host {
-        Host {
-            name: name.into(),
-            command: command.iter().map(|s| s.to_string()).collect(),
-            transport: transport.map(|(n, o)| HostTransport { name: n.into(), options: o.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }),
-        }
-    }
+    use battleground_config::Host;
 
     #[test]
     fn config_hosts_become_hc_machines() {
-        let p = HostPlan::from_config(&host("mini", &[], Some(("ssh", &[]))));
+        let p = HostPlan::from_config(&Host { name: "mini".into(), ..Host::default() });
         assert_eq!(p.reach, Ok((Reach::Ssh("mini".into()), None)));
-        let p = HostPlan::from_config(&host("box", &[], Some(("ssh", &[("target", "me@box"), ("port", "2222"), ("session", "bg")]))));
+        let box_ = Host { name: "box".into(), target: Some("me@box".into()), port: Some(2222), session: Some("bg".into()), service: None };
+        let p = HostPlan::from_config(&box_);
         assert_eq!(p.reach, Ok((Reach::Ssh("me@box:2222".into()), Some("bg".into()))));
         assert_eq!(p.ssh, Some(("me@box".into(), Some("2222".into()))));
         assert_eq!(p.note, None);
-        let p = HostPlan::from_config(&host("box", &["ssh", "-p", "2222", "box", "battleground-daemon", "proxy"], None));
-        assert_eq!(p.reach, Ok((Reach::Via("ssh -p 2222 box".into()), None)));
-        assert_eq!(p.ssh, Some(("box".into(), Some("2222".into()))));
-        let p = HostPlan::from_config(&host("s", &[], Some(("ssh", &[("service", "~/.nix-profile/bin/hc connect")]))));
+        let p = HostPlan::from_config(&Host { name: "s".into(), service: Some("~/.nix-profile/bin/hc connect".into()), ..Host::default() });
         assert_eq!(p.note.as_deref(), Some(SERVICE_NOTE));
-        assert!(HostPlan::from_config(&host("c", &["docker", "exec", "-i", "dev", "hc", "connect"], None)).reach.is_err());
-        assert!(HostPlan::from_config(&host("m", &[], Some(("iroh", &[("id", "x")])))).reach.is_err());
-        let env = HostPlan::parse_env("mini; nas=ssh nas ~/bin/battleground-daemon proxy");
+        let env = HostPlan::parse_env("mini; nas=ssh nas hc connect");
         assert_eq!(env[0].reach, Ok((Reach::Ssh("mini".into()), None)));
-        assert_eq!(env[1].reach, Ok((Reach::Via("ssh nas".into()), None)));
-        assert_eq!((env[0].ssh.clone(), env[1].ssh.clone()), (Some(("mini".into(), None)), Some(("nas".into(), None))));
+        assert_eq!(env[0].ssh, Some(("mini".into(), None)));
+        assert_eq!(env[1].name, "nas");
+        assert!(env[1].reach.is_err());
     }
 
     #[test]

@@ -5,7 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-battleground-config = { path = "../config" }
 # Runtime-neutral async pipes (futures-io traits, async-io's reactor): they run
 # on gpui's executor in the app and under `block_on` in `bgr`. No tokio.
 async-io = "2"

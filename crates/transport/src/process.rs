@@ -2,18 +2,18 @@
 //! the report when it ends.
 //!
 //! Cleanup has to hold when this process is SIGKILLed and no destructor runs
-//! (spike-findings §19: a killed client left `battleground-link proxy`
+//! (spike-findings §19: a killed client left its connection command
 //! running). So:
 //! - the command runs in its own session and process group, which takes its
-//!   children (ssh's ProxyCommand, …) with it, and has no controlling
-//!   terminal, so it can't stop on a prompt;
+//!   children with it, and has no controlling terminal, so it can't stop on
+//!   a prompt;
 //! - a watchdog `sh`, in another group and deaf to ^C, holds the read end of
 //!   a pipe only we can write to. When we die, for any reason, the pipe hits
 //!   EOF and it sends the group SIGTERM, then SIGKILL after the grace time;
 //! - closing normally (or dropping the last half) does the same from here,
 //!   then retires the watchdog.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 #[cfg(test)]
 use std::path::Path;
@@ -37,9 +37,6 @@ const STDERR_LINES: usize = 20;
 /// skipped, so a command writing megabytes without a newline can't grow
 /// our buffer without bound.
 const STDERR_LINE_MAX: usize = 64 * 1024;
-/// stderr lines starting with this carry facts about the link
-/// (`bg-net: latency-ms=7 path=direct`).
-const FACT_PREFIX: &str = "bg-net:";
 
 /// A connected stream to a host's herdr-core. The connection lasts while any
 /// of `reader`, `writer` or a [`Handle`] is alive; dropping the last one stops
@@ -102,25 +99,19 @@ impl AsyncWrite for Writer {
 #[derive(Clone, Debug)]
 pub struct Info {
     pub host: String,
-    /// `local`, `ssh`, `iroh`, `command`, or the external transport's name.
-    pub transport: String,
     /// The command it runs.
     pub argv: Vec<String>,
     pub pid: u32,
     pub started: Instant,
-    /// Round trip, when known: reported by the transport (`bg-net:
-    /// latency-ms=N`) or measured by the protocol on top
+    /// Round trip, when known: measured by the protocol on top
     /// ([`Handle::note_round_trip`]).
     pub latency: Option<Duration>,
-    /// Other `bg-net:` facts from the transport, e.g. `path=relay`.
-    pub facts: BTreeMap<String, String>,
 }
 
 /// Why a connection ended.
 #[derive(Clone, Debug)]
 pub struct Closed {
     pub host: String,
-    pub transport: String,
     /// The command's exit code, or the signal that ended it.
     pub code: Option<i32>,
     pub signal: Option<i32>,
@@ -129,20 +120,11 @@ pub struct Closed {
     pub lasted: Duration,
     /// The end of what the command wrote to stderr.
     pub stderr: String,
-    external: bool,
-}
-
-impl Closed {
-    /// The transport said the entry itself is wrong (an external transport
-    /// exiting 2): reconnecting won't help.
-    pub fn is_permanent(&self) -> bool {
-        self.external && self.code == Some(2)
-    }
 }
 
 impl fmt::Display for Closed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}) ", self.host, self.transport)?;
+        write!(f, "{} ", self.host)?;
         if self.by_us {
             write!(f, "closed")?;
         } else {
@@ -412,7 +394,7 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     // In the child, before it execs:
     // - a session of its own: its group leader (so the group can be killed
     //   whole) with no controlling terminal, so anything that would prompt
-    //   (ssh's password or host-key question) fails at once instead of
+    //   (a password or host-key question) fails at once instead of
     //   stopping on SIGTTIN in a background group of ours;
     // - it tells the watchdog its group id (its pid) itself, so there is no
     //   moment where it runs and the watchdog doesn't know it.
@@ -479,17 +461,14 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     };
 
     let started = Instant::now();
-    let external = !["local", "ssh", "iroh", "command"].contains(&target.transport.as_str());
     let (done_tx, done_rx) = async_channel::bounded::<()>(1);
     let shared = Arc::new(Shared {
         info: Mutex::new(Info {
             host: target.host.clone(),
-            transport: target.transport.clone(),
             argv: launch.argv(),
             pid,
             started,
             latency: None,
-            facts: BTreeMap::new(),
         }),
         closed: Mutex::new(None),
         by_us: AtomicBool::new(false),
@@ -498,14 +477,11 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
         pgid,
     });
 
-    // stderr: keep the tail, pick out facts, pass the rest on.
+    // stderr: keep the tail, pass it on.
     let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
     let (err_done_tx, err_done_rx) = std::sync::mpsc::channel::<()>();
     {
-        let (shared, tail, forward) = (shared.clone(), tail.clone(), env.forward_stderr);
-        // Only an external transport's own lines are facts. ssh forwards the
-        // remote's stderr, which mustn't get to set our latency.
-        let facts_from = external.then_some(FACT_PREFIX);
+        let (tail, forward) = (tail.clone(), env.forward_stderr);
         let spawned = std::thread::Builder::new()
             .name(format!("bg-transport-err-{}", target.host))
             .spawn(move || {
@@ -527,18 +503,6 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
                     // Not every program writes UTF-8 (a Latin-1 banner, a plugin's junk).
                     let line = String::from_utf8_lossy(&line);
                     let text = line.trim_end();
-                    if let Some(facts) = facts_from.and_then(|p| text.strip_prefix(p)) {
-                        let mut info = shared.info.lock().unwrap();
-                        for (k, v) in facts.split_whitespace().filter_map(|kv| kv.split_once('=')) {
-                            if k == "latency-ms"
-                                && let Ok(ms) = v.parse::<f64>()
-                            {
-                                info.latency = Some(Duration::from_secs_f64(ms.max(0.0) / 1000.0));
-                            }
-                            info.facts.insert(k.into(), v.into());
-                        }
-                        continue;
-                    }
                     if forward {
                         // Our own stderr may be a closed pipe (`bgr … 2>&1 | head`).
                         let _ = writeln!(std::io::stderr(), "{text}");
@@ -558,7 +522,7 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
 
     // Wait for the exit, finish off the group, write the report.
     {
-        let (shared, host, transport) = (shared.clone(), target.host.clone(), target.transport.clone());
+        let (shared, host) = (shared.clone(), target.host.clone());
         // Handed to the thread through a slot, so a failed thread spawn
         // gives them back to be reaped here.
         let slot = Arc::new(Mutex::new(Some((child, dog))));
@@ -583,13 +547,11 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
                 let stderr = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
                 *shared.closed.lock().unwrap() = Some(Closed {
                     host,
-                    transport,
                     code: status.and_then(|s| s.code()),
                     signal: status.and_then(|s| s.signal()),
                     by_us: shared.by_us.load(Ordering::SeqCst),
                     lasted: started.elapsed(),
                     stderr,
-                    external,
                 });
                 drop(done_tx);
             });
@@ -623,7 +585,7 @@ mod tests {
     fn a_failed_exec_is_an_error_and_retires_the_watchdog() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let env = Transports { forward_stderr: false, ..Transports::new() };
-        let target = Target::new("x", "command", &[]);
+        let target = Target::new("x", "/nonexistent/battleground-test");
         let launch = Launch { program: "/nonexistent/battleground-test".into(), args: Vec::new(), env: Vec::new() };
         let before = watchdogs();
         let e = spawn(&env, &target, launch).err().expect("an error");

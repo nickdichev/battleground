@@ -1,5 +1,5 @@
 //! What every command needs: a connection to this machine's herdr-core
-//! (`hc connect`, `crates/transport`'s `local`), the state layer on it, the
+//! (`hc connect`, through `crates/transport`), the state layer on it, the
 //! machine the command is about, and "self".
 //!
 //! `bgr` talks only to the core it runs on. Another machine (`--host box`)
