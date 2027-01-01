@@ -52,6 +52,7 @@ mod sideorder;
 mod sizes;
 mod splits;
 mod sync;
+mod transfer;
 mod wfilter;
 mod widgets;
 mod windows;
@@ -408,6 +409,14 @@ pub struct CanvasView {
     /// runner to make with mouse events.
     #[cfg(feature = "screenshot")]
     pub scene_drag: Option<(Point<f32>, Point<f32>)>,
+    /// Screenshot scenes: files for the runner to drop at a window point,
+    /// with the events a drag from Finder makes.
+    #[cfg(feature = "screenshot")]
+    pub scene_drop: Option<(Point<f32>, Vec<std::path::PathBuf>)>,
+    /// The `clipboard` scene: the clipboard as it was (put back at the
+    /// end), and what went wrong.
+    #[cfg(feature = "screenshot")]
+    scene_clip: (Option<ClipboardItem>, Vec<String>),
     show_minimap: bool,
     /// Where the minimap was drawn last frame (for clicks on it).
     minimap_xf: Option<panels::MinimapXf>,
@@ -612,6 +621,10 @@ impl CanvasView {
             side_fold: Default::default(),
             #[cfg(feature = "screenshot")]
             scene_drag: None,
+            #[cfg(feature = "screenshot")]
+            scene_drop: None,
+            #[cfg(feature = "screenshot")]
+            scene_clip: (None, Vec::new()),
             show_minimap: true,
             minimap_xf: None,
             frame_stats: FrameStats::default(),
@@ -1312,11 +1325,7 @@ impl CanvasView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            "v" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.terminals[s].paste(&text);
-                }
-            }
+            "v" => self.paste_clipboard(s, cx),
             "a" => self.terminals[s].select_all(),
             _ => return false,
         }
@@ -1982,6 +1991,7 @@ impl Render for CanvasView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_drop(cx.listener(Self::on_file_drop))
             .on_pinch(cx.listener(Self::on_pinch))
             .children(other)
             .child(mine)
@@ -2210,6 +2220,29 @@ impl CanvasView {
     /// The node (index) of the terminal named `name`.
     fn node_named(&self, name: &str) -> Option<usize> {
         self.nodes.iter().position(|n| self.term_name(n).as_deref() == Some(name))
+    }
+
+    /// The `clipboard` scene's shell: its node and session.
+    fn scene_shell(&self) -> Option<(usize, usize)> {
+        let i = self.nodes.iter().rposition(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+        Some((i, self.session_of(i)?))
+    }
+
+    /// Type into the `clipboard` scene's shell, focused or not.
+    fn scene_type(&mut self, text: &str) {
+        use crate::pty::PtyBackend as _;
+        let pty = self.scene_shell().and_then(|(i, _)| self.nodes[i].addr.clone()).and_then(|a| self.links.get(&a).map(|l| l.pty.clone()));
+        match pty {
+            Some(pty) => pty.write(text.as_bytes()),
+            None => self.scene_clip.1.push(format!("the shell isn't attached: {text:?} not typed")),
+        }
+    }
+
+    fn scene_check(&mut self, ok: bool, what: String) {
+        eprintln!("clipboard scene: {} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            self.scene_clip.1.push(what);
+        }
     }
 
     /// Steps for `BG_SHOT_SCENE`. Returns (shot name, ms to wait before the shot).
@@ -2546,6 +2579,90 @@ impl CanvasView {
             }
             // BG_SHOT_SCENE=machine: terminals on two canvases, then this
             // machine's canvas with what runs there and its resource use.
+            // The clipboard and files, for real: a program's copy (OSC 52),
+            // the focus rule, ⌘V of an image, and files dropped on a
+            // terminal. It uses this Mac's clipboard and puts it back.
+            // Prints `clipboard scene: PASS` or what failed.
+            ("clipboard", 0) => {
+                self.show_minimap = false;
+                self.scene_clip = (cx.read_from_clipboard(), Vec::new());
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create(Some(point(c.x - 300., c.y - 200.)), battleground_hcclient::Spec { argv: vec!["sh".into()], ..Default::default() }, cx);
+                Some(("start", 5000))
+            }
+            ("clipboard", 1) => {
+                // The focused terminal's program copies.
+                let (i, _) = self.scene_shell()?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.demo_fit_all(viewport);
+                self.scene_type("printf '\\033]52;c;YmctY29weS1vaw==\\a'\r");
+                Some(("copied", 1500))
+            }
+            ("clipboard", 2) => {
+                let got = cx.read_from_clipboard().and_then(|c| c.text());
+                self.scene_check(got.as_deref() == Some("bg-copy-ok"), format!("focused copy: clipboard is {got:?}, status {:?}", self.status));
+                // Without the keyboard, its copy is refused.
+                self.set_focused_node(None);
+                self.scene_type("printf '\\033]52;c;aGlqYWNr\\a'\r");
+                Some(("refused", 1500))
+            }
+            ("clipboard", 3) => {
+                let got = cx.read_from_clipboard().and_then(|c| c.text());
+                self.scene_check(
+                    got.as_deref() == Some("bg-copy-ok") && self.status.contains("tried to copy"),
+                    format!("unfocused copy: clipboard is {got:?}, status {:?}", self.status),
+                );
+                // ⌘V of an image: it lands beside the terminal and its path is pasted.
+                let (i, s) = self.scene_shell()?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.scene_type("clear\r");
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, SCENE_PNG.to_vec())));
+                self.paste_clipboard(s, cx);
+                Some(("image-pasted", 2500))
+            }
+            ("clipboard", 4) => {
+                let (i, s) = self.scene_shell()?;
+                let screen: String = self.terminals[s].frame().lines.iter().map(|l| l.text()).collect();
+                let path = screen.split_whitespace().find(|w| w.ends_with("pasted.png")).map(String::from);
+                let landed = path.as_ref().and_then(|p| std::fs::read(p).ok());
+                self.scene_check(landed.as_deref() == Some(SCENE_PNG), format!("image paste: path {path:?}, status {:?}", self.status));
+                eprintln!("clipboard scene: image at {path:?}");
+                // Two files dropped on the terminal, one with a space in its name.
+                self.scene_type("\x15clear\r");
+                let dir = std::env::temp_dir().join(format!("bg-scene-drop-{}", std::process::id()));
+                let files = vec![dir.join("a.txt"), dir.join("two words.txt")];
+                let _ = std::fs::create_dir_all(&dir);
+                for f in &files {
+                    let _ = std::fs::write(f, b"dropped");
+                }
+                self.set_focused_node(None);
+                let n = &self.nodes[i];
+                let at = self.camera.world_to_screen(point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.));
+                self.scene_drop = Some((point(at.x + self.pane_origin.x, at.y + self.pane_origin.y), files));
+                Some(("dropped", 2000))
+            }
+            ("clipboard", 5) => {
+                let (i, s) = self.scene_shell()?;
+                let screen: String = self.terminals[s].frame().lines.iter().map(|l| l.text()).collect();
+                let focused = self.focused_node == Some(self.nodes[i].id);
+                self.scene_check(
+                    focused && screen.contains("/a.txt") && screen.contains("/two words.txt'"),
+                    format!("drop: focused {focused}, status {:?}, screen {:?}", self.status, screen.trim()),
+                );
+                if let Some(was) = self.scene_clip.0.take() {
+                    cx.write_to_clipboard(was);
+                }
+                let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("bg-scene-drop-{}", std::process::id())));
+                match self.scene_clip.1.as_slice() {
+                    [] => eprintln!("clipboard scene: PASS"),
+                    failed => eprintln!("clipboard scene: FAIL\n  {}", failed.join("\n  ")),
+                }
+                Some(("done", 300))
+            }
+            ("clipboard", 6) => None,
             ("links", 0) => {
                 self.show_minimap = false;
                 let (w, h) = self.last_viewport;
@@ -4814,6 +4931,14 @@ impl CanvasView {
         out
     }
 }
+
+/// A 1x1 PNG, for the `clipboard` scene.
+#[cfg(feature = "screenshot")]
+const SCENE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
+    0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x56, 0xc7, 0x2f, 0x0d,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 
 /// The `ask` scene's answer: well over what the answer box shows (about
 /// three thousand characters in paragraphs), so the shot shows the box saying

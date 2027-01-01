@@ -1204,3 +1204,33 @@ fn parents_turns_and_reports() {
     assert_eq!(within(T, client.get(&a2.addr)).unwrap().parent.as_deref(), Some(parent.addr.id.as_str()));
     drop(p);
 }
+
+#[test]
+fn a_file_put_beside_a_terminal() {
+    let hc = need_hc!();
+    let p = pair("put", &hc, None, |_| {});
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    for machine in [Machine::Local, Machine::Named("b".into())] {
+        let addr = within(T, p.client.create(&cat_on(machine.clone(), (80, 24)))).unwrap().addr;
+        let put = within(T, p.client.put(&addr, "shot.png", &bytes)).unwrap();
+        // Both cores are on this computer, so the path can be read here.
+        assert_eq!(put.bytes, bytes.len() as u64, "{machine:?}");
+        assert!(put.path.ends_with(".png"), "{}", put.path);
+        assert_eq!(std::fs::read(&put.path).unwrap(), bytes, "{machine:?}");
+        // The same name again never replaces the first.
+        let again = within(T, p.client.put(&addr, "shot.png", b"second")).unwrap();
+        assert_ne!(again.path, put.path);
+        assert_eq!(std::fs::read(&put.path).unwrap(), bytes);
+        // Too big: refused here, nothing sent.
+        let big = vec![0u8; PUT_MAX + 1];
+        assert!(matches!(within(T, p.client.put(&addr, "big.bin", &big)), Err(Error::Rpc(e)) if e.kind == "invalid_params"));
+        // The files go when the finished terminal is removed.
+        within(T, p.client.kill(&addr)).unwrap();
+        until(T, "removed", || within(T, p.client.remove(&addr)).is_ok());
+        until(T, "the folder goes", || !Path::new(&put.path).exists());
+    }
+    // A terminal that isn't there.
+    let gone = Addr::parse("t999").unwrap();
+    assert!(matches!(within(T, p.client.put(&gone, "x.png", b"x")), Err(Error::NotFound { .. })));
+    let _ = (&p.sub, &p.a, &p.b);
+}

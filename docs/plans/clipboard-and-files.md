@@ -42,10 +42,10 @@ it is the same code.
 |---|---|
 | hc attach | Passes OSC 52 through whole (measured: a 200,000-character payload on a local core) and does not replay it to a later attach. Not yet measured across a machine line |
 | libghostty | `OnClipboardWrite` gives OSC 52, OSC 1337 Copy and OSC 5522 writes as decoded MIME parts; `OnClipboardRead` is for reads and stays uninstalled |
-| hc `terminal.put` | `{terminal, name, data}` (base64, at most 8 MB raw) → `{path, bytes}`. Lands in a folder of its own that is removed with the terminal, never replaces a file, types nothing. hc splits it into pieces between cores itself |
+| hc `terminal.put` | `{terminal, name, data}` (base64, at most 8 MB raw) → `{path, bytes}`. Lands in a folder of its own that is removed when the finished terminal is removed, never replaces a file, types nothing. hc splits it into pieces between cores itself |
 | hc `machine.exec` | Runs a program on a machine with up to 8 MB on stdin and returns up to 8 MB of stdout. The only way to read a binary file today (`file.read` is text) |
 | gpui | `ClipboardEntry::{String, Image, ExternalPaths}`; `ExternalPaths` is also what a Finder drop carries |
-| `hcclient` | Has `exec`. Has no `put` yet |
+| `hcclient` | `exec` and `put` |
 
 ## Steps
 
@@ -56,33 +56,43 @@ request as plain data (`CopyRequest`) and `on_output` in
 `src/canvas/hosts.rs` writes the clipboard. Covers Claude Code's `/copy`,
 nvim and tmux on any machine.
 
-### 2. Paste an image or copied files
+### 2. Paste an image or copied files (done)
 
 - `Client::put(addr, name, bytes) -> Put { path, bytes }` in
-  `crates/hcclient/src/client.rs`, with the usual split between "nothing
-  was sent" and "it may have landed". A put never replaces a file, so a
-  retry after an unknown outcome is safe; it may leave a second copy in a
-  folder that goes with the terminal.
-- `handle_clipboard_key` (`src/canvas.rs`): when the clipboard holds an
-  image or file paths and no text, put each one and paste the paths that
-  come back, space-separated and shell-quoted.
-- The upload runs on a named thread (`bg-transfer`). The status line says
-  what is going on.
-- **The path is pasted only if that terminal still has focus** when the
-  upload ends. Otherwise the status line gives the path. This keeps rule 5
-  (nothing types but on the user's action) true for a slow line.
-- Refused up front, with nothing sent: over 8 MB, a silent or unreachable
-  machine, a finished terminal.
-- The name sent is cleaned to letters, digits, `.`, `-` and `_`, keeping
-  the extension.
+  `crates/hcclient/src/client.rs`. Over 8 MB is refused there with nothing
+  sent. A put never replaces a file, so a retry after an unknown outcome
+  is safe; it may leave a second copy.
+- `src/canvas/transfer.rs`: ⌘V looks at the clipboard in this order:
+  copied files, text, an image. Files and images are put one after
+  another and the paths that come back are pasted as shell words.
+- Files pasted into a terminal on this computer are already here: only
+  their paths are pasted, nothing is copied.
+- **The paths are pasted only if that terminal still has the keyboard**
+  when the upload ends. Otherwise the status line gives them. This keeps
+  rule 5 (nothing types but on the user's action) true for a slow line.
+- Every file is read and checked before the first is sent: a folder, a
+  file over 8 MB or more than 16 files refuses the whole paste.
+- The name sent is cleaned to ASCII letters, digits, `.`, `-` and `_`,
+  the extension kept. A path that comes back with a control character in
+  it is never typed (it is another machine's string).
+- The upload runs on gpui's background threads through `CanvasView::run`,
+  as the app's other hc calls do. Quitting does not wait for it.
 
-Check before building: Claude Code attaches an image when its path is
-pasted (it does for a dragged file in other terminals; confirm through hc).
+Measured: the files are removed when the finished terminal is removed
+(`terminal.rm`), not when its program ends.
 
-### 3. Drop files on a terminal
+Still to confirm: Claude Code attaches an image whose path is pasted
+through hc (it does for a file dragged into other terminals).
 
-An `ExternalPaths` drop on a terminal node calls the code of step 2. New
-file `src/canvas/transfer.rs` holds both.
+### 3. Drop files on a terminal (done)
+
+Files dropped from Finder on a terminal (`on_file_drop` in
+`src/canvas/transfer.rs`) give it the keyboard and are pasted as step 2
+pastes copied files. A drop anywhere else does nothing but say so.
+
+`just shot clipboard` runs steps 1 to 3 in the real app against a core of
+its own and prints `clipboard scene: PASS` or what failed. It uses this
+Mac's clipboard for a few seconds and puts it back.
 
 ### 4. Fetch a file from a machine
 
