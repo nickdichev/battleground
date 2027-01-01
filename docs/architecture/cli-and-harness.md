@@ -116,7 +116,7 @@ purpose: it keeps Rust's ignoring, so a hook is never killed by a signal.
    and the copy's **path** is passed, so the file's contents (an `env` block
    with secrets) never reach argv, herdr-core's record of it (`bgr list`'s
    `command`), the resume command or `ps`. The copy is
-   `/battleground/settings/claude-<hash of the path>.json`
+   `$XDG_STATE_HOME/battleground/settings/claude-<hash of the path>.json`
    (else under `~/.local/state`), one per settings file, mode 0600 from
    creation, replaced whole by every launch or resume that merges that file;
    nothing removes it (a later launch writes it again). What can't be merged
