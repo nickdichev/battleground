@@ -136,9 +136,19 @@ interactive Claude" (`state::mail_way`):
 - With `--via auto`, one fixed line is typed, and only while herdr-core's
   own status says `app: claude-code` and `state: idle` (the send goes with
   hc's `if: idle`, from the same foreground pid). The line names no sender
-  and has no other sender-chosen text: byte for byte
-  ``[Battleground] New mail from someone. Run `bgr mail read` and act on it.``
+  and has no other sender-chosen text, and it is inert at a shell prompt:
+  byte for byte
+  ``: '[Battleground] New mail from someone. Run bgr mail read and act on it.'``
   (`Harness::fixed_nudge_text`), then Enter, as hc's `terminal.send` does.
+  It is the no-op builtin `:` with the notice as one single-quoted
+  argument. sh, bash and zsh find `:` before any file or `PATH` entry and
+  expand nothing inside single quotes: no glob (`[Battleground]` is a
+  character class when unquoted), no command substitution, no history
+  `!`. So at a prompt it runs nothing, creates nothing and leaves the mail
+  unread (`the_fixed_nudge_runs_nothing_at_a_shell_prompt` runs it in
+  each, in a directory holding an executable for each of its words). An
+  alias or function named `:` would be the user's own. A `bgr spawn`-ed
+  Claude still gets the nudge in the table above, naming the sender.
 - Anything else (no status, as for `claude -p`, `claude mcp list` or a
   stand-in; working; blocked; another app) types nothing, and the recipient
   is `inbox_only`. A `claude` that does not read the tty leaves a typed line
@@ -146,15 +156,21 @@ interactive Claude" (`state::mail_way`):
 - Back at the shell prompt it is generic again (hc drops a program's status
   when it leaves the foreground, seen on an isolated core with a stand-in).
 
-**Known residual risk** (accepted by the owner): if the user quits Claude
-during hc's quiet wait before typing (about 3 s, up to 60 s while there is
-a draft such as a typed `/exit`), the fixed line lands at the shell prompt
-and its backticks run `bgr mail read` (the mail is printed and marked read).
-Closing it needs herdr-core to check the foreground pid when it types.
-Whether the `if: idle` check narrows this for a real Claude (hc dropping the
-`claude-code` status as Claude exits, before it types) is not verified. The
-check also trusts hc's status: a program that prints an OSC 7501 frame
-saying `app=claude-code:state=idle` is taken at its word.
+**When the line lands somewhere else.** The fixed line can still reach a
+shell prompt: if the user quits Claude during hc's quiet wait before typing
+(about 3 s, up to 60 s while there is a draft such as a typed `/exit`), or
+if hc's status is stale. hc keeps a status across the change from the
+shell to a new foreground program, so an OSC 7501
+`app=claude-code:state=idle` frame printed before a non-interactive
+`claude -p` starts (by the shell, or by `cat` of a file) makes the line
+typed into that `claude`, which does not read it; the shell reads it when
+`claude` exits. Both now end with a line that does nothing at the prompt
+(above). What is still true, not closed: the check trusts hc's status, so
+the line can be typed at a program that is not a Claude (whatever prints
+that frame) and that program reads it as input. Closing the quit race needs
+herdr-core to check the foreground pid when it types. Whether the
+`if: idle` check narrows it for a real Claude is not verified: no test uses
+a real Claude, only stand-ins.
 
 Nothing is typed when the recipient is working with live hooks (its next
 hook hands the mail over), is blocked, or has changed program. The mail
@@ -404,7 +420,8 @@ values, `card.session`.
 - The labels in [state-layer.md](state-layer.md).
 - Hook entries are recognized by the suffix ` hook claude`.
 - The nudge line must start with `[Battleground] New mail from`: the
-  `UserPromptSubmit` hook uses that prefix.
+  `UserPromptSubmit` hook uses that prefix. (The fixed line typed into a Claude in a
+  shell starts with `: '` instead; such a Claude has no hooks.)
 - The trust line and worker note must stay free of newlines.
 - The mail text format and the JSON above.
 

@@ -59,13 +59,15 @@ Mail
   entry in the JSON has "inbox_only": true, and stderr says
   "bgr: t7 has neither hooks nor a nudge: ...".
   A Claude typed into a shell (not started by bgr) has no hooks. It is typed
-  one fixed line, "[Battleground] New mail from someone. Run `bgr mail read`
-  and act on it." (no sender name, never --via inject), and only while
-  herdr-core says it is an idle claude-code; else it is inbox_only. Known
-  risk: if the user quits that Claude while hc waits to type (about 3 s, up
-  to 60 s with a draft such as a typed /exit), the line lands at the shell
-  prompt, and its backticks run `bgr mail read` (the mail is printed and
-  marked read).
+  one fixed line, exactly
+    : '[Battleground] New mail from someone. Run bgr mail read and act on it.'
+  (no sender name, never --via inject), and only while herdr-core says it
+  is an idle claude-code; else it is inbox_only. Read it as a mail notice
+  and run `bgr mail read`. The line is the no-op `:` with the notice quoted,
+  so if it lands at the shell prompt instead (the user quit that Claude
+  while hc waited to type, or hc's status was stale), sh, bash and zsh run
+  nothing and the mail stays unread. Not closed: hc's status is trusted, so
+  the line can reach a program that is not a Claude, which reads it as input.
 
 Canvas
   The canvas is split into projects (one canvas each); everything in no
