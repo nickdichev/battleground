@@ -1,0 +1,4 @@
+# The commit that ran `cargo fmt --all` over the whole tree (item 2.2).
+# Use it with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+# It is valid only while the pull request is merged with a merge commit.
+6025ff6d7419f21c3d8f72edf54d561085a0d72c
