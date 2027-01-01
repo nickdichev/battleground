@@ -6,11 +6,12 @@ use battleground_hcclient::Machine;
 use battleground_state::{self as st, RegionKey};
 use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, Size, div, point, prelude::*, px, rgb, size};
 
-use super::{CanvasView, HEADER_H, Key, NodeKind, STATUS_H, workspaces};
+use super::{CanvasView, HEADER_H, Key, NODE_HEADER, NodeKind, STATUS_H, workspaces};
 use crate::ui::confirm::{self, Act, Confirm, Press, Target};
+use crate::ui::icon_button::{IconButton, Tone};
+use crate::ui::menu;
 use crate::{remote, theme};
 
-const MENU_W: f32 = 232.;
 /// Space kept between a moved node and its new neighbours, in world units.
 const GAP: f32 = 24.;
 /// Space kept between a moved node and its workspace's edge.
@@ -705,15 +706,11 @@ impl CanvasView {
         let (vw, vh) = self.last_viewport;
         let (x, y) = match m.at {
             Some(at) => (at.x, at.y),
-            None => (p.x + n.shown_size().width * z - MENU_W - 4., p.y + HEADER_H * z + 2.),
+            None => (p.x + n.shown_size().width * z - menu::WIDTH - 4., p.y + HEADER_H * z + 2.),
         };
-        let x = x.clamp(8., (vw - MENU_W - 8.).max(8.));
-        // Room for its rows below it, else it opens upward from there.
-        let room = 30. + 24. * self.menu_rows(m).len() as f32 + if self.widget_of_node(m.node).is_some() { 64. } else { 0. };
-        let y = if y + room > vh - STATUS_H { (y - room).max(8.) } else { y }.clamp(8., (vh - STATUS_H - 60.).max(8.));
+        let (x, y) = menu::place(x, y, self.menu_rows(m).len(), if self.widget_of_node(m.node).is_some() { 64. } else { 0. }, (vw, vh), STATUS_H);
         let text = theme::c(theme::t().text);
         let dim = theme::c(theme::t().text_faint);
-        let line = theme::c(theme::t().border);
         let head = match &m.view {
             // Away from its header: say what it is for.
             View::Main if !m.extra.is_empty() => Some(format!("{} selected", m.extra.len() + 1)),
@@ -728,23 +725,14 @@ impl CanvasView {
         let cursor = m.cursor;
         let mut body: Vec<AnyElement> = Vec::new();
         if let Some(h) = head {
-            body.push(
-                div()
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .pb(px(2.))
-                    .flex()
-                    .justify_between()
-                    .text_size(px(11.))
-                    .text_color(dim)
-                    .child(h)
-                    .child(match m.view {
-                        View::Move | View::Project | View::Text => "← Esc",
-                        View::Main => "Esc",
-                        View::Rename(_) => "Enter · Esc",
-                    })
-                    .into_any_element(),
-            );
+            body.push(menu::heading(
+                h,
+                match m.view {
+                    View::Move | View::Project | View::Text => "← Esc",
+                    View::Main => "Esc",
+                    View::Rename(_) => "Enter · Esc",
+                },
+            ));
         }
         // A widget: what it shows, its filter as chips.
         if matches!(m.view, View::Main)
@@ -799,19 +787,8 @@ impl CanvasView {
             body.push(div().px(px(8.)).py(px(3.)).text_size(px(11.)).text_color(dim).child("No workspaces yet (⌘K → Create workspace)").into_any_element());
         }
         for (k, r) in rows.into_iter().enumerate() {
-            let selected = k == cursor;
-            let color = if r.danger { theme::c(theme::t().err) } else { text };
             body.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(4.))
-                    .text_color(color)
-                    .when(selected, |d| d.bg(rgb(theme::t().surface_hi)))
-                    .cursor_pointer()
+                menu::row(r.label, r.right, k == cursor, r.danger)
                     .on_mouse_move(cx.listener(move |v, _: &MouseMoveEvent, _, cx| {
                         if let Some(m) = &mut v.node_menu
                             && m.cursor != k
@@ -828,30 +805,10 @@ impl CanvasView {
                             cx.notify();
                         }),
                     )
-                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(r.label))
-                    .child(div().flex_none().text_color(if r.danger { color.opacity(0.7) } else { dim }).child(r.right))
                     .into_any_element(),
             );
         }
-        Some(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(MENU_W))
-                .p(px(4.))
-                .rounded(px(6.))
-                .bg(rgb(theme::t().panel))
-                .border_1()
-                .border_color(line)
-                .text_size(px(13.))
-                .text_color(text)
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(body)
-                .into_any_element(),
-        )
+        Some(menu::frame(x, y, body))
     }
 
     /// A header button that opens this menu (⋯) and, on terminals, a × to close.
@@ -860,11 +817,9 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let open = self.node_menu.as_ref().is_some_and(|m| m.node == id);
-        let flat = |text: &'static str, hover: u32, on: bool| {
-            super::windows::header_button(text, z, false, hover).when(on, |d| d.text_color(rgb(theme::t().text)).bg(rgb(theme::t().surface_hi)))
-        };
+        let flat = |text: &'static str, tone: Tone, on: bool| IconButton::new(text).scale(z).tone(tone).active(on).lit_by(NODE_HEADER).build();
         let mut out = vec![
-            flat("⋯", theme::t().text, open)
+            flat("⋯", Tone::Plain, open)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _: &MouseDownEvent, _, cx| {
@@ -878,7 +833,7 @@ impl CanvasView {
         let terminal = n.addr.is_some() && n.card.is_none() && matches!(n.kind, NodeKind::Terminal { .. } | NodeKind::Placeholder { .. });
         if terminal {
             out.push(
-                flat("×", theme::t().err, false)
+                flat("×", Tone::Danger, false)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {

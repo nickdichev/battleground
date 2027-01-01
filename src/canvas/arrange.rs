@@ -9,6 +9,7 @@ use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, Point, Size, div, p
 
 use super::CanvasView;
 use crate::theme;
+use crate::ui::icon_button::IconButton;
 
 /// Space between arranged nodes, in world units.
 const GAP: f32 = 32.0;
@@ -515,24 +516,15 @@ impl CanvasView {
                     .text_color(rgb(t.text))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(t.accent)))
                     .child(format!("{count} selected"))
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .rounded(px(4.))
-                            .text_color(rgb(t.text_faint))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(rgb(t.surface_hi)).text_color(rgb(t.text)))
-                            .child("×")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                                    v.clear_selection();
-                                    v.node_menu = None;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
+                    .child(IconButton::new("×").build().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.clear_selection();
+                            v.node_menu = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )),
             )
             .when(nodes > 0 && self.state.is_some(), |d| {
                 d.child(sep())

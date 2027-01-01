@@ -12,9 +12,9 @@ use super::sidefold::{self, SECTIONS};
 use super::sideorder::SideDrag;
 use super::{CanvasView, STATUS_H, writes};
 use crate::ui::confirm::{self as rule, Confirm, Press, Target};
+use crate::ui::icon_button::{IconButton, Tone};
+use crate::ui::menu;
 use crate::{remote, theme};
-
-const MENU_W: f32 = 232.;
 
 /// A sidebar row or header with a menu.
 #[derive(Clone, PartialEq, Debug)]
@@ -394,23 +394,11 @@ impl CanvasView {
     pub(super) fn render_side_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.side_menu.as_ref()?;
         let acts = self.side_acts(m);
-        let (_, vh) = self.last_viewport;
-        let height = 30. + acts.len() as f32 * 22.;
-        let (x, y) = (m.at.x, m.at.y.clamp(8., (vh - STATUS_H - height - 8.).max(8.)));
-        let t = theme::t();
-        let body = acts.into_iter().enumerate().map(|(k, a)| {
+        let (x, y) = menu::place(m.at.x, m.at.y, acts.len(), 0., self.last_viewport, STATUS_H);
+        let mut body = vec![menu::heading(remote::clean(&self.side_name(&m.item)), "Esc")];
+        body.extend(acts.into_iter().enumerate().map(|(k, a)| {
             let (label, right, danger) = self.act_label(m, a);
-            let color = if danger { rgb(t.err) } else { rgb(t.text) };
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(4.))
-                .text_color(color)
-                .when(k == m.cursor, |d| d.bg(rgb(t.surface_hi)))
-                .cursor_pointer()
+            menu::row(label, right, k == m.cursor, danger)
                 .on_mouse_move(cx.listener(move |v, _: &MouseMoveEvent, _, cx| {
                     if let Some(m) = &mut v.side_menu
                         && m.cursor != k
@@ -427,39 +415,9 @@ impl CanvasView {
                         cx.notify();
                     }),
                 )
-                .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(label))
-                .child(div().flex_none().text_color(rgb(t.text_faint)).child(right))
-        });
-        Some(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(MENU_W))
-                .p(px(4.))
-                .rounded(px(6.))
-                .bg(rgb(t.panel))
-                .border_1()
-                .border_color(rgb(t.border))
-                .text_size(px(13.))
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .px(px(8.))
-                        .pt(px(4.))
-                        .pb(px(2.))
-                        .flex()
-                        .justify_between()
-                        .text_size(px(11.))
-                        .text_color(rgb(t.text_faint))
-                        .child(div().overflow_hidden().whitespace_nowrap().child(remote::clean(&self.side_name(&m.item))))
-                        .child("Esc"),
-                )
-                .children(body)
-                .into_any_element(),
-        )
+                .into_any_element()
+        }));
+        Some(menu::frame(x, y, body))
     }
 
     /// Where a row's menu opens: beside the sidebar, level with the click.
@@ -470,24 +428,8 @@ impl CanvasView {
     /// ⋯ (and × for what can be deleted) for a row, shown while the
     /// pointer is on it (`group`) or its menu is open.
     pub(super) fn side_row_actions(&self, item: SideItem, group: SharedString, place: Option<SideDrag>, cx: &mut Context<Self>) -> AnyElement {
-        let t = theme::t();
         let open = self.side_menu.as_ref().is_some_and(|m| m.item == item);
         let deletable = self.side_editable(&item);
-        let button = |label: &'static str, hover: u32| {
-            div()
-                .flex_none()
-                .w(px(18.))
-                .h(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(3.))
-                .text_size(px(12.))
-                .text_color(rgb(t.text_faint))
-                .cursor_pointer()
-                .hover(move |d| d.text_color(rgb(hover)).bg(rgb(t.border)))
-                .child(label)
-        };
         let (a, b) = (item.clone(), item);
         let (pa, pb) = (place.clone(), place);
         div()
@@ -495,7 +437,7 @@ impl CanvasView {
             .flex_none()
             .gap(px(2.))
             .when(!open, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
-            .child(button("⋯", t.text).on_mouse_down(
+            .child(IconButton::new("⋯").build().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                     v.toggle_side_menu(a.clone(), v.side_menu_at(ev), pa.clone());
@@ -504,7 +446,7 @@ impl CanvasView {
                 }),
             ))
             .when(deletable, |d| {
-                d.child(button("×", t.err).on_mouse_down(
+                d.child(IconButton::new("×").tone(Tone::Danger).build().on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                         v.side_delete_click(b.clone(), v.side_menu_at(ev), pb.clone(), cx);

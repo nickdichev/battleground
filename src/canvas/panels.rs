@@ -15,6 +15,7 @@ use super::sideorder::{self, Carry, SideDrag};
 use super::{CanvasView, STATUS_H, attention, hosts};
 use crate::camera::{Camera, CameraFlight};
 use crate::theme;
+use crate::ui::icon_button::{IconButton, Tone};
 
 pub const SIDEBAR_W: f32 = 270.0;
 pub(super) const MINIMAP: (f32, f32) = (240., 160.);
@@ -560,21 +561,6 @@ impl CanvasView {
                 let group: gpui::SharedString = format!("side-row-{node}").into();
                 let menu_open = self.node_menu.as_ref().is_some_and(|m| m.node == node && m.at.is_some() && m.extra.is_empty());
                 // ⋯ and ×: shown under the pointer (and while its menu is open).
-                let row_button = |label: &'static str, hover: u32| {
-                    div()
-                        .flex_none()
-                        .w(px(18.))
-                        .h(px(16.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(3.))
-                        .text_size(px(12.))
-                        .text_color(dim)
-                        .cursor_pointer()
-                        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::t().border)))
-                        .child(label)
-                };
                 let origin_y = self.pane_origin.y;
                 let menu_at = move |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - origin_y - 12.);
                 let el = side_row().group(group.clone()).flex_col().when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)));
@@ -612,7 +598,7 @@ impl CanvasView {
                                         .flex_none()
                                         .gap(px(2.))
                                         .when(!menu_open, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
-                                        .child(row_button("⋯", theme::t().text).on_mouse_down(
+                                        .child(IconButton::new("⋯").build().on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                                                 v.toggle_node_menu_at(node, menu_at(ev));
@@ -620,7 +606,7 @@ impl CanvasView {
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(row_button("×", theme::t().err).on_mouse_down(
+                                        .child(IconButton::new("×").tone(Tone::Danger).build().on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                                                 v.close_button_at(node, menu_at(ev), cx);
