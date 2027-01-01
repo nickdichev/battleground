@@ -120,11 +120,7 @@ impl TerminalInfo {
         let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let u = |k: &str| v.get(k).and_then(Value::as_u64);
         let i = |k: &str| v.get(k).and_then(Value::as_i64);
-        let labels = v
-            .get("labels")
-            .and_then(Value::as_object)
-            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
-            .unwrap_or_default();
+        let labels = v.get("labels").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
         Some(TerminalInfo {
             addr,
             name: v.get("name").and_then(Value::as_str).map(String::from),
@@ -188,14 +184,21 @@ pub enum Link {
     Connecting,
     Connected,
     /// Its ssh login needs a person (`hc machine login NAME`).
-    NeedsLogin { why: Option<String> },
+    NeedsLogin {
+        why: Option<String>,
+    },
     /// hc's own word: the line is down (or a call just failed `unavailable`).
-    Unreachable { since_ms: Option<u64>, why: Option<String> },
+    Unreachable {
+        since_ms: Option<u64>,
+        why: Option<String>,
+    },
     /// The client's word, not hc's: hc still calls it connected, but nothing
     /// came from it for `for_ms` (the probe's wait when it gave up). Most
     /// likely a line gone quiet; possibly a very slow one (see the crate
     /// docs, "A silent line"). Gated like a dropped line.
-    Silent { for_ms: u64 },
+    Silent {
+        for_ms: u64,
+    },
     /// A state this client doesn't know (a newer hc).
     Other(String),
 }
@@ -227,7 +230,9 @@ impl Link {
 pub enum Compat {
     Ok,
     /// Older than `minimum`: this client sends nothing to it.
-    TooOld { minimum: crate::Version },
+    TooOld {
+        minimum: crate::Version,
+    },
     /// The version isn't a version (treated like too old).
     Unknown,
 }

@@ -19,14 +19,8 @@ use crate::{remote, theme};
 pub const VIEW_KEY: &str = "sidebar_fold";
 
 /// The sidebar's sections, in their usual order: (key, title).
-pub const SECTIONS: [(&str, &str); 6] = [
-    ("projects", "PROJECTS"),
-    ("machines", "MACHINES"),
-    ("workspaces", "WORKSPACES"),
-    ("widgets", "WIDGETS"),
-    ("agents", "AGENTS"),
-    ("archived", "ARCHIVED CARDS"),
-];
+pub const SECTIONS: [(&str, &str); 6] =
+    [("projects", "PROJECTS"), ("machines", "MACHINES"), ("workspaces", "WORKSPACES"), ("widgets", "WIDGETS"), ("agents", "AGENTS"), ("archived", "ARCHIVED CARDS")];
 
 /// What is folded: a key per thing whose state differs from its level's
 /// usual one is enough, but every toggled key is kept (as `true`/`false`)

@@ -130,7 +130,10 @@ impl CanvasView {
         match how {
             Sizing::Same => {
                 let area = |i: usize| self.nodes[i].size.width * self.nodes[i].size.height;
-                let target = self.focused_node.and_then(|f| idx.iter().copied().find(|&i| self.nodes[i].id == f)).or_else(|| idx.iter().copied().max_by(|&a, &b| area(a).total_cmp(&area(b))));
+                let target = self
+                    .focused_node
+                    .and_then(|f| idx.iter().copied().find(|&i| self.nodes[i].id == f))
+                    .or_else(|| idx.iter().copied().max_by(|&a, &b| area(a).total_cmp(&area(b))));
                 let Some(t) = target else { return };
                 let want = self.nodes[t].size;
                 for &i in idx.iter().filter(|&&i| i != t) {

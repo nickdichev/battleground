@@ -140,12 +140,7 @@ impl Rect {
     pub fn parse(v: &Value) -> Option<Rect> {
         let o = v.as_object()?;
         let g = |k: &str| o.get(k).and_then(num);
-        Some(Rect {
-            x: clamp_pos(g("x")?),
-            y: clamp_pos(g("y")?),
-            w: g("w")?.clamp(1.0, MAX_SIZE),
-            h: g("h")?.clamp(1.0, MAX_SIZE),
-        })
+        Some(Rect { x: clamp_pos(g("x")?), y: clamp_pos(g("y")?), w: g("w")?.clamp(1.0, MAX_SIZE), h: g("h")?.clamp(1.0, MAX_SIZE) })
     }
 
     pub fn to_value(self) -> Value {
@@ -245,11 +240,7 @@ impl RegionData {
     pub fn parse(v: &Value) -> RegionData {
         let Some(o) = v.as_object() else { return RegionData::default() };
         let s = |k: &str| o.get(k).and_then(Value::as_str).map(String::from);
-        let meta = o
-            .get("meta")
-            .and_then(Value::as_object)
-            .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
-            .unwrap_or_default();
+        let meta = o.get("meta").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default();
         let created = o
             .get("created")
             .and_then(Value::as_object)
@@ -262,15 +253,7 @@ impl RegionData {
         let all = o.get("nodes").and_then(Value::as_object);
         let nodes: Vec<_> = all.into_iter().flatten().take(MAX_NODES).map(|(k, v)| (k.clone(), Entry::parse(v))).collect();
         let ignored = all.map_or(0, |a| a.len().saturating_sub(MAX_NODES));
-        RegionData {
-            name: s("name").unwrap_or_default(),
-            color: s("color").filter(|c| valid_color(c)),
-            rect: o.get("rect").and_then(Rect::parse),
-            meta,
-            created,
-            nodes,
-            ignored,
-        }
+        RegionData { name: s("name").unwrap_or_default(), color: s("color").filter(|c| valid_color(c)), rect: o.get("rect").and_then(Rect::parse), meta, created, nodes, ignored }
     }
 }
 
@@ -329,11 +312,7 @@ impl CardData {
             None | Some(Value::Null) => None,
             Some(p) => {
                 let p = p.as_object()?;
-                Some(Pin {
-                    t: p.get("t")?.as_str()?.into(),
-                    dx: clamp_pos(field(p, "dx", num)?.unwrap_or(0.0)),
-                    dy: clamp_pos(field(p, "dy", num)?.unwrap_or(0.0)),
-                })
+                Some(Pin { t: p.get("t")?.as_str()?.into(), dx: clamp_pos(field(p, "dx", num)?.unwrap_or(0.0)), dy: clamp_pos(field(p, "dy", num)?.unwrap_or(0.0)) })
             }
         };
         Some(CardData {
@@ -355,13 +334,7 @@ impl CardData {
 
 /// Every usable card, by number. At most [`MAX_CARDS`].
 pub fn cards(v: &Value) -> Vec<CardData> {
-    v.get("cards")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| CardData::parse(crate::keys::canonical_number(k)?, v))
-        .take(MAX_CARDS)
-        .collect()
+    v.get("cards").and_then(Value::as_object).into_iter().flatten().filter_map(|(k, v)| CardData::parse(crate::keys::canonical_number(k)?, v)).take(MAX_CARDS).collect()
 }
 
 /// One message, parsed.
@@ -400,13 +373,8 @@ impl MailData {
 
 /// Every usable message, oldest first. At most the newest [`MAX_MAIL`].
 pub fn mail(v: &Value) -> Vec<MailData> {
-    let mut all: Vec<MailData> = v
-        .get("mail")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| MailData::parse(crate::keys::canonical_number(k)?, v))
-        .collect();
+    let mut all: Vec<MailData> =
+        v.get("mail").and_then(Value::as_object).into_iter().flatten().filter_map(|(k, v)| MailData::parse(crate::keys::canonical_number(k)?, v)).collect();
     all.sort_by_key(|m| m.n);
     let skip = all.len().saturating_sub(MAX_MAIL);
     all.drain(..skip);
@@ -426,9 +394,7 @@ pub fn claims(v: &Value) -> BTreeMap<String, Claim> {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter_map(|(k, c)| {
-            Some((k.clone(), Claim { pid: c.get("pid")?.as_u64()?, by: c.get("by")?.as_str()?.into(), ms: c.get("ms").and_then(Value::as_u64).unwrap_or(0) }))
-        })
+        .filter_map(|(k, c)| Some((k.clone(), Claim { pid: c.get("pid")?.as_u64()?, by: c.get("by")?.as_str()?.into(), ms: c.get("ms").and_then(Value::as_u64).unwrap_or(0) })))
         .collect()
 }
 

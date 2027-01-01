@@ -63,7 +63,10 @@ pub struct Launch {
 /// A change to the command that brings a lost program back.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resume {
-    Set { argv: Vec<String>, cwd: Option<String> },
+    Set {
+        argv: Vec<String>,
+        cwd: Option<String>,
+    },
     /// The user quit on purpose: bring back a shell, not the conversation.
     Clear,
 }

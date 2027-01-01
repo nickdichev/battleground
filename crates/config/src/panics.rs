@@ -40,9 +40,7 @@ pub fn log_path() -> PathBuf {
 }
 
 fn log_path_from(state: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
-    let base = state.filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-        home.map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".local/state")
-    });
+    let base = state.filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".local/state"));
     base.join("battleground/panic.log")
 }
 
@@ -173,7 +171,7 @@ mod tests {
         let log = fs::read_to_string(&path).unwrap();
         let first = log.split("\n--- ").next().unwrap();
         assert!(first.starts_with("--- "), "{first}");
-        assert!(first.lines().next().unwrap().contains(" bgr ") &&first.contains("thread 'bg-test-panics'"), "{first}");
+        assert!(first.lines().next().unwrap().contains(" bgr ") && first.contains("thread 'bg-test-panics'"), "{first}");
         assert!(first.contains("crates/config/src/panics.rs:"), "{first}");
         assert!(first.contains("boom ?[31m7"), "control characters are replaced: {first}");
         assert!(first.contains("backtrace:\n"), "{first}");

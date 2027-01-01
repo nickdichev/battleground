@@ -32,7 +32,11 @@ impl Env {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
         c.args(args).env("BG_CONFIG", self.dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
         // Never the user's herdr-core: a private (absent) one that can't start.
-        c.env("XDG_STATE_HOME", self.dir.join("state")).env("XDG_CONFIG_HOME", self.dir.join("xdg")).env("HC_SESSION", "bgsrc").env("HC_SOCKET", self.dir.join("hc.sock")).env("BG_HC", "/nonexistent/hc");
+        c.env("XDG_STATE_HOME", self.dir.join("state"))
+            .env("XDG_CONFIG_HOME", self.dir.join("xdg"))
+            .env("HC_SESSION", "bgsrc")
+            .env("HC_SOCKET", self.dir.join("hc.sock"))
+            .env("BG_HC", "/nonexistent/hc");
         c
     }
 

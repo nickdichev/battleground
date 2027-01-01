@@ -13,7 +13,9 @@ use crate::rank::{self, Cand};
 /// Why something can't be used, or is drawn as a placeholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Why {
-    Unreachable { silent: bool },
+    Unreachable {
+        silent: bool,
+    },
     TooOld,
     MachineNotAdded,
     /// A newer schema: read-only.
@@ -56,7 +58,10 @@ pub enum NodeWhat {
     Card(CardRef),
     /// A source's node (`s/<source>/<path>`): what it shows is the source's
     /// (the app's model of it), not the documents'.
-    Source { source: String, path: String },
+    Source {
+        source: String,
+        path: String,
+    },
     /// Drawn with the entry's `label`; nothing can be attached or sent.
     Placeholder(Why),
 }
@@ -284,15 +289,18 @@ pub fn build(s: &Snapshot) -> Canvas {
                     let raw = view_raw(&s.regions, &view.key, key);
                     let pos = raw.and_then(|e| Some((e.get("x")?.as_f64()?, e.get("y")?.as_f64()?))).map(|(x, y)| (doc::clamp_pos(x), doc::clamp_pos(y)));
                     let label = raw.and_then(|e| e.get("label")?.as_str()).map(|l| l.chars().take(doc::MAX_LABEL).collect());
-                    unknown.push((i, NodeView {
-                        r: r.clone(),
-                        region: Some(view.key.clone()),
-                        pos: abs(view.rect, pos.unwrap_or((0.0, 0.0))).into(),
-                        layout: Layout::default(),
-                        label,
-                        placed: 0,
-                        what: NodeWhat::Placeholder(Why::UnknownKind),
-                    }));
+                    unknown.push((
+                        i,
+                        NodeView {
+                            r: r.clone(),
+                            region: Some(view.key.clone()),
+                            pos: abs(view.rect, pos.unwrap_or((0.0, 0.0))).into(),
+                            layout: Layout::default(),
+                            label,
+                            placed: 0,
+                            what: NodeWhat::Placeholder(Why::UnknownKind),
+                        },
+                    ));
                 }
                 (_, Some(e)) => by_node.entry(r).or_default().push(Found { region: i, core: core.clone(), doc: view.key.doc(), home: view.home, entry: e.clone() }),
                 // Unusable known-kind entries are never drawn.
@@ -314,7 +322,17 @@ pub fn build(s: &Snapshot) -> Canvas {
             r: r.clone(),
             region: Some(view.key.clone()),
             pos: f.entry.pos.map(|p| abs(view.rect, p)),
-            layout: Layout { cols: f.entry.cols, rows: f.entry.rows, min: f.entry.min, min_workers: f.entry.min_workers, lock_workers: f.entry.lock_workers, font: f.entry.font, w: f.entry.w, h: f.entry.h, filter: f.entry.filter.clone() },
+            layout: Layout {
+                cols: f.entry.cols,
+                rows: f.entry.rows,
+                min: f.entry.min,
+                min_workers: f.entry.min_workers,
+                lock_workers: f.entry.lock_workers,
+                font: f.entry.font,
+                w: f.entry.w,
+                h: f.entry.h,
+                filter: f.entry.filter.clone(),
+            },
             label: f.entry.label.clone(),
             placed: f.entry.placed,
             what,
@@ -458,8 +476,22 @@ mod tests {
         let bt1 = format!("t/{B}/t1");
         let gone_core = format!("t/{}/t4", "9".repeat(32));
         let srcs = [
-            src(Machine::Local, "aaaaaaaa", 2, region("mine", 100.0, json!({lt1.clone(): {"x": 5, "y": 6, "placed": 10, "cols": 90}, bt1.clone(): {"placed": 3}, gone_core.clone(): {"x": 1, "y": 1, "placed": 1, "label": "orch · gone"}}))),
-            src(Machine::named("box"), "bbbbbbbb", 1, region("boxr", 1000.0, json!({lt1.clone(): {"x": 1, "y": 1, "placed": 99}, bt1.clone(): {"x": 2, "y": 2, "placed": 4}, "unit/1": {"x": 7, "y": 8, "label": "u"}}))),
+            src(
+                Machine::Local,
+                "aaaaaaaa",
+                2,
+                region(
+                    "mine",
+                    100.0,
+                    json!({lt1.clone(): {"x": 5, "y": 6, "placed": 10, "cols": 90}, bt1.clone(): {"placed": 3}, gone_core.clone(): {"x": 1, "y": 1, "placed": 1, "label": "orch · gone"}}),
+                ),
+            ),
+            src(
+                Machine::named("box"),
+                "bbbbbbbb",
+                1,
+                region("boxr", 1000.0, json!({lt1.clone(): {"x": 1, "y": 1, "placed": 99}, bt1.clone(): {"x": 2, "y": 2, "placed": 4}, "unit/1": {"x": 7, "y": 8, "label": "u"}})),
+            ),
             src(Machine::Local, "home", 0, json!({"bg": "region", "v": 1, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "nodes": {}})),
             src(Machine::Local, "cccccccc", 3, Value::Null),
         ];
@@ -515,7 +547,8 @@ mod tests {
         let cores = Cores::new(L, [test_machine("box", B)]);
         let lt1 = format!("t/{L}/t1");
         let lt2 = format!("t/{L}/t2");
-        let project = |name: &str, nodes: Value| json!({"bg": "region", "v": 1, "name": name, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "meta": {"kind": "project"}, "nodes": nodes});
+        let project =
+            |name: &str, nodes: Value| json!({"bg": "region", "v": 1, "name": name, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "meta": {"kind": "project"}, "nodes": nodes});
         let ws = |name: &str, x: f64, p: Option<&str>| {
             let mut v = region(name, x, json!({}));
             if let Some(p) = p {
@@ -592,7 +625,8 @@ mod tests {
     fn cards_free_and_pinned() {
         let cores = Cores::new(L, []);
         let cards = doc::cards(&json!({"cards": {"1": {"text": "a"}, "2": {"text": "b", "pin": {"t": "t7", "dx": 1, "dy": 1}}, "3": {"text": "c"}, "4": {"archived": true}}}));
-        let srcs = [src(Machine::Local, "aaaaaaaa", 1, region("r", 0.0, json!({format!("c/{L}/3"): {"x": 1, "y": 1, "placed": 2}, format!("c/{L}/9"): {"x": 1, "y": 1, "placed": 2}})))];
+        let srcs =
+            [src(Machine::Local, "aaaaaaaa", 1, region("r", 0.0, json!({format!("c/{L}/3"): {"x": 1, "y": 1, "placed": 2}, format!("c/{L}/9"): {"x": 1, "y": 1, "placed": 2}})))];
         let snap = Snapshot { cores, regions: srcs.iter().collect(), terminals: vec![], cards: BTreeMap::from([(Machine::Local, cards)]) };
         let c = build(&snap);
         assert_eq!(c.pinned.len(), 1);

@@ -14,8 +14,8 @@
 use serde_json::{Value, json};
 
 use crate::{
-    ENV_LAUNCH_FLAGS, ENV_LAUNCH_PROGRAM, Harness, HookContext, HookOutcome, Launch, LaunchRequest, MAIL_NUDGE, MailPoint, MailPolicy, MailReply,
-    Resume, State, Status, program_name,
+    ENV_LAUNCH_FLAGS, ENV_LAUNCH_PROGRAM, Harness, HookContext, HookOutcome, Launch, LaunchRequest, MAIL_NUDGE, MailPoint, MailPolicy, MailReply, Resume, State, Status,
+    program_name,
 };
 
 pub struct Claude;
@@ -162,10 +162,7 @@ impl Claude {
             return None;
         }
         match v["hook_event_name"].as_str()? {
-            "SessionStart" => Some(Resume::Set {
-                argv: self.resume_argv(v["session_id"].as_str()?, ctx),
-                cwd: v["cwd"].as_str().filter(|c| c.starts_with('/')).map(String::from),
-            }),
+            "SessionStart" => Some(Resume::Set { argv: self.resume_argv(v["session_id"].as_str()?, ctx), cwd: v["cwd"].as_str().filter(|c| c.starts_with('/')).map(String::from) }),
             // Quitting on purpose forgets the conversation.
             "SessionEnd" if matches!(v["reason"].as_str(), Some("prompt_input_exit" | "logout")) => Some(Resume::Clear),
             _ => None,
@@ -200,10 +197,7 @@ impl Harness for Claude {
         let argv = std::iter::once(program.clone()).chain(ours.iter().cloned()).chain(in_argv).chain(user_flags.iter().cloned()).collect();
         // Everything but the prompt, so a resume command repeats it.
         let flags: Vec<&String> = ours.iter().chain(user_flags).collect();
-        let env = vec![
-            (ENV_LAUNCH_FLAGS.to_string(), serde_json::to_string(&flags).unwrap_or_default()),
-            (ENV_LAUNCH_PROGRAM.to_string(), program),
-        ];
+        let env = vec![(ENV_LAUNCH_FLAGS.to_string(), serde_json::to_string(&flags).unwrap_or_default()), (ENV_LAUNCH_PROGRAM.to_string(), program)];
         Launch { argv, env, type_prompt: typed }
     }
 
@@ -221,18 +215,12 @@ impl Harness for Claude {
     }
 
     fn mail_in_hook(&self, point: &MailPoint, mail: &str) -> Option<MailReply> {
-        let text = format!(
-            "New Battleground mail (also readable with `bgr mail read`):\n{mail}Act on it if it changes your task. Reply with `bgr mail send <name> \"...\"` if asked."
-        );
+        let text =
+            format!("New Battleground mail (also readable with `bgr mail read`):\n{mail}Act on it if it changes your task. Reply with `bgr mail send <name> \"...\"` if asked.");
         Some(match point {
             // Blocking the stop makes Claude keep going with the mail as its next input.
-            MailPoint::Stop => {
-                MailReply { stdout: json!({ "decision": "block", "reason": text }).to_string(), status: Some(Status::new(State::Working)) }
-            }
-            MailPoint::Context { event } => MailReply {
-                stdout: json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } }).to_string(),
-                status: None,
-            },
+            MailPoint::Stop => MailReply { stdout: json!({ "decision": "block", "reason": text }).to_string(), status: Some(Status::new(State::Working)) },
+            MailPoint::Context { event } => MailReply { stdout: json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } }).to_string(), status: None },
         })
     }
 

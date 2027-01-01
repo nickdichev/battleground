@@ -358,10 +358,8 @@ impl CanvasView {
                 }
             }
             Act::FoldOthers | Act::UnfoldAll => {
-                let folds: Vec<(String, bool)> = SECTIONS
-                    .iter()
-                    .map(|(key, _)| (sidefold::section_fold(key).0, act == Act::FoldOthers && item != SideItem::Section(key)))
-                    .collect();
+                let folds: Vec<(String, bool)> =
+                    SECTIONS.iter().map(|(key, _)| (sidefold::section_fold(key).0, act == Act::FoldOthers && item != SideItem::Section(key))).collect();
                 self.set_folds(&folds, cx);
                 self.side_menu = None;
             }
@@ -421,11 +419,14 @@ impl CanvasView {
                         cx.notify();
                     }
                 }))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.side_menu_pick(k, false, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.side_menu_pick(k, false, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(label))
                 .child(div().flex_none().text_color(rgb(t.text_faint)).child(right))
         });

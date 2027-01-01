@@ -258,7 +258,13 @@ impl CanvasView {
         match act {
             Act::Close => {
                 let asking = ids.iter().filter(|&&id| self.needs_confirm(Act::Close, &[id])).count();
-                let what = if asking == 1 && ids.len() == 1 { "the program running in this terminal".to_string() } else if asking == 1 { "the program running in 1 terminal".to_string() } else { format!("the programs running in {asking} terminals") };
+                let what = if asking == 1 && ids.len() == 1 {
+                    "the program running in this terminal".to_string()
+                } else if asking == 1 {
+                    "the program running in 1 terminal".to_string()
+                } else {
+                    format!("the programs running in {asking} terminals")
+                };
                 format!("Closing ends {what} · ⌘W or click Close again, or Esc")
             }
             Act::Delete => {
@@ -344,7 +350,11 @@ impl CanvasView {
             self.restore_maximized();
         }
         let ni = self.node_index(node_id).unwrap_or(ni);
-        let name = if target.is_home() || Some(&target) == self.project.as_ref() { "no workspace".to_string() } else { self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone()).unwrap_or_else(|| target.to_string()) };
+        let name = if target.is_home() || Some(&target) == self.project.as_ref() {
+            "no workspace".to_string()
+        } else {
+            self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone()).unwrap_or_else(|| target.to_string())
+        };
         let current = self.nodes[ni].region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
         let loose = target.is_home() || Some(&target) == self.project.as_ref();
         if current.as_ref() == Some(&target) || (current.is_none() && loose) {
@@ -383,12 +393,8 @@ impl CanvasView {
         let n = &self.nodes[ni];
         let sz = n.shown_size();
         let id = n.id;
-        let taken: Vec<(Point<f32>, Size<f32>)> = self
-            .nodes
-            .iter()
-            .filter(|o| o.id != id && self.shown(o) && o.pin.as_ref().is_none_or(|p| p.anchor != id))
-            .map(|o| (o.pos, o.shown_size()))
-            .collect();
+        let taken: Vec<(Point<f32>, Size<f32>)> =
+            self.nodes.iter().filter(|o| o.id != id && self.shown(o) && o.pin.as_ref().is_none_or(|p| p.anchor != id)).map(|o| (o.pos, o.shown_size())).collect();
         match self.regions.iter().find(|g| &g.key == target) {
             Some(g) => {
                 let area = (point(g.pos.x + PAD, g.pos.y + workspaces::LABEL_H + PAD), size(g.size.width - 2. * PAD, g.size.height - workspaces::LABEL_H - 2. * PAD));
@@ -732,7 +738,11 @@ impl CanvasView {
                     .text_size(px(11.))
                     .text_color(dim)
                     .child(h)
-                    .child(match m.view { View::Move | View::Project | View::Text => "← Esc", View::Main => "Esc", View::Rename(_) => "Enter · Esc" })
+                    .child(match m.view {
+                        View::Move | View::Project | View::Text => "← Esc",
+                        View::Main => "Esc",
+                        View::Rename(_) => "Enter · Esc",
+                    })
                     .into_any_element(),
             );
         }
@@ -810,11 +820,14 @@ impl CanvasView {
                             cx.notify();
                         }
                     }))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.menu_pick(k, false, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.menu_pick(k, false, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(r.label))
                     .child(div().flex_none().text_color(if r.danger { color.opacity(0.7) } else { dim }).child(r.right))
                     .into_any_element(),
@@ -852,22 +865,28 @@ impl CanvasView {
         };
         let mut out = vec![
             flat("⋯", theme::t().text, open)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.toggle_node_menu(id);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.toggle_node_menu(id);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .into_any_element(),
         ];
         let terminal = n.addr.is_some() && n.card.is_none() && matches!(n.kind, NodeKind::Terminal { .. } | NodeKind::Placeholder { .. });
         if terminal {
             out.push(
                 flat("×", theme::t().err, false)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.close_button(id, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.close_button(id, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .into_any_element(),
             );
         }
@@ -881,11 +900,7 @@ impl CanvasView {
 pub fn free_spot(area: (Point<f32>, Size<f32>), sz: Size<f32>, taken: &[(Point<f32>, Size<f32>)]) -> Option<Point<f32>> {
     const STEP: f32 = 20.;
     let (o, a) = area;
-    let free = |p: Point<f32>| {
-        taken.iter().all(|(q, s)| {
-            p.x + sz.width + GAP <= q.x || q.x + s.width + GAP <= p.x || p.y + sz.height + GAP <= q.y || q.y + s.height + GAP <= p.y
-        })
-    };
+    let free = |p: Point<f32>| taken.iter().all(|(q, s)| p.x + sz.width + GAP <= q.x || q.x + s.width + GAP <= p.x || p.y + sz.height + GAP <= q.y || q.y + s.height + GAP <= p.y);
     let (max_x, max_y) = ((a.width - sz.width).max(0.), (a.height - sz.height).max(0.));
     let mut y = 0.;
     while y <= max_y {

@@ -555,9 +555,7 @@ impl Client {
         match (added, listed) {
             (Some(_), Some(m)) => Ok(Ensured::Added(m)),
             (None, Some(m)) => Ok(Ensured::Existing(m)),
-            (Some(v), None) => {
-                MachineInfo::from_value(&v, self.core.opts.min_version).map(Ensured::Added).ok_or_else(|| Error::Protocol("machine.add: no machine".into()))
-            }
+            (Some(v), None) => MachineInfo::from_value(&v, self.core.opts.min_version).map(Ensured::Added).ok_or_else(|| Error::Protocol("machine.add: no machine".into())),
             (None, None) => Err(Error::MachineUnknown { machine: name.into(), hint: None }),
         }
     }

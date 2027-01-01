@@ -104,10 +104,7 @@ pub fn add_retries(e: &hc::Error) -> bool {
 pub fn machine_problem(m: &MachineInfo) -> Option<String> {
     let name = &m.name;
     match (&m.compat, &m.link) {
-        (Compat::TooOld { minimum }, _) => Some(format!(
-            "{name}: its herdr-core {} is older than {minimum}. Run `hc machine update {name}` in a terminal.",
-            clean(&m.version)
-        )),
+        (Compat::TooOld { minimum }, _) => Some(format!("{name}: its herdr-core {} is older than {minimum}. Run `hc machine update {name}` in a terminal.", clean(&m.version))),
         (Compat::Unknown, Link::Connected) => Some(format!("{name}: its herdr-core says version {:?}. Run `hc machine update {name}` in a terminal.", clean(&m.version))),
         (_, Link::NeedsLogin { .. }) => Some(format!("{name} needs a login. Run `hc machine login {name}` in a terminal.")),
         _ => None,

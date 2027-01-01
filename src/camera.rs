@@ -57,10 +57,7 @@ impl Camera {
     fn lerp(a: Camera, b: Camera, t: f32) -> Camera {
         // Interpolate zoom geometrically so zoom changes feel even.
         let zoom = a.zoom * (b.zoom / a.zoom).powf(t);
-        Camera {
-            pos: point(a.pos.x + (b.pos.x - a.pos.x) * t, a.pos.y + (b.pos.y - a.pos.y) * t),
-            zoom,
-        }
+        Camera { pos: point(a.pos.x + (b.pos.x - a.pos.x) * t, a.pos.y + (b.pos.y - a.pos.y) * t), zoom }
     }
 }
 

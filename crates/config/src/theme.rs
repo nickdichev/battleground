@@ -118,8 +118,7 @@ tokens! {
 }
 
 /// List tokens: (key, what it colors).
-pub const LIST_TOKENS: &[(&str, &str)] =
-    &[("workspaces", "New workspaces' colors, taken in turn."), ("role-other", "Other roles' colors, picked by the role's name.")];
+pub const LIST_TOKENS: &[(&str, &str)] = &[("workspaces", "New workspaces' colors, taken in turn."), ("role-other", "Other roles' colors, picked by the role's name.")];
 
 /// One token set: `accent "#89b4fa"`, or a list for `workspaces`.
 #[derive(Debug, Clone, PartialEq)]
@@ -258,7 +257,11 @@ pub fn parse_scheme(text: &str, fallback_name: &str) -> (SchemeDef, Vec<String>)
     let doc = match KdlDocument::parse(text) {
         Ok(d) => d,
         Err(e) => {
-            let list = e.diagnostics.iter().map(|d| format!("line {}: {}", line_of(text, d.span.offset()), d.message.clone().unwrap_or_else(|| "syntax error".into()))).collect::<Vec<_>>();
+            let list = e
+                .diagnostics
+                .iter()
+                .map(|d| format!("line {}: {}", line_of(text, d.span.offset()), d.message.clone().unwrap_or_else(|| "syntax error".into())))
+                .collect::<Vec<_>>();
             return (def, if list.is_empty() { vec![e.to_string()] } else { list });
         }
     };

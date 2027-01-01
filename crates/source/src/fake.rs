@@ -21,7 +21,7 @@ use tungstenite::{Message, handshake::server};
 
 use crate::fakedesk::{self, DeskActor};
 use crate::frame::Frame;
-use crate::model::{ActionReply, Agent, AttentionInfo, Event, HistoryRun, LastRun, Live, Model, Run, Spawn, SourceInfo, Tokens, Trigger, run_path};
+use crate::model::{ActionReply, Agent, AttentionInfo, Event, HistoryRun, LastRun, Live, Model, Run, SourceInfo, Spawn, Tokens, Trigger, run_path};
 use crate::text;
 
 /// What `run_now` and `enqueue_job` do.
@@ -62,7 +62,20 @@ pub struct FakeState(pub Arc<Mutex<Inner>>);
 
 impl FakeState {
     pub fn new(model: Model) -> FakeState {
-        FakeState(Arc::new(Mutex::new(Inner { model, token: None, control: Control::Refuse, read: true, history: true, history_asks: Vec::new(), history_close: 0, actions: Vec::new(), joins: 0, topic: "fleet".into(), desk_actor: DeskActor::Person, conns: Vec::new() })))
+        FakeState(Arc::new(Mutex::new(Inner {
+            model,
+            token: None,
+            control: Control::Refuse,
+            read: true,
+            history: true,
+            history_asks: Vec::new(),
+            history_close: 0,
+            actions: Vec::new(),
+            joins: 0,
+            topic: "fleet".into(),
+            desk_actor: DeskActor::Person,
+            conns: Vec::new(),
+        })))
     }
 
     /// A fake agent-desk: topic `queue`, these items, seen by `actor`.
@@ -433,7 +446,13 @@ pub fn act(m: &Model, control: Control, node: &str, action: &str) -> Result<Acti
             Ok(ActionReply {
                 status: "accepted".into(),
                 message: format!("step in to {} on {}", agent.name, agent.host.clone().unwrap_or_default()),
-                spawn: Some(Spawn { host: agent.host.clone().unwrap_or_default(), argv, cwd: Some(format!("/var/lib/agent-{}", agent.name)), title: format!("{} (step in)", agent.name), ..Spawn::default() }),
+                spawn: Some(Spawn {
+                    host: agent.host.clone().unwrap_or_default(),
+                    argv,
+                    cwd: Some(format!("/var/lib/agent-{}", agent.name)),
+                    title: format!("{} (step in)", agent.name),
+                    ..Spawn::default()
+                }),
                 ..ActionReply::default()
             })
         }
@@ -582,9 +601,7 @@ fn connection(state: FakeState, stream: impl Conn) {
             };
         }
         match &want {
-            Some(t) if query_param(&uri, "token").as_deref() != Some(t.as_str()) => {
-                Err(tungstenite::http::Response::builder().status(403).body(Some("bad token".into())).unwrap())
-            }
+            Some(t) if query_param(&uri, "token").as_deref() != Some(t.as_str()) => Err(tungstenite::http::Response::builder().status(403).body(Some("bad token".into())).unwrap()),
             _ => Ok(resp),
         }
     };
@@ -705,7 +722,11 @@ pub fn demo_model() -> Model {
     let t = now();
     let mut m = Model { source: SourceInfo { name: "portal".into(), protocol: 1, ..SourceInfo::default() }, ..Model::default() };
     let host = "netc-man-agents-1";
-    for a in [agent("o11y-triage", host, "webhook", None, "opus"), agent("portal-review-database", host, "manual", None, "sonnet"), agent("morning-report", host, "timer", Some("07:00"), "haiku")] {
+    for a in [
+        agent("o11y-triage", host, "webhook", None, "opus"),
+        agent("portal-review-database", host, "manual", None, "sonnet"),
+        agent("morning-report", host, "timer", Some("07:00"), "haiku"),
+    ] {
         m.upsert_agent(a);
     }
     m.upsert_run(finished_run("morning-report", "a1b2c3d4e5f60718", "succeeded", t - 7200, 185, None));
@@ -725,14 +746,41 @@ pub fn demo_model() -> Model {
         ..Run::default()
     };
     m.upsert_run(live);
-    let steps = [("init", None, None, "session started"), ("turn", Some(1), None, "turn 1"), ("tool", Some(1), Some("Read"), "Read"), ("tool_done", Some(1), Some("Read"), "Read done"), ("turn", Some(2), None, "turn 2"), ("tool", Some(2), Some("Grep"), "Grep"), ("tool_done", Some(2), Some("Grep"), "Grep done"), ("turn", Some(3), None, "turn 3"), ("tool", Some(3), Some("Bash"), "Bash")];
+    let steps = [
+        ("init", None, None, "session started"),
+        ("turn", Some(1), None, "turn 1"),
+        ("tool", Some(1), Some("Read"), "Read"),
+        ("tool_done", Some(1), Some("Read"), "Read done"),
+        ("turn", Some(2), None, "turn 2"),
+        ("tool", Some(2), Some("Grep"), "Grep"),
+        ("tool_done", Some(2), Some("Grep"), "Grep done"),
+        ("turn", Some(3), None, "turn 3"),
+        ("tool", Some(3), Some("Bash"), "Bash"),
+    ];
     for (i, (kind, turn, tool, summary)) in steps.into_iter().enumerate() {
-        m.add_event("d4e5f60718293a4b", Event { seq: Some(i as u64 + 1), at: Some((t - 40 + i as u64 * 4).into()), kind: kind.into(), turn, tool: tool.map(String::from), summary: summary.into(), ..Event::default() });
+        m.add_event(
+            "d4e5f60718293a4b",
+            Event {
+                seq: Some(i as u64 + 1),
+                at: Some((t - 40 + i as u64 * 4).into()),
+                kind: kind.into(),
+                turn,
+                tool: tool.map(String::from),
+                summary: summary.into(),
+                ..Event::default()
+            },
+        );
     }
     for a in m.agents.clone().into_values() {
         let runs = m.runs_of(&a.name);
         let live_runs = runs.iter().filter(|r| r.is_running()).count() as u64;
-        let last = runs.iter().find(|r| !r.is_running()).map(|r| LastRun { id: r.id.clone(), outcome: r.outcome.clone(), started_at: r.started_at.clone(), ended_at: r.ended_at.clone(), ..LastRun::default() });
+        let last = runs.iter().find(|r| !r.is_running()).map(|r| LastRun {
+            id: r.id.clone(),
+            outcome: r.outcome.clone(),
+            started_at: r.started_at.clone(),
+            ended_at: r.ended_at.clone(),
+            ..LastRun::default()
+        });
         m.upsert_agent(Agent { live_runs, last_run: last, ..a });
     }
     // A week of older runs, for `history` (not in the snapshot).
@@ -767,7 +815,15 @@ pub fn demo_history(now: u64) -> Vec<HistoryRun> {
 /// the run id.
 pub fn play_removed_run(state: &FakeState, agent: &str, after: Duration) -> String {
     let id = format!("{:016x}", fastrand::u64(..));
-    let run = Run { id: run_path(&id), run_id: id.clone(), agent: agent.into(), host: Some("netc-man-agents-1".into()), outcome: "running".into(), started_at: Some(now().into()), ..Run::default() };
+    let run = Run {
+        id: run_path(&id),
+        run_id: id.clone(),
+        agent: agent.into(),
+        host: Some("netc-man-agents-1".into()),
+        outcome: "running".into(),
+        started_at: Some(now().into()),
+        ..Run::default()
+    };
     state.push_run(run);
     std::thread::sleep(after);
     state.remove_run(&id);
@@ -780,13 +836,32 @@ pub fn play_removed_run(state: &FakeState, agent: &str, after: Duration) -> Stri
 pub fn play_run(state: &FakeState, agent: &str, outcome: &str, step: Duration) -> String {
     let id = format!("{:016x}", fastrand::u64(..));
     let t = now();
-    let mut run = Run { id: run_path(&id), run_id: id.clone(), agent: agent.into(), host: Some("netc-man-agents-1".into()), outcome: "running".into(), started_at: Some(t.into()), session_id: Some(format!("5e55{}", &id[..8])), model: Some("claude-opus-5-5".into()), ..Run::default() };
+    let mut run = Run {
+        id: run_path(&id),
+        run_id: id.clone(),
+        agent: agent.into(),
+        host: Some("netc-man-agents-1".into()),
+        outcome: "running".into(),
+        started_at: Some(t.into()),
+        session_id: Some(format!("5e55{}", &id[..8])),
+        model: Some("claude-opus-5-5".into()),
+        ..Run::default()
+    };
     let agent_rec = state.0.lock().unwrap().model.agents.get(&format!("agent/{agent}")).cloned();
     if let Some(a) = &agent_rec {
         state.push_agent(Agent { live_runs: a.live_runs + 1, ..a.clone() });
     }
     state.push_run(run.clone());
-    let script = [("init", 0, None), ("turn", 1, None), ("tool", 1, Some("Read")), ("tool_done", 1, Some("Read")), ("turn", 2, None), ("tool", 2, Some("Bash")), ("tool_done", 2, Some("Bash")), ("result", 2, None)];
+    let script = [
+        ("init", 0, None),
+        ("turn", 1, None),
+        ("tool", 1, Some("Read")),
+        ("tool_done", 1, Some("Read")),
+        ("turn", 2, None),
+        ("tool", 2, Some("Bash")),
+        ("tool_done", 2, Some("Bash")),
+        ("result", 2, None),
+    ];
     let mut cost = 0.0;
     for (kind, turn, tool) in script {
         std::thread::sleep(step);
@@ -798,9 +873,25 @@ pub fn play_run(state: &FakeState, agent: &str, outcome: &str, step: Duration) -
             ("init", _) => "session started".into(),
             _ => "result".into(),
         };
-        let e = Event { seq: Some(SEQ.fetch_add(1, Ordering::SeqCst)), at: Some(now().into()), kind: kind.into(), turn: (turn > 0).then_some(turn), tool: tool.map(String::from), cost_usd: Some(cost), tokens: Some(Tokens { input: 1200 * turn, out: 300 * turn, ..Tokens::default() }), summary, ..Event::default() };
+        let e = Event {
+            seq: Some(SEQ.fetch_add(1, Ordering::SeqCst)),
+            at: Some(now().into()),
+            kind: kind.into(),
+            turn: (turn > 0).then_some(turn),
+            tool: tool.map(String::from),
+            cost_usd: Some(cost),
+            tokens: Some(Tokens { input: 1200 * turn, out: 300 * turn, ..Tokens::default() }),
+            summary,
+            ..Event::default()
+        };
         state.push_event(&id, e);
-        run.live = Some(Live { turn: (turn > 0).then_some(turn), tool: tool.filter(|_| kind == "tool").map(String::from), cost_usd: Some(cost), last_event_at: Some(now().into()), ..Live::default() });
+        run.live = Some(Live {
+            turn: (turn > 0).then_some(turn),
+            tool: tool.filter(|_| kind == "tool").map(String::from),
+            cost_usd: Some(cost),
+            last_event_at: Some(now().into()),
+            ..Live::default()
+        });
         state.push_run(run.clone());
     }
     std::thread::sleep(step);
@@ -818,7 +909,11 @@ pub fn play_run(state: &FakeState, agent: &str, outcome: &str, step: Duration) -
     };
     state.push_run(done.clone());
     if let Some(a) = agent_rec {
-        state.push_agent(Agent { live_runs: a.live_runs, last_run: Some(LastRun { id: done.id.clone(), outcome: outcome.into(), started_at: done.started_at.clone(), ended_at: done.ended_at.clone(), ..LastRun::default() }), ..a });
+        state.push_agent(Agent {
+            live_runs: a.live_runs,
+            last_run: Some(LastRun { id: done.id.clone(), outcome: outcome.into(), started_at: done.started_at.clone(), ended_at: done.ended_at.clone(), ..LastRun::default() }),
+            ..a
+        });
     }
     id
 }
@@ -989,7 +1084,14 @@ pub fn roster_agents() -> Vec<Agent> {
                 trigger: Some(t),
                 model: Some(s.model.into()),
                 slots: json!(1),
-                riglets: tools_for(s.name).iter().filter(|t| t.starts_with("mcp__")).map(|t| t.split("__").nth(1).unwrap_or(t)).collect::<std::collections::BTreeSet<_>>().into_iter().map(|r| json!(r)).collect(),
+                riglets: tools_for(s.name)
+                    .iter()
+                    .filter(|t| t.starts_with("mcp__"))
+                    .map(|t| t.split("__").nth(1).unwrap_or(t))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .map(|r| json!(r))
+                    .collect(),
                 outputs: vec![json!({"kind": "slack", "name": "#agents"})],
                 actions: ["run_now", "enqueue_job", "step_in"].map(String::from).to_vec(),
                 ..Agent::default()
@@ -1031,7 +1133,13 @@ fn refresh_agents(m: &mut Model) {
     for a in m.agents.clone().into_values() {
         let runs = m.runs_of(&a.name);
         let live_runs = runs.iter().filter(|r| r.is_running()).count() as u64;
-        let last = runs.iter().find(|r| !r.is_running()).map(|r| LastRun { id: r.id.clone(), outcome: r.outcome.clone(), started_at: r.started_at.clone(), ended_at: r.ended_at.clone(), ..LastRun::default() });
+        let last = runs.iter().find(|r| !r.is_running()).map(|r| LastRun {
+            id: r.id.clone(),
+            outcome: r.outcome.clone(),
+            started_at: r.started_at.clone(),
+            ended_at: r.ended_at.clone(),
+            ..LastRun::default()
+        });
         m.upsert_agent(Agent { live_runs, last_run: last.or(a.last_run.clone()), ..a });
     }
 }

@@ -123,10 +123,8 @@ impl CanvasView {
             };
             Rect::new(n.pos, size)
         };
-        let others: Vec<(usize, Rect)> = (0..self.nodes.len())
-            .filter(|&i| self.shown(&self.nodes[i]) && Some(self.nodes[i].id) != self.focused_node)
-            .map(|i| (self.nodes[i].id, rect_of(self, i)))
-            .collect();
+        let others: Vec<(usize, Rect)> =
+            (0..self.nodes.len()).filter(|&i| self.shown(&self.nodes[i]) && Some(self.nodes[i].id) != self.focused_node).map(|i| (self.nodes[i].id, rect_of(self, i))).collect();
         let from = self.focused_node.and_then(|id| self.node_index(id)).filter(|&i| self.shown(&self.nodes[i]));
         let target = match from {
             Some(i) => neighbor(rect_of(self, i), &others, dir),
@@ -134,12 +132,15 @@ impl CanvasView {
             None => self.frontmost_on_screen(),
         };
         let Some(id) = target else {
-            self.status = format!("No node {}", match dir {
-                Dir::Left => "to the left",
-                Dir::Down => "below",
-                Dir::Up => "above",
-                Dir::Right => "to the right",
-            });
+            self.status = format!(
+                "No node {}",
+                match dir {
+                    Dir::Left => "to the left",
+                    Dir::Down => "below",
+                    Dir::Up => "above",
+                    Dir::Right => "to the right",
+                }
+            );
             return;
         };
         if self.maximized.is_some() {
@@ -243,11 +244,7 @@ impl CanvasView {
     /// On arriving at a canvas: focus what was focused here last, else the
     /// frontmost node on screen, so the keyboard works right away.
     pub(super) fn restore_canvas_focus(&mut self) {
-        let remembered = self
-            .canvas_focus
-            .get(&camera_key(self.project.as_ref()))
-            .copied()
-            .filter(|&id| self.node_index(id).is_some_and(|i| self.shown(&self.nodes[i])));
+        let remembered = self.canvas_focus.get(&camera_key(self.project.as_ref())).copied().filter(|&id| self.node_index(id).is_some_and(|i| self.shown(&self.nodes[i])));
         let id = remembered.or_else(|| self.frontmost_on_screen());
         self.set_focused_node(id);
         // The camera came back from where it was saved: make sure the node

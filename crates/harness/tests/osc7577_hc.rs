@@ -82,10 +82,7 @@ fn helper() {
     let Ok(mode) = std::env::var(HELPER) else { return };
     let exe = std::env::current_exe().unwrap();
     if mode == "hook" {
-        let resume = Resume::Set {
-            argv: vec!["sh".into(), "-c".into(), "echo RESUMED-$((40+2)) in $PWD; exec sleep 300".into()],
-            cwd: Some("/tmp".into()),
-        };
+        let resume = Resume::Set { argv: vec!["sh".into(), "-c".into(), "echo RESUMED-$((40+2)) in $PWD; exec sleep 300".into()], cwd: Some("/tmp".into()) };
         let shell = std::os::unix::process::parent_id();
         let pid = match std::env::var(OWNER).as_deref() {
             Ok("shell") => shell,

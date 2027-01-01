@@ -92,7 +92,13 @@ pub struct Picked {
 /// started a shell in its place), so a stale "working" never outlives Claude.
 pub fn pick(hook: Option<(&Status, u64)>, program: Option<(&Status, u64)>) -> Picked {
     let (status, source) = match (hook, program) {
-        (Some((h, ht)), Some((p, pt))) => if ht >= pt { (h, Source::Hook) } else { (p, Source::Program) },
+        (Some((h, ht)), Some((p, pt))) => {
+            if ht >= pt {
+                (h, Source::Hook)
+            } else {
+                (p, Source::Program)
+            }
+        }
         (Some((s, _)), None) => (s, Source::Hook),
         (None, Some((s, _))) => (s, Source::Program),
         (None, None) => return Picked::default(),

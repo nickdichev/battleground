@@ -15,11 +15,11 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-#[cfg(test)]
-use std::path::Path;
 use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+#[cfg(test)]
+use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -428,10 +428,7 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
             // Before it can see EOF: the failed child may have told it a pid.
             kill_dog(&mut dog);
             return Err(match e.kind() {
-                std::io::ErrorKind::NotFound => Error::NotFound {
-                    program: launch.program.clone(),
-                    hint: format!("host {:?}: {} isn't installed", target.host, launch.program),
-                },
+                std::io::ErrorKind::NotFound => Error::NotFound { program: launch.program.clone(), hint: format!("host {:?}: {} isn't installed", target.host, launch.program) },
                 _ => Error::Spawn(e),
             });
         }
@@ -463,13 +460,7 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     let started = Instant::now();
     let (done_tx, done_rx) = async_channel::bounded::<()>(1);
     let shared = Arc::new(Shared {
-        info: Mutex::new(Info {
-            host: target.host.clone(),
-            argv: launch.argv(),
-            pid,
-            started,
-            latency: None,
-        }),
+        info: Mutex::new(Info { host: target.host.clone(), argv: launch.argv(), pid, started, latency: None }),
         closed: Mutex::new(None),
         by_us: AtomicBool::new(false),
         done: done_rx,
@@ -482,39 +473,37 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     let (err_done_tx, err_done_rx) = std::sync::mpsc::channel::<()>();
     {
         let (tail, forward) = (tail.clone(), env.forward_stderr);
-        let spawned = std::thread::Builder::new()
-            .name(format!("bg-transport-err-{}", target.host))
-            .spawn(move || {
-                let mut r = std::io::BufReader::new(stderr);
-                let mut line = Vec::new();
-                loop {
-                    line.clear();
-                    match read_line_capped(&mut r, &mut line, STDERR_LINE_MAX) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            // Never close the pipe while the command lives: its next
-                            // write would get SIGPIPE. Swallow the rest.
-                            let _ = std::io::copy(&mut r, &mut std::io::sink());
-                            break;
-                        }
+        let spawned = std::thread::Builder::new().name(format!("bg-transport-err-{}", target.host)).spawn(move || {
+            let mut r = std::io::BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match read_line_capped(&mut r, &mut line, STDERR_LINE_MAX) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        // Never close the pipe while the command lives: its next
+                        // write would get SIGPIPE. Swallow the rest.
+                        let _ = std::io::copy(&mut r, &mut std::io::sink());
+                        break;
                     }
-                    // Not every program writes UTF-8 (a Latin-1 banner, a plugin's junk).
-                    let line = String::from_utf8_lossy(&line);
-                    let text = line.trim_end();
-                    if forward {
-                        // Our own stderr may be a closed pipe (`bgr … 2>&1 | head`).
-                        let _ = writeln!(std::io::stderr(), "{text}");
-                    }
-                    let mut t = tail.lock().unwrap();
-                    if t.len() == STDERR_LINES {
-                        t.pop_front();
-                    }
-                    t.push_back(text.chars().take(500).collect());
                 }
-                drop(err_done_tx);
-            });
+                // Not every program writes UTF-8 (a Latin-1 banner, a plugin's junk).
+                let line = String::from_utf8_lossy(&line);
+                let text = line.trim_end();
+                if forward {
+                    // Our own stderr may be a closed pipe (`bgr … 2>&1 | head`).
+                    let _ = writeln!(std::io::stderr(), "{text}");
+                }
+                let mut t = tail.lock().unwrap();
+                if t.len() == STDERR_LINES {
+                    t.pop_front();
+                }
+                t.push_back(text.chars().take(500).collect());
+            }
+            drop(err_done_tx);
+        });
         if let Err(e) = spawned {
             return Err(fail(e, &mut child, &mut dog));
         }
@@ -527,34 +516,32 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
         // gives them back to be reaped here.
         let slot = Arc::new(Mutex::new(Some((child, dog))));
         let theirs = slot.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("bg-transport-wait-{}", target.host))
-            .spawn(move || {
-                let Some((mut child, mut dog)) = theirs.lock().unwrap().take() else { return };
-                wait_exited(pgid);
-                let status = {
-                    let mut reaped = shared.reaped.lock().unwrap();
-                    // Whatever it left behind in its group goes too. The
-                    // leader is a zombie still, so the id is still its group's.
-                    signal_group(pgid, libc::SIGKILL);
-                    let status = child.wait().ok();
-                    *reaped = true;
-                    status
-                };
-                // Let stderr drain, but don't hang on a grandchild holding it.
-                let _ = err_done_rx.recv_timeout(Duration::from_millis(300));
-                kill_dog(&mut dog);
-                let stderr = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
-                *shared.closed.lock().unwrap() = Some(Closed {
-                    host,
-                    code: status.and_then(|s| s.code()),
-                    signal: status.and_then(|s| s.signal()),
-                    by_us: shared.by_us.load(Ordering::SeqCst),
-                    lasted: started.elapsed(),
-                    stderr,
-                });
-                drop(done_tx);
+        let spawned = std::thread::Builder::new().name(format!("bg-transport-wait-{}", target.host)).spawn(move || {
+            let Some((mut child, mut dog)) = theirs.lock().unwrap().take() else { return };
+            wait_exited(pgid);
+            let status = {
+                let mut reaped = shared.reaped.lock().unwrap();
+                // Whatever it left behind in its group goes too. The
+                // leader is a zombie still, so the id is still its group's.
+                signal_group(pgid, libc::SIGKILL);
+                let status = child.wait().ok();
+                *reaped = true;
+                status
+            };
+            // Let stderr drain, but don't hang on a grandchild holding it.
+            let _ = err_done_rx.recv_timeout(Duration::from_millis(300));
+            kill_dog(&mut dog);
+            let stderr = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+            *shared.closed.lock().unwrap() = Some(Closed {
+                host,
+                code: status.and_then(|s| s.code()),
+                signal: status.and_then(|s| s.signal()),
+                by_us: shared.by_us.load(Ordering::SeqCst),
+                lasted: started.elapsed(),
+                stderr,
             });
+            drop(done_tx);
+        });
         if let Err(e) = spawned
             && let Some((mut child, mut dog)) = slot.lock().unwrap().take()
         {
@@ -563,11 +550,7 @@ pub(crate) fn spawn(env: &Transports, target: &Target, launch: Launch) -> Result
     }
 
     let inner = Arc::new(Inner { shared, grace: env.grace });
-    Ok(Connection {
-        reader: Reader { io: Box::new(stdout), _conn: inner.clone() },
-        writer: Writer { io: Some(Box::new(stdin)), _conn: inner.clone() },
-        handle: Handle { inner },
-    })
+    Ok(Connection { reader: Reader { io: Box::new(stdout), _conn: inner.clone() }, writer: Writer { io: Some(Box::new(stdin)), _conn: inner.clone() }, handle: Handle { inner } })
 }
 
 #[cfg(test)]
@@ -660,11 +643,7 @@ mod tests {
         for shell in shells {
             let busybox = shell.ends_with("busybox");
             // A group that ignores SIGTERM, so only the SIGKILL after the grace time ends it.
-            let mut group = std::process::Command::new("/bin/sh")
-                .args(["-c", "trap '' TERM; sleep 300 & while :; do sleep 1; done"])
-                .process_group(0)
-                .spawn()
-                .unwrap();
+            let mut group = std::process::Command::new("/bin/sh").args(["-c", "trap '' TERM; sleep 300 & while :; do sleep 1; done"]).process_group(0).spawn().unwrap();
             let pgid = group.id() as i32;
             // Killed even when an assert fails.
             struct Reap(i32);
@@ -676,12 +655,7 @@ mod tests {
             let _reap = Reap(pgid);
             let mut dog = if busybox {
                 // `busybox sh -c SCRIPT NAME ARG`
-                let mut w = std::process::Command::new(&shell)
-                    .args(["sh", "-c", WATCHDOG, "watchdog", "1"])
-                    .stdin(Stdio::piped())
-                    .process_group(0)
-                    .spawn()
-                    .unwrap();
+                let mut w = std::process::Command::new(&shell).args(["sh", "-c", WATCHDOG, "watchdog", "1"]).stdin(Stdio::piped()).process_group(0).spawn().unwrap();
                 w.stdin.as_mut().unwrap().write_all(format!("{pgid}\n").as_bytes()).unwrap();
                 w
             } else {
