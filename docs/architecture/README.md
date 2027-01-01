@@ -72,7 +72,6 @@ flowchart TB
 | `battleground-harness` | `crates/harness` | lib | Launch, hooks, mail policy and resume per agent program |
 | `battleground-source` | `crates/source` | lib + `bg-fake-fleet` | Source client, models, text views, fakes |
 | `battleground-config` | `crates/config` | lib | `config.kdl` and color schemes |
-| `battleground-proto`, `-daemon`, `-hc`, `-link` | `crates/{proto,daemon,hc,link}` | **nothing** | Legacy: the pre-herdr-core daemon, its protocol, a translator spike and an iroh tunnel. No live crate depends on them. See "Legacy" below |
 
 `bgr` does not depend on gpui or libghostty, which is why it builds on Linux
 while the app builds only on aarch64-darwin.
@@ -125,13 +124,8 @@ These are worth knowing before reading any one page.
 
 ## Legacy
 
-Four workspace members are left from the design before herdr-core:
-`crates/daemon` (a PTY daemon with SQLite), `crates/proto` (its wire
-protocol), `crates/hc` (a spike that translated the old protocol to hc; it is
-**not** the hc client, that is `crates/hcclient`) and `crates/link` (an iroh
-tunnel). Nothing that ships depends on them, but `--workspace` builds still
-compile them, including all of tokio and iroh. `docs/plan-state-layer.md` said
-to ask before deleting them; that question is still open (see the scan page).
+The crates of the design before herdr-core (`daemon`, `proto`, `hc` and `link`)
+were deleted (plan item 1.1); they are in git history.
 
 Live code that still knows about the old world: `src/olddaemon.rs` and
 `crates/state/src/import.rs` (a one-time import of the old `canvas.json` and

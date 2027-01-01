@@ -68,7 +68,7 @@ Read-only `bgr` commands are safe on the real core: `guide`, `--help`,
 ```sh
 cargo build -p battleground-cli      # ./target/debug/bgr; no Zig, no gpui, builds on Linux
 cargo build                          # the root package: the app (aarch64-darwin only)
-cargo build --workspace              # everything, including the four legacy crates (tokio, iroh)
+cargo build --workspace              # everything
 ```
 
 What the app build needs: Zig 0.17 (libghostty-vt builds from source), and on
@@ -138,7 +138,7 @@ Integration tests **skip and pass** when `hc` (or for some, `python3` or
 |---|---|
 | Rust version | `devenv.nix` and `flake.nix` |
 | nixpkgs and rust-overlay revisions | `flake.nix` and `devenv.lock` |
-| libghostty-rs git revision | `Cargo.toml` and `crates/daemon/Cargo.toml` |
+| libghostty-rs git revision | `Cargo.toml` |
 | Ghostty commit | the `ghostty` input in `flake.nix` and `GHOSTTY_COMMIT` in libghostty-rs's `build.rs` |
 | Package version `0.0.1` | every `Cargo.toml` and `flake.nix` |
 

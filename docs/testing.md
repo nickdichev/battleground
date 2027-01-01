@@ -51,7 +51,6 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
 | `crates/state/tests/frozen.rs` | 4 | 41.7 s | hc, three cores |
 | `crates/transport` unit, `tests/connect.rs` | 12, 13 | 3.4 s, 2.5 s | `/bin/sh`; hc for 1 |
-| Legacy (`daemon`, `hc`, `proto`) | 18 | about 8 s | zsh; hc |
 
 Cargo runs test binaries one after another, so the wall time is about the
 sum of each binary's slowest test. The slow ones are slow by design: they
