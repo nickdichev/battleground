@@ -121,6 +121,14 @@ pub fn padding() -> f32 {
 }
 /// Below this on-screen font size, draw colored blocks instead of glyphs.
 const MIN_GLYPH_FONT_PX: f32 = 6.0;
+
+/// Whether a terminal drawn at `zoom` (camera zoom × its text scale) shows
+/// its preview: colored blocks instead of glyphs. Scrolling over it then
+/// pans the canvas.
+pub fn is_preview(zoom: f32) -> bool {
+    base_font_size() * zoom < MIN_GLYPH_FONT_PX
+}
+
 /// Programs are told cells are this many times their on-screen size in points,
 /// so images they draw (terminal-browser) stay sharp on Retina screens and when
 /// zoomed in a little.
@@ -931,7 +939,7 @@ pub fn paint_frame(frame: &TermFrame, bounds: Bounds<Pixels>, zoom: f32, focused
     let image_scale = (f32::from(cell_w) / frame.cell_px.0, f32::from(line_h) / frame.cell_px.1);
     crate::kitty::paint(&frame.images, true, origin, image_scale, frame.cell_px, window);
 
-    if font_size < px(MIN_GLYPH_FONT_PX) {
+    if is_preview(zoom) {
         // Zoomed far out: one colored block per word. Much cheaper than shaping,
         // and reads like a minimap of the output.
         for (i, line) in frame.lines.iter().enumerate() {

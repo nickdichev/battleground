@@ -48,7 +48,7 @@ pub const KEYS: &[&[(&str, &[KeyRow])]] = &[
         (
             "Mouse",
             &[
-                (&["drag"], "Move by header"),
+                (&["drag"], "Move: by header, or anywhere on a pane you aren't in"),
                 (&["drag canvas"], "Select (wand)"),
                 (&["⇧"], "Add to selection"),
                 (&["right drag"], "Pan"),
