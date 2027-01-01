@@ -202,12 +202,16 @@ they need neither gpui nor Zig.
   `Cargo.lock` or a `Cargo.toml` changes. The toolchain is the pinned Rust
   with clippy and rustfmt; the packages keep the minimal one, so adding the
   checks did not change their hashes.
-- The `test` check does not run the herdr-core tests, nor one transport unit
-  test that runs `/bin/ps`: they cannot run in a Nix build. On Linux it also
-  skips `wire::tests::the_platform_verifier_builds` in `battleground-source`:
-  the sandbox has no CA certificates for it to load.
-  [testing.md](testing.md#the-flake-checks) says why. They stay in
-  `just test`.
+- The `test` check runs unit tests only (`--lib --bins`). It leaves out
+  every integration test (`crates/*/tests/`): the herdr-core tests, which
+  cannot run in a Nix build, and about 48 that need no herdr-core
+  (`source/tests/client.rs` and `tls.rs`, `cli/tests/source.rs`,
+  `transport/tests/connect.rs`). It leaves out the doctests too. Of the unit
+  tests it skips one transport test that runs `/bin/ps`, and on Linux
+  `wire::tests::the_platform_verifier_builds` in `battleground-source` (the
+  sandbox has no CA certificates for it to load).
+  [testing.md](testing.md#the-flake-checks) says why. All of these run in
+  `just test` / `cargo test --workspace`.
 - How long, measured on the owner's Mac (aarch64-darwin) on 2026-12-31:
   about **2 minutes** after a change to our code (the dependency builds
   cached); about **16 minutes** from cold (everything built or fetched
