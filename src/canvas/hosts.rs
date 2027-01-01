@@ -50,6 +50,35 @@ fn agent_hook_command(m: &Machine, agent: &[String]) -> String {
     }
 }
 
+/// The terminal the app starts for an agent: the same path as `bgr spawn`
+/// (hooks, the prompt's place, a worker's note and the resume record), inside
+/// the user's login shell, and a worker's parent named by id.
+fn app_agent_spec(
+    m: Machine,
+    agent: Vec<String>,
+    prompt: String,
+    name: String,
+    role: &str,
+    parent: Option<Addr>,
+    cwd: Option<String>,
+) -> Result<Spec, battleground_state::launch::LaunchError> {
+    let hook_command = agent_hook_command(&m, &agent);
+    let launch = AgentLaunch {
+        machine: m,
+        argv: agent,
+        prompt: Some(prompt),
+        cwd,
+        name: Some(name),
+        role: Some(role.to_string()),
+        parent,
+        parent_kind: ParentKind::Of,
+        hook_command: Some(hook_command),
+        login_shell: true,
+        ..Default::default()
+    };
+    agent_spec(launch).map(|(spec, _)| spec)
+}
+
 /// The status line after a machine is refreshed: its line now and, when it
 /// can't be used, what to do (`label` is cleaned already).
 fn link_line(label: &str, info: Option<&MachineInfo>, problem: Option<&str>) -> String {
@@ -1298,23 +1327,8 @@ impl CanvasView {
         let name = format!("{short}-{}", count + 1);
         // Work where it was asked to, else where the focused agent works.
         let cwd = dir.or_else(|| focused_rec.and_then(|t| t.foreground.map(|f| f.cwd).filter(|p| !p.is_empty()).or(Some(t.cwd)).filter(|p| !p.is_empty())));
-        // The same path as `bgr spawn`: hooks, the prompt's place, a worker's note and the resume record.
-        let hook_command = agent_hook_command(&m, &agent);
-        let launch = AgentLaunch {
-            machine: m,
-            argv: agent,
-            prompt: Some(prompt),
-            cwd,
-            name: Some(name.clone()),
-            role: Some(role.to_string()),
-            parent: parent.clone(),
-            parent_kind: ParentKind::Of,
-            hook_command: Some(hook_command),
-            login_shell: true,
-            ..Default::default()
-        };
-        let spec = match agent_spec(launch) {
-            Ok((spec, _)) => spec,
+        let spec = match app_agent_spec(m, agent, prompt, name.clone(), role, parent.clone(), cwd) {
+            Ok(spec) => spec,
             Err(e) => {
                 self.status = format!("Not started: {e}");
                 return;
@@ -1892,6 +1906,37 @@ fn cwd_of(t: &TerminalInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the app starts for a worker: the login shell around what
+    /// `bgr spawn` would start, the parent named by id, Battleground's hooks,
+    /// the prompt before the user's flags, the note and the resume record.
+    #[test]
+    fn the_app_starts_a_worker_through_the_shared_launch() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let spec =
+            app_agent_spec(Machine::Local, s(&["claude", "--model", "opus"]), "  fix it \n".into(), "worker-1".into(), "worker", Some(Addr::local("t3")), Some("/work".into()))
+                .unwrap();
+        assert_eq!(spec.argv[..2], s(&["/bin/sh", "-c"])[..]);
+        assert_eq!(spec.argv[3], "sh");
+        let prog = &spec.argv[4..];
+        assert_eq!(prog[0], "claude");
+        assert_eq!(prog[1], "--settings");
+        assert!(prog[2].contains("hook claude"), "{}", prog[2]);
+        assert_eq!(prog[3], "fix it");
+        assert_eq!(prog[4], "--append-system-prompt");
+        assert!(prog[5].contains("started by terminal t3") && prog[5].ends_with(battleground_harness::TRUST_LINE));
+        assert_eq!(prog[6..], s(&["--model", "opus"])[..]);
+        assert_eq!(spec.parent, hc::Parent::Of(Addr::local("t3")));
+        assert_eq!((spec.cwd.as_deref(), spec.keep, spec.outlive_parent), (Some("/work"), true, true));
+        assert_eq!((spec.labels["bg.role"].as_str(), spec.labels["bg.name"].as_str()), ("worker", "worker-1"));
+        assert_eq!(spec.env[battleground_harness::ENV_LAUNCH_PROGRAM], "claude");
+        assert!(spec.env.contains_key(battleground_harness::ENV_LAUNCH_FLAGS));
+    }
+
+    #[test]
+    fn the_app_refuses_an_empty_agent_command() {
+        assert!(app_agent_spec(Machine::Local, vec![], "hi".into(), "agent-1".into(), "agent", None, None).is_err());
+    }
 
     /// A refresh says the machine's line now, and what to do when it is down.
     #[test]
