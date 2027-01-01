@@ -10,7 +10,7 @@ attaches to them.
 | File | Job |
 |---|---|
 | `src/main.rs` | Starts gpui, opens one window holding one `CanvasView`, binds ⌘Q, hosts the screenshot runners |
-| `src/isolation.rs` | The screenshot build's guard: whether the environment names an isolated core (built for tests and the `screenshot` feature) |
+| `src/isolation.rs` | The screenshot build's guard: whether the environment names an isolated core and config (built for tests and the `screenshot` feature) |
 | `src/canvas.rs` | The view: data model (`Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`), the `CanvasView` struct, mouse/keyboard/IME input, rendering, and (about half the file) the screenshot scenes |
 | `src/canvas/*.rs` | 27 files, each an `impl CanvasView` block for one feature (table below) |
 | `src/terminal.rs` | One terminal: libghostty-vt state, key/mouse/paste encoding, selection, building a `TermFrame`, painting it |
@@ -214,8 +214,8 @@ With `BG_SHOT_DIR` set but neither `BG_SHOT_SCENE` nor `BG_STRESS`, the app
 prints an error and exits with code 2 before it opens the window.
 
 With `BG_SHOT_DIR` set, `main` also refuses (code 2, before gpui starts and
-so before anything connects) unless the environment names an isolated core:
-`isolation::check` in `src/isolation.rs`, documented there and in
+so before anything connects) unless the environment names an isolated core
+and a config made for the run: `isolation::check` in `src/isolation.rs`, documented there and in
 [../development.md](../development.md).
 
 There are about 45 scenes in one `match (scene, step)`. They print reports to

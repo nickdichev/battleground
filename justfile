@@ -44,7 +44,7 @@ shot scene dir="target/shots":
     set -euo pipefail
     D="$(mktemp -d /tmp/bg-XXXXXX)"   # short: unix socket paths are limited to about 104 bytes
     mkdir -p "$D/config/battleground" && : > "$D/config/battleground/config.kdl"
-    unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN BG_HC
+    unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN BG_HC BG_CONFIG BG_HOSTS
     export XDG_STATE_HOME="$D/state" XDG_CONFIG_HOME="$D/config" HC_SESSION="bg-$$" HC_SOCKET="$D/hc.sock"
     stop() { hc server stop >/dev/null 2>&1 || true; echo "stopped the temp core; its files are in $D"; }
     trap stop EXIT

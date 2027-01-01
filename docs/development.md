@@ -109,18 +109,23 @@ just shot <scene> <dir>
 Scenes are the arms of `scene_step` in `src/canvas.rs`. Each run saves
 `<dir>/<scene>-<step>-<name>.png` and quits. Scenes create and delete real
 projects, terminals and cards, so `just shot` makes a temp core the way the
-block above does (also unsetting `BG_HC`), checks its socket is under the
-temp directory, runs `BG_SHOT_DIR=<dir> BG_SHOT_SCENE=<scene> cargo run
---features screenshot`, and stops the core when the run ends, also when it
-fails. The temp directory is kept and its path printed.
+block above does (also unsetting `BG_HC`, `BG_CONFIG` and `BG_HOSTS`),
+checks its socket is under the temp directory, runs `BG_SHOT_DIR=<dir>
+BG_SHOT_SCENE=<scene> cargo run --features screenshot`, and stops the core
+when the run ends, also when it fails. The temp directory is kept and its
+path printed.
 
 The screenshot build also checks for itself (`src/isolation.rs`): with
 `BG_SHOT_DIR` set it exits with code 2 before anything connects unless
-`HC_TERMINAL_SOCKET` and `BG_HC` are unset, and `HC_SOCKET` and
+`HC_TERMINAL_SOCKET`, `BG_HC` and `BG_HOSTS` are unset, `HC_SOCKET` and
 `XDG_STATE_HOME` are absolute paths inside `/tmp`, `/private/tmp` or
-`$TMPDIR`. The user's core keeps both under `~/.local/state`. The check
-covers the stress run below too; it reads paths as written and does not
-resolve symlinks.
+`$TMPDIR`, and so is the config file the app would load (`BG_CONFIG`, else
+`$XDG_CONFIG_HOME/battleground/config.kdl`, else `~/.config/…`:
+`battleground_config::path_from`). The user's core keeps its socket and
+state under `~/.local/state`, and the user's config lists hosts, which the
+temp core would reach over ssh, real cores and all; `BG_HOSTS` adds more.
+The check covers the stress run below too; it reads paths as written and
+does not resolve symlinks.
 
 `BG_STRESS=24 BG_SHOT_DIR=/tmp/s cargo run --release --features screenshot`,
 isolated, prints frame timing for 24 busy offline terminals (no program and no
