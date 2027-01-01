@@ -14,17 +14,15 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::Result;
-use gpui::{
-    App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun,
-    UnderlineStyle, Window, fill, font, point, px, size,
-};
+use gpui::{App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
 use libghostty_vt::{
-    Terminal, focus,
+    Terminal,
+    color::Rgb as RgbColor,
     effect::{
-        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes, OnPtyWrite,
-        OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
+        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType, OnDeviceAttributes, OnPtyWrite, OnXtversion, PrimaryDeviceAttributes, SecondaryDeviceAttributes,
     },
     fmt::{Format, Formatter},
+    focus,
     key::{self, Key, OptionAsAlt},
     mode::Mode,
     mouse, paste,
@@ -32,7 +30,6 @@ use libghostty_vt::{
     render::{CellIterator, RenderState, RowIterator},
     screen::CellWide,
     selection::gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
-    color::Rgb as RgbColor,
     terminal::{CursorStyle, ScrollViewport},
 };
 
@@ -311,14 +308,7 @@ impl TerminalSession {
     /// `answer_queries`: reply to VT queries (cursor position, device
     /// attributes, ...). False for daemon sessions: the daemon's own terminal
     /// answers, so replies work even when no app is attached and aren't doubled.
-    pub fn new(
-        backend: Rc<dyn PtyBackend>,
-        cols: u16,
-        rows: u16,
-        cell_w: f32,
-        cell_h: f32,
-        answer_queries: bool,
-    ) -> Result<Self> {
+    pub fn new(backend: Rc<dyn PtyBackend>, cols: u16, rows: u16, cell_w: f32, cell_h: f32, answer_queries: bool) -> Result<Self> {
         crate::kitty::install_png_decoder();
         let mut term = Terminal::new(cols, rows)?;
         apply_theme(&mut term)?;
@@ -468,10 +458,7 @@ impl TerminalSession {
         let Some((key, unshifted)) = map_key(&ks.key) else {
             return false;
         };
-        let printable = ks
-            .key_char
-            .as_deref()
-            .is_some_and(|t| !t.is_empty() && !t.chars().any(|c| c.is_control()));
+        let printable = ks.key_char.as_deref().is_some_and(|t| !t.is_empty() && !t.chars().any(|c| c.is_control()));
         if printable && !ks.modifiers.control && !ks.modifiers.alt {
             return false;
         }
@@ -504,20 +491,11 @@ impl TerminalSession {
         if text.is_some() && m.shift {
             consumed |= key::Mods::SHIFT;
         }
-        self.key_event
-            .set_action(key::Action::Press)
-            .set_key(key)
-            .set_mods(mods)
-            .set_consumed_mods(consumed)
-            .set_unshifted_codepoint(unshifted)
-            .set_utf8(text);
+        self.key_event.set_action(key::Action::Press).set_key(key).set_mods(mods).set_consumed_mods(consumed).set_unshifted_codepoint(unshifted).set_utf8(text);
         let mut out = Vec::with_capacity(16);
-        let ok = self
-            .key_encoder
-            .set_options_from_terminal(&self.term)
-            .encode_to_vec(&self.key_event, &mut out)
-            .is_ok();
-        if ok && out.is_empty()
+        let ok = self.key_encoder.set_options_from_terminal(&self.term).encode_to_vec(&self.key_event, &mut out).is_ok();
+        if ok
+            && out.is_empty()
             && let Some(t) = text
         {
             out.extend_from_slice(t.as_bytes());
@@ -626,16 +604,9 @@ impl TerminalSession {
         // reports (mode 1016, used by terminal-browser) land where you clicked.
         let (pw, ph) = reported_cell(self.cell_w, self.cell_h);
         let (vx, vy) = (local.0 / self.cell_w * pw as f32, local.1 / self.cell_h * ph as f32);
-        self.mouse_event
-            .set_action(action)
-            .set_button(button)
-            .set_mods(key_mods(m))
-            .set_position(mouse::Position { x: vx, y: vy });
+        self.mouse_event.set_action(action).set_button(button).set_mods(key_mods(m)).set_position(mouse::Position { x: vx, y: vy });
         let mut out = Vec::new();
-        self.mouse_encoder
-            .set_options_from_terminal(&self.term)
-            .set_any_button_pressed(self.app_buttons != 0)
-            .set_track_last_cell(true);
+        self.mouse_encoder.set_options_from_terminal(&self.term).set_any_button_pressed(self.app_buttons != 0).set_track_last_cell(true);
         let _ = self
             .mouse_encoder
             .set_size(mouse::EncoderSize {
@@ -684,26 +655,15 @@ impl TerminalSession {
             let (vx, vy) = self.virtual_pos(local);
             let point = self.viewport_point(local);
             let Ok(grid_ref) = self.term.grid_ref(point) else { return };
-            let geometry = Geometry {
-                columns: self.cols as u32,
-                cell_width: VCW as u32,
-                padding_left: 0,
-                screen_height: (self.rows as f32 * VCH) as u32,
-            };
-            let sel = self
-                .drag_event
-                .set_rectangle(m.alt)
-                .and_then(|e| e.set_position(vx as f64, vy as f64))
-                .and_then(|e| e.apply(&mut self.gesture, &self.term, grid_ref, geometry));
+            let geometry = Geometry { columns: self.cols as u32, cell_width: VCW as u32, padding_left: 0, screen_height: (self.rows as f32 * VCH) as u32 };
+            let sel =
+                self.drag_event.set_rectangle(m.alt).and_then(|e| e.set_position(vx as f64, vy as f64)).and_then(|e| e.apply(&mut self.gesture, &self.term, grid_ref, geometry));
             if let Ok(sel) = sel {
                 let _ = self.term.set_selection(sel);
             }
             self.dirty = true;
         } else if self.term.is_mouse_tracking().unwrap_or(false) {
-            let held = [(1u8, mouse::Button::Left), (2, mouse::Button::Right), (4, mouse::Button::Middle)]
-                .into_iter()
-                .find(|(bit, _)| self.app_buttons & bit != 0)
-                .map(|(_, b)| b);
+            let held = [(1u8, mouse::Button::Left), (2, mouse::Button::Right), (4, mouse::Button::Middle)].into_iter().find(|(bit, _)| self.app_buttons & bit != 0).map(|(_, b)| b);
             self.send_mouse(mouse::Action::Motion, held, local, m);
         }
     }
@@ -882,11 +842,7 @@ pub struct CellMetrics {
 pub fn cell_metrics(zoom: f32, window: &Window) -> CellMetrics {
     let font_size = px(base_font_size() * zoom);
     let font_id = window.text_system().resolve_font(&term_font());
-    let cell_w = window
-        .text_system()
-        .advance(font_id, font_size, 'M')
-        .map(|s| s.width)
-        .unwrap_or(font_size * 0.6);
+    let cell_w = window.text_system().advance(font_id, font_size, 'M').map(|s| s.width).unwrap_or(font_size * 0.6);
     CellMetrics { font_size, cell_w, line_h: font_size * line_height_factor() }
 }
 
@@ -903,15 +859,7 @@ pub fn paint_link_underline(frame: &TermFrame, link: &Link, bounds: Bounds<Pixel
 
 /// Paint a terminal frame into `bounds` at the given zoom.
 /// `preedit` is uncommitted IME text, drawn at the cursor.
-pub fn paint_frame(
-    frame: &TermFrame,
-    bounds: Bounds<Pixels>,
-    zoom: f32,
-    focused: bool,
-    preedit: Option<&str>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+pub fn paint_frame(frame: &TermFrame, bounds: Bounds<Pixels>, zoom: f32, focused: bool, preedit: Option<&str>, window: &mut Window, cx: &mut App) {
     window.paint_quad(fill(bounds, frame.background));
 
     let CellMetrics { font_size, cell_w, line_h } = cell_metrics(zoom, window);
@@ -920,10 +868,7 @@ pub fn paint_frame(
     let cell_origin = |col: u16, row: usize| origin + point(cell_w * col as f32, line_h * row as f32);
 
     for &(row, col, len, color) in &frame.bg_spans {
-        window.paint_quad(fill(
-            Bounds::new(cell_origin(col, row as usize), size(cell_w * len as f32, line_h)),
-            color,
-        ));
+        window.paint_quad(fill(Bounds::new(cell_origin(col, row as usize), size(cell_w * len as f32, line_h)), color));
     }
 
     crate::kitty::drop_stale(&frame.stale_images, window);
@@ -957,12 +902,7 @@ pub fn paint_frame(
                         strikethrough: None,
                     })
                     .collect();
-                let shaped = window.text_system().shape_line(
-                    seg.text.clone().into(),
-                    font_size,
-                    &runs,
-                    Some(cell_w),
-                );
+                let shaped = window.text_system().shape_line(seg.text.clone().into(), font_size, &runs, Some(cell_w));
                 let _ = shaped.paint(cell_origin(seg.col, i), line_h, TextAlign::Left, None, window, cx);
             }
         }
@@ -979,14 +919,9 @@ pub fn paint_frame(
         let c = frame.cursor_color;
         match shape {
             CursorShape::Block => window.paint_quad(fill(full, c.opacity(0.6))),
-            CursorShape::BlockHollow => {
-                window.paint_quad(gpui::outline(full, c, gpui::BorderStyle::Solid))
-            }
+            CursorShape::BlockHollow => window.paint_quad(gpui::outline(full, c, gpui::BorderStyle::Solid)),
             CursorShape::Bar => window.paint_quad(fill(Bounds::new(at, size(thick * 1.5, line_h)), c)),
-            CursorShape::Underline => window.paint_quad(fill(
-                Bounds::new(at + point(px(0.), line_h - thick * 1.5), size(cell_w, thick * 1.5)),
-                c,
-            )),
+            CursorShape::Underline => window.paint_quad(fill(Bounds::new(at + point(px(0.), line_h - thick * 1.5), size(cell_w, thick * 1.5)), c)),
         }
 
         if let Some(text) = preedit.filter(|t| !t.is_empty()) {
@@ -1005,14 +940,7 @@ pub fn paint_frame(
 
     if frame.exited {
         let text = "[process exited]";
-        let run = TextRun {
-            len: text.len(),
-            font: base,
-            color: crate::theme::c(crate::theme::t().err),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let run = TextRun { len: text.len(), font: base, color: crate::theme::c(crate::theme::t().err), background_color: None, underline: None, strikethrough: None };
         let shaped = window.text_system().shape_line(text.into(), font_size, &[run], None);
         let row = frame.lines.len().saturating_sub(1);
         let _ = shaped.paint(cell_origin(0, row), line_h, TextAlign::Left, None, window, cx);
@@ -1032,10 +960,7 @@ fn paint_blocks(seg: &Segment, origin: gpui::Point<Pixels>, cell_w: Pixels, line
         let first = text.chars().position(|c| !c.is_whitespace());
         let last = text.chars().rev().position(|c| !c.is_whitespace()).map(|p| n - p);
         if let (Some(a), Some(b)) = (first, last) {
-            window.paint_quad(fill(
-                Bounds::new(point(origin.x + cell_w * (col + a) as f32, y), size(cell_w * (b - a) as f32, h)),
-                color.opacity(0.7),
-            ));
+            window.paint_quad(fill(Bounds::new(point(origin.x + cell_w * (col + a) as f32, y), size(cell_w * (b - a) as f32, h)), color.opacity(0.7)));
         }
         col += n;
     }
@@ -1083,17 +1008,37 @@ fn map_key(name: &str) -> Option<(Key, char)> {
             let key = match c {
                 'a'..='z' => {
                     const LETTERS: [Key; 26] = [
-                        Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, Key::I,
-                        Key::J, Key::K, Key::L, Key::M, Key::N, Key::O, Key::P, Key::Q, Key::R,
-                        Key::S, Key::T, Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z,
+                        Key::A,
+                        Key::B,
+                        Key::C,
+                        Key::D,
+                        Key::E,
+                        Key::F,
+                        Key::G,
+                        Key::H,
+                        Key::I,
+                        Key::J,
+                        Key::K,
+                        Key::L,
+                        Key::M,
+                        Key::N,
+                        Key::O,
+                        Key::P,
+                        Key::Q,
+                        Key::R,
+                        Key::S,
+                        Key::T,
+                        Key::U,
+                        Key::V,
+                        Key::W,
+                        Key::X,
+                        Key::Y,
+                        Key::Z,
                     ];
                     LETTERS[(c as u8 - b'a') as usize]
                 }
                 '0'..='9' => {
-                    const DIGITS: [Key; 10] = [
-                        Key::Digit0, Key::Digit1, Key::Digit2, Key::Digit3, Key::Digit4,
-                        Key::Digit5, Key::Digit6, Key::Digit7, Key::Digit8, Key::Digit9,
-                    ];
+                    const DIGITS: [Key; 10] = [Key::Digit0, Key::Digit1, Key::Digit2, Key::Digit3, Key::Digit4, Key::Digit5, Key::Digit6, Key::Digit7, Key::Digit8, Key::Digit9];
                     DIGITS[(c as u8 - b'0') as usize]
                 }
                 // Other single characters (non-US layouts): send as text with no physical key.
@@ -1305,9 +1250,7 @@ mod bench {
         let mut screen = Vec::new();
         for r in 0..rows as usize {
             for c in 0..cols as usize {
-                screen.extend_from_slice(
-                    format!("\x1b[38;5;{}m{}", (r * 7 + c) % 256, (b'a' + (c % 26) as u8) as char).as_bytes(),
-                );
+                screen.extend_from_slice(format!("\x1b[38;5;{}m{}", (r * 7 + c) % 256, (b'a' + (c % 26) as u8) as char).as_bytes());
             }
             screen.extend_from_slice(b"\r\n");
         }
@@ -1317,12 +1260,7 @@ mod bench {
             s.feed(&screen);
         }
         let parse = t.elapsed();
-        eprintln!(
-            "vt_write: {} MB in {:?} = {:.0} MB/s",
-            bytes / 1_000_000,
-            parse,
-            bytes as f64 / 1e6 / parse.as_secs_f64()
-        );
+        eprintln!("vt_write: {} MB in {:?} = {:.0} MB/s", bytes / 1_000_000, parse, bytes as f64 / 1e6 / parse.as_secs_f64());
 
         let n = 200;
         let t = Instant::now();
@@ -1333,4 +1271,3 @@ mod bench {
         eprintln!("build_frame {cols}x{rows}: {:?} per frame", t.elapsed() / n);
     }
 }
-

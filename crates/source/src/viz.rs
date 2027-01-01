@@ -303,7 +303,12 @@ pub fn humanize_calendar(cal: &str) -> String {
 /// The trigger chip: `⚡ webhook`, `⏱ every 2h :10`, `▸ manual`.
 pub fn trigger_label(a: &Agent) -> String {
     let Some(t) = &a.trigger else { return "? trigger".into() };
-    let detail = t.on_calendar.as_deref().filter(|c| !c.is_empty()).map(humanize_calendar).or_else(|| t.extra.get("path").or_else(|| t.extra.get("event")).and_then(Value::as_str).map(String::from));
+    let detail = t
+        .on_calendar
+        .as_deref()
+        .filter(|c| !c.is_empty())
+        .map(humanize_calendar)
+        .or_else(|| t.extra.get("path").or_else(|| t.extra.get("event")).and_then(Value::as_str).map(String::from));
     match t.kind.as_str() {
         "timer" => format!("⏱ {}", detail.unwrap_or_else(|| "timer".into())),
         "webhook" => format!("⚡ {}", detail.unwrap_or_else(|| "webhook".into())),
@@ -321,9 +326,7 @@ pub fn configured_timeout(a: &Agent) -> Option<f64> {
 /// A run's timeout: the agent's declared one, else the run's deadline
 /// minus its start, else `fallback`.
 pub fn run_timeout(a: Option<&Agent>, r: &Run, fallback: f64) -> f64 {
-    a.and_then(configured_timeout)
-        .or_else(|| r.deadline_at.as_ref().and_then(|d| d.as_f64()).map(|d| d - r.started()).filter(|t| *t > 0.0))
-        .unwrap_or(fallback)
+    a.and_then(configured_timeout).or_else(|| r.deadline_at.as_ref().and_then(|d| d.as_f64()).map(|d| d - r.started()).filter(|t| *t > 0.0)).unwrap_or(fallback)
 }
 
 /// An agent's timeout: [`configured_timeout`], else what its runs'
@@ -332,10 +335,7 @@ pub fn agent_timeout(a: Option<&Agent>, runs: &[&HistoryRun]) -> f64 {
     if let Some(t) = a.and_then(configured_timeout) {
         return t;
     }
-    runs.iter()
-        .rev()
-        .find_map(|h| Some(h.deadline_at.as_ref()?.as_f64()? - h.started()).filter(|t| *t > 0.0))
-        .unwrap_or(DEFAULT_TIMEOUT)
+    runs.iter().rev().find_map(|h| Some(h.deadline_at.as_ref()?.as_f64()? - h.started()).filter(|t| *t > 0.0)).unwrap_or(DEFAULT_TIMEOUT)
 }
 
 /// The bars of the runs in the `span` seconds before `now`.
@@ -465,11 +465,13 @@ pub fn compute(m: &Model, now: f64, tz_offset: i64, seen: impl Fn(&str) -> bool)
             last.as_ref().map_or(State::Idle, |l| State::Last(l.class))
         };
         let (heat, heat_now, heat_days) = heat(&hist, now, tz_offset);
-        let next = a.extra.get("next_run_at").and_then(Value::as_f64).map(|t| format!("next {}", short((t - now).max(0.0)))).unwrap_or_else(|| match a.trigger.as_ref().map(|t| t.kind.as_str()) {
-            Some("webhook") => "on webhook".into(),
-            Some("timer") => a.trigger.as_ref().and_then(|t| t.on_calendar.clone()).map(|c| humanize_calendar(&c)).unwrap_or_else(|| "timer".into()),
-            Some(k) => k.to_string(),
-            None => String::new(),
+        let next = a.extra.get("next_run_at").and_then(Value::as_f64).map(|t| format!("next {}", short((t - now).max(0.0)))).unwrap_or_else(|| {
+            match a.trigger.as_ref().map(|t| t.kind.as_str()) {
+                Some("webhook") => "on webhook".into(),
+                Some("timer") => a.trigger.as_ref().and_then(|t| t.on_calendar.clone()).map(|c| humanize_calendar(&c)).unwrap_or_else(|| "timer".into()),
+                Some(k) => k.to_string(),
+                None => String::new(),
+            }
         });
         out.agents.push(AgentViz {
             path: a.id.clone(),
@@ -517,13 +519,16 @@ pub fn compute(m: &Model, now: f64, tz_offset: i64, seen: impl Fn(&str) -> bool)
         by.entry(key).or_default().push(i);
     }
     for ((host, _, label), idx) in by {
-        let label = if label.is_empty() { if pre.values().any(Option::is_some) { "other".to_string() } else { host.split('.').next().unwrap_or(&host).to_string() } } else { label };
+        let label =
+            if label.is_empty() { if pre.values().any(Option::is_some) { "other".to_string() } else { host.split('.').next().unwrap_or(&host).to_string() } } else { label };
         let live = idx.iter().map(|&i| out.agents[i].live.as_ref().map_or(0, |l| 1 + l.more)).sum();
         let needs = idx.iter().filter(|&&i| out.agents[i].needs.is_some()).count();
         out.clusters.push(Cluster { host, label, agents: idx, live, needs });
     }
     // Per host: the biggest clusters first, the prefixless last.
-    out.clusters.sort_by(|a, b| (&a.host, a.label == "other", std::cmp::Reverse(a.agents.len()), &a.label).cmp(&(&b.host, b.label == "other", std::cmp::Reverse(b.agents.len()), &b.label)));
+    out.clusters.sort_by(|a, b| {
+        (&a.host, a.label == "other", std::cmp::Reverse(a.agents.len()), &a.label).cmp(&(&b.host, b.label == "other", std::cmp::Reverse(b.agents.len()), &b.label))
+    });
     out
 }
 
@@ -576,7 +581,13 @@ mod tests {
     }
 
     fn agent(name: &str) -> Agent {
-        Agent { id: format!("agent/{name}"), name: name.into(), host: Some("h".into()), trigger: Some(Trigger { kind: "webhook".into(), ..Trigger::default() }), ..Agent::default() }
+        Agent {
+            id: format!("agent/{name}"),
+            name: name.into(),
+            host: Some("h".into()),
+            trigger: Some(Trigger { kind: "webhook".into(), ..Trigger::default() }),
+            ..Agent::default()
+        }
     }
 
     #[test]
@@ -640,8 +651,26 @@ mod tests {
             {"run_id": "h2", "agent": "pr-review-b", "outcome": "failed", "started_at": NOW - 7200.0, "ended_at": NOW - 7000.0, "failure_reason": "timeout", "cost_usd": 2.0},
             {"run_id": "h3", "agent": "solo", "outcome": "succeeded", "started_at": NOW - 9.0 * DAY, "ended_at": NOW - 9.0 * DAY + 10.0}
         ]}));
-        m.upsert_run(Run { id: "run/f1".into(), run_id: "f1".into(), agent: "solo".into(), outcome: "failed".into(), started_at: Some((NOW as u64 - 500).into()), ended_at: Some((NOW as u64 - 400).into()), attention: Some(AttentionInfo::default()), ..Run::default() });
-        m.upsert_run(Run { id: "run/l1".into(), run_id: "l1".into(), agent: "pr-review-a".into(), outcome: "running".into(), started_at: Some((NOW as u64 - 120).into()), deadline_at: Some((NOW as u64 + 480).into()), live: Some(Live { turn: Some(2), tool: Some("Grep".into()), ..Live::default() }), ..Run::default() });
+        m.upsert_run(Run {
+            id: "run/f1".into(),
+            run_id: "f1".into(),
+            agent: "solo".into(),
+            outcome: "failed".into(),
+            started_at: Some((NOW as u64 - 500).into()),
+            ended_at: Some((NOW as u64 - 400).into()),
+            attention: Some(AttentionInfo::default()),
+            ..Run::default()
+        });
+        m.upsert_run(Run {
+            id: "run/l1".into(),
+            run_id: "l1".into(),
+            agent: "pr-review-a".into(),
+            outcome: "running".into(),
+            started_at: Some((NOW as u64 - 120).into()),
+            deadline_at: Some((NOW as u64 + 480).into()),
+            live: Some(Live { turn: Some(2), tool: Some("Grep".into()), ..Live::default() }),
+            ..Run::default()
+        });
         let v = compute(&m, NOW, 0, |_| false);
         let a = v.agent("agent/pr-review-a").unwrap();
         assert_eq!(a.state, State::Live);

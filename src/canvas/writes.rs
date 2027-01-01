@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::Context;
@@ -217,7 +217,8 @@ impl CanvasView {
             self.quit_settle = None;
         }
         if left > 0 && since.elapsed() > Duration::from_millis(300) {
-            let line = format!("Saving your last change{} before quitting… (⌘Q again quits now and loses {})", if left == 1 { "" } else { "s" }, if left == 1 { "it" } else { "them" });
+            let line =
+                format!("Saving your last change{} before quitting… (⌘Q again quits now and loses {})", if left == 1 { "" } else { "s" }, if left == 1 { "it" } else { "them" });
             #[cfg(feature = "screenshot")]
             if self.status != line {
                 eprintln!("quit: {line}");

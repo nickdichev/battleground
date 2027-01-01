@@ -26,8 +26,8 @@ use serde_json::{Value, json};
 
 use super::CanvasView;
 use super::fleetviz::pal;
-use crate::terminal::Mono as _;
 use super::palette::Cmd;
+use crate::terminal::Mono as _;
 
 /// How long a first press stays armed.
 pub const ARM: Duration = Duration::from_secs(5);
@@ -67,7 +67,10 @@ fn new_attempt() -> String {
 
 /// A target name as deploy-control's registry allows it: `^[a-z0-9][a-z0-9-]{0,62}$`.
 pub fn valid_target(t: &str) -> bool {
-    !t.is_empty() && t.len() <= 63 && t.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    !t.is_empty()
+        && t.len() <= 63
+        && t.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// A full commit SHA, lowercased; `None` unless 40 hex digits.
@@ -140,9 +143,13 @@ impl CanvasView {
         let label = a.label;
         self.run(cx, async move { pending.within(REPLY).await }, move |v, r, _| {
             v.deploy_acts.busy.remove(&node);
-            let lost = |why: &str| format!("{label}: {why}; it may have happened{}", attempt.as_ref().map(|a| format!(" (attempt {a}); its record shows up if it did")).unwrap_or_default());
+            let lost = |why: &str| {
+                format!("{label}: {why}; it may have happened{}", attempt.as_ref().map(|a| format!(" (attempt {a}); its record shows up if it did")).unwrap_or_default())
+            };
             let line = match r {
-                Ok(reply) if reply.accepted() => format!("{label}: {}{}", reply.message, reply.extra.get("node").and_then(Value::as_str).map(|n| format!(" · {n}")).unwrap_or_default()),
+                Ok(reply) if reply.accepted() => {
+                    format!("{label}: {}{}", reply.message, reply.extra.get("node").and_then(Value::as_str).map(|n| format!(" · {n}")).unwrap_or_default())
+                }
                 Ok(reply) => {
                     let code = reply.extra.get("code").and_then(Value::as_str).map(|c| format!(" ({c})")).unwrap_or_default();
                     format!("{label} refused{code}: {}", reply.message)

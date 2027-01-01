@@ -14,10 +14,10 @@ use gpui::{AnyElement, ClipboardItem, Context, MouseButton, MouseDownEvent, div,
 
 use super::CanvasView;
 use super::fleetviz::pal;
-use crate::terminal::Mono as _;
 use super::settings::{button, c, switch};
 use super::writes;
 use crate::settings as cfg;
+use crate::terminal::Mono as _;
 
 /// How often config.kdl is looked at.
 const WATCH: Duration = Duration::from_secs(2);
@@ -204,15 +204,7 @@ impl CanvasView {
         let changes = cfg::changes();
         let managed = cfg::file().config.managed_by.is_some();
         out.push(section("CONFIG FILE".into()).into_any_element());
-        out.push(
-            div()
-                .text_size(px(11.))
-                .text_color(c(pal::dim()))
-                .mono()
-                .truncate()
-                .child(cfg::file().path.display().to_string())
-                .into_any_element(),
-        );
+        out.push(div().text_size(px(11.)).text_color(c(pal::dim())).mono().truncate().child(cfg::file().path.display().to_string()).into_any_element());
         for p in cfg::loaded().problems.iter().take(4) {
             out.push(div().text_size(px(11.)).text_color(c(crate::theme::t().warn)).child(crate::remote::clean(p)).into_any_element());
         }
@@ -227,26 +219,35 @@ impl CanvasView {
                     .pt(px(6.))
                     .text_size(px(11.))
                     .child(div().flex_1().min_w(px(120.)).text_color(c(pal::text())).child(format!("{n} changed on this computer")))
-                    .child(button("Copy as KDL").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        v.copy_changes_kdl(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    })))
-                    .when(managed, |d| {
-                        d.child(button("Update Nix config…").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                            v.update_nix_config(cx);
+                    .child(button("Copy as KDL").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.copy_changes_kdl(cx);
                             cx.stop_propagation();
                             cx.notify();
-                        })))
+                        }),
+                    ))
+                    .when(managed, |d| {
+                        d.child(button("Update Nix config…").on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                                v.update_nix_config(cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ))
                     })
-                    .child(button("Reset all").on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        cfg::set_changes(Vec::new());
-                        v.save_setting_changes(cx);
-                        v.status = "Settings: all back to config.kdl's".into();
-                        v.config_changed(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    })))
+                    .child(button("Reset all").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            cfg::set_changes(Vec::new());
+                            v.save_setting_changes(cx);
+                            v.status = "Settings: all back to config.kdl's".into();
+                            v.config_changed(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ))
                     .into_any_element(),
             );
             if !managed {
@@ -269,11 +270,14 @@ impl CanvasView {
             Kind::Toggle => {
                 let on = value == Value::Bool(true);
                 switch(on)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.set_setting(key, Some(Value::Bool(!on)), cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.set_setting(key, Some(Value::Bool(!on)), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .into_any_element()
             }
             Kind::Choice(names) => div()
@@ -292,24 +296,30 @@ impl CanvasView {
                         .cursor_pointer()
                         .when(on, |d| d.bg(c(pal::line())).text_color(c(pal::text())))
                         .when(!on, |d| d.text_color(c(pal::dim())).hover(|d| d.text_color(c(pal::text()))))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            v.set_setting(key, Some(Value::Text(name.to_string())), cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.set_setting(key, Some(Value::Text(name.to_string())), cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(*name)
                 }))
                 .into_any_element(),
             Kind::Number { .. } => {
                 let stepper = |label: &'static str, dir: f64, cx: &mut Context<Self>| {
                     let next = step(s.kind, &value, dir);
-                    button(label).when(next.is_none(), |d| d.opacity(0.4)).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        if let Some(n) = next.clone() {
-                            v.set_setting(key, Some(n), cx);
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    button(label).when(next.is_none(), |d| d.opacity(0.4)).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            if let Some(n) = next.clone() {
+                                v.set_setting(key, Some(n), cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                 };
                 div()
                     .flex()
@@ -341,11 +351,14 @@ impl CanvasView {
                     .text_color(c(pal::accent()))
                     .cursor_pointer()
                     .hover(|d| d.bg(c(pal::line())))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.set_setting(key, None, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.set_setting(key, None, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child("here · reset")
                     .into_any_element(),
             ),
@@ -362,18 +375,12 @@ impl CanvasView {
             .items_center()
             .gap(px(8.))
             .py(px(3.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().truncate().text_color(c(pal::text())).child(s.label))
-                    .child(div().truncate().text_size(px(10.5)).text_color(c(pal::faint())).child(match note {
-                        Some(n) => format!("{} · {n}", s.help),
-                        None => s.help.to_string(),
-                    })),
-            )
+            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().text_color(c(pal::text())).child(s.label)).child(
+                div().truncate().text_size(px(10.5)).text_color(c(pal::faint())).child(match note {
+                    Some(n) => format!("{} · {n}", s.help),
+                    None => s.help.to_string(),
+                }),
+            ))
             .children(badge)
             .child(control)
             .into_any_element()

@@ -8,8 +8,8 @@
 use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, State};
 use battleground_source::{NodeAddr, text};
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill,
-    point, prelude::*, px, quad, rgb, size,
+    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill, point, prelude::*,
+    px, quad, rgb, size,
 };
 
 use super::fleet::{self, FAR, Level, NEAR, level};
@@ -292,11 +292,14 @@ impl CanvasView {
             .when(open, |d| d.bg(c(pal::line())))
             .cursor_pointer()
             .hover(|d| d.text_color(c(pal::text())).bg(c(pal::line())))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                v.toggle_node_menu(id);
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    v.toggle_node_menu(id);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child("⋯")
             .into_any_element()
     }
@@ -355,7 +358,9 @@ impl CanvasView {
                     .flex_col()
                     .gap(s(4.))
                     .child(foot_row(
-                        mono(11.5, pal::run()).child(l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| if l.turn > 0 { format!("turn {} · thinking", l.turn) } else { "starting…".into() })),
+                        mono(11.5, pal::run()).child(
+                            l.tool.as_ref().map(|t| format!("▸ {t}")).unwrap_or_else(|| if l.turn > 0 { format!("turn {} · thinking", l.turn) } else { "starting…".into() }),
+                        ),
                         mono(11.5, pal::dim()).child(format!("t{} · {}", l.turn, viz::fmt_dur(elapsed))),
                     ))
                     .child(div().h(s(4.)).w_full().rounded(s(3.)).bg(c(pal::panel2())).child(div().h_full().w(px(inner * pct)).rounded(s(3.)).bg(c(bar))))
@@ -366,11 +371,11 @@ impl CanvasView {
             }
             None => {
                 let last = match &a.last {
-                    Some(l) => div()
-                        .flex()
-                        .gap(s(5.))
-                        .child(mono(11.5, 0).text_color(class_color(l.class)).child(l.class.glyph()))
-                        .child(mono(11.5, pal::dim()).child(format!("{} ago{}", viz::short(l.ago), l.duration.map(|d| format!(" · {}", viz::short(d))).unwrap_or_default()))),
+                    Some(l) => div().flex().gap(s(5.)).child(mono(11.5, 0).text_color(class_color(l.class)).child(l.class.glyph())).child(mono(11.5, pal::dim()).child(format!(
+                        "{} ago{}",
+                        viz::short(l.ago),
+                        l.duration.map(|d| format!(" · {}", viz::short(d))).unwrap_or_default()
+                    ))),
                     None => mono(11.5, pal::dim()).child("no runs"),
                 };
                 let rate = a.rate7d().map(|r| format!("7d {:.0}% · {}", r * 100., a.runs7d)).unwrap_or_else(|| "7d —".into());
@@ -407,32 +412,40 @@ impl CanvasView {
                     .child(chip(a.trigger.clone(), c(pal::dim()), 11. * k).flex_shrink_0().max_w(px(120. * k)).truncate()),
             )
             .child(div().mt(s(8.)).child(strip_canvas(a.strip24.clone(), inner, 30. * k, 5. * k)))
-            .child(div().flex().justify_between().mt(s(2.)).child(mono(10., pal::faint()).child("−24h")).child(mono(10., pal::faint()).child("−12h")).child(mono(10., pal::faint()).child("now")))
             .child(
                 div()
-                    .mt(s(6.))
-                    .cursor_pointer()
-                    .child(footer)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            // The live run, else the one that needs you, else the latest.
-                            if let Some(n) = v.fleet.nodes.get(&open).and_then(|id| v.node_index(*id)).map(|i| &v.nodes[i])
-                                && let Some(run) = v.agent_run_to_open(n)
-                            {
-                                v.open_run_and_fly(&run, cx);
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
+                    .flex()
+                    .justify_between()
+                    .mt(s(2.))
+                    .child(mono(10., pal::faint()).child("−24h"))
+                    .child(mono(10., pal::faint()).child("−12h"))
+                    .child(mono(10., pal::faint()).child("now")),
             )
+            .child(div().mt(s(6.)).cursor_pointer().child(footer).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    // The live run, else the one that needs you, else the latest.
+                    if let Some(n) = v.fleet.nodes.get(&open).and_then(|id| v.node_index(*id)).map(|i| &v.nodes[i])
+                        && let Some(run) = v.agent_run_to_open(n)
+                    {
+                        v.open_run_and_fly(&run, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            ))
             .child(
                 div()
                     .mt(s(8.))
                     .flex()
                     .gap(px(2.))
-                    .child(div().w(s(12.)).flex().flex_col().gap(px(2.)).children(a.heat_days.iter().map(|d| div().h(px(cell)).flex().items_center().mono().text_size(px((cell + 1.5).min(9.5 * k))).text_color(c(pal::faint())).child(d.to_string()))))
+                    .child(
+                        div().w(s(12.)).flex().flex_col().gap(px(2.)).children(
+                            a.heat_days
+                                .iter()
+                                .map(|d| div().h(px(cell)).flex().items_center().mono().text_size(px((cell + 1.5).min(9.5 * k))).text_color(c(pal::faint())).child(d.to_string())),
+                        ),
+                    )
                     .child(heat_canvas(a.heat.clone(), a.heat_now, cell, 2.)),
             )
     }
@@ -578,7 +591,10 @@ impl CanvasView {
 
         // Left: the title line, meta, and the trace.
         let outcome_chip = if running { chip("live", c(pal::run()), 11. * z) } else { chip(format!("{} {}", class.glyph(), class.word()), class_color(class), 11. * z) };
-        let meta = format!("{host} · {subject} · started {} · session {session}", text::time(started + self.fleet.tz_offset as f64)[11..16].to_string() + if self.fleet.tz_offset == 0 { "Z" } else { "" });
+        let meta = format!(
+            "{host} · {subject} · started {} · session {session}",
+            text::time(started + self.fleet.tz_offset as f64)[11..16].to_string() + if self.fleet.tz_offset == 0 { "Z" } else { "" }
+        );
         let row_h = 18.;
         let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. };
         let rows = ((trace_h / row_h) as usize).max(3);
@@ -636,12 +652,15 @@ impl CanvasView {
                     .justify_end()
                     .overflow_hidden()
                     .child(div().absolute().left(u(4.5)).top_0().bottom_0().w(px(1.)).bg(c(pal::line())))
-                    .when(shown.is_empty(), |d| d.child(mono(12., pal::faint()).child(if self.fleet.models.get(&addr.source).is_some_and(|m| m.trace_of(&r.id).is_none()) { "no events yet" } else { "" })))
+                    .when(shown.is_empty(), |d| {
+                        d.child(mono(12., pal::faint()).child(if self.fleet.models.get(&addr.source).is_some_and(|m| m.trace_of(&r.id).is_none()) { "no events yet" } else { "" }))
+                    })
                     .children(trace_rows),
             );
 
         // Right: meters, actions, the command, the note.
-        let meter = |k: &str, v: AnyElement| div().flex_1().min_w_0().bg(c(pal::panel2())).rounded(u(8.)).px(u(10.)).py(u(7.)).child(mono(10.5, pal::dim()).child(k.to_string())).child(v);
+        let meter =
+            |k: &str, v: AnyElement| div().flex_1().min_w_0().bg(c(pal::panel2())).rounded(u(8.)).px(u(10.)).py(u(7.)).child(mono(10.5, pal::dim()).child(k.to_string())).child(v);
         let big = move |t: String, col: Hsla| div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(17. * z)).text_color(col).whitespace_nowrap().child(t);
         let bar_col = if pct > 0.8 { pal::timeout() } else { pal::run() };
         let elapsed_meter = div()
@@ -724,14 +743,24 @@ impl CanvasView {
         }
         let cmd = format!("bgr action {}:run/{} step_in --open", addr.source, r.id.trim_start_matches("run/"));
         let spawn = self.fleet.last_spawn.get(&id).cloned();
-        let mut term_lines: Vec<AnyElement> = vec![div().flex().gap(u(7.)).child(mono(11.5, pal::ok()).child("$")).child(mono(11.5, pal::text()).whitespace_normal().flex_1().min_w_0().child(cmd)).into_any_element()];
+        let mut term_lines: Vec<AnyElement> = vec![
+            div().flex().gap(u(7.)).child(mono(11.5, pal::ok()).child("$")).child(mono(11.5, pal::text()).whitespace_normal().flex_1().min_w_0().child(cmd)).into_any_element(),
+        ];
         match (&held, &spawn) {
             // In full, wrapped: it is what "Run here" runs.
-            (Some(argv), _) => term_lines.push(mono(11.5, pal::timeout()).whitespace_normal().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element()),
-            (None, Some(s)) => term_lines.push(mono(11.5, pal::dim()).whitespace_normal().child(crate::remote::clean(&format!("→ {} -- {}", if s.host.is_empty() { "local" } else { &s.host }, battleground_source::text::command(&s.argv)))).into_any_element()),
+            (Some(argv), _) => {
+                term_lines.push(mono(11.5, pal::timeout()).whitespace_normal().child(crate::remote::clean(&format!("would run on this computer: {argv}"))).into_any_element())
+            }
+            (None, Some(s)) => term_lines.push(
+                mono(11.5, pal::dim())
+                    .whitespace_normal()
+                    .child(crate::remote::clean(&format!("→ {} -- {}", if s.host.is_empty() { "local" } else { &s.host }, battleground_source::text::command(&s.argv))))
+                    .into_any_element(),
+            ),
             (None, None) => {
                 term_lines.push(mono(11.5, pal::dim()).truncate().child(crate::remote::clean(&format!("→ {host} -- agent-{}-interactive", r.agent))).into_any_element());
-                term_lines.push(mono(11.5, pal::dim()).truncate().child(crate::remote::clean(&format!("    --resume {session}   (the reply names the exact argv)"))).into_any_element());
+                term_lines
+                    .push(mono(11.5, pal::dim()).truncate().child(crate::remote::clean(&format!("    --resume {session}   (the reply names the exact argv)"))).into_any_element());
             }
         }
         let is_held = held.is_some();
@@ -744,25 +773,46 @@ impl CanvasView {
             // A held command needs the room: it must be readable in full.
             .when(!is_held, |d| {
                 d.child(elapsed_meter)
-                .child(div().flex().gap(u(8.)).child(meter("turns", big(turns.to_string(), c(pal::text())).into_any_element())).child(meter("tool calls", big(tools, c(pal::text())).into_any_element())))
-                .child(div().flex().gap(u(8.)).child(meter("tokens in / out", tokens.into_any_element())).child(meter("cost", big(cost.map(|c| format!("${c:.3}")).unwrap_or_else(|| "—".into()), c(pal::text())).into_any_element())))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(8.))
+                            .child(meter("turns", big(turns.to_string(), c(pal::text())).into_any_element()))
+                            .child(meter("tool calls", big(tools, c(pal::text())).into_any_element())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(u(8.))
+                            .child(meter("tokens in / out", tokens.into_any_element()))
+                            .child(meter("cost", big(cost.map(|c| format!("${c:.3}")).unwrap_or_else(|| "—".into()), c(pal::text())).into_any_element())),
+                    )
             })
             .child(div().mt(u(2.)).flex().gap(u(8.)).children(acts))
             .when(!held_acts.is_empty(), |d| d.child(div().flex().items_center().gap(u(8.)).child(mono(11., pal::timeout()).child("not on an hc machine:")).children(held_acts)))
-            .child(div().flex_none().bg(c(pal::term())).border_1().border_color(c(pal::line())).rounded(u(8.)).px(u(11.)).py(u(8.)).flex().flex_col().gap(u(3.)).overflow_hidden().children(term_lines))
-            .child(div().mono().text_size(px(10.5 * z)).text_color(c(pal::faint())).child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."));
-        div()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .bg(c(pal::panel()))
-            .p(u(14.))
-            .flex()
-            .gap(u(16.))
-            .overflow_hidden()
-            .child(left)
-            .child(right)
-            .into_any_element()
+            .child(
+                div()
+                    .flex_none()
+                    .bg(c(pal::term()))
+                    .border_1()
+                    .border_color(c(pal::line()))
+                    .rounded(u(8.))
+                    .px(u(11.))
+                    .py(u(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(u(3.))
+                    .overflow_hidden()
+                    .children(term_lines),
+            )
+            .child(
+                div()
+                    .mono()
+                    .text_size(px(10.5 * z))
+                    .text_color(c(pal::faint()))
+                    .child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."),
+            );
+        div().flex_1().w_full().min_h_0().bg(c(pal::panel())).p(u(14.)).flex().gap(u(16.)).overflow_hidden().child(left).child(right).into_any_element()
     }
 
     /// The HUD docked at the top of the window, on the canvases it is on
@@ -989,7 +1039,13 @@ impl CanvasView {
                             .mono()
                             .text_size(px(12.))
                             .child(dot(State::NeedsYou, 9.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::text())).truncate().child(t.head.clone().unwrap_or_else(|| format!("{} {}", t.agent, t.class.word()))))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(pal::text()))
+                                    .truncate()
+                                    .child(t.head.clone().unwrap_or_else(|| format!("{} {}", t.agent, t.class.word()))),
+                            )
                             .child(div().flex_none().text_color(c(pal::faint())).child(if ago < 5 { "just now".to_string() } else { format!("{ago}s ago") })),
                     )
                     .child(div().mt(px(3.)).mb(px(8.)).mono().text_size(px(11.)).text_color(c(pal::dim())).truncate().child(crate::remote::clean(&t.line)))
@@ -1017,35 +1073,37 @@ impl CanvasView {
                                 )),
                         )
                     })
-                    .when(t.run.kind() == "run", |el| el.child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .child(btn("Step in", true).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                    v.step_in_run(&a, cx);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(btn("Open run", false).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                    v.open_run_and_fly(&b, cx);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(btn("Dismiss", false).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                    v.dismiss_toast(&d);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )),
-                    ))
+                    .when(t.run.kind() == "run", |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(btn("Step in", true).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.step_in_run(&a, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(btn("Open run", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.open_run_and_fly(&b, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(btn("Dismiss", false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        v.dismiss_toast(&d);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();

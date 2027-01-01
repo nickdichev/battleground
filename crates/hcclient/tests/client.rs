@@ -366,8 +366,7 @@ fn sessions_on_the_local_core() {
     assert!(matches!(within(T, client.get(&Addr::local("t99"))), Err(Error::NotFound { .. })));
 
     // An exit code, and a stream that ends on its own.
-    let info =
-        within(T, client.create(&Spec { argv: vec!["sh".into(), "-c".into(), "read x; exit 7".into()], size: Some((80, 24)), ..Spec::default() })).unwrap();
+    let info = within(T, client.create(&Spec { argv: vec!["sh".into(), "-c".into(), "read x; exit 7".into()], size: Some((80, 24)), ..Spec::default() })).unwrap();
     let t2 = within(T, client.attach(&info.addr, 80, 24)).unwrap();
     t2.input(b"go\r").unwrap();
     let Output::Ended(exit) = next_signal(&t2, T) else { panic!("not ended") };
@@ -467,12 +466,7 @@ fn a_machine_through_the_local_core() {
     // The line drops.
     let cut = Instant::now();
     b.cut();
-    expect(
-        &sub,
-        Duration::from_secs(5),
-        "b unreachable",
-        |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. })),
-    );
+    expect(&sub, Duration::from_secs(5), "b unreachable", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. })));
     let noticed = cut.elapsed();
     eprintln!("drop noticed after {noticed:?}");
     assert!(noticed < Duration::from_secs(4), "{noticed:?}");
@@ -882,7 +876,14 @@ fn a_silent_line_is_noticed() {
 /// Typing into `term` every 100 ms until `deadline`, while `calls` keeps
 /// calls about b coming and going, from `froze`. Returns when b was shown
 /// silent (`None`: never), and panics on a `LinkBack` or b shown usable.
-fn frozen_with_calls(p: &Pair, term: &Terminal, froze: Instant, deadline: Duration, watch: Duration, calls: impl FnOnce(Client, Arc<AtomicBool>) + Send + 'static) -> Option<Duration> {
+fn frozen_with_calls(
+    p: &Pair,
+    term: &Terminal,
+    froze: Instant,
+    deadline: Duration,
+    watch: Duration,
+    calls: impl FnOnce(Client, Arc<AtomicBool>) + Send + 'static,
+) -> Option<Duration> {
     let stop = Arc::new(AtomicBool::new(false));
     let caller = {
         let (client, stop) = (p.client.clone(), stop.clone());
@@ -1162,7 +1163,15 @@ fn parents_turns_and_reports() {
     let sh = |line: &str| vec!["sh".to_string(), "-c".to_string(), line.to_string()];
 
     // A program that reports by OSC 7501: working, then done (turn 1).
-    let parent = within(T, client.create(&Spec { argv: sh("printf '\\033]7501;state=working:app=x\\007'; read go; printf '\\033]7501;state=done:app=x\\007'; exec cat"), size: Some((80, 24)), ..Spec::default() })).unwrap();
+    let parent = within(
+        T,
+        client.create(&Spec {
+            argv: sh("printf '\\033]7501;state=working:app=x\\007'; read go; printf '\\033]7501;state=done:app=x\\007'; exec cat"),
+            size: Some((80, 24)),
+            ..Spec::default()
+        }),
+    )
+    .unwrap();
     assert_eq!(parent.parent, None);
     until(T, "reported", || within(T, client.get(&parent.addr)).unwrap().reported);
     assert_eq!(within(T, client.get(&parent.addr)).unwrap().turn, 0);

@@ -80,7 +80,20 @@ pub fn refresh(i: &mut Item, actor: DeskActor) {
 }
 
 #[allow(clippy::too_many_arguments, reason = "a fixture written as one call")]
-fn item(id: &str, title: &str, urgency: &str, blocks_orch: bool, deadline_in: Option<f64>, age: f64, question: &str, options: &[(&str, Option<&str>)], recommended: usize, reason: &str, why: &str, blocks: &str) -> Item {
+fn item(
+    id: &str,
+    title: &str,
+    urgency: &str,
+    blocks_orch: bool,
+    deadline_in: Option<f64>,
+    age: f64,
+    question: &str,
+    options: &[(&str, Option<&str>)],
+    recommended: usize,
+    reason: &str,
+    why: &str,
+    blocks: &str,
+) -> Item {
     let t = now();
     Item {
         id: format!("item/{id}"),
@@ -95,7 +108,11 @@ fn item(id: &str, title: &str, urgency: &str, blocks_orch: bool, deadline_in: Op
         blocks_orchestrator: blocks_orch,
         deadline: deadline_in.map(|d| ((t + d).floor() as u64).into()),
         question: question.into(),
-        options: options.iter().enumerate().map(|(k, (l, d))| ItemOption { label: (*l).into(), detail: d.map(String::from), recommended: k == recommended, ..ItemOption::default() }).collect(),
+        options: options
+            .iter()
+            .enumerate()
+            .map(|(k, (l, d))| ItemOption { label: (*l).into(), detail: d.map(String::from), recommended: k == recommended, ..ItemOption::default() })
+            .collect(),
         recommended: options.get(recommended).map(|(l, _)| (*l).into()),
         recommendation_reason: reason.into(),
         why: why.into(),
@@ -119,7 +136,11 @@ pub fn desk_items() -> Vec<Item> {
             Some(14. * 60.),
             25. * 60.,
             "The migration can drop `legacy_invoices` (no reads in 90 days) or keep it read-only for another quarter. Which?",
-            &[("Drop it", Some("frees 41 GB; restore from the nightly backup if needed")), ("Keep read-only", Some("rename to legacy_invoices_ro, revoke writes")), ("Ask finance first", None)],
+            &[
+                ("Drop it", Some("frees 41 GB; restore from the nightly backup if needed")),
+                ("Keep read-only", Some("rename to legacy_invoices_ro, revoke writes")),
+                ("Ask finance first", None),
+            ],
             1,
             "Finance's year-end close may still read it; read-only costs nothing.",
             "The schema cleanup PR is waiting on this.",
@@ -170,7 +191,13 @@ pub fn desk_items() -> Vec<Item> {
     );
     back.state = "sent_back".into();
     back.deadline_remaining_s = None;
-    back.messages = vec![ItemMessage { kind: "question".into(), author: OWNER.into(), body: "Which runs flaked? Link them.".into(), at: Some(((now() - 3600.).floor() as u64).into()), ..ItemMessage::default() }];
+    back.messages = vec![ItemMessage {
+        kind: "question".into(),
+        author: OWNER.into(),
+        body: "Which runs flaked? Link them.".into(),
+        at: Some(((now() - 3600.).floor() as u64).into()),
+        ..ItemMessage::default()
+    }];
     v.push(back);
     v[0].links = vec![
         ItemLink { key: "pr".into(), value: "https://github.com/example/app/pull/812".into(), href: Some("https://github.com/example/app/pull/812".into()), ..ItemLink::default() },
@@ -193,8 +220,18 @@ pub fn desk_model(items: Vec<Item>, actor: DeskActor) -> Model {
 /// A new item for the demo to file while it plays.
 pub fn filed_item(k: u64) -> Item {
     let questions = [
-        ("Ship the feature flag to 10% today?", "normal", "Error rates on the canary are flat for 2 h. Go to 10%, or hold until Monday?", &[("Go to 10%", None), ("Hold until Monday", None)][..]),
-        ("Rotate the staging API keys now?", "urgent", "A key showed up in a CI log (masked, but in the raw artifact). Rotate now, or after the release at 16:00?", &[("Rotate now", Some("breaks 2 preview envs for ~10 min")), ("After the release", None)][..]),
+        (
+            "Ship the feature flag to 10% today?",
+            "normal",
+            "Error rates on the canary are flat for 2 h. Go to 10%, or hold until Monday?",
+            &[("Go to 10%", None), ("Hold until Monday", None)][..],
+        ),
+        (
+            "Rotate the staging API keys now?",
+            "urgent",
+            "A key showed up in a CI log (masked, but in the raw artifact). Rotate now, or after the release at 16:00?",
+            &[("Rotate now", Some("breaks 2 preview envs for ~10 min")), ("After the release", None)][..],
+        ),
         ("Bump the Node base image?", "low", "node:22.12 → 22.14. No breaking changes in the notes.", &[("Bump", None), ("Wait for the next sprint", None)][..]),
     ];
     let (title, urgency, q, opts) = questions[(k as usize) % questions.len()];
@@ -238,7 +275,14 @@ pub fn act(m: &Model, actor: DeskActor, node: &str, action: &str, args: &Value) 
             if n.state == "sent_back" && !matches!(form, "close_stale" | "decide_yourself") {
                 return Ok((reply("refused", "a sent-back item takes only close_stale or decide_yourself"), None));
             }
-            let ans = |form: &str, option: Option<String>, text: Option<String>| ItemAnswer { form: form.into(), option, text, by: Some(OWNER.into()), at: Some((now().floor() as u64).into()), ..ItemAnswer::default() };
+            let ans = |form: &str, option: Option<String>, text: Option<String>| ItemAnswer {
+                form: form.into(),
+                option,
+                text,
+                by: Some(OWNER.into()),
+                at: Some((now().floor() as u64).into()),
+                ..ItemAnswer::default()
+            };
             match form {
                 "accept_recommendation" => {
                     n.state = "answered".into();
@@ -266,7 +310,13 @@ pub fn act(m: &Model, actor: DeskActor, node: &str, action: &str, args: &Value) 
                         n.deadline_remaining_s = Some(((d - now()).max(0.).floor() as u64).into());
                         n.deadline = None;
                     }
-                    n.messages.push(ItemMessage { kind: "question".into(), author: OWNER.into(), body: q.into(), at: Some((now().floor() as u64).into()), ..ItemMessage::default() });
+                    n.messages.push(ItemMessage {
+                        kind: "question".into(),
+                        author: OWNER.into(),
+                        body: q.into(),
+                        at: Some((now().floor() as u64).into()),
+                        ..ItemMessage::default()
+                    });
                     "sent back to the agent".to_string()
                 }
                 "close_stale" => {
@@ -320,7 +370,13 @@ pub fn play_desk(state: crate::fake::FakeState, every: std::time::Duration) {
                     if let Some(left) = i.deadline_remaining_s.take().and_then(|l| l.as_f64()) {
                         i.deadline = Some(((now() + left).floor() as u64).into());
                     }
-                    i.messages.push(ItemMessage { kind: "reply".into(), author: i.filer.clone(), body: "Looked again: the recommendation stands; details are in the linked PR.".into(), at: Some((now().floor() as u64).into()), ..ItemMessage::default() });
+                    i.messages.push(ItemMessage {
+                        kind: "reply".into(),
+                        author: i.filer.clone(),
+                        body: "Looked again: the recommendation stands; details are in the linked PR.".into(),
+                        at: Some((now().floor() as u64).into()),
+                        ..ItemMessage::default()
+                    });
                     eprintln!("bg-fake-fleet: {} replied to, back with its owner", i.id);
                     state.push_item(i);
                 }

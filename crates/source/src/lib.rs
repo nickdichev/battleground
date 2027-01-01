@@ -75,7 +75,9 @@ pub enum Status {
     /// Joined: the model holds a snapshot.
     Connected,
     /// The line is down (and being retried): why.
-    Down { reason: String },
+    Down {
+        reason: String,
+    },
 }
 
 impl Status {
@@ -107,7 +109,10 @@ pub enum Update {
     /// took no job): its path, `run/<id>`.
     RunRemoved(String),
     /// An event on run `run` (`run/<id>`).
-    Event { run: String, event: Event },
+    Event {
+        run: String,
+        event: Event,
+    },
     /// The `history` reply came (or was refused): see `Model::history_state`.
     History,
 }
@@ -313,7 +318,9 @@ impl StaticSource {
             model: Mutex::new(model),
             status: Mutex::new(Status::Connected),
             subs: Mutex::new(Vec::new()),
-            actions: Arc::new(|_, path, action, _| Ok(ActionReply { status: "refused".into(), message: format!("{action} on {path}: control disabled"), ..ActionReply::default() })),
+            actions: Arc::new(|_, path, action, _| {
+                Ok(ActionReply { status: "refused".into(), message: format!("{action} on {path}: control disabled"), ..ActionReply::default() })
+            }),
         }
     }
 

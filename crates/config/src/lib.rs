@@ -212,13 +212,8 @@ pub struct Font {
 }
 
 /// Nerd Font families tried by default for the icons `ls`/prompt tools print.
-pub const DEFAULT_FONT_FALLBACKS: &[&str] = &[
-    "Symbols Nerd Font Mono",
-    "FiraCode Nerd Font Mono",
-    "JetBrainsMono Nerd Font Mono",
-    "MesloLGS Nerd Font Mono",
-    "Hack Nerd Font Mono",
-];
+pub const DEFAULT_FONT_FALLBACKS: &[&str] =
+    &["Symbols Nerd Font Mono", "FiraCode Nerd Font Mono", "JetBrainsMono Nerd Font Mono", "MesloLGS Nerd Font Mono", "Hack Nerd Font Mono"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Browser {
@@ -247,12 +242,7 @@ pub struct Host {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            font: Font {
-                family: "Menlo".into(),
-                size: 13.0,
-                line_height: 1.3,
-                fallbacks: DEFAULT_FONT_FALLBACKS.iter().map(|f| f.to_string()).collect(),
-            },
+            font: Font { family: "Menlo".into(), size: 13.0, line_height: 1.3, fallbacks: DEFAULT_FONT_FALLBACKS.iter().map(|f| f.to_string()).collect() },
             padding: 6.0,
             scrollback: 10_000,
             shell: None,
@@ -344,9 +334,7 @@ pub fn path_from(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     if let Some(p) = var("BG_CONFIG") {
         return p.into();
     }
-    let base = var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        var("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".config")
-    });
+    let base = var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| var("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".config"));
     base.join("battleground/config.kdl")
 }
 
@@ -502,7 +490,9 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                     _ if token_in.as_deref().is_some_and(|t| t != "header" && t != "query") => Some("token-in= is \"query\" (the default) or \"header\""),
                     _ if token_in.is_some() && token_env.is_none() => Some("token-in= goes with token-env="),
                     (Some(u), true) if !u.starts_with("ws://") && !u.starts_with("wss://") => Some("url= should start with ws:// (or wss://)"),
-                    _ if topic.as_deref().is_some_and(|t| !SOURCE_TOPICS.contains(&t)) => Some("topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)"),
+                    _ if topic.as_deref().is_some_and(|t| !SOURCE_TOPICS.contains(&t)) => {
+                        Some("topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)")
+                    }
                     _ => None,
                 };
                 if let Some(msg) = problem {
@@ -706,7 +696,17 @@ source "deploy" url="wss://deploy.example/deploy/socket/websocket" topic="deploy
 "#,
         );
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(c.sources[0], SourceEntry { name: "portal".into(), url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()), token_env: Some("BG_PORTAL_TOKEN".into()), command: Vec::new(), topic: None, token_header: false });
+        assert_eq!(
+            c.sources[0],
+            SourceEntry {
+                name: "portal".into(),
+                url: Some("ws://127.0.0.1:4000/fleet/socket/websocket".into()),
+                token_env: Some("BG_PORTAL_TOKEN".into()),
+                command: Vec::new(),
+                topic: None,
+                token_header: false
+            }
+        );
         assert_eq!(c.sources[1].command, ["bg-fake-fleet", "--stdio", "--play"]);
         assert_eq!((c.sources[0].topic(), c.sources[2].topic(), c.sources[3].topic()), ("fleet", "queue", "deploys"));
         assert!(c.sources[3].token_header);
@@ -775,10 +775,7 @@ host "nas" port="22"
         );
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(c.hosts[0], Host { name: "mini".into(), ..Host::default() });
-        assert_eq!(
-            c.hosts[1],
-            Host { name: "box".into(), target: Some("me@box".into()), port: Some(2222), session: Some("bg".into()), service: Some("~/bin/hc connect".into()) }
-        );
+        assert_eq!(c.hosts[1], Host { name: "box".into(), target: Some("me@box".into()), port: Some(2222), session: Some("bg".into()), service: Some("~/bin/hc connect".into()) });
         assert_eq!(c.hosts[2].port, Some(22));
 
         let (c, problems) = parse("host \"a\" transport=\"ssh\" id=\"x\"\nhost \"b\" port=70000\nhost \"f\" transport=5 bogus=1\n");

@@ -44,7 +44,13 @@ impl Frame {
 
     /// A reply to `to` (for servers and fakes).
     pub fn reply_to(to: &Frame, status: &str, response: Value) -> Frame {
-        Frame { join_ref: to.join_ref.clone(), r#ref: to.r#ref.clone(), topic: to.topic.clone(), event: "phx_reply".into(), payload: json!({"status": status, "response": response}) }
+        Frame {
+            join_ref: to.join_ref.clone(),
+            r#ref: to.r#ref.clone(),
+            topic: to.topic.clone(),
+            event: "phx_reply".into(),
+            payload: json!({"status": status, "response": response}),
+        }
     }
 }
 

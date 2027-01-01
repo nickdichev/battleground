@@ -189,7 +189,9 @@ pub struct Cores {
 pub enum Reach {
     Usable,
     /// Not connected (`silent`: the client's probe, not hc).
-    Unreachable { silent: bool },
+    Unreachable {
+        silent: bool,
+    },
     TooOld,
     NotAdded,
     DuplicateCoreId,
@@ -300,7 +302,24 @@ mod tests {
 
     #[test]
     fn node_keys_round_trip() {
-        for k in ["t/abc/t7", "c/abc/3", "c/abc/0", "s/portal/agent/x", "s/portal/fleet", "s/portal", "s//fleet", "s/p/a//b", "x/abc", "t/abc", "t//t7", "c/abc/x", "c/abc/03", "t/a/b/c", "", "unit/1"] {
+        for k in [
+            "t/abc/t7",
+            "c/abc/3",
+            "c/abc/0",
+            "s/portal/agent/x",
+            "s/portal/fleet",
+            "s/portal",
+            "s//fleet",
+            "s/p/a//b",
+            "x/abc",
+            "t/abc",
+            "t//t7",
+            "c/abc/x",
+            "c/abc/03",
+            "t/a/b/c",
+            "",
+            "unit/1",
+        ] {
             assert_eq!(NodeRef::parse(k).key(), k);
         }
         assert_eq!(NodeRef::parse("t/abc/t7"), NodeRef::terminal("abc", "t7"));

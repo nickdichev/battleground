@@ -40,11 +40,7 @@ pub struct SideOrder(HashMap<String, Vec<String>>);
 impl SideOrder {
     pub fn from_view(view: &Value) -> Option<Self> {
         let m = view.get(VIEW_KEY)?.as_object()?;
-        Some(Self(
-            m.iter()
-                .filter_map(|(k, v)| Some((k.clone(), v.as_array()?.iter().filter_map(Value::as_str).map(String::from).collect())))
-                .collect(),
-        ))
+        Some(Self(m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_array()?.iter().filter_map(Value::as_str).map(String::from).collect()))).collect()))
     }
 
     pub fn to_json(&self) -> Value {
@@ -212,8 +208,8 @@ impl CanvasView {
             _ => true,
         };
         let over = target.clone();
-        row.drag_over::<SideDrag>(move |s, d, _, _| if d.scope == over.scope || (takes && lands_on(&d.carry, &over.carry)) { s.bg(rgb(theme::t().border)) } else { s })
-            .on_drop(cx.listener(move |v, d: &SideDrag, _, cx| {
+        row.drag_over::<SideDrag>(move |s, d, _, _| if d.scope == over.scope || (takes && lands_on(&d.carry, &over.carry)) { s.bg(rgb(theme::t().border)) } else { s }).on_drop(
+            cx.listener(move |v, d: &SideDrag, _, cx| {
                 if d.scope == target.scope {
                     if v.side_order.moved(d.list, &target.shown, &d.key, &target.key) {
                         v.side_order_changed(d.list, cx);
@@ -222,7 +218,8 @@ impl CanvasView {
                     v.side_carry(d.carry.clone(), target.carry.clone(), cx);
                 }
                 cx.notify();
-            }))
+            }),
+        )
     }
 
     /// A row of another level dropped on `on`.

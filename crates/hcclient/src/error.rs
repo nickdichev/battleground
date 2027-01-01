@@ -167,10 +167,7 @@ impl fmt::Display for Error {
                 Ok(())
             }
             Error::MachineTooOld { machine, version, minimum } if Version::parse(version).is_none() => {
-                write!(
-                    f,
-                    "{machine} reports no hc version this client can read ({version:?}); Battleground needs {minimum} or newer (hc machine update {machine})"
-                )
+                write!(f, "{machine} reports no hc version this client can read ({version:?}); Battleground needs {minimum} or newer (hc machine update {machine})")
             }
             Error::MachineTooOld { machine, version, minimum } => {
                 write!(f, "{machine} runs hc {version}; Battleground needs {minimum} or newer (hc machine update {machine})")

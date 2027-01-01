@@ -433,8 +433,14 @@ fn attention_status_and_declarations() {
     let c = Core::new("attn", hc);
 
     // OSC 7501 status from the program (hc parses it).
-    let osc = c.spawn(&["--name", "osc", "--", "/bin/sh", "-c",
-        "printf '\\033]7501;state=working:app=x\\007'; sleep 0.3; printf '\\033]7501;state=blocked:app=x:kind=permission:msg=QWxsb3c/\\007'; exec cat"]);
+    let osc = c.spawn(&[
+        "--name",
+        "osc",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '\\033]7501;state=working:app=x\\007'; sleep 0.3; printf '\\033]7501;state=blocked:app=x:kind=permission:msg=QWxsb3c/\\007'; exec cat",
+    ]);
     let got = c.json(&["wait", &osc, "--until", "blocked", "--timeout", "10"]);
     let a = &got["attention"];
     assert_eq!((a["kind"].as_str(), a["message"].as_str(), a["signal"].as_str()), (Some("permission"), Some("Allow?"), Some("program_status")), "{got:#}");
@@ -596,7 +602,18 @@ fn nothing_is_typed_into_a_blocked_agent() {
     // `spawn --type` into a program that opens with a dialog (a
     // folder-trust prompt, by its OSC 7501): not typed, the id still
     // printed, and one line saying so.
-    let out = c.run(&["spawn", "--name", "trust", "--type", "-p", "do-the-task", "--", "/bin/sh", "-c", "printf '\\033]7501;state=blocked:app=x:kind=permission\\007'; echo 'Trust this folder?'; exec cat"]);
+    let out = c.run(&[
+        "spawn",
+        "--name",
+        "trust",
+        "--type",
+        "-p",
+        "do-the-task",
+        "--",
+        "/bin/sh",
+        "-c",
+        "printf '\\033]7501;state=blocked:app=x:kind=permission\\007'; echo 'Trust this folder?'; exec cat",
+    ]);
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
     let id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["id"].as_str().unwrap().to_string();
     assert!(err(&out).contains("is blocked") && err(&out).contains("wasn't typed"), "{}", err(&out));
@@ -646,7 +663,9 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     std::fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(&newer, dir.join("claude")).unwrap();
     let ag3 = c.spawn(&["--name", "ag3", "--", dir.join("claude").to_str().unwrap()]);
-    wait_for("the spinner, by its own status", || c.bgr(&["read", "ag3"]).contains("spin") && c.attention(&ag3)["signal"] == "program_status" && c.attention(&ag3)["state"] == "working");
+    wait_for("the spinner, by its own status", || {
+        c.bgr(&["read", "ag3"]).contains("spin") && c.attention(&ag3)["signal"] == "program_status" && c.attention(&ag3)["state"] == "working"
+    });
     let sent = c.json(&["mail", "send", "ag3", "approve-me-too", "--via", "inject"]);
     assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
     wait_for("the dialog", || c.bgr(&["read", "ag3"]).contains("Approve it?") && c.attention(&ag3)["state"] == "blocked");
@@ -673,7 +692,13 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     std::os::unix::fs::symlink(&plain, dir.join("claude")).unwrap();
     let ag4 = c.spawn(&["--name", "ag4", "--", dir.join("claude").to_str().unwrap()]);
     wait_for("the work", || c.bgr(&["read", "ag4"]).contains("work") && c.attention(&ag4)["state"] == "working");
-    let send = c.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(["mail", "send", "ag4", "after-the-turn", "--via", "inject"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let send = c
+        .isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr")))
+        .args(["mail", "send", "ag4", "after-the-turn", "--via", "inject"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     std::thread::sleep(Duration::from_secs(1));
     std::fs::write(c.dir.join("end-turn"), "").unwrap();
     let out = send.wait_with_output().unwrap();
@@ -1118,7 +1143,14 @@ fn a_turn_that_starts_during_a_send_is_not_typed_into() {
     let hold = a.dir.join("hold");
     std::fs::write(&hold, "").unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
-    let send = a.isolate(&mut cmd).env("BGR_TEST_HOLD", &hold).args(["--host", "b", "mail", "send", "ag", "MSG-ag", "--via", "inject"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let send = a
+        .isolate(&mut cmd)
+        .env("BGR_TEST_HOLD", &hold)
+        .args(["--host", "b", "mail", "send", "ag", "MSG-ag", "--via", "inject"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     // Listed (done) and written to its inbox; now it starts a turn.
     wait_for("the send held before its re-read", || hold.with_extension("at").exists());
     std::fs::write(b.dir.join("go"), "").unwrap();

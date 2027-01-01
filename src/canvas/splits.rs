@@ -362,9 +362,7 @@ impl CanvasView {
         let Some(s) = &self.split else { return Value::Null };
         // Where the keyboard is, not which split's fields are swapped in now.
         let (dir, ratio, second) = (s.dir, s.ratio, s.keyboard_second);
-        let (project, camera, sidebar, minimap) = self
-            .on_pane(true, |v| (v.project.as_ref().map(projects::key_str), v.camera, v.show_sidebar, v.show_minimap))
-            .unwrap_or_default();
+        let (project, camera, sidebar, minimap) = self.on_pane(true, |v| (v.project.as_ref().map(projects::key_str), v.camera, v.show_sidebar, v.show_minimap)).unwrap_or_default();
         json!({
             "dir": dir.name(),
             "ratio": ratio,
@@ -426,11 +424,14 @@ impl CanvasView {
                 .w(px(grab.size.0))
                 .h(px(grab.size.1))
                 .cursor(if row { CursorStyle::ResizeLeftRight } else { CursorStyle::ResizeUpDown })
-                .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                    v.drag = Some(super::Drag::Divider);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.drag = Some(super::Drag::Divider);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(line)
                 .into_any_element(),
         )
