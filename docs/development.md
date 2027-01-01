@@ -67,8 +67,8 @@ hc server stop                            # with the same environment, when done
 ```
 
 `cargo test` is safe without this: every integration test builds its own
-isolated core and overrides the environment itself (`Core::isolate` in
-`crates/cli/tests/cli.rs`, `crates/state/tests/common/mod.rs`). The app and
+isolated core and overrides the environment itself (`testkit::isolate` in
+`crates/testkit`). The app and
 `bgr` run by hand are not.
 
 Read-only `bgr` commands are safe on the real core: `guide`, `--help`,
