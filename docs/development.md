@@ -12,8 +12,8 @@ provides Rust 1.100.1 (rustc, cargo, clippy, rustfmt, rust-analyzer), Zig
 in `nix/herdr-core.nix` (0.1.23, the release tarball; also the flake's
 `herdr-core` package). It sets two variables:
 
-- `BG_REQUIRE_HC=1`: a test that needs `hc`, `python3` or `script` and does not
-  find it fails instead of skipping.
+- `BG_REQUIRE_HC=1` (any value but empty or `0` counts): a test that needs
+  `hc`, `python3` or `script` and does not find it fails instead of skipping.
 - `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`, see below.
 
 Outside the dev shell, `hc` and `herdr-core` must come from your own profile
@@ -137,7 +137,7 @@ written to rustfmt's defaults: `cargo fmt` rewrites every file (about 3,100
 hunks). Match the surrounding style by hand.
 
 Integration tests **skip and pass** when `hc` (or for some, `python3` or
-`script`) is missing, unless `BG_REQUIRE_HC` is set: then the skip is a
+`script`) is missing, unless `BG_REQUIRE_HC` is on (non-empty and not `0`): then the skip is a
 failure. The dev shell sets it and provides `hc`. In a shell that does not
 (an agent's cached shell from before 2.3, or your own), a green run does not
 prove they ran; look for `skipped:` lines in the output, or set
@@ -167,10 +167,13 @@ with crane:
 - `nix build .#battleground` builds the app and `bgr` together, then a
   `Battleground.app` bundle with `Info.plist` and the compiled
   `nix/launcher.c`. aarch64-darwin only.
-- `nix build .#herdr-core` is the pinned herdr-core (`nix/herdr-core.nix`), on
-  aarch64-darwin, x86_64-darwin, aarch64-linux and x86_64-linux (the flake's
-  other packages list three of these). Its version and the four hashes change
-  together.
+- `nix build .#herdr-core` is the pinned herdr-core (`nix/herdr-core.nix`). The package file supports aarch64-darwin, x86_64-darwin, aarch64-linux and
+  x86_64-linux; the flake exposes it on its three systems (aarch64-darwin,
+  x86_64-linux, aarch64-linux). Its version and the four hashes change
+  together. Unproven from the owner's Mac: the Linux builds (autoPatchelf and
+  the rest). Bump it together with the owner's dotfiles `herdr-core` package:
+  the dev shell's `hc` comes first on `PATH`, so a mismatch tests against a
+  different herdr-core than the one installed.
 - Tests never run in Nix (`doCheck = false`): they need a running herdr-core.
 - The flake patches `gpui_platform_apple`'s build script with
   `substituteInPlace --replace-fail`. A gpui upgrade that changes that line
