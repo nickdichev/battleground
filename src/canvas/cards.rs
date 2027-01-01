@@ -10,6 +10,7 @@ use super::CanvasView;
 use super::cardedit::Editing;
 use super::hosts::card_color;
 use crate::ui::confirm::{self, Act, Press, Target};
+use crate::ui::icon_button::{IconButton, Tone};
 use crate::{remote, theme};
 
 /// Items typed in one go: split on newlines or `;`.
@@ -120,8 +121,6 @@ impl CanvasView {
         if all.is_empty() {
             return Vec::new();
         }
-        let button =
-            |label: &'static str, tip: Hsla| div().flex_none().px_1().rounded(px(3.)).text_color(tip).cursor_pointer().hover(|d| d.bg(rgb(theme::t().border))).child(label);
         // Under the ARCHIVED CARDS section's header (`render_sidebar`).
         let mut out = Vec::new();
         for (card, color, text) in all {
@@ -136,7 +135,7 @@ impl CanvasView {
                     .child(super::panels::side_fold_gap())
                     .child(super::panels::side_glyph(div().size(px(6.)).rounded(px(2.)).bg(color.opacity(0.6))))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(line))
-                    .child(button("restore", theme::c(theme::t().text_faint)).on_mouse_down(
+                    .child(IconButton::new("restore").build().on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                             v.change_cards(vec![(restore.clone(), Some(CardChange::Archived(false)))], cx);
@@ -149,7 +148,7 @@ impl CanvasView {
                     .child({
                         // Deleting can't be undone: the first click arms it.
                         let armed = self.archived_confirm.is(Act::Delete, std::slice::from_ref(&delete));
-                        let x = if armed { button("delete?", theme::c(theme::t().err)) } else { button("×", theme::c(theme::t().err).opacity(0.8)) };
+                        let x = IconButton::new(if armed { "delete?" } else { "×" }).tone(Tone::Danger).active(armed).build();
                         x.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |v, _: &MouseDownEvent, _, cx| {
@@ -227,24 +226,14 @@ impl CanvasView {
                         )
                         .into_any_element(),
                 };
-                let remove = div()
-                    .flex_none()
-                    .px(px(4. * z))
-                    .rounded(px(3. * z))
-                    .text_color(rgb(theme::t().text_faint))
-                    .opacity(0.)
-                    .group_hover(group.clone(), |s| s.opacity(1.))
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(rgb(theme::t().err)).bg(rgb(theme::t().surface_hi)))
-                    .child("×")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            v.remove_todo_item(node_id, k, cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    );
+                let remove = IconButton::new("×").scale(z).tone(Tone::Danger).build().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.remove_todo_item(node_id, k, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
                 div().group(group).flex().gap(px(6. * z)).child(check).child(words).child(remove).into_any_element()
             })
             .collect();

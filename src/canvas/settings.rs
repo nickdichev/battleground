@@ -16,6 +16,7 @@ use super::fleetviz::pal;
 use super::sideorder::{Shown, SideDrag};
 use crate::terminal::Mono as _;
 use crate::theme;
+use crate::ui::icon_button::IconButton;
 
 const PANEL_W: f32 = 440.;
 
@@ -265,24 +266,15 @@ impl CanvasView {
                 .when(needs > 0, |d| d.child(div().text_color(c(pal::fail())).child(format!("● {needs}"))))
                 .children(count.map(|n| div().text_color(dim).child(format!("{n}"))))
                 .when_some(menu_node, |d, id| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(3.))
-                            .rounded(px(3.))
-                            .text_color(dim)
-                            .hover(|d| d.text_color(text).bg(rgb(theme::t().surface_hi)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                                    let at = v.side_menu_at(ev);
-                                    v.toggle_node_menu_at(id, at);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child("⋯"),
-                    )
+                    d.child(IconButton::new("⋯").build().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            let at = v.side_menu_at(ev);
+                            v.toggle_node_menu_at(id, at);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ))
                 });
             out.push(
                 self.sortable(el, place, &shown, cx)

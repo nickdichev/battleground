@@ -17,6 +17,7 @@ use super::{CanvasView, STATUS_H};
 use crate::theme::Tone;
 
 use crate::terminal::Mono as _;
+use crate::ui::icon_button::IconButton;
 
 /// The fleet's names for the app's colour tokens (`theme.rs`), read from the scheme on screen.
 pub mod pal {
@@ -282,16 +283,10 @@ impl CanvasView {
     /// workspace or project).
     fn agent_menu_button(&self, id: usize, fs: f32, cx: &mut Context<Self>) -> AnyElement {
         let open = self.node_menu.as_ref().is_some_and(|m| m.node == id);
-        div()
-            .flex_none()
-            .px(px(4.))
-            .rounded(px(4.))
-            .text_size(px(fs))
-            .line_height(px(fs + 2.))
-            .text_color(c(if open { pal::text() } else { pal::dim() }))
-            .when(open, |d| d.bg(c(pal::line())))
-            .cursor_pointer()
-            .hover(|d| d.text_color(c(pal::text())).bg(c(pal::line())))
+        IconButton::new("⋯")
+            .scale(fs / 12.)
+            .active(open)
+            .build()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
@@ -300,7 +295,6 @@ impl CanvasView {
                     cx.notify();
                 }),
             )
-            .child("⋯")
             .into_any_element()
     }
 

@@ -5,6 +5,7 @@ use gpui::{AnyElement, Context, MouseButton, MouseDownEvent, Size, div, prelude:
 
 use super::{CanvasView, HEADER_H, NODE_HEADER, STATUS_H};
 use crate::camera::Camera;
+use crate::ui::icon_button::{IconButton, Tone};
 use crate::{terminal, theme};
 
 /// What to put back when a maximized node is restored.
@@ -83,21 +84,6 @@ pub const KEYS: &[&[(&str, &[KeyRow])]] = &[
         ("App", &[(&["⌘K"], "Commands"), (&["⌘/", "?"], "This help"), (&["⌘Q"], "Quit")]),
     ],
 ];
-
-/// A node header button: faint until the header is hovered, brighter (in
-/// `hover`, on a faint wash) under the pointer; `active` ones in the accent.
-pub(super) fn header_button(text: impl Into<gpui::SharedString>, z: f32, active: bool, hover: u32) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(px(5. * z))
-        .rounded(px(4. * z))
-        .text_size(px(12. * z))
-        .text_color(if active { theme::c(theme::t().accent) } else { theme::c(theme::t().text_faint) })
-        .when(!active, |d| d.group_hover(NODE_HEADER, |s| s.text_color(rgb(theme::t().text_dim))))
-        .cursor_pointer()
-        .hover(move |d| d.text_color(rgb(hover)).bg(rgb(theme::t().surface_hi)))
-        .child(text.into())
-}
 
 /// A key drawn as a small flat chip.
 pub(super) fn key_chip(text: &str) -> gpui::Div {
@@ -220,8 +206,8 @@ impl CanvasView {
         let maximized = self.maximized.as_ref().is_some_and(|m| m.node == id);
         // A close or delete (×) turns red under the pointer.
         let button = |text: String, active: bool| {
-            let hover = if text == "×" { theme::t().err } else { theme::t().text };
-            header_button(text, z, active, hover)
+            let tone = if text == "×" { Tone::Danger } else { Tone::Plain };
+            IconButton::new(text).scale(z).tone(tone).active(active).lit_by(NODE_HEADER).build()
         };
         let mut out = Vec::new();
         let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize, &mut Context<CanvasView>)| {

@@ -2,3 +2,5 @@
 //! drift apart. Plain types and functions; the canvas draws with them.
 
 pub mod confirm;
+pub mod icon_button;
+pub mod menu;
