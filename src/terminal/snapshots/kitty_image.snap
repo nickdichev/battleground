@@ -1,0 +1,23 @@
+---
+source: src/terminal/golden.rs
+---
+placed twice:
+grid 10x3, background bg, cell 16x34 px, exited no
+cursor at 2,0: block, cursor
+row 0 |text      |
+  seg 0..10: "text      " fg
+row 1 |          |
+row 2 |          |
+image 2x1 px at col 3 row 1 + 4,2 px, drawn 2x1 px, above text: #ff0000ff #00ff00ff
+image 2x1 px at col 0 row 0 + 0,0 px, drawn 32x34 px, below text: #ff0000ff #00ff00ff
+images to free: 0
+
+sent again and placed:
+grid 10x3, background bg, cell 16x34 px, exited no
+cursor at 1,2: block, cursor
+row 0 |text      |
+  seg 0..10: "text      " fg
+row 1 |          |
+row 2 |          |
+image 2x1 px at col 0 row 2 + 0,0 px, drawn 2x1 px, above text: #0000ffff #ffffffff
+images to free: 1

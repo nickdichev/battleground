@@ -14,11 +14,12 @@ attaches to them.
 | `src/canvas.rs` | The view: data model (`Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`), the `CanvasView` struct, mouse/keyboard/IME input, rendering, and (about half the file) the screenshot scenes |
 | `src/canvas/*.rs` | 27 files, each an `impl CanvasView` block for one feature (table below) |
 | `src/terminal.rs` | One terminal: libghostty-vt state, key/mouse/paste encoding, selection, building a `TermFrame`, painting it |
+| `src/terminal/golden.rs` | Tests only: the frame goldens. `dump(frame)` prints a `TermFrame` as text; `insta` snapshots of offline terminals are in `src/terminal/snapshots/`, the raw byte streams they replay in `src/terminal/recordings/` |
 | `src/kitty.rs` | Kitty graphics protocol images to gpui images |
 | `src/camera.rs` | World ↔ screen maths, animated jumps. `screen = (world − pos) × zoom`, zoom 0.1–4.0 |
 | `src/remote.rs` | Config hosts to hc machines (`HostPlan`), `HcPty` (an hc terminal seen as a PTY), `clean` for untrusted text |
 | `src/pty.rs` | `PtyBackend` trait; `Offline` (no program behind the terminal: `TerminalSession::offline`, for `BG_STRESS` and unit tests) |
-| `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`) |
+| `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`); a test can pin the built-in default for its own thread (`pin_default_for_test`) |
 | `src/ui/` | Small pieces shared by menus and lists. `confirm.rs`: the one confirm rule (`needs_confirm`) and the armed-action type (`Confirm`) |
 | `src/settings.rs` | Loads `config.kdl` once into a static; under `cfg(test)` every setting is its default, whoever runs the tests |
 | `nix/launcher.c` | The `.app` bundle's executable: adds Nix profile dirs to `PATH`, then `execv`s the real binary |

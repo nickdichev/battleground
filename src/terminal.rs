@@ -1116,6 +1116,9 @@ fn map_key(name: &str) -> Option<(Key, char)> {
 }
 
 #[cfg(test)]
+mod golden;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

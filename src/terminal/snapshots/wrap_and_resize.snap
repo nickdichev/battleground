@@ -1,0 +1,40 @@
+---
+source: src/terminal/golden.rs
+---
+at 12x3:
+grid 12x3, background bg, cell 16x34 px, exited no
+cursor at 2,2: block, cursor
+row 0 |$ abcdefghij|
+  seg 0..12: "$ abcdefghij" fg
+row 1 |klmnopqrst  |
+  seg 0..12: "klmnopqrst  " fg
+row 2 |$           |
+  seg 0..12: "$           " fg
+images: none
+images to free: 0
+
+resized to 16x3:
+grid 16x3, background bg, cell 16x34 px, exited no
+cursor at 2,2: block, cursor
+row 0 |$ abcdefghijklmn|
+  seg 0..16: "$ abcdefghijklmn" fg
+row 1 |opqrst          |
+  seg 0..16: "opqrst          " fg
+row 2 |$               |
+  seg 0..16: "$               " fg
+images: none
+images to free: 0
+
+resized to 10x4:
+grid 10x4, background bg, cell 16x34 px, exited no
+cursor at 2,3: block, cursor
+row 0 |$ abcdefgh|
+  seg 0..10: "$ abcdefgh" fg
+row 1 |ijklmnopqr|
+  seg 0..10: "ijklmnopqr" fg
+row 2 |st        |
+  seg 0..10: "st        " fg
+row 3 |$         |
+  seg 0..10: "$         " fg
+images: none
+images to free: 0
