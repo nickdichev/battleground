@@ -117,18 +117,7 @@ impl TermShared {
             tx,
             rx,
             banner,
-            st: Mutex::new(TermSt {
-                epoch: 0,
-                channel: None,
-                size,
-                cell: None,
-                ended: false,
-                resize_notifications: false,
-                sent: 0,
-                confirmed: 0,
-                probe_mark: 0,
-                tail: Vec::new(),
-            }),
+            st: Mutex::new(TermSt { epoch: 0, channel: None, size, cell: None, ended: false, resize_notifications: false, sent: 0, confirmed: 0, probe_mark: 0, tail: Vec::new() }),
         })
     }
 

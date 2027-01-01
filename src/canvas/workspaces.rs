@@ -225,7 +225,6 @@ impl CanvasView {
         self.nodes.iter().filter(|n| n.pin.is_none() && n.region.as_ref() == Some(&r.key)).map(|n| n.id).collect()
     }
 
-
     /// Grow workspace `k` (never shrink it) so everything in it fits, with
     /// room for its label strip. `with`: nodes going into it now (just
     /// dropped there, so not members yet). Other members with a change of
@@ -357,14 +356,20 @@ impl CanvasView {
         self.status = format!("Moved workspace {label} to {to}");
         let lanes = [super::writes::region_lane(&key), super::writes::FLUSH_LANE.to_string()];
         let id = project.map(|p| p.id);
-        self.run_write(cx, format!("moving workspace {label}"), &lanes, async move { s.update_region(&key, st::RegionChange::Meta(st::META_PROJECT.into(), id)).await }, |v, r, _| {
-            if let Err(e) = r {
-                v.status = format!("Workspace not moved: {}", remote::clean(&e.to_string()));
-                v.release_holds();
-                v.stop_quitting();
-            }
-            v.canvas_dirty = true;
-        });
+        self.run_write(
+            cx,
+            format!("moving workspace {label}"),
+            &lanes,
+            async move { s.update_region(&key, st::RegionChange::Meta(st::META_PROJECT.into(), id)).await },
+            |v, r, _| {
+                if let Err(e) = r {
+                    v.status = format!("Workspace not moved: {}", remote::clean(&e.to_string()));
+                    v.release_holds();
+                    v.stop_quitting();
+                }
+                v.canvas_dirty = true;
+            },
+        );
     }
 
     /// Fly the camera to show a whole workspace.

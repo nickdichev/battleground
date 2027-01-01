@@ -96,13 +96,7 @@ impl std::error::Error for Error {}
 /// terminal belongs to (`HC_TERMINAL_SOCKET`), unless `session` picks one
 /// or `HC_SOCKET` is set ([`terminal_core`]).
 fn local(target: &Target, env: &Transports) -> Result<Launch, Error> {
-    let default_bin = || {
-        std::env::var("BG_HC")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| env.find("herdr-core").map(|p| p.display().to_string()))
-            .unwrap_or_else(|| "hc".into())
-    };
+    let default_bin = || std::env::var("BG_HC").ok().filter(|s| !s.is_empty()).or_else(|| env.find("herdr-core").map(|p| p.display().to_string())).unwrap_or_else(|| "hc".into());
     let mut words: Vec<String> = match &target.service {
         Some(s) => s.split_whitespace().map(String::from).collect(),
         None => vec![default_bin(), "connect".into()],

@@ -13,7 +13,7 @@
 
 use kdl::{KdlNode, KdlValue};
 
-use crate::{Config, LinkOpen, PointerDrag, OnExit, Problems, ShellCwd, as_f32};
+use crate::{Config, LinkOpen, OnExit, PointerDrag, Problems, ShellCwd, as_f32};
 
 /// A setting's value, whatever it came from (the file, the app, JSON).
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +47,11 @@ impl Value {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     /// A number in `min..=max`; the app steps it by `step`.
-    Number { min: f64, max: f64, step: f64 },
+    Number {
+        min: f64,
+        max: f64,
+        step: f64,
+    },
     Toggle,
     /// One of these words.
     Choice(&'static [&'static str]),
@@ -489,11 +493,7 @@ pub fn overlay(base: &Config, changes: &[(String, Value)]) -> (Config, Vec<Strin
 pub fn kdl(values: &[(&Setting, Value)]) -> String {
     let mut out = String::new();
     for (node, _) in NODES {
-        let mine: Vec<&(&Setting, Value)> = SETTINGS
-            .iter()
-            .filter(|s| s.node == *node)
-            .filter_map(|s| values.iter().find(|(v, _)| v.key == s.key))
-            .collect();
+        let mine: Vec<&(&Setting, Value)> = SETTINGS.iter().filter(|s| s.node == *node).filter_map(|s| values.iter().find(|(v, _)| v.key == s.key)).collect();
         if mine.is_empty() {
             continue;
         }

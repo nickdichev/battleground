@@ -97,10 +97,7 @@ pub fn decode(frame: &[u8], token: &str, now_secs: u64) -> Result<(u32, Resume)>
     ensure!(now_secs.abs_diff(time) <= 60, "time {time} is more than 60 s from {now_secs}");
     let decode = |s: &str| -> Result<String> { Ok(String::from_utf8(B64.decode(s)?)?) };
     let resume = match (field("argv"), field("clear")) {
-        (Some(argv), None) => Resume::Set {
-            argv: argv.split(',').map(decode).collect::<Result<_>>()?,
-            cwd: field("cwd").map(decode).transpose()?,
-        },
+        (Some(argv), None) => Resume::Set { argv: argv.split(',').map(decode).collect::<Result<_>>()?, cwd: field("cwd").map(decode).transpose()? },
         (None, Some("1")) => Resume::Clear,
         _ => bail!("needs argv or clear=1"),
     };
@@ -158,11 +155,7 @@ pub fn send_in(resume: &Resume, pid: u32, terminal_root: u32) -> Result<()> {
     let dev = tty_of(pid).with_context(|| format!("process {pid} has no terminal"))?;
     let want = tty_of(terminal_root).with_context(|| format!("the terminal's process {terminal_root} has no terminal"))?;
     ensure!(dev == want, "process {pid} runs in {}, not this terminal's {} (tmux, screen?)", dev.display(), want.display());
-    let mut tty = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(&dev)
-        .with_context(|| format!("open {}", dev.display()))?;
+    let mut tty = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(&dev).with_context(|| format!("open {}", dev.display()))?;
     let meta = tty.metadata()?;
     // SAFETY: getuid has no preconditions and can't fail.
     let me = unsafe { libc::getuid() };
@@ -255,10 +248,7 @@ mod tests {
 
     #[test]
     fn refuses_what_the_core_refuses() {
-        let set = |argv: &[&str], cwd: Option<&str>| Resume::Set {
-            argv: argv.iter().map(|s| s.to_string()).collect(),
-            cwd: cwd.map(String::from),
-        };
+        let set = |argv: &[&str], cwd: Option<&str>| Resume::Set { argv: argv.iter().map(|s| s.to_string()).collect(), cwd: cwd.map(String::from) };
         assert!(encode(&set(&[], None), 1, TOKEN, 1).is_err());
         assert!(encode(&set(&["bin/claude"], None), 1, TOKEN, 1).is_err());
         assert!(encode(&set(&["-x"], None), 1, TOKEN, 1).is_err());

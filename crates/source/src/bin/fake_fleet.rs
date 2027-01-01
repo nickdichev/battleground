@@ -59,7 +59,9 @@ fn main() {
             "--deploys" => deploys = true,
             "--seed" => seed = args.next().and_then(|s| s.parse().ok()).expect("--seed N"),
             "-h" | "--help" => {
-                eprintln!("bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play]");
+                eprintln!(
+                    "bg-fake-fleet [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play]"
+                );
                 return;
             }
             other => {

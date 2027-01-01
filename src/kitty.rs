@@ -37,11 +37,7 @@ pub fn enable(term: &mut Terminal<'_>) {
 struct PngDecoder;
 
 impl libghostty_vt::sys::DecodePng for PngDecoder {
-    fn decode_png<'alloc>(
-        &self,
-        alloc: &'alloc libghostty_vt::alloc::Allocator<'_>,
-        data: &[u8],
-    ) -> Option<libghostty_vt::sys::DecodedImage<'alloc>> {
+    fn decode_png<'alloc>(&self, alloc: &'alloc libghostty_vt::alloc::Allocator<'_>, data: &[u8]) -> Option<libghostty_vt::sys::DecodedImage<'alloc>> {
         let img = image::load_from_memory_with_format(data, image::ImageFormat::Png).ok()?.into_rgba8();
         let (width, height) = img.dimensions();
         let raw = img.into_raw();
@@ -164,11 +160,7 @@ fn convert(image: &graphics::Image<'_>, [sx, sy, sw, sh]: [u32; 4]) -> Option<Ar
 /// size the program was told).
 pub fn paint(placed: &[Placed], below_text: bool, origin: gpui::Point<Pixels>, scale: (f32, f32), cell: (f32, f32), window: &mut Window) {
     for p in placed.iter().filter(|p| p.below_text == below_text) {
-        let at = origin
-            + point(
-                px((p.col as f32 * cell.0 + p.offset.0 as f32) * scale.0),
-                px((p.row as f32 * cell.1 + p.offset.1 as f32) * scale.1),
-            );
+        let at = origin + point(px((p.col as f32 * cell.0 + p.offset.0 as f32) * scale.0), px((p.row as f32 * cell.1 + p.offset.1 as f32) * scale.1));
         let bounds = Bounds::new(at, size(px(p.pixels.0 as f32 * scale.0), px(p.pixels.1 as f32 * scale.1)));
         let _ = window.paint_image(bounds, bounds, Default::default(), p.image.clone(), 0, false);
     }
@@ -191,7 +183,13 @@ mod tests {
         install_png_decoder();
         let mut term = Terminal::new(cols, rows).unwrap();
         term.set_scrollback_max_lines(0).unwrap();
-        let cell: (u32, u32) = std::env::var("BG_KITTY_CELL").ok().and_then(|g| { let (w, h) = g.split_once('x')?; Some((w.parse().ok()?, h.parse().ok()?)) }).unwrap_or((8, 16));
+        let cell: (u32, u32) = std::env::var("BG_KITTY_CELL")
+            .ok()
+            .and_then(|g| {
+                let (w, h) = g.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((8, 16));
         term.resize(cols, rows, cell.0, cell.1).unwrap();
         enable(&mut term);
         term.vt_write(bytes);
@@ -218,7 +216,13 @@ mod tests {
     fn replay_recording() {
         let path = std::env::var("BG_KITTY_REPLAY").expect("set BG_KITTY_REPLAY");
         let bytes = std::fs::read(path).unwrap();
-        let (cols, rows) = std::env::var("BG_KITTY_GRID").ok().and_then(|g| { let (c, r) = g.split_once('x')?; Some((c.parse().ok()?, r.parse().ok()?)) }).unwrap_or((100, 30));
+        let (cols, rows) = std::env::var("BG_KITTY_GRID")
+            .ok()
+            .and_then(|g| {
+                let (c, r) = g.split_once('x')?;
+                Some((c.parse().ok()?, r.parse().ok()?))
+            })
+            .unwrap_or((100, 30));
         let (placed, cache) = placements_after(&bytes, cols, rows);
         for p in &placed {
             let s = p.image.size(0);

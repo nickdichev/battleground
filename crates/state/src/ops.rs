@@ -122,11 +122,21 @@ pub enum RegionChange {
     Name(String),
     /// `#rrggbb`.
     Color(String),
-    Rect { x: f64, y: f64, w: f64, h: f64 },
+    Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
     /// A new rect whose members stay where they are on the canvas: every
     /// placed entry's spot shifts by how far the corner moved (a workspace
     /// growing to the left or up around what is in it).
-    Frame { x: f64, y: f64, w: f64, h: f64 },
+    Frame {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
     /// One `meta` key; `None` removes it.
     Meta(String, Option<String>),
 }
@@ -346,26 +356,39 @@ pub enum CardChange {
     Text(String),
     /// `red`, `yellow`, `green`, `blue` (or a word a newer client knows).
     Color(String),
-    Size { w: f64, h: f64 },
+    Size {
+        w: f64,
+        h: f64,
+    },
     Min(bool),
     Archived(bool),
     /// Where a pinned card sits from its terminal.
-    PinOffset { dx: f64, dy: f64 },
+    PinOffset {
+        dx: f64,
+        dy: f64,
+    },
     /// Check or uncheck the `k`-th line (0-based) whose item text is `text`.
-    Tick { text: String, k: usize, done: bool },
+    Tick {
+        text: String,
+        k: usize,
+        done: bool,
+    },
     /// Append `[ ] text`.
-    AddItem { text: String, token: String },
+    AddItem {
+        text: String,
+        token: String,
+    },
     /// The `k`-th line (0-based) whose item text is `text`: new words for
     /// it (its box kept), or with `None` taken out.
-    EditItem { text: String, k: usize, new: Option<String> },
+    EditItem {
+        text: String,
+        k: usize,
+        new: Option<String>,
+    },
 }
 
 fn card_mut(m: &mut Map<String, Value>, n: u64) -> Result<&mut Map<String, Value>, Error> {
-    m.get_mut("cards")
-        .and_then(Value::as_object_mut)
-        .and_then(|c| c.get_mut(&n.to_string()))
-        .and_then(Value::as_object_mut)
-        .ok_or(Error::NotFound { what: format!("card {n}") })
+    m.get_mut("cards").and_then(Value::as_object_mut).and_then(|c| c.get_mut(&n.to_string())).and_then(Value::as_object_mut).ok_or(Error::NotFound { what: format!("card {n}") })
 }
 
 /// `card.set`, `card.tick`, `card.add_item`.
@@ -669,7 +692,12 @@ mod tests {
     #[test]
     fn region_ops_keep_what_they_dont_own() {
         let r = region();
-        for c in [RegionChange::Name("n".into()), RegionChange::Color("#aabbcc".into()), RegionChange::Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 }, RegionChange::Meta("k".into(), Some("v".into()))] {
+        for c in [
+            RegionChange::Name("n".into()),
+            RegionChange::Color("#aabbcc".into()),
+            RegionChange::Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 },
+            RegionChange::Meta("k".into(), Some("v".into())),
+        ] {
             let v = val(region_set(Cur::new(3, &r), false, &c).unwrap());
             keeps_unknown(&v);
             again(&v, |c2| region_set(c2, false, &c).unwrap());

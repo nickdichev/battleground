@@ -169,10 +169,5 @@ pub fn workspace_color(saved: u32) -> u32 {
     if t.workspaces.is_empty() {
         return saved;
     }
-    crate::settings::loaded()
-        .schemes
-        .iter()
-        .find_map(|s| s.colors.workspaces.iter().position(|&w| w == saved))
-        .map(|i| t.workspaces[i % t.workspaces.len()])
-        .unwrap_or(saved)
+    crate::settings::loaded().schemes.iter().find_map(|s| s.colors.workspaces.iter().position(|&w| w == saved)).map(|i| t.workspaces[i % t.workspaces.len()]).unwrap_or(saved)
 }

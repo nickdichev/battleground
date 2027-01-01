@@ -19,9 +19,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::terminal::Mono as _;
 use battleground_hcclient::{Machine, TerminalInfo};
 use battleground_state::RegionKey;
-use crate::terminal::Mono as _;
 use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, Window, canvas, div, fill, point, prelude::*, px, rgb, size};
 
 use super::{CanvasView, STATUS_H, attention};
@@ -131,9 +131,7 @@ pub struct Sample {
 /// Interfaces whose traffic is counted elsewhere too (loopback, VPN
 /// tunnels, bridges, containers).
 fn virtual_link(name: &str) -> bool {
-    ["lo", "utun", "awdl", "llw", "bridge", "gif", "stf", "anpi", "ap", "veth", "docker", "br-", "virbr", "tailscale", "tun", "wg"]
-        .iter()
-        .any(|p| name.starts_with(p))
+    ["lo", "utun", "awdl", "llw", "bridge", "gif", "stf", "anpi", "ap", "veth", "docker", "br-", "virbr", "tailscale", "tun", "wg"].iter().any(|p| name.starts_with(p))
 }
 
 /// KiB as bytes, saturating: every number here comes from another machine.
@@ -372,7 +370,13 @@ fn short_path(p: &str) -> String {
 /// A level's color: calm, then warn, then err.
 fn level_color(f: f32) -> Hsla {
     let t = theme::t();
-    theme::c(if f >= 0.9 { t.err } else if f >= 0.7 { t.warn } else { t.accent })
+    theme::c(if f >= 0.9 {
+        t.err
+    } else if f >= 0.7 {
+        t.warn
+    } else {
+        t.accent
+    })
 }
 
 /// Bars, oldest at the left, each `v / max` high.
@@ -442,9 +446,7 @@ impl CanvasView {
 
     /// The machines that can be sampled now: this one, and every usable one hc reaches.
     fn sampled_machines(&self) -> Vec<Machine> {
-        std::iter::once(Machine::Local)
-            .chain(self.machines.iter().filter(|(_, r)| r.info.as_ref().is_some_and(|m| m.usable())).map(|(n, _)| Machine::named(n.clone())))
-            .collect()
+        std::iter::once(Machine::Local).chain(self.machines.iter().filter(|(_, r)| r.info.as_ref().is_some_and(|m| m.usable())).map(|(n, _)| Machine::named(n.clone()))).collect()
     }
 
     /// Why a machine isn't sampled at all (it would say "sampling…" forever).
@@ -530,7 +532,13 @@ impl CanvasView {
                         .w(px(28.))
                         .text_right()
                         .text_size(px(10.5))
-                        .text_color(if f >= 0.9 { rgb(theme::t().err) } else if f >= 0.8 { rgb(theme::t().warn) } else { rgb(theme::t().text_faint) })
+                        .text_color(if f >= 0.9 {
+                            rgb(theme::t().err)
+                        } else if f >= 0.8 {
+                            rgb(theme::t().warn)
+                        } else {
+                            rgb(theme::t().text_faint)
+                        })
                         .child(format!("{:.0}%", f * 100.))
                 }))
                 .into_any_element(),
@@ -593,7 +601,14 @@ impl CanvasView {
                 .border_1()
                 .border_color(rgb(t.border))
                 .child(div().text_size(px(10.5)).text_color(rgb(t.text_faint)).child(label.to_string()))
-                .child(div().flex().items_baseline().gap(px(8.)).child(div().text_size(px(18.)).text_color(rgb(t.text)).child(value)).child(div().text_size(px(11.)).text_color(rgb(t.text_dim)).child(sub)))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(div().text_size(px(18.)).text_color(rgb(t.text)).child(value))
+                        .child(div().text_size(px(11.)).text_color(rgb(t.text_dim)).child(sub)),
+                )
                 .child(div().h(px(28.)).w_full().child(chart))
                 .into_any_element()
         };
@@ -876,10 +891,7 @@ portal-microvm: 55 1 0 0 0 0 0 0 55 1 0 0 0 0 0 0
         assert!(st.cpu.is_empty() && st.net.is_none(), "one sample has no rates");
         assert_eq!(st.mem_hist.len(), 1);
         // 1000 more jiffies (4 cores: 250 each), 500 of them busy; pid 10 used 100 ticks.
-        let next = LINUX
-            .replace("cpu  100 0 100 700 100", "cpu  350 0 350 1100 200")
-            .replace("enp1s0: 1000", "enp1s0: 3000")
-            .replace("10 1 20 10", "10 1 120 10");
+        let next = LINUX.replace("cpu  100 0 100 700 100", "cpu  350 0 350 1100 200").replace("enp1s0: 1000", "enp1s0: 3000").replace("10 1 20 10", "10 1 120 10");
         st.apply(parse(&next), t0 + Duration::from_secs(2));
         assert_eq!(st.cpu_now(), Some(0.5));
         assert_eq!(st.net, Some((1000., 0.)));
@@ -940,7 +952,9 @@ utun3      1280  <Link#20>                          10     0       999       10 
         st.apply(parse(&out), Instant::now() + Duration::from_secs(3));
         assert_eq!(st.mem, Some((max - 1024, max)), "total less the 1 KiB available");
         assert_eq!(st.tree(1).map(|t| t.1), Some(max));
-        let mac = format!("@os Darwin\n@ncpu 8\n@memsize {max}\n@vm\nMach Virtual Memory Statistics: (page size of {max} bytes)\nPages active: {max}.\nPages wired down: {max}.\n@ps\n1 0 1.0 {max}\n");
+        let mac = format!(
+            "@os Darwin\n@ncpu 8\n@memsize {max}\n@vm\nMach Virtual Memory Statistics: (page size of {max} bytes)\nPages active: {max}.\nPages wired down: {max}.\n@ps\n1 0 1.0 {max}\n"
+        );
         assert_eq!(parse(&mac).mem, Some((max, max)));
     }
 

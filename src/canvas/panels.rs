@@ -7,10 +7,7 @@ use battleground_hcclient::Machine;
 use battleground_state::Shown;
 use std::rc::Rc;
 
-use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, Point, Window, canvas, div, fill, point, prelude::*,
-    px, rgb, size,
-};
+use gpui::{AnyElement, Bounds, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, Point, Window, canvas, div, fill, point, prelude::*, px, rgb, size};
 
 use super::sidefold::{self, Head, SECTIONS};
 use super::sidemenu::SideItem;
@@ -84,12 +81,7 @@ impl CanvasView {
 
     /// Fly to every node and workspace.
     pub(super) fn fly_to_fit_all(&mut self) {
-        let rects = self
-            .nodes
-            .iter()
-            .filter(|n| self.shown(n))
-            .map(|n| (n.pos, n.shown_size()))
-            .chain(self.regions.iter().map(|r| (r.pos, r.size)));
+        let rects = self.nodes.iter().filter(|n| self.shown(n)).map(|n| (n.pos, n.shown_size())).chain(self.regions.iter().map(|r| (r.pos, r.size)));
         let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
         for (p, s) in rects {
             a = point(a.x.min(p.x), a.y.min(p.y));
@@ -190,12 +182,15 @@ impl CanvasView {
             .when(!here && !locked, |d| d.opacity(0.).group_hover(group, |s| s.opacity(0.7)))
             .child("⌘T")
             .when(locked, |d| d.child(lock))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                let next = if v.locked_machine.as_ref() == Some(&target) { None } else { Some(target.clone()) };
-                v.lock_machine(next, cx);
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                    let next = if v.locked_machine.as_ref() == Some(&target) { None } else { Some(target.clone()) };
+                    v.lock_machine(next, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .into_any_element()
     }
 
@@ -246,15 +241,14 @@ impl CanvasView {
             let group_name = group.clone();
             let (menu_item, menu_place) = (item.clone(), place.clone());
             let actions = self.side_row_actions(item, group.clone(), Some(place.clone()), cx);
-            let row = side_row()
-                .group(group)
-                .flex_col()
-                .when(picked, |d| d.bg(rgb(theme::t().surface_hi)))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+            let row = side_row().group(group).flex_col().when(picked, |d| d.bg(rgb(theme::t().surface_hi))).on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                     v.toggle_side_menu(menu_item.clone(), v.side_menu_at(ev), Some(menu_place.clone()));
                     cx.stop_propagation();
                     cx.notify();
-                }));
+                }),
+            );
             out.push(
                 self.sortable(row, place, &shown, cx)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
@@ -432,11 +426,14 @@ impl CanvasView {
                         .child(div().text_color(dim).child(format!("{agents}")))
                         .child(self.side_row_actions(item.clone(), group.clone(), Some(place), cx))
                 })
-                .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                    v.toggle_side_menu(menu_item.clone(), v.side_menu_at(ev), Some(menu_place.clone()));
-                    cx.stop_propagation();
-                    cx.notify();
-                }));
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        v.toggle_side_menu(menu_item.clone(), v.side_menu_at(ev), Some(menu_place.clone()));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
             out.push(
                 self.sortable(row, drag, &shown_ws, cx)
                     .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
@@ -488,11 +485,14 @@ impl CanvasView {
                     .child(side_fold_gap())
                     .child(side_glyph(div().size(px(5.)).rounded_full().bg(color)))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if focused { text } else { soft }).child(name.clone()))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_node_menu_at(node, menu_at(ev));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }));
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            v.toggle_node_menu_at(node, menu_at(ev));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
                 out.push(
                     self.sortable(el, SideDrag::new("ws_members", list_scope.clone(), key, &name).carry(Carry::Node(node)), &shown, cx)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
@@ -577,21 +577,21 @@ impl CanvasView {
                 };
                 let origin_y = self.pane_origin.y;
                 let menu_at = move |ev: &MouseDownEvent| point(SIDEBAR_W + 4., f32::from(ev.position.y) - origin_y - 12.);
-                let el = side_row()
-                    .group(group.clone())
-                    .flex_col()
-                    .when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)));
+                let el = side_row().group(group.clone()).flex_col().when(focused || menu_open, |d| d.bg(rgb(theme::t().surface_hi)));
                 agent_els.push(
                     self.sortable(el, SideDrag::new("agents", scope.clone(), row.key.clone(), &row.name).carry(Carry::Node(node)), &shown, cx)
                         .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
                             v.fly_to_node(node, cx);
                             cx.notify();
                         }))
-                        .on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                            v.toggle_node_menu_at(node, menu_at(ev));
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                v.toggle_node_menu_at(node, menu_at(ev));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -600,10 +600,12 @@ impl CanvasView {
                                 .child(side_fold_gap())
                                 .child(side_glyph(div().size(px(6.)).rounded_full().bg(dot)))
                                 .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(if focused { text } else { soft }).child(row.name.clone()))
-                                .children(row.elsewhere.clone().map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)))
-                                .children(row.role.clone().map(|r| {
-                                    div().flex_none().text_size(px(10.5)).text_color(hosts::role_color(&r).opacity(0.85)).child(r)
-                                }))
+                                .children(
+                                    row.elsewhere
+                                        .clone()
+                                        .map(|p| div().flex_none().max_w(px(90.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(dim).child(p)),
+                                )
+                                .children(row.role.clone().map(|r| div().flex_none().text_size(px(10.5)).text_color(hosts::role_color(&r).opacity(0.85)).child(r)))
                                 .child(
                                     div()
                                         .flex()
@@ -629,22 +631,20 @@ impl CanvasView {
                                 ),
                         )
                         .when(!row.detail.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .pl(px(SIDE_ROW_TEXT))
-                                    .text_size(px(11.))
-                                    .text_color(dim)
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(row.detail.clone()),
-                            )
+                            d.child(div().pl(px(SIDE_ROW_TEXT)).text_size(px(11.)).text_color(dim).overflow_hidden().whitespace_nowrap().child(row.detail.clone()))
                         })
                         .into_any_element(),
                 );
             }
         }
         if rows.is_empty() {
-            agent_els.push(side_note().py_2().text_color(dim).child(if self.project.is_some() { "No terminals in this project yet · ⌘T" } else { "No terminals yet · ⌘T, or ⌘K → Start agent" }).into_any_element());
+            agent_els.push(
+                side_note()
+                    .py_2()
+                    .text_color(dim)
+                    .child(if self.project.is_some() { "No terminals in this project yet · ⌘T" } else { "No terminals yet · ⌘T, or ⌘K → Start agent" })
+                    .into_any_element(),
+            );
         }
         agent_els
     }
@@ -720,12 +720,15 @@ impl CanvasView {
                 .opacity(0.85)
                 .overflow_hidden()
                 .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, _, cx| {
-                    v.minimap_drag(v.local(ev.position));
-                    v.drag = Some(super::Drag::Minimap);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                        v.minimap_drag(v.local(ev.position));
+                        v.drag = Some(super::Drag::Minimap);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(canvas(|_, _, _| {}, paint).absolute().size_full())
                 .into_any_element(),
@@ -760,21 +763,14 @@ impl CanvasView {
                 .items_end()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().w_full().whitespace_normal().child(note.clone()))
-                .child(
-                    div()
-                        .flex_none()
-                        .px_2()
-                        .rounded(px(4.))
-                        .bg(rgb(theme::t().surface))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(rgb(theme::t().surface_hi)))
-                        .child("OK")
-                        .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                            v.note = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                )
+                .child(div().flex_none().px_2().rounded(px(4.)).bg(rgb(theme::t().surface)).cursor_pointer().hover(|d| d.bg(rgb(theme::t().surface_hi))).child("OK").on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.note = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ))
                 .into_any_element(),
         )
     }

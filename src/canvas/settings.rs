@@ -12,8 +12,8 @@ use std::rc::Rc;
 use gpui::{AnyElement, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, div, point, prelude::*, px, rgb, size};
 
 use super::CanvasView;
-use super::sideorder::{Shown, SideDrag};
 use super::fleetviz::pal;
+use super::sideorder::{Shown, SideDrag};
 use crate::terminal::Mono as _;
 use crate::theme;
 
@@ -89,11 +89,14 @@ impl CanvasView {
             .text_color(if self.fleet.settings_open { c(pal::text()) } else { c(pal::dim()) })
             .cursor_pointer()
             .hover(|d| d.text_color(c(pal::text())).bg(c(pal::line())))
-            .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                v.toggle_settings();
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                    v.toggle_settings();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child("⚙\u{fe0e}")
             .into_any_element()
     }
@@ -215,7 +218,9 @@ impl CanvasView {
         let key = |w: &Widget| w.inst.as_ref().or(w.agent.as_ref()).map(|a| a.to_string()).unwrap_or_else(|| w.source.clone());
         let mut ws = self.widgets(false);
         // In the order dragged; else widgets in source order, then agents.
-        let natural = |w: &Widget| (w.agent.is_some(), self.fleet.sources.iter().position(|x| x.name() == w.source), w.inst.as_ref().and_then(|a| self.fleet.widgets.iter().position(|x| &x.addr == a)));
+        let natural = |w: &Widget| {
+            (w.agent.is_some(), self.fleet.sources.iter().position(|x| x.name() == w.source), w.inst.as_ref().and_then(|a| self.fleet.widgets.iter().position(|x| &x.addr == a)))
+        };
         ws.sort_by_cached_key(|w| (self.side_order.rank("widgets", &key(w)), natural(w)));
         let shown: Shown = Rc::new(ws.iter().map(key).collect());
         for w in ws.iter() {
@@ -234,12 +239,15 @@ impl CanvasView {
             let el = row()
                 .when(focused, |d| d.bg(rgb(theme::t().surface_hi)))
                 .when_some(menu_node, |d, id| {
-                    d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        let at = v.side_menu_at(ev);
-                        v.toggle_node_menu_at(id, at);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            let at = v.side_menu_at(ev);
+                            v.toggle_node_menu_at(id, at);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                 })
                 .child(super::panels::side_glyph(div().size(px(if block { 7. } else { 6. })).when(block, |d| d.rounded(px(2.))).when(!block, |d| d.rounded_full()).bg(w.color)))
                 // A widget: what it is, then its filter as chips.
@@ -264,12 +272,15 @@ impl CanvasView {
                             .rounded(px(3.))
                             .text_color(dim)
                             .hover(|d| d.text_color(text).bg(rgb(theme::t().surface_hi)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                                let at = v.side_menu_at(ev);
-                                v.toggle_node_menu_at(id, at);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                    let at = v.side_menu_at(ev);
+                                    v.toggle_node_menu_at(id, at);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
                             .child("⋯"),
                     )
                 });
@@ -286,11 +297,14 @@ impl CanvasView {
             out.push(
                 row()
                     .child(super::panels::side_glyph("+"))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        v.open_palette_asking(super::palette::Cmd::AddWidget, "Add widget: a source, then a filter if you like");
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.open_palette_asking(super::palette::Cmd::AddWidget, "Add widget: a source, then a filter if you like");
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child("No widgets here · Add widget"))
                     .into_any_element(),
             );
@@ -305,11 +319,14 @@ impl CanvasView {
             };
             out.push(
                 row()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                        v.fleet.settings_open = true;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                            v.fleet.settings_open = true;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child(super::panels::side_glyph(div().size(px(7.)).rounded(px(2.)).border_1().border_color(dim)))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(dim).child(crate::remote::clean(name)))
                     .child(div().text_color(dim).child(state))
@@ -365,11 +382,14 @@ impl CanvasView {
                     .child(div().size(px(7.)).flex_none().rounded_full().bg(c(color)))
                     .child(div().flex_none().mono().text_color(c(pal::text())).child(crate::remote::clean(&name)))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c(if color == pal::ok() { pal::dim() } else { color })).child(word))
-                    .child(switch(on).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.set_source_enabled(&toggle_name, !on, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    })))
+                    .child(switch(on).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.set_source_enabled(&toggle_name, !on, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    ))
                     .into_any_element(),
             );
             if on {
@@ -393,12 +413,15 @@ impl CanvasView {
                         .text_size(px(11.5))
                         .child(div().flex_1().min_w_0().truncate().text_color(c(pal::dim())).child(line))
                         .when(!act.is_empty(), |d| {
-                            d.child(button(act).text_size(px(11.)).on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                v.add_widget(&place_name, "", cx);
-                                v.fleet.settings_open = false;
-                                cx.stop_propagation();
-                                cx.notify();
-                            })))
+                            d.child(button(act).text_size(px(11.)).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.add_widget(&place_name, "", cx);
+                                    v.fleet.settings_open = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
                         })
                         .into_any_element(),
                 );
@@ -419,20 +442,26 @@ impl CanvasView {
         };
         body.push(
             pref_row("Show on this canvas".into(), if explicit { "⌘⇧F" } else { "auto: where widgets are · ⌘⇧F" }, hud)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.set_hud_here(!hud, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.set_hud_here(!hud, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .into_any_element(),
         );
         body.push(
             pref_row("Collapsed to a bar".into(), "everywhere", collapsed)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.set_hud_collapsed(!collapsed, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.set_hud_collapsed(!collapsed, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .into_any_element(),
         );
         body.extend(self.config_rows(cx));
