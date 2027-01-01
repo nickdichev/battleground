@@ -65,8 +65,12 @@ Declared agents and other sources
                                              exit 3 when the source removes it: it took no job)
   bgr send portal:agent/o11y-triage "look at X"    a job for it (exit 1 when refused)
   bgr send portal:agent/o11y-triage "X" --wait --timeout 900
-                                             the job, then until its run (one that started
-                                             after the send) finishes; prints that run
+                                             the job, then until its run finishes; prints that
+                                             run, then "answer:" and the agent's answer when
+                                             it has one. An askable agent's reply names the
+                                             job ("job ask-…", "job_id" in --json) and the run
+                                             is the one with that job id; else it is the first
+                                             run that started after the send
   bgr wait portal:agent/o11y-triage          until it has no live run (its counter and its
                                              runs); right after a send it may still be idle,
                                              so wait on the job with send --wait instead

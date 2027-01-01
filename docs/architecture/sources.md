@@ -96,11 +96,21 @@ websocket upgrade so a refused certificate gives a readable reason.
 
 | Source | Node | Actions |
 |---|---|---|
-| Fleet | agent, run | `run_now`, `enqueue_job`, `step_in` |
+| Fleet | agent, run | `run_now`, `enqueue_job` (only on an agent that can be asked), `step_in` |
 | Desk | item | `answer`, `reply`, `withdraw` |
 | Deploys | target | `request_staging`, `promotion_prepare`, `release_start` |
 | Deploys | promotion | `ship` |
 | Deploys | deployment | `cancel` |
+
+An `enqueue_job` reply may carry a `job_id` (`ActionReply.job_id`). The job's
+run carries the same `job_id` (`Run.job_id`), while it is still running too,
+and `Run.trigger_kind`; a finished ask run carries `Run.answer` (and
+`answer_truncated`), which is text from another machine and is cleaned
+before it is printed or drawn. All four are optional and absent from older
+sources. `bgr send --wait` follows the run with the reply's job id (any run
+in the model, so one that already finished, or got its id in a later update,
+counts); a reply without one keeps the old rule, the first run of the agent
+that began after the send. `read` text ends with the answer.
 
 A `step_in` reply may carry a **spawn spec** (`host`, `argv`, `cwd`,
 `title`). The crate only carries it. The callers turn it into a terminal: on
@@ -223,6 +233,13 @@ received. It is served three ways:
 Test hooks: `push_agent`, `push_run`, `push_event`, `remove_run`,
 `push_item`, `push_deploy`, `set_fence`, `drop_all` (hang up without a close
 frame), `set_control`, `set_read`, `set_history`.
+
+Asks: `set_control(Control::Ask)` makes `enqueue_job` accept with a job id
+(`jobs()` lists them; any other action is refused, as the helper does),
+`set_askable(agent, on)` adds or removes `enqueue_job` from an agent, and
+`play_ask_run(state, agent, job_id, outcome, answer, step)` plays a run that
+carries the job id from its first push, streams events, and ends with the
+answer.
 
 `StaticSource` is a simpler stand-in that never touches the network.
 

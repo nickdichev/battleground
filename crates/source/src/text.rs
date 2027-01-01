@@ -190,6 +190,9 @@ pub fn run_text(m: &Model, source: &str, r: &Run) -> String {
     if let Some(x) = &r.session_id {
         row(&mut s, "session", x);
     }
+    if let Some(x) = &r.job_id {
+        row(&mut s, "job", x);
+    }
     if !r.subjects.is_empty() {
         row(&mut s, "subjects", list(&r.subjects));
     }
@@ -199,6 +202,9 @@ pub fn run_text(m: &Model, source: &str, r: &Run) -> String {
         for e in events {
             s.push_str(&format!("  {}\n", event_line(e)));
         }
+    }
+    if let Some(a) = r.answer.as_deref().filter(|a| !a.is_empty()) {
+        s.push_str(&format!("answer{}\n{}\n", if r.answer_truncated == Some(true) { " (truncated)" } else { "" }, a.trim_end()));
     }
     s
 }

@@ -478,6 +478,9 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
         if let Some(node) = r.extra.get("node").and_then(Value::as_str) {
             println!("{}:{}", n.source, battleground_state::clean(node));
         }
+        if let Some(j) = &r.job_id {
+            println!("job {}", battleground_state::clean(j));
+        }
         if let Some(s) = &r.spawn {
             println!("spawn on {}: {}", battleground_state::clean(&s.host), battleground_state::clean(&source::text::command(&s.argv)));
         }
@@ -496,8 +499,10 @@ pub fn print_reply(n: &NodeAddr, action: &str, r: &ActionReply, json: bool) -> R
 }
 
 /// `bgr send <source>:agent/<name> "text"`: the `enqueue_job` action.
-/// With `wait`: then until a run of the agent that started after the send
-/// has finished (the job's run, as far as the source tells: it has no job id).
+/// With `wait`: then until the job's run has finished: the run whose
+/// `job_id` is the reply's when the reply has one (read from the model, so a
+/// run that finished before the wait began, or that got its id in a later
+/// update, counts), else a run of the agent that started after the send.
 pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, json: bool) -> Result<()> {
     if n.kind() == "item" {
         return send_item(e, n, text, wait, json);
@@ -518,14 +523,21 @@ pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, j
     if !json {
         print_reply(n, "enqueue_job", &r, false)?;
     }
+    let job = r.job_id.clone().filter(|j| !j.is_empty());
     let new_run = |m: &source::Model| -> Option<source::Run> {
+        if let Some(j) = &job {
+            return m.runs.values().find(|x| x.job_id.as_deref() == Some(j.as_str())).cloned();
+        }
         let a = m.agent(&n.path)?;
         m.runs_of(&a.name).into_iter().find(|r| !before.contains(&r.id) && text::num(&r.started_at).is_none_or(|t| t >= sent - 60.0)).cloned()
     };
     let Some(run) = until(&c, &updates, end, |m| new_run(m).filter(|r| !r.is_running())) else {
         let what = match new_run(&c.model()) {
             Some(r) => format!("its run {}:{} is still running", n.source, r.id),
-            None => "no run started for the job yet".into(),
+            None => match &job {
+                Some(j) => format!("no run started for job {} yet", battleground_state::clean(j)),
+                None => "no run started for the job yet".into(),
+            },
         };
         bail!("timed out; {what}{}", down_note(&c));
     };
@@ -534,8 +546,22 @@ pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, j
         print_json(&json!({ "reply": serde_json::to_value(&r)?, "run": node_json(&c, &rn)? }));
     } else {
         println!("{}", battleground_state::clean(&wait_line(&c.model(), &rn)));
+        print_answer(&run);
     }
     Ok(())
+}
+
+/// A finished ask run's answer, after the outcome line: `answer:` and its
+/// lines (cleaned: it comes from another machine), and a note if cut short.
+fn print_answer(r: &source::Run) {
+    let Some(a) = r.answer.as_deref().filter(|a| !a.trim().is_empty()) else { return };
+    println!("answer:");
+    for l in a.trim_end().lines() {
+        println!("{}", battleground_state::clean(l.trim_end()));
+    }
+    if r.answer_truncated == Some(true) {
+        println!("(answer truncated by the source)");
+    }
 }
 
 /// `bgr send <source>:item/<id> "text"`: the reply to an item sent back
