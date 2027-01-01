@@ -15,6 +15,11 @@
 //! - **A source with no widget** has one anyway, on the Inbox (not saved
 //!   until it is moved, resized or filtered), so turning a source on shows
 //!   something.
+//! - **The widget's node is its whole frame.** It is grabbed, ⇧-clicked,
+//!   lassoed and wanded by its header strip, as a workspace is by its
+//!   label; its corner resizes it (`Drag::Resize`); its body is canvas
+//!   ([`part_at`]). Arrange, selection bounds and workspace fitting read
+//!   the node's size, which is the frame.
 //! - Items in a widget are nodes of their own (one per widget they are in),
 //!   placed from the widget's corner each frame, so they follow a drag. An
 //!   agent dragged out of a fleet widget is placed on its own (its own
@@ -39,6 +44,51 @@ use crate::theme::Tone;
 pub const CORNER: f32 = 30.;
 /// A widget is never narrower than this.
 pub const MIN_W: f32 = 450.;
+/// Nor shorter than its strip and this much of a body (what the corner
+/// can ask for; the contents may need more).
+pub const MIN_BODY: f32 = 60.;
+
+/// Which part of a widget's frame a point is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The header strip: grab, ⇧-click, lasso and wand it, as a
+    /// workspace's label.
+    Strip,
+    /// The resize corner (bottom right).
+    Corner,
+    /// Canvas: a click there pans, starts the wand or a lasso, as on empty
+    /// canvas; what is in it is hit on its own.
+    Body,
+    Outside,
+}
+
+/// Where `local` (world units from the frame's corner) falls in a frame of
+/// `frame`. The strip wins over the corner in a frame too short for both
+/// (the corner can't make one that short).
+pub fn part_at(local: Point<f32>, frame: Size<f32>) -> Part {
+    if local.x < 0. || local.y < 0. || local.x > frame.width || local.y > frame.height {
+        Part::Outside
+    } else if local.y <= LABEL_H {
+        Part::Strip
+    } else if local.x >= frame.width - CORNER && local.y >= frame.height - CORNER {
+        Part::Corner
+    } else {
+        Part::Body
+    }
+}
+
+/// The part of a frame that selects it (lasso, wand): its strip.
+pub fn strip(frame: Size<f32>) -> Size<f32> {
+    size(frame.width, LABEL_H.min(frame.height))
+}
+
+/// What the corner asks for when it is dragged to `corner` (world units
+/// from the frame's corner): never narrower than [`MIN_W`], never shorter
+/// than the strip and [`MIN_BODY`].
+pub fn asked_size(corner: Point<f32>) -> Size<f32> {
+    size(corner.x.max(MIN_W), corner.y.max(LABEL_H + MIN_BODY))
+}
+
 /// Space between widgets stacked on the Inbox.
 const STACK_GAP: f32 = 80.;
 
@@ -105,13 +155,11 @@ pub struct ClusterSpec {
 pub struct Inst {
     pub addr: NodeAddr,
     pub kind: WKind,
-    /// Its header node.
+    /// Its node, whose size is the whole frame (`widget_rect`).
     pub node: usize,
     pub filter: String,
     /// It has an entry (else: the source's stand-in on the Inbox).
     pub saved: bool,
-    /// The frame, in world units (its corner is the header node's).
-    pub size: Size<f32>,
     /// `portal · fleet`, `portal · pr-review-*` (status lines, ⌘K).
     pub label: String,
     /// `portal · fleet`: what it is, without its filter (drawn beside it as chips).
@@ -453,7 +501,9 @@ impl CanvasView {
                 let f = Filter::parse(&cfg.filter);
                 let label = if cfg.filter.trim().is_empty() { format!("{name} · {}", kind.title()) } else { format!("{name} · {}", crate::remote::clean(cfg.filter.trim())) };
                 let hid = self.ensure_source_node(&r, &addr, label.clone(), Tone::Info);
-                let resizing = self.fleet.resizing.filter(|(id, _)| *id == hid).map(|(_, s)| s);
+                // Its corner being dragged: the size asked for is the node's
+                // (`ask_widget_size`), not the entry's.
+                let resizing = self.widget_resizing(hid);
                 let width = resizing.map(|s| s.width).or(cfg.w);
                 let laid = match kind {
                     WKind::Fleet => lay_fleet(&name, v.as_deref().expect("checked"), &f, &self.fleet.placed, width),
@@ -465,7 +515,8 @@ impl CanvasView {
                 if let Some(i) = self.node_index(hid) {
                     let n = &mut self.nodes[i];
                     n.title = label.clone();
-                    n.size = size(frame.width, LABEL_H);
+                    // The node is the whole frame.
+                    n.size = frame;
                     // The stand-in: on the Inbox, below the ones before it.
                     if !saved && !n.held(now) && !moving.contains(&hid) {
                         n.pos = point(origin.x, y);
@@ -487,7 +538,6 @@ impl CanvasView {
                     node: hid,
                     filter: cfg.filter.clone(),
                     saved,
-                    size: frame,
                     title: format!("{name} · {}", kind.title()),
                     label,
                     status: status.clone(),
@@ -537,10 +587,39 @@ impl CanvasView {
         self.fleet.widgets.iter().find(|w| &w.addr == a)
     }
 
-    /// A widget's frame (world units) and the canvas it is on.
+    /// A widget's frame (world units) and the canvas it is on: its node's.
     pub(super) fn widget_rect(&self, w: &Inst) -> Option<(Point<f32>, Size<f32>, Option<RegionKey>)> {
         let n = &self.nodes[self.node_index(w.node)?];
-        Some((n.pos, w.size, n.project.clone()))
+        Some((n.pos, n.size, n.project.clone()))
+    }
+
+    /// A widget's own node (its frame), not one of its items.
+    pub(super) fn is_widget_node(&self, n: &Node) -> bool {
+        n.in_widget.is_none() && self.source_node_of(n).is_some_and(|a| is_widget_path(&a.path))
+    }
+
+    /// What selects a node with a lasso or the wand: a widget's strip,
+    /// anything else all of it.
+    pub(super) fn pick_size(&self, n: &Node) -> Size<f32> {
+        if self.is_widget_node(n) { strip(n.size) } else { n.shown_size() }
+    }
+
+    /// The size asked for by the corner of widget `node_id`, while it is
+    /// being dragged (`Drag::Resize`, `ask_widget_size`).
+    fn widget_resizing(&self, node_id: usize) -> Option<Size<f32>> {
+        match self.drag {
+            Some(super::Drag::Resize { index }) => self.nodes.get(index).filter(|n| n.id == node_id && n.user_sized).map(|n| n.size),
+            _ => None,
+        }
+    }
+
+    /// Widget node `id` came to the front (clicked): its items come with
+    /// it, in their order, or they would be drawn under what it now covers.
+    pub(super) fn raise_widget_items(&mut self, id: usize) {
+        let Some(addr) = self.node_index(id).and_then(|i| self.source_node_of(&self.nodes[i]).cloned()) else { return };
+        let (items, mut rest): (Vec<Node>, Vec<Node>) = std::mem::take(&mut self.nodes).into_iter().partition(|n| n.in_widget.as_ref() == Some(&addr));
+        rest.extend(items);
+        self.nodes = rest;
     }
 
     /// A node in, or the header of, a widget: that widget.
@@ -552,15 +631,6 @@ impl CanvasView {
         }
     }
 
-    /// The widget whose resize corner is under a point on this canvas.
-    pub(super) fn widget_grip_at(&self, world: Point<f32>) -> Option<usize> {
-        self.fleet.widgets.iter().rev().find_map(|w| {
-            let (pos, sz, project) = self.widget_rect(w)?;
-            let (lx, ly) = (world.x - pos.x, world.y - pos.y);
-            (project == self.project && lx <= sz.width && ly <= sz.height && lx >= sz.width - CORNER && ly >= sz.height - CORNER).then_some(w.node)
-        })
-    }
-
     /// The fleet widget of a source on this canvas under a point.
     pub(super) fn fleet_widget_at(&self, source: &str, at: Point<f32>) -> Option<&Inst> {
         self.fleet.widgets.iter().find(|w| {
@@ -570,16 +640,28 @@ impl CanvasView {
         })
     }
 
-    /// Dragging a widget's corner: its new frame, laid out again now.
-    pub(super) fn resize_widget_to(&mut self, node_id: usize, world: Point<f32>) {
-        let Some(i) = self.node_index(node_id) else { return };
-        let pos = self.nodes[i].pos;
-        let sz = size((world.x - pos.x).max(MIN_W), (world.y - pos.y).max(LABEL_H + 60.));
-        self.fleet.resizing = Some((node_id, sz));
+    /// The corner of widget node `ni` at `world`: the node takes the size
+    /// asked for (the frame is laid out from it, `layout_widgets`), marked
+    /// for `save_layout` to write.
+    pub(super) fn ask_widget_size(&mut self, ni: usize, world: Point<f32>) {
+        let n = &mut self.nodes[ni];
+        n.size = asked_size(point(world.x - n.pos.x, world.y - n.pos.y));
+        n.user_sized = true;
+    }
+
+    /// Dragging a widget's corner (`Drag::Resize`): its new frame, laid out
+    /// again now. Returns the node's index afterwards (laying out may
+    /// remove nodes before it).
+    pub(super) fn resize_widget_to(&mut self, ni: usize, world: Point<f32>) -> Option<usize> {
+        let id = self.nodes[ni].id;
+        self.ask_widget_size(ni, world);
         self.relayout_widgets();
-        if let Some(w) = self.widget_of_node(node_id) {
-            self.status = format!("{} · {:.0} × {:.0}", w.label, w.size.width, w.size.height);
+        let i = self.node_index(id)?;
+        if let Some(w) = self.widget_of_node(id) {
+            let s = self.nodes[i].size;
+            self.status = format!("{} · {:.0} × {:.0}", w.label, s.width, s.height);
         }
+        Some(i)
     }
 
     /// Lay the widgets out again without new data (a resize, a filter).
@@ -587,15 +669,21 @@ impl CanvasView {
         self.sync_fleet_nodes();
     }
 
-    /// The corner let go: save the frame (placing a stand-in first).
-    pub(super) fn save_widget_extent(&mut self, node_id: usize) {
-        let Some(want) = self.fleet.resizing.take().filter(|(id, _)| *id == node_id).map(|(_, s)| s) else { return };
-        let Some(w) = self.widget_of_node(node_id).cloned() else { return };
+    /// `save_layout` of a widget the user sized (its corner let go): write
+    /// the size asked for as `Extent` (placing a stand-in first), then lay
+    /// the frame out from it. The height written is the one asked for, so
+    /// the frame shrinks again when its contents do.
+    pub(super) fn save_widget_size(&mut self, ni: usize) {
+        let n = &mut self.nodes[ni];
+        n.user_sized = false;
+        let (id, want) = (n.id, n.size);
+        let Some(w) = self.widget_of_node(id).cloned() else { return };
         let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
         let mut cfg = self.cfg_of(&r);
-        cfg.w = Some(w.size.width);
+        cfg.w = Some(want.width);
         cfg.h = Some(want.height);
         self.write_widget(&w, cfg, format!("the size of {}", w.label));
+        self.relayout_widgets();
     }
 
     /// Filter a widget (empty: show everything).
@@ -726,14 +814,14 @@ impl CanvasView {
     /// right of everything here, level with the top.
     fn free_widget_spot(&self, source: &str) -> Point<f32> {
         let at = self.camera.screen_to_world(point(self.sidebar_width() + 60., 90.));
-        let sz = self.fleet.widgets.iter().find(|w| w.addr.source == source).map_or(size(900., 600.), |w| w.size);
+        let sz = self.fleet.widgets.iter().find(|w| w.addr.source == source).and_then(|w| self.widget_rect(w)).map_or(size(900., 600.), |r| r.1);
+        // The widgets here are among the nodes: their whole frames.
         let mut rects: Vec<(f32, f32, f32, f32)> = self
             .nodes
             .iter()
             .filter(|n| self.shown(n) && n.in_widget.is_none() && n.pin.is_none())
             .map(|n| (n.pos.x, n.pos.y, n.pos.x + n.shown_size().width, n.pos.y + n.shown_size().height))
             .collect();
-        rects.extend(self.fleet.widgets.iter().filter_map(|w| self.widget_rect(w)).filter(|r| r.2 == self.project).map(|(p, s, _)| (p.x, p.y, p.x + s.width, p.y + s.height)));
         rects.extend(self.regions.iter().map(|g| (g.pos.x, g.pos.y, g.pos.x + g.size.width, g.pos.y + g.size.height)));
         let hits = |x: f32, y: f32| rects.iter().any(|r| x < r.2 + 40. && r.0 < x + sz.width + 40. && y < r.3 + 40. && r.1 < y + sz.height + 40.);
         if !hits(at.x, at.y) {
@@ -949,6 +1037,52 @@ fn new_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_is_grabbed_by_its_strip_resized_by_its_corner_and_its_body_is_canvas() {
+        let frame = size(600., 400.);
+        let at = |x: f32, y: f32| part_at(point(x, y), frame);
+        // The strip: the whole width, down to its bottom edge.
+        assert_eq!(at(0., 0.), Part::Strip);
+        assert_eq!(at(599., LABEL_H), Part::Strip);
+        assert_eq!(at(300., 10.), Part::Strip);
+        // The corner: the bottom right CORNER × CORNER.
+        assert_eq!(at(600., 400.), Part::Corner);
+        assert_eq!(at(600. - CORNER, 400. - CORNER), Part::Corner);
+        assert_eq!(at(600. - CORNER - 1., 399.), Part::Body);
+        assert_eq!(at(599., 400. - CORNER - 1.), Part::Body);
+        // Everything else inside is canvas.
+        assert_eq!(at(300., 200.), Part::Body);
+        assert_eq!(at(1., LABEL_H + 1.), Part::Body);
+        assert_eq!(at(1., 399.), Part::Body);
+        // Outside.
+        assert_eq!(at(-1., 10.), Part::Outside);
+        assert_eq!(at(10., -1.), Part::Outside);
+        assert_eq!(at(601., 10.), Part::Outside);
+        assert_eq!(at(300., 401.), Part::Outside);
+    }
+
+    #[test]
+    fn in_a_frame_too_short_for_both_the_strip_wins() {
+        let frame = size(MIN_W, LABEL_H + 10.);
+        assert_eq!(part_at(point(MIN_W - 1., LABEL_H - 1.), frame), Part::Strip);
+        assert_eq!(part_at(point(MIN_W - 1., LABEL_H + 5.), frame), Part::Corner);
+    }
+
+    #[test]
+    fn a_widget_is_selected_by_its_strip_and_measured_by_its_frame() {
+        // What a lasso or the wand tests: the strip, as wide as the frame.
+        assert_eq!(strip(size(900., 420.)), size(900., LABEL_H));
+        // Never taller than the frame.
+        assert_eq!(strip(size(900., 20.)), size(900., 20.));
+    }
+
+    #[test]
+    fn the_corner_asks_for_at_least_the_smallest_frame() {
+        assert_eq!(asked_size(point(900., 400.)), size(900., 400.));
+        assert_eq!(asked_size(point(10., 10.)), size(MIN_W, LABEL_H + MIN_BODY));
+        assert_eq!(asked_size(point(-50., 700.)), size(MIN_W, 700.));
+    }
 
     #[test]
     fn widget_paths() {

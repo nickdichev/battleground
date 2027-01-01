@@ -169,8 +169,6 @@ pub struct Fleet {
     pub widget_cfg: HashMap<NodeRef, super::widgets::WidgetCfg>,
     /// A frame or filter written, until the read says it.
     pub cfg_pending: HashMap<NodeRef, (super::widgets::WidgetCfg, Instant)>,
-    /// A widget's corner being dragged: its header and the frame so far.
-    pub resizing: Option<(usize, Size<f32>)>,
     /// Item nodes in widgets: (widget, item) → node id.
     pub items: HashMap<(NodeAddr, NodeAddr), usize>,
     /// An item node's place from its widget's corner (an agent: its centre).
@@ -972,7 +970,8 @@ impl CanvasView {
     }
 
     /// A drop (or arrange) of a source node, instead of `save_layout`'s:
-    /// a widget is placed where it was dropped; an agent dragged out of a
+    /// a widget is placed where it was dropped (or, let go from its
+    /// corner, its size written: `save_widget_size`); an agent dragged out of a
     /// fleet widget is placed on its own, and one dropped onto a fleet
     /// widget of its source goes back (its entry removed). Anything else in
     /// a widget goes back to its slot; runs are never saved. True when it
@@ -981,6 +980,10 @@ impl CanvasView {
         let Some(addr) = self.source_node_of(&self.nodes[ni]).cloned() else { return false };
         let widget = is_widget_path(&addr.path);
         if !widget && addr.kind() != "agent" {
+            return true;
+        }
+        if widget && self.nodes[ni].in_widget.is_none() && self.nodes[ni].user_sized {
+            self.save_widget_size(ni);
             return true;
         }
         let Some(s) = self.state.clone() else {

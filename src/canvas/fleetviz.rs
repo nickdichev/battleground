@@ -188,13 +188,14 @@ impl CanvasView {
         let Some(addr) = self.source_node_of(n).cloned() else { return div().into_any_element() };
         let id = n.id;
         if super::widgets::is_widget_path(&addr.path) {
-            // A widget's header: drawn by its frame; here only its ⋯.
+            // A widget (its node is the whole frame): drawn by its frame;
+            // here only the ⋯ in its strip.
             return div()
                 .absolute()
                 .left(px(p.x))
                 .top(px(p.y))
                 .w(px(w))
-                .h(px(h))
+                .h(px(fleet::LABEL_H.min(n.size.height) * z))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -435,16 +436,19 @@ impl CanvasView {
             )
     }
 
-    /// The widgets on this canvas, under the nodes: each frame, its header
-    /// (label, summary, a fleet's KPI row), a fleet's cluster boxes, and
-    /// the resize grip in its corner.
+    /// The widgets on this canvas, under the nodes: each frame (its node's
+    /// size), its header strip (label, summary, a fleet's KPI row), a
+    /// fleet's cluster boxes, and the resize grip in its corner.
     pub(super) fn render_fleet_regions(&mut self) -> Vec<AnyElement> {
         self.layout_fleet_boxes();
         let z = self.camera.zoom;
         let lvl = level(z);
         let accent = c(pal::accent());
         let mut out = Vec::new();
-        let resizing = self.fleet.resizing.map(|(id, _)| id);
+        let resizing = match self.drag {
+            Some(super::Drag::Resize { index }) => self.nodes.get(index).map(|n| n.id),
+            _ => None,
+        };
         for w in &self.fleet.widgets {
             let Some((pos, sz, project)) = self.widget_rect(w) else { continue };
             if project != self.project {
@@ -492,7 +496,7 @@ impl CanvasView {
             if let Some(e) = &w.empty {
                 region = region.child(div().px(px(14. * z)).pt(px(20. * z)).mono().text_scaled(TextSize::Title, z).text_color(c(pal::faint())).child(e.clone()));
             }
-            // The corner's grip (the canvas's mouse-down starts the resize).
+            // The corner's grip (`Zone::Grip`: a mouse-down there starts `Drag::Resize`).
             region = region.child(super::grip(z));
             out.push(region.into_any_element());
             for cb in self.fleet.cluster_boxes.get(&w.addr).into_iter().flatten() {

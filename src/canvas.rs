@@ -245,7 +245,7 @@ enum Drag {
     Pan { last: Point<f32> },
     /// A button held inside a terminal's grid (selection, or mouse events for the app).
     Terminal { index: usize, button: MouseButton },
-    /// Resizing a terminal by its corner grip.
+    /// Resizing a terminal, a card or a source widget by its corner grip.
     Resize { index: usize },
     /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
     Group { last: Point<f32>, nodes: Vec<usize> },
@@ -258,8 +258,6 @@ enum Drag {
     Region { index: usize, last: Point<f32>, nodes: Vec<usize> },
     /// Resizing a workspace by its corner.
     RegionResize { index: usize },
-    /// Resizing a source widget by its corner (its header node id).
-    WidgetResize { node: usize },
     /// Moving the camera by dragging on the minimap.
     Minimap,
     /// Moving the line between the splits.
@@ -844,13 +842,22 @@ impl CanvasView {
         }
         self.nodes.iter().rposition(|n| {
             let s = n.shown_size();
-            self.shown(n) && world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height
+            let inside = self.shown(n) && world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height;
+            // A widget's body is canvas: only its strip and corner are it.
+            inside && (!self.is_widget_node(n) || widgets::part_at(point(world.x - n.pos.x, world.y - n.pos.y), s) != widgets::Part::Body)
         })
     }
 
     fn zone(&self, index: usize, world: Point<f32>) -> Zone {
         let n = &self.nodes[index];
         let (lx, ly) = (world.x - n.pos.x, world.y - n.pos.y);
+        if self.is_widget_node(n) {
+            return match widgets::part_at(point(lx, ly), n.size) {
+                widgets::Part::Strip => Zone::Header,
+                widgets::Part::Corner => Zone::Grip,
+                widgets::Part::Body | widgets::Part::Outside => Zone::Body,
+            };
+        }
         if ly <= HEADER_H || self.is_fleet_agent(n) {
             Zone::Header
         } else if (self.session_of(index).is_some() || matches!(n.kind, NodeKind::Card { .. })) && !n.minimized && lx >= n.size.width - GRIP && ly >= n.size.height - GRIP {
@@ -921,16 +928,6 @@ impl CanvasView {
         }
         let world = self.camera.screen_to_world(screen);
         let Some(i) = self.node_at(world) else {
-            // A source widget's corner: resize it (its contents reflow).
-            if self.maximized.is_none()
-                && ev.button == MouseButton::Left
-                && let Some(node) = self.widget_grip_at(world)
-            {
-                self.clear_selection();
-                self.drag = Some(Drag::WidgetResize { node });
-                cx.notify();
-                return;
-            }
             let handle = if self.maximized.is_none() && ev.button == MouseButton::Left { self.region_handle_at(world) } else { None };
             if let Some((index, zone)) = handle {
                 let selected = self.selected_regions.contains(&index);
@@ -987,12 +984,16 @@ impl CanvasView {
             self.clear_selection();
         }
 
-        // Bring to front.
+        // Bring to front (a widget with its items, above it).
         let node = self.nodes.remove(i);
+        let id = node.id;
+        let widget = self.is_widget_node(&node);
         self.nodes.push(node);
-        let i = self.nodes.len() - 1;
+        if widget {
+            self.raise_widget_items(id);
+        }
+        let Some(i) = self.node_index(id) else { return };
         let n = &self.nodes[i];
-        let id = n.id;
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
         self.set_focused_node(Some(id));
         self.user_focused = true;
@@ -1091,10 +1092,6 @@ impl CanvasView {
                 self.fit_region(index, &[], false);
                 cx.notify();
             }
-            Some(Drag::WidgetResize { node }) => {
-                self.resize_widget_to(node, world);
-                cx.notify();
-            }
             Some(Drag::Minimap) => {
                 self.minimap_drag(screen);
                 cx.notify();
@@ -1127,6 +1124,15 @@ impl CanvasView {
                 cx.notify();
             }
             Some(Drag::Resize { index }) => {
+                if self.is_widget_node(&self.nodes[index]) {
+                    // A source widget: its contents reflow to the new frame now.
+                    if let Some(i) = self.resize_widget_to(index, world) {
+                        self.drag = Some(Drag::Resize { index: i });
+                        self.fit_while_resizing(i);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(s) = self.session_of(index) else {
                     // A card: any size, down to something still readable.
                     let n = &mut self.nodes[index];
@@ -1186,9 +1192,18 @@ impl CanvasView {
             }
             Some(Drag::Resize { index }) => {
                 self.drag = None;
+                let id = self.nodes[index].id;
+                if self.is_widget_node(&self.nodes[index]) {
+                    // A widget saves the size asked for (`save_widget_size`);
+                    // its frame never drops below what its contents need.
+                    self.ask_widget_size(index, world);
+                }
                 self.save_layout(index);
-                self.save_grown(index);
-                self.fit_after_drop(&[self.nodes[index].id]);
+                // Saving a widget lays it out again, which may remove nodes.
+                if let Some(i) = self.node_index(id) {
+                    self.save_grown(i);
+                }
+                self.fit_after_drop(&[id]);
             }
             Some(Drag::Region { index, ref nodes, .. }) => {
                 // Its members' positions are relative to it: one write moves them all.
@@ -1200,10 +1215,6 @@ impl CanvasView {
             Some(Drag::RegionResize { index }) => {
                 self.drag = None;
                 self.save_region_frame(index);
-            }
-            Some(Drag::WidgetResize { node }) => {
-                self.drag = None;
-                self.save_widget_extent(node);
             }
             Some(Drag::Divider) => {
                 self.drag = None;
@@ -2229,6 +2240,53 @@ impl CanvasView {
         self.camera = Camera { pos, zoom };
     }
 
+    /// A world point as a window point, for `scene_drag`.
+    fn scene_window_point(&self, world: Point<f32>) -> Point<f32> {
+        let s = self.camera.world_to_screen(world);
+        point(s.x + self.pane_origin.x, s.y + self.pane_origin.y)
+    }
+
+    /// The widgets on the canvas on screen (their node ids), left to right.
+    fn scene_widgets_here(&self) -> Vec<usize> {
+        let mut out: Vec<(f32, usize)> = self.fleet.widgets.iter().filter_map(|w| self.widget_rect(w).filter(|r| r.2 == self.project).map(|r| (r.0.x, w.node))).collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|w| w.1).collect()
+    }
+
+    /// The widget narrowed and filtered to `state:…` (steps 16, 17).
+    fn scene_state_widget(&self) -> Option<usize> {
+        self.fleet.widgets.iter().find(|w| w.filter.starts_with("state:")).map(|w| w.node)
+    }
+
+    /// The camera on where the widgets here land when arranged in a row
+    /// (else a column), while they are still gliding there.
+    fn scene_frame_arranged(&mut self, row: bool) {
+        let sizes: Vec<(Point<f32>, gpui::Size<f32>)> =
+            self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| (self.nodes[i].pos, self.nodes[i].size)).collect();
+        let Some(x) = sizes.iter().map(|s| s.0.x).min_by(f32::total_cmp) else { return };
+        let Some(y) = sizes.iter().map(|s| s.0.y).min_by(f32::total_cmp) else { return };
+        let gaps = 32. * sizes.len().saturating_sub(1) as f32;
+        let (w, h) = if row {
+            (sizes.iter().map(|s| s.1.width).sum::<f32>() + gaps, sizes.iter().map(|s| s.1.height).fold(0., f32::max))
+        } else {
+            (sizes.iter().map(|s| s.1.width).fold(0., f32::max), sizes.iter().map(|s| s.1.height).sum::<f32>() + gaps)
+        };
+        self.flight = None;
+        self.camera = self.framing(point(x - 60., y - 60.), (w + 120., h + 120.));
+    }
+
+    /// The widgets here: each frame, and whether any two overlap.
+    fn scene_widget_report(&self) -> String {
+        let rects: Vec<(Point<f32>, gpui::Size<f32>)> =
+            self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| (self.nodes[i].pos, self.nodes[i].size)).collect();
+        let overlap = |a: &(Point<f32>, gpui::Size<f32>), b: &(Point<f32>, gpui::Size<f32>)| {
+            a.0.x < b.0.x + b.1.width && b.0.x < a.0.x + a.1.width && a.0.y < b.0.y + b.1.height && b.0.y < a.0.y + a.1.height
+        };
+        let any = rects.iter().enumerate().any(|(k, a)| rects.iter().skip(k + 1).any(|b| overlap(a, b)));
+        let list: Vec<String> = rects.iter().map(|(p, s)| format!("{:.0},{:.0} {:.0}×{:.0}", p.x, p.y, s.width, s.height)).collect();
+        format!("{} · overlap: {any}", list.join("; "))
+    }
+
     /// The first widget of a kind: its frame (world units).
     fn first_widget_rect(&self, kind: widgets::WKind) -> Option<(Point<f32>, gpui::Size<f32>)> {
         let w = self.fleet.widgets.iter().find(|w| w.kind == kind)?;
@@ -3226,7 +3284,11 @@ impl CanvasView {
             // BG_SHOT_SCENE=widgets: the fleet's block saved per canvas.
             // On the Inbox first; a "Dashboard" project gets it; the Inbox
             // then has neither block nor HUD; an agent placed on its own;
-            // the HUD collapsed; Settings, the source off and on again.
+            // the HUD collapsed; Settings, the source off and on again. Then
+            // (16, 23 to 27) the frame as the node: a corner resize by real
+            // mouse events keeps the selection, two widgets arranged in a row
+            // and a column do not overlap, and a workspace a widget is dragged
+            // into by its strip grows to the whole frame (each printed).
             // BG_SHOT_SCENE=widgets2 against the same core: all of it back.
             ("widgets", 0) => {
                 self.size_fleet_nodes();
@@ -3345,21 +3407,31 @@ impl CanvasView {
                 Some(("second-widget-filtered", 1500))
             }
             ("widgets", 16) => {
-                // The first widget made narrow by its corner: its clusters wrap.
+                // The first widget made narrow by its corner, with both
+                // widgets selected, by real mouse events: its clusters wrap,
+                // and the selection stays (`Drag::Resize`).
                 let w = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && w.filter.is_empty())?.clone();
-                let (pos, _, _) = self.widget_rect(&w)?;
-                self.go_to_widget_node(w.node, cx);
+                let other = self.fleet.widgets.iter().find(|o| !o.filter.is_empty())?.node;
+                let (pos, sz, _) = self.widget_rect(&w)?;
                 self.flight = None;
-                self.drag = Some(Drag::WidgetResize { node: w.node });
-                self.resize_widget_to(w.node, point(pos.x + 900., pos.y + 400.));
-                self.drag = None;
-                self.save_widget_extent(w.node);
-                self.go_to_widget_node(w.node, cx);
+                // Room right of and below it, so the corner is clear of the minimap.
+                self.camera = self.framing(point(pos.x - 40., pos.y - 40.), (sz.width + 700., sz.height + 500.));
+                self.clear_selection();
+                self.selected = vec![w.node, other];
+                let corner = point(pos.x + sz.width - widgets::CORNER / 2., pos.y + sz.height - widgets::CORNER / 2.);
+                self.scene_drag = Some((self.scene_window_point(corner), self.scene_window_point(point(pos.x + 900., pos.y + 400.))));
+                eprintln!("widgets: resize from {:.0}×{:.0}, selected {:?}", sz.width, sz.height, self.selected);
                 Some(("resized-narrow", 1500))
             }
             ("widgets", 17) => {
+                let w = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && w.filter.is_empty())?.clone();
+                let other = self.fleet.widgets.iter().find(|o| !o.filter.is_empty())?.node;
+                let (_, sz, _) = self.widget_rect(&w)?;
+                let cfg = self.fleet.cfg_pending.get(&NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str())).map(|c| (c.0.w, c.0.h));
+                let kept = self.selected.contains(&w.node) && self.selected.contains(&other);
+                eprintln!("widgets: after the corner drag: frame {:.0}×{:.0}, written (w, h) {cfg:?}, selected {:?}, selection kept: {kept}", sz.width, sz.height, self.selected);
                 // ⋯ → Filter… on the narrow one: only failures.
-                let w = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Fleet && w.filter.is_empty())?.addr.clone();
+                let w = w.addr;
                 self.set_widget_filter(&w, "state:failed|needs|live");
                 Some(("filtered-state", 1500))
             }
@@ -3393,6 +3465,87 @@ impl CanvasView {
                 self.toggle_side_menu(sidemenu::SideItem::Machine(battleground_hcclient::Machine::Local), point(panels::SIDEBAR_W + 4., 120.), None);
                 Some(("machine-menu", 800))
             }
+            ("widgets", 23) => {
+                // The two widgets here arranged in a row: side by side, by
+                // their frames.
+                self.side_menu = None;
+                let ids = self.scene_widgets_here();
+                self.clear_selection();
+                self.selected = ids;
+                self.apply_arrangement(arrange::Arrangement::Row);
+                self.scene_frame_arranged(true);
+                Some(("arranged-row", 1500))
+            }
+            ("widgets", 24) => {
+                eprintln!("widgets: arranged in a row: {}", self.scene_widget_report());
+                // A column: one under the other, by their frames' heights.
+                self.apply_arrangement(arrange::Arrangement::Column);
+                self.scene_frame_arranged(false);
+                Some(("arranged-column", 1500))
+            }
+            ("widgets", 25) => {
+                eprintln!("widgets: arranged in a column: {}", self.scene_widget_report());
+                self.clear_selection();
+                // A workspace right of them, in empty canvas.
+                let right = self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| self.nodes[i].pos.x + self.nodes[i].size.width).fold(0f32, f32::max);
+                let top = self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| self.nodes[i].pos.y).fold(f32::MAX, f32::min);
+                let (vw, vh) = self.last_viewport;
+                self.flight = None;
+                self.camera = self.framing(point(right + 300., top), (1400., 1000.));
+                let c = self.camera.screen_to_world(point(vw / 2., vh / 2.));
+                eprintln!("widgets: a workspace at about ({:.0}, {:.0})", c.x - 500., c.y - 320.);
+                self.create_workspace("tray".into(), cx);
+                Some(("workspace", 1500))
+            }
+            ("widgets", 26) => {
+                // The narrow widget dragged into it by its strip (real mouse
+                // events), its corner well inside, its frame not.
+                let k = self.regions.iter().position(|r| r.label == "tray")?;
+                let (rpos, rsz) = (self.regions[k].pos, self.regions[k].size);
+                let id = self.scene_state_widget()?;
+                let i = self.node_index(id)?;
+                let (pos, sz) = (self.nodes[i].pos, self.nodes[i].size);
+                let (a, b) =
+                    (point(pos.x.min(rpos.x), pos.y.min(rpos.y)), point((pos.x + sz.width).max(rpos.x + rsz.width + 900.), (pos.y + sz.height).max(rpos.y + rsz.height + 600.)));
+                self.flight = None;
+                self.camera = self.framing(point(a.x - 40., a.y - 40.), (b.x - a.x + 80., b.y - a.y + 80.));
+                let grab = point(pos.x + 60., pos.y + widgets::strip(sz).height / 2.);
+                let to = point(rpos.x + 300. + 60., rpos.y + 200. + widgets::strip(sz).height / 2.);
+                eprintln!(
+                    "widgets: workspace tray {:.0},{:.0} {:.0}×{:.0}; dropping a {:.0}×{:.0} widget at {:.0},{:.0}",
+                    rpos.x,
+                    rpos.y,
+                    rsz.width,
+                    rsz.height,
+                    sz.width,
+                    sz.height,
+                    rpos.x + 300.,
+                    rpos.y + 200.
+                );
+                self.scene_drag = Some((self.scene_window_point(grab), self.scene_window_point(to)));
+                Some(("widget-dropped-in", 2000))
+            }
+            ("widgets", 27) => {
+                let r = self.regions.iter().find(|r| r.label == "tray")?;
+                let id = self.scene_state_widget()?;
+                let n = &self.nodes[self.node_index(id)?];
+                let holds = n.pos.x >= r.pos.x && n.pos.y >= r.pos.y && n.pos.x + n.size.width <= r.pos.x + r.size.width && n.pos.y + n.size.height <= r.pos.y + r.size.height;
+                eprintln!(
+                    "widgets: workspace tray now {:.0},{:.0} {:.0}×{:.0}; widget {:.0},{:.0} {:.0}×{:.0} in {:?}; the workspace holds the whole frame: {holds}",
+                    r.pos.x,
+                    r.pos.y,
+                    r.size.width,
+                    r.size.height,
+                    n.pos.x,
+                    n.pos.y,
+                    n.size.width,
+                    n.size.height,
+                    n.region.as_ref().map(|k| k.id.clone())
+                );
+                let (pos, sz) = (r.pos, r.size);
+                self.camera = self.framing(point(pos.x - 40., pos.y - 40.), (sz.width + 80., sz.height + 80.));
+                Some(("workspace-grew", 1000))
+            }
             ("widgets2", 0) => {
                 self.size_fleet_nodes();
                 eprintln!(
@@ -3400,14 +3553,8 @@ impl CanvasView {
                     self.fleet
                         .widgets
                         .iter()
-                        .map(|w| format!(
-                            "{} [{}] {:.0}×{:.0} on {}",
-                            w.addr,
-                            w.filter,
-                            w.size.width,
-                            w.size.height,
-                            self.widget_rect(w).map(|r| self.project_name(r.2.as_ref())).unwrap_or_default()
-                        ))
+                        .filter_map(|w| self.widget_rect(w).map(|r| (w, r)))
+                        .map(|(w, (_, sz, project))| format!("{} [{}] {:.0}×{:.0} on {}", w.addr, w.filter, sz.width, sz.height, self.project_name(project.as_ref())))
                         .collect::<Vec<_>>()
                         .join("; ")
                 );

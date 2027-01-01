@@ -131,6 +131,32 @@ flowchart LR
   composition work.
 - Mouse positions go screen → split-local → world → grid-local before they
   reach a terminal.
+- **Hit-testing** (`src/canvas.rs`): `node_at` finds the topmost shown node
+  under a point (the end of `self.nodes` is the top), and `zone` says
+  which part of it was hit: `Header` (grab, ⇧-click, right-click for its
+  menu), `Grip` (the bottom-right corner of a terminal, a card or a
+  source widget) or `Body`. A source widget's node is its whole frame,
+  but only its header strip (`Header`) and its corner (`Grip`) are it:
+  its body is canvas, so `node_at` passes through it to the items in it
+  or to empty canvas (`widgets::part_at`, a pure function with unit
+  tests). A click that hits no node tries a workspace's label or corner
+  (`region_handle_at`), then starts a lasso (⌥), the wand or a pan.
+  Clicking a node brings it to the front; a widget brings its items with
+  it. The lasso and the wand test a workspace and a widget by their
+  strips (`pick_size`), everything else by its whole size; arrange,
+  `selection_bounds` and workspace fitting use the whole size.
+- **Drag kinds** (`Drag`, set on mouse-down, moved on mouse-move, saved
+  on mouse-up): `Node` (a header; a locked orchestrator's workers ride
+  along), `Group` (the selection, and what is in selected workspaces),
+  `Resize` (a `Grip`: a terminal reflows to a grid, a card takes any
+  size, a source widget reflows its contents to the frame, and its
+  `Extent` is written on mouse-up through `save_layout` → `fleet_save`
+  → `save_widget_size`, the height as asked so the frame can shrink
+  back), `Region` and `RegionResize` (a workspace's label and corner),
+  `Lasso`, `Wand`, `Pan`, `Terminal` (a button held in a terminal's
+  grid), `Minimap` and `Divider`. Dropped nodes are saved by
+  `save_layout` (source nodes by `fleet_save`), and `fit_after_drop`
+  grows the workspace each lands in.
 - The clipboard belongs to this Mac. ⌘C copies the selection and ⌘V pastes
   text. ⌘V of an image, or of files copied in Finder, sends them beside the
   terminal on its machine (`Client::put`, at most 8 MB each) and pastes

@@ -1,8 +1,8 @@
 # Plan: widgets as containers
 
 Checked against `main` at `089aad9`. **Status: proposed, waiting for the
-owner's approval.** Nothing here has been started. The design and its
-reasons are in
+owner's approval.** Step 1 (the frame is the node) is built;
+the rest has not been started. The design and its reasons are in
 [design/sources.md, "Widgets as containers"](../design/sources.md#widgets-as-containers);
 this is the order of work.
 
@@ -59,7 +59,7 @@ answer any time before that step starts.
 
 Each step is one pull request from its own worktree, in this order.
 
-### 1. The frame is the node
+### 1. The frame is the node (built)
 
 No format change. No behavior the documents can see.
 
