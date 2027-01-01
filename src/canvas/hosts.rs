@@ -1935,9 +1935,9 @@ mod tests {
         assert_eq!(prog[0], "claude");
         assert_eq!(prog[1], "--settings");
         assert!(prog[2].contains("hook claude"), "{}", prog[2]);
-        assert_eq!(prog[3], "fix it");
-        assert_eq!(prog[4], "--append-system-prompt");
-        assert!(prog[5].contains("started by terminal t3") && prog[5].ends_with(battleground_harness::TRUST_LINE));
+        assert_eq!(prog[3], "--append-system-prompt");
+        assert!(prog[4].contains("started by terminal t3") && prog[4].ends_with(battleground_harness::TRUST_LINE));
+        assert_eq!(prog[5], "fix it");
         assert_eq!(prog[6..], s(&["--model", "opus"])[..]);
         assert_eq!(spec.parent, hc::Parent::Of(Addr::local("t3")));
         assert_eq!((spec.cwd.as_deref(), spec.keep, spec.outlive_parent), (Some("/work"), true, true));

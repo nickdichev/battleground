@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use battleground_harness::{self as harness, LaunchRequest, TRUST_LINE};
+use battleground_harness::{self as harness, LaunchRequest};
 use battleground_hcclient::{Addr, Machine, Parent, Spec};
 
 use crate::labels;
@@ -58,15 +58,12 @@ pub enum ParentKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LaunchError {
     NoCommand,
-    /// `--trust-mail` together with the user's own system prompt.
-    TrustWithOwnPrompt,
 }
 
 impl std::fmt::Display for LaunchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoCommand => f.write_str("no command to run (the config's `agent` is empty)"),
-            Self::TrustWithOwnPrompt => write!(f, "--trust-mail can't be combined with your own --append-system-prompt; add this line to yours instead: {TRUST_LINE}"),
         }
     }
 }
@@ -76,11 +73,10 @@ impl std::error::Error for LaunchError {}
 /// Whether an agent is told to act on the mail its hooks hand over (the
 /// trust line; `--trust-mail`). **The one place its default is decided**: on
 /// for workers (spawned by another terminal), off otherwise (Nick,
-/// 2026-12-24; harness.md, "Open questions" 1). A worker given a system
-/// prompt of its own doesn't get the line: only an explicit `--trust-mail`
-/// may fail over that.
-pub fn trusts_mail(asked: bool, parent: Option<&Addr>, own_prompt: bool) -> bool {
-    asked || (parent.is_some() && !own_prompt)
+/// 2026-12-24; harness.md, "Open questions" 1). A system prompt of the
+/// user's own gets the line appended to it, as it does the note.
+pub fn trusts_mail(asked: bool, parent: Option<&Addr>) -> bool {
+    asked || parent.is_some()
 }
 
 /// One line for a worker's system prompt.
@@ -101,27 +97,13 @@ pub fn agent_spec(a: AgentLaunch) -> Result<(Spec, Option<String>), LaunchError>
     }
     let h = harness::for_argv(&a.argv);
     let local = a.machine.is_local();
-    let mut argv = a.argv.clone();
-    let own_prompt = argv.iter().any(|x| x == "--append-system-prompt" || x.starts_with("--append-system-prompt="));
-    let mut trust = trusts_mail(a.trust_mail, a.parent.as_ref(), own_prompt);
-    if trust && h.name() == "claude" && own_prompt {
-        return Err(LaunchError::TrustWithOwnPrompt);
-    }
+    let trust = trusts_mail(a.trust_mail, a.parent.as_ref());
     // A worker's note (Claude): who its parent is and how to tell it it's
     // done, on one line (a multi-line system prompt can't be resumed by OSC
-    // 7577). Not when the user gave a system prompt of their own.
-    if let Some(p) = a.parent.as_ref().filter(|_| local && h.name() == "claude")
-        && !own_prompt
-    {
-        let mut note = worker_note(p);
-        if trust {
-            note.push(' ');
-            note.push_str(TRUST_LINE);
-            trust = false;
-        }
-        argv.splice(1..1, ["--append-system-prompt".to_string(), note]);
-    }
-    let launch = h.launch(&LaunchRequest { argv, prompt: a.prompt, hook_command: a.hook_command, trust_mail: trust, type_prompt: a.type_prompt });
+    // 7577). The harness appends it, and the trust line, to a system prompt
+    // of the user's own, and merges its hooks into their `--settings`.
+    let note = a.parent.as_ref().filter(|_| local && h.name() == "claude").map(worker_note);
+    let launch = h.launch(&LaunchRequest { argv: a.argv, prompt: a.prompt, hook_command: a.hook_command, trust_mail: trust, note, type_prompt: a.type_prompt });
     let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string())]);
     if let Some(n) = a.name.filter(|n| !n.is_empty()) {
         labels.insert("bg.name".into(), n);
@@ -167,7 +149,7 @@ pub fn shell_word(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use battleground_harness::{ENV_LAUNCH_FLAGS, ENV_LAUNCH_PROGRAM};
+    use battleground_harness::{ENV_LAUNCH_FLAGS, ENV_LAUNCH_PROGRAM, TRUST_LINE};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -190,10 +172,9 @@ mod tests {
     #[test]
     fn mail_trust_is_on_for_workers_only_unless_asked() {
         let parent = Addr::local("t3");
-        assert!(!trusts_mail(false, None, false), "off for an agent the user starts");
-        assert!(trusts_mail(false, Some(&parent), false), "on for a worker");
-        assert!(!trusts_mail(false, Some(&parent), true), "a worker's own system prompt still starts");
-        assert!(trusts_mail(true, None, false));
+        assert!(!trusts_mail(false, None), "off for an agent the user starts");
+        assert!(trusts_mail(false, Some(&parent)), "on for a worker");
+        assert!(trusts_mail(true, None));
     }
 
     #[test]
@@ -216,9 +197,9 @@ mod tests {
         let argv = &spawned.argv;
         assert_eq!(argv[0], "claude");
         assert_eq!(argv[1], "--settings");
-        assert_eq!(argv[3], "fix it");
-        assert_eq!(argv[4], "--append-system-prompt");
-        assert!(argv[5].contains("started by terminal t3") && argv[5].ends_with(TRUST_LINE));
+        assert_eq!(argv[3], "--append-system-prompt");
+        assert!(argv[4].contains("started by terminal t3") && argv[4].ends_with(TRUST_LINE));
+        assert_eq!(argv[5], "fix it");
         assert_eq!(argv[6..], s(&["--model", "opus"])[..]);
         // The resume record: the flags launched with, and the program.
         assert_eq!(spawned.env[ENV_LAUNCH_PROGRAM], "claude");
@@ -245,7 +226,29 @@ mod tests {
     #[test]
     fn errors_send_nothing() {
         assert_eq!(agent_spec(AgentLaunch::default()).unwrap_err(), LaunchError::NoCommand);
-        let own = AgentLaunch { argv: s(&["claude", "--append-system-prompt", "mine"]), trust_mail: true, ..Default::default() };
-        assert_eq!(agent_spec(own).unwrap_err(), LaunchError::TrustWithOwnPrompt);
+    }
+
+    /// 4.2: a worker with a system prompt and settings of its own gets the
+    /// note, the trust line and the hooks merged into them, through the one
+    /// shared path; what the resume record keeps is theirs plus the merged
+    /// prompt, never a merged copy of the settings.
+    #[test]
+    fn a_launch_with_the_users_own_flags_merges_both_and_the_record_keeps_theirs() {
+        let mut a = worker(false, ParentKind::Caller);
+        a.argv = s(&["claude", "--settings={\"model\":\"mine\"}", "--append-system-prompt", "be brief", "--model", "opus"]);
+        let (spec, _) = agent_spec(a).unwrap();
+        let argv = &spec.argv;
+        assert_eq!((argv[1].as_str(), argv[3].as_str()), ("--settings", "--append-system-prompt"));
+        let merged: serde_json::Value = serde_json::from_str(&argv[2]).unwrap();
+        assert_eq!(merged["model"], "mine");
+        assert!(merged["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().contains("hook claude"));
+        assert!(argv[4].starts_with("be brief ") && argv[4].contains("started by terminal t3") && argv[4].ends_with(TRUST_LINE), "{}", argv[4]);
+        assert_eq!(argv[4].matches("--append-system-prompt").count(), 0);
+        assert_eq!(argv[5..], s(&["fix it", "--model", "opus"])[..]);
+        assert_eq!(argv.iter().filter(|x| *x == "--settings" || *x == "--append-system-prompt").count(), 2, "{argv:?}");
+        let saved = serde_json::from_str::<Vec<String>>(&spec.env[ENV_LAUNCH_FLAGS]).unwrap();
+        assert_eq!(saved[..2], s(&["--settings", "{\"model\":\"mine\"}"])[..], "their settings, as given");
+        assert_eq!((saved[2].as_str(), saved[3].as_str()), ("--append-system-prompt", argv[4].as_str()));
+        assert_eq!(saved[4..], s(&["--model", "opus"])[..]);
     }
 }

@@ -48,6 +48,10 @@ pub struct LaunchRequest {
     /// recommends it only for workers an orchestrator spawns: see
     /// `docs/design/harness.md`, "Open questions", and `claude::TRUST_LINE`.
     pub trust_mail: bool,
+    /// One line for the agent's system prompt (a worker's note). Claude
+    /// appends it (and the trust line) to the user's own
+    /// `--append-system-prompt` when they gave one.
+    pub note: Option<String>,
     /// Type the prompt into the running program (herdr-core `terminal.send`)
     /// instead of putting it in argv. For `bgr spawn --type`.
     pub type_prompt: bool,

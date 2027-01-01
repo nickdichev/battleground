@@ -50,6 +50,7 @@ mod tests {
             prompt: Some(" make test ".into()),
             hook_command: Some("/bin/bgr hook claude".into()),
             trust_mail: true,
+            note: None,
             type_prompt: false,
         };
         let l = Generic.launch(&req);

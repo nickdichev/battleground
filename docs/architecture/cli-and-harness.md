@@ -94,15 +94,25 @@ purpose: it keeps Rust's ignoring, so a hook is never killed by a signal.
 3. **Parent**: the calling terminal, unless `--no-parent`. hc records it once
    and it cannot change.
 4. **Lifetime**: workers outlive the parent unless `--die-with-parent`.
-5. **Worker note** (Claude, local, has a parent, no user
-   `--append-system-prompt`): one line added to the system prompt saying who
-   the parent is and how to report. It must stay one line: a control
-   character makes the OSC 7577 frame impossible.
-6. **Trust line**: on with `--trust-mail`, or when there is a parent and no
-   own system prompt. So on for workers, off for agents the user starts.
-7. **Hooks**: for Claude, `--settings <JSON>` with Battleground's hooks,
-   unless the user passed their own `--settings`. The hook command is this
-   binary's own path.
+5. **Worker note** (Claude, local, has a parent): one line added to the
+   system prompt saying who the parent is and how to report. It must stay one
+   line: a control character makes the OSC 7577 frame impossible. With the
+   user's own `--append-system-prompt` the note (and the trust line) is
+   appended to their text after a space, as one flag.
+6. **Trust line**: on with `--trust-mail`, or when there is a parent. So on
+   for workers, off for agents the user starts.
+7. **Hooks**: for Claude, `--settings <JSON>` with Battleground's hooks. With
+   the user's own `--settings` (a file path or inline JSON, `--settings X` or
+   `--settings=X`) the hooks are merged into theirs and one merged inline
+   `--settings` is passed: for an event both name, the user's hook groups come
+   first and ours follow, so both run; every other key is the user's (hooks
+   are all Battleground sets); a `hooks` value that is not the shape Claude
+   expects stays theirs and ours is left out there. A file that is missing or
+   not a JSON object is not merged: the user's flag is passed as given and the
+   agent has no hooks of ours (`bgr spawn` prints nothing; status then comes
+   from the program's own OSC 7501 only). The merge happens in
+   `harness.launch` (`claude::merge_settings`), so `bgr spawn`, the app and a
+   resume all get it. The hook command is this binary's own path.
 8. **Prompt**: placed right after Battleground's flags and before the
    user's, so a flag that takes several values cannot swallow it. With
    `--type` it is typed in once the screen is still.
@@ -305,7 +315,12 @@ Claude Code does not send it, so the `SessionStart` hook does:
    then offers a resume button. `bgr` never types it.
 
 The resume command repeats the flags the agent was launched with, saved at
-launch in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`.
+launch in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`: the user's own
+`--settings` as given (never a merged copy), and the final
+`--append-system-prompt`. Battleground's hooks are merged into the saved
+`--settings` again when the hook builds the resume argv, with the hook's own
+executable as the command, so a moved `bgr` or an edited settings file is
+picked up. The OSC 7577 argv holds the merged JSON.
 
 ## Exit codes
 
@@ -405,9 +420,11 @@ values, `card.session`.
    the fixed nudge into it, only while hc says it is an idle `claude-code`
    ([Mail](#mail)). `bgr mail send` warns about a recipient nothing will
    tell (`inbox_only`).
-2. **The user's own `--settings` turns Battleground's hooks off entirely.**
-3. **The user's own `--append-system-prompt` removes the worker note and the
-   trust line.**
+2. **A user `--settings` that can't be read turns Battleground's hooks off.**
+   A missing file, or text that is not a JSON object, is passed to Claude as
+   given and our hooks are left out; nothing says so.
+3. **A relative `--settings` path is read from `bgr`'s directory**, not the
+   agent's `--cwd`, and always on this machine (not the remote one).
 4. **A hook failure is invisible by design.** The only symptom is stale
    status.
 5. **The hook command path is fixed at spawn time.** An agent started by

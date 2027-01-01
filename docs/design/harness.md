@@ -314,7 +314,7 @@ gets Pi's status and resume from hc.
      direction, not a rate. (An Opus 5.5 started by accident, without the
      line, did act on hook mail: without it the outcome depends on the
      model.) `bgr spawn --trust-mail` adds the line (an error together with the
-     user's own `--append-system-prompt`, which would drop it) to any other
+     user's own `--append-system-prompt`, which would drop it; since 4.2 it is appended instead) to any other
      agent. The default is decided in one place,
      `trusts_mail` in `crates/state/src/launch.rs`.
 2. **Resume when OSC 7577 can't be sent.** The state layer's restore label

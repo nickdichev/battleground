@@ -3,6 +3,8 @@
 //! - Launch: Battleground's hooks go in with `--settings` (nothing is written
 //!   to the user's settings), the prompt right after them, before the user's
 //!   flags (a variadic flag such as `--allowedTools a b` would swallow it).
+//!   The user's own `--settings` and `--append-system-prompt` are merged with
+//!   ours, not replaced: see [`merge_settings`] and [`Claude::launch`].
 //! - Status: OSC 7501 (Claude Code 2.1.295+, herdr-core parses it) and hooks.
 //! - Resume: the SessionStart hook knows the session id; it becomes
 //!   `claude <flags> --resume <id>`. Claude Code 2.1.333 sends no OSC 7577
@@ -138,20 +140,112 @@ fn drop_session_flags(flags: &[String]) -> Vec<String> {
     out
 }
 
-fn has_flag(flags: &[String], name: &str) -> bool {
-    flags.iter().any(|f| f == name || f.strip_prefix(name).is_some_and(|r| r.starts_with('=')))
+/// The last value of `--flag value` / `--flag=value`, and the flags without
+/// any of its occurrences. A trailing `--flag` with no value stays where it
+/// is (and gives no value): it is the user's to get wrong.
+fn take_flag(flags: &[String], name: &str) -> (Option<String>, Vec<String>) {
+    let mut value = None;
+    let mut rest = Vec::new();
+    let mut it = flags.iter();
+    while let Some(f) = it.next() {
+        if f == name {
+            match it.next() {
+                Some(v) => value = Some(v.clone()),
+                None => rest.push(f.clone()),
+            }
+        } else if let Some(v) = f.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            value = Some(v.to_string());
+        } else {
+            rest.push(f.clone());
+        }
+    }
+    (value, rest)
+}
+
+/// Whether some hook group in `groups` already runs `command`.
+fn runs_command(groups: &[Value], command: &str) -> bool {
+    groups.iter().any(|g| g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str() == Some(command))))
+}
+
+/// The user's `--settings` value (inline JSON, or a file path) as a JSON
+/// object. None: a file that can't be read, text that isn't JSON, or JSON
+/// that isn't an object.
+fn read_user_settings(value: &str) -> Option<Value> {
+    let text = if value.trim_start().starts_with('{') {
+        value.to_string()
+    } else {
+        let path = match value.strip_prefix("~/") {
+            Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest),
+            None => std::path::PathBuf::from(value),
+        };
+        std::fs::read_to_string(path).ok()?
+    };
+    serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+}
+
+/// The user's settings with Battleground's hooks added.
+///
+/// What a "conflict" is:
+/// - **Hooks** do not conflict: for an event both name, the user's hook
+///   groups stay first and ours follow, so both run. A group that already
+///   runs our command is not added twice, so merging twice is the same as
+///   once.
+/// - **Anything else** (`model`, `permissions`, `env`, …) is the user's:
+///   Battleground sets nothing but hooks.
+/// - If the user's `hooks` (or one event's list) is not the shape Claude
+///   expects, the user's value stays and ours is left out for that part.
+///
+/// None when the user's value can't be read as a JSON object (a missing file,
+/// not JSON): the caller keeps the user's flag as it is, without our hooks.
+pub(crate) fn merge_settings(user: &str, ours: &Value) -> Option<Value> {
+    let mut merged = read_user_settings(user)?;
+    let our_events = ours["hooks"].as_object()?;
+    let root = merged.as_object_mut()?;
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let Some(hooks) = hooks.as_object_mut() else { return Some(merged) };
+    for (event, groups) in our_events {
+        let Some(groups) = groups.as_array() else { continue };
+        match hooks.get_mut(event) {
+            None => {
+                hooks.insert(event.clone(), Value::Array(groups.clone()));
+            }
+            Some(Value::Array(theirs)) => {
+                let ours_new: Vec<Value> = groups
+                    .iter()
+                    .filter(|g| !g["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str().is_some_and(|c| runs_command(theirs, c)))))
+                    .cloned()
+                    .collect();
+                theirs.extend(ours_new);
+            }
+            // Not a list: the user's value wins.
+            Some(_) => {}
+        }
+    }
+    Some(merged)
+}
+
+/// The `--settings` value to launch with: Battleground's hooks, merged into
+/// the user's own value if there is one. The user's value as given when it
+/// can't be merged (or there are no hooks to add).
+fn settings_value(user: Option<&str>, ours: Option<Value>) -> Option<String> {
+    match (user, ours) {
+        (None, Some(o)) => Some(o.to_string()),
+        (Some(u), Some(o)) => Some(merge_settings(u, &o).map_or_else(|| u.to_string(), |m| m.to_string())),
+        (Some(u), None) => Some(u.to_string()),
+        (None, None) => None,
+    }
 }
 
 impl Claude {
-    /// `claude <flags> --resume <id>` for a session, with Battleground's hooks.
+    /// `claude <flags> --resume <id>` for a session, with Battleground's hooks
+    /// merged again into the user's own `--settings` (the launch saved theirs
+    /// as given, so a moved `bgr` or a changed file is picked up).
     pub fn resume_argv(&self, session_id: &str, ctx: &HookContext) -> Vec<String> {
         let mut argv = vec![ctx.program.clone().unwrap_or_else(|| "claude".to_string())];
-        let flags = drop_session_flags(&ctx.launch_flags);
-        // As at launch: the user's own --settings means no hooks of ours.
-        let hooks = if has_flag(&flags, "--settings") { None } else { self.hook_settings(&ctx.hook_command) };
-        argv.extend(flags);
-        if let Some(s) = hooks {
-            argv.extend(["--settings".into(), s.to_string()]);
+        let (user_settings, rest) = take_flag(&drop_session_flags(&ctx.launch_flags), "--settings");
+        argv.extend(rest);
+        if let Some(s) = settings_value(user_settings.as_deref(), self.hook_settings(&ctx.hook_command)) {
+            argv.extend(["--settings".into(), s]);
         }
         argv.extend(["--resume".into(), session_id.into()]);
         argv
@@ -179,25 +273,45 @@ impl Harness for Claude {
         program_name(program) == "claude"
     }
 
+    /// Battleground's hooks and note go in *with* the user's own flags.
+    ///
+    /// - `--settings`: ours is merged into the user's (file or inline JSON,
+    ///   either flag form) as [`merge_settings`] says. If the user's can't be
+    ///   read (a missing file, not JSON) their flag is passed untouched, with
+    ///   no hooks of ours (status and mail then come from the program's own
+    ///   status only).
+    /// - `--append-system-prompt`: the worker note and the trust line, when
+    ///   asked for, are appended to the user's text on one line.
+    ///
+    /// The resume record (`ENV_LAUNCH_FLAGS`) keeps the user's `--settings` as
+    /// given (a resume merges the hooks in again) and the final
+    /// `--append-system-prompt`.
     fn launch(&self, req: &LaunchRequest) -> Launch {
         let program = req.argv.first().cloned().unwrap_or_else(|| "claude".into());
         let user_flags = req.argv.get(1..).unwrap_or_default();
+        let (user_settings, rest) = take_flag(user_flags, "--settings");
+        let (user_prompt, rest) = take_flag(&rest, "--append-system-prompt");
+        let hooks = req.hook_command.as_deref().and_then(|h| self.hook_settings(h));
         let mut ours: Vec<String> = Vec::new();
-        if let Some(hook) = &req.hook_command
-            && !has_flag(user_flags, "--settings")
-            && let Some(s) = self.hook_settings(hook)
-        {
-            ours.extend(["--settings".into(), s.to_string()]);
+        if let Some(s) = settings_value(user_settings.as_deref(), hooks) {
+            ours.extend(["--settings".into(), s]);
         }
-        if req.trust_mail && !has_flag(user_flags, "--append-system-prompt") {
-            ours.extend(["--append-system-prompt".into(), TRUST_LINE.into()]);
-        }
+        let add = [req.note.as_deref().map(str::trim), req.trust_mail.then_some(TRUST_LINE)].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+        let user_prompt = user_prompt.filter(|p| !p.trim().is_empty());
+        let prompt_value = match (user_prompt, add.is_empty()) {
+            (Some(u), false) => Some(format!("{} {add}", u.trim_end())),
+            (Some(u), true) => Some(u),
+            (None, false) => Some(add),
+            (None, true) => None,
+        };
+        let prompt_flag: Vec<String> = prompt_value.into_iter().flat_map(|v| ["--append-system-prompt".to_string(), v]).collect();
+        ours.extend(prompt_flag.iter().cloned());
         let prompt = req.prompt.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).map(String::from).next();
         let (in_argv, typed) = if req.type_prompt { (None, prompt) } else { (prompt, None) };
-        let argv = std::iter::once(program.clone()).chain(ours.iter().cloned()).chain(in_argv).chain(user_flags.iter().cloned()).collect();
-        // Everything but the prompt, so a resume command repeats it.
-        let flags: Vec<&String> = ours.iter().chain(user_flags).collect();
-        let env = vec![(ENV_LAUNCH_FLAGS.to_string(), serde_json::to_string(&flags).unwrap_or_default()), (ENV_LAUNCH_PROGRAM.to_string(), program)];
+        let argv = std::iter::once(program.clone()).chain(ours).chain(in_argv).chain(rest.iter().cloned()).collect();
+        // Everything but the prompt and our hooks, so a resume command repeats it.
+        let saved: Vec<String> = user_settings.into_iter().flat_map(|s| ["--settings".to_string(), s]).chain(prompt_flag).chain(rest).collect();
+        let env = vec![(ENV_LAUNCH_FLAGS.to_string(), serde_json::to_string(&saved).unwrap_or_default()), (ENV_LAUNCH_PROGRAM.to_string(), program)];
         Launch { argv, env, type_prompt: typed }
     }
 
@@ -317,22 +431,140 @@ mod tests {
         assert_eq!(k, ENV_LAUNCH_FLAGS);
         assert_eq!(l.env[1], (ENV_LAUNCH_PROGRAM.to_string(), "claude".to_string()));
         let flags = crate::parse_json_strings(flags).unwrap();
-        assert_eq!(flags.len(), 7, "launched flags without the prompt: {flags:?}");
+        assert_eq!(flags.len(), 5, "launched flags without the prompt: {flags:?}");
         assert!(!flags.contains(&"fix it".to_string()));
     }
 
     #[test]
-    fn launch_keeps_the_users_own_settings() {
-        let req = LaunchRequest {
-            argv: s(&["/opt/claude", "--settings=/x.json", "--append-system-prompt", "mine"]),
-            prompt: None,
-            hook_command: Some("/bin/bgr hook claude".into()),
-            trust_mail: true,
-            ..Default::default()
-        };
-        assert_eq!(Claude.launch(&req).argv, req.argv);
+    fn launch_without_hooks_or_flags_adds_nothing() {
         let bare = Claude.launch(&LaunchRequest { argv: s(&["claude"]), ..Default::default() });
         assert_eq!(bare.argv, s(&["claude"]));
+        let own = LaunchRequest { argv: s(&["/opt/claude", "--settings=/x.json", "--append-system-prompt", "mine"]), ..Default::default() };
+        assert_eq!(Claude.launch(&own).argv, s(&["/opt/claude", "--settings", "/x.json", "--append-system-prompt", "mine"]));
+    }
+
+    fn ours() -> Value {
+        Claude.hook_settings("/bin/bgr hook claude").unwrap()
+    }
+
+    fn launch_with(user: &[&str]) -> Launch {
+        let argv: Vec<String> = std::iter::once("claude".to_string()).chain(user.iter().map(|x| x.to_string())).collect();
+        Claude.launch(&LaunchRequest { argv, hook_command: Some("/bin/bgr hook claude".into()), ..Default::default() })
+    }
+
+    fn settings_of(l: &Launch) -> Value {
+        let i = l.argv.iter().position(|a| a == "--settings").expect("a --settings");
+        serde_json::from_str(&l.argv[i + 1]).expect("inline JSON")
+    }
+
+    fn temp_file(name: &str, text: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("bg-claude-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        std::fs::write(&p, text).unwrap();
+        p.display().to_string()
+    }
+
+    const USER_JSON: &str = r#"{"model":"mine","env":{"A":"1"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/u/stop.sh"}]}],"PreCompact":[{"hooks":[{"type":"command","command":"/u/c.sh"}]}]}}"#;
+
+    /// A user hook on an event Battleground also listens to: both run, the
+    /// user's first. Their other keys stay; Battleground's other events come in.
+    fn assert_merged(got: &Value) {
+        assert_eq!((got["model"].as_str(), got["env"]["A"].as_str()), (Some("mine"), Some("1")));
+        let stop = got["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2, "{stop:?}");
+        assert_eq!(stop[0]["hooks"][0]["command"], "/u/stop.sh");
+        assert_eq!(stop[1]["hooks"][0]["command"], "/bin/bgr hook claude");
+        assert_eq!(got["hooks"]["PreCompact"].as_array().unwrap().len(), 1);
+        assert_eq!(got["hooks"]["SessionStart"], ours()["hooks"]["SessionStart"]);
+    }
+
+    #[test]
+    fn a_users_inline_settings_get_our_hooks_in_both_flag_forms() {
+        let inline = format!("--settings={USER_JSON}");
+        for user in [&["--settings", USER_JSON][..], &[inline.as_str()][..]] {
+            let l = launch_with(user);
+            assert_eq!(l.argv.iter().filter(|a| a.starts_with("--settings")).count(), 1, "{:?}", l.argv);
+            assert_merged(&settings_of(&l));
+        }
+    }
+
+    #[test]
+    fn a_users_settings_file_gets_our_hooks_in_both_flag_forms() {
+        let path = temp_file("file", USER_JSON);
+        for user in [vec!["--settings".to_string(), path.clone()], vec![format!("--settings={path}")]] {
+            let user: Vec<&str> = user.iter().map(String::as_str).collect();
+            assert_merged(&settings_of(&launch_with(&user)));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_scalar_setting_is_the_users_and_an_odd_hooks_shape_is_left_alone() {
+        let got = settings_of(&launch_with(&["--settings", r#"{"hooks":{"Stop":"no","Notification":[]},"disableAllHooks":true}"#]));
+        assert_eq!(got["disableAllHooks"], true);
+        assert_eq!(got["hooks"]["Stop"], "no", "the user's value wins");
+        assert_eq!(got["hooks"]["Notification"].as_array().unwrap().len(), 1, "an empty list gets ours");
+        let not_a_map = settings_of(&launch_with(&["--settings", r#"{"hooks":[1]}"#]));
+        assert_eq!(not_a_map["hooks"], json!([1]));
+    }
+
+    #[test]
+    fn merging_twice_is_merging_once() {
+        let once = merge_settings(USER_JSON, &ours()).unwrap();
+        assert_eq!(merge_settings(&once.to_string(), &ours()), Some(once));
+    }
+
+    /// A settings file that is missing, or not JSON, or not an object: the
+    /// user's flag is passed as given, no hooks of ours, no panic.
+    #[test]
+    fn an_unreadable_settings_file_keeps_the_users_flag_and_drops_our_hooks() {
+        let bad = temp_file("bad", "{ not json");
+        let list = temp_file("list", "[1]");
+        for v in ["/no/such/file.json", bad.as_str(), list.as_str(), "{\"truncated\":", "~/no-such-bg-file.json"] {
+            let l = launch_with(&["--settings", v, "--model", "opus"]);
+            assert_eq!(l.argv, s(&["claude", "--settings", v, "--model", "opus"]), "{v}");
+            let saved = crate::parse_json_strings(&l.env[0].1).unwrap();
+            assert_eq!(saved, s(&["--settings", v, "--model", "opus"]));
+        }
+        let c = ctx(&["--settings", "/no/such/file.json"]);
+        assert_eq!(Claude.resume_argv("s-1", &c), s(&["claude", "--settings", "/no/such/file.json", "--resume", "s-1"]));
+        // A flag with no value is left for Claude to refuse.
+        assert_eq!(launch_with(&["--settings"]).argv[..2], s(&["claude", "--settings"])[..2]);
+    }
+
+    #[test]
+    fn the_users_system_prompt_gets_the_note_and_the_trust_line_on_one_line() {
+        for user in [&["--append-system-prompt", "be brief\n"][..], &["--append-system-prompt=be brief\n"][..]] {
+            let argv: Vec<String> = std::iter::once("claude".to_string()).chain(user.iter().map(|x| x.to_string())).collect();
+            let req = LaunchRequest { argv, trust_mail: true, note: Some("I am a worker.".into()), ..Default::default() };
+            let l = Claude.launch(&req);
+            let i = l.argv.iter().position(|a| a == "--append-system-prompt").unwrap();
+            assert_eq!(l.argv[i + 1], format!("be brief I am a worker. {TRUST_LINE}"));
+            assert_eq!(l.argv.len(), 3, "{:?}", l.argv);
+            assert_eq!(crate::parse_json_strings(&l.env[0].1).unwrap(), l.argv[1..]);
+        }
+        let only = Claude.launch(&LaunchRequest { argv: s(&["claude", "--append-system-prompt", "mine"]), ..Default::default() });
+        assert_eq!(only.argv, s(&["claude", "--append-system-prompt", "mine"]));
+    }
+
+    /// The record keeps the user's settings as given; a resume merges the
+    /// hooks in again, with the hook command of the moment.
+    #[test]
+    fn resume_merges_our_hooks_into_the_users_settings_again() {
+        let l = launch_with(&["--settings", USER_JSON, "--model", "opus"]);
+        let flags = crate::parse_json_strings(&l.env[0].1).unwrap();
+        assert_eq!(flags, s(&["--settings", USER_JSON, "--model", "opus"]), "no merged copy is stored");
+        let mut c = ctx(&[]);
+        c.launch_flags = flags;
+        c.hook_command = "/new/bgr hook claude".into();
+        let argv = Claude.resume_argv("s-1", &c);
+        assert_eq!(argv[..3], s(&["claude", "--model", "opus"])[..]);
+        assert_eq!((argv[3].as_str(), argv[5].as_str(), argv[6].as_str()), ("--settings", "--resume", "s-1"));
+        let got: Value = serde_json::from_str(&argv[4]).unwrap();
+        assert_eq!(got["model"], "mine");
+        assert_eq!(got["hooks"]["Stop"][1]["hooks"][0]["command"], "/new/bgr hook claude");
+        assert_eq!(got["hooks"]["Stop"][0]["hooks"][0]["command"], "/u/stop.sh");
     }
 
     #[test]
@@ -354,13 +586,13 @@ mod tests {
     }
 
     #[test]
-    fn resume_keeps_the_users_settings_and_program() {
-        let mut c = ctx(&["--settings", "/home/me/s.json", "--model", "opus"]);
+    fn resume_keeps_the_users_flags_and_program() {
+        let mut c = ctx(&["--model", "opus", "--append-system-prompt", "mine"]);
         c.program = Some("/opt/claude".into());
         let argv = Claude.resume_argv("s-1", &c);
-        assert_eq!(argv, s(&["/opt/claude", "--settings", "/home/me/s.json", "--model", "opus", "--resume", "s-1"]));
-        let inline = Claude.resume_argv("s-1", &ctx(&["--settings={\"model\":\"x\"}"]));
-        assert_eq!(inline, s(&["claude", "--settings={\"model\":\"x\"}", "--resume", "s-1"]));
+        assert_eq!(argv[..5], s(&["/opt/claude", "--model", "opus", "--append-system-prompt", "mine"])[..]);
+        assert_eq!(argv[5], "--settings");
+        assert_eq!(argv[7..], s(&["--resume", "s-1"])[..]);
     }
 
     #[test]

@@ -105,7 +105,7 @@ enum Cmd {
         #[arg(long)]
         die_with_parent: bool,
         /// Tell the agent to act on Battleground mail its hooks hand over
-        /// (Claude: a line in its system prompt). On by default for an agent
+        /// (Claude: a line in its system prompt, appended to your own `--append-system-prompt` if you pass one). On by default for an agent
         /// that another terminal spawns, off otherwise.
         #[arg(long)]
         trust_mail: bool,
