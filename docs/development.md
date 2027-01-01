@@ -119,8 +119,8 @@ Nothing is enforced today: there is no CI, no flake `checks` and no
 pre-commit hook. Run these by hand before a pull request.
 
 ```sh
-cargo clippy --workspace --all-targets
-cargo clippy -p battleground --features screenshot    # the feature compiles different code
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p battleground --features screenshot -- -D warnings   # the feature compiles different code
 cargo test --workspace                                # see testing.md
 ```
 

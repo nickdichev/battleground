@@ -564,7 +564,7 @@ fn unpercent(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[allow(clippy::result_large_err)] // tungstenite's callback signature
+#[allow(clippy::result_large_err, reason = "tungstenite's callback signature")]
 fn connection(state: FakeState, stream: impl Conn) {
     let want = state.0.lock().unwrap().token.clone();
     let deploys = state.topic() == "deploys";

@@ -79,7 +79,7 @@ pub fn refresh(i: &mut Item, actor: DeskActor) {
     i.updated_at = Some((now().floor() as u64).into());
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "a fixture written as one call")]
 fn item(id: &str, title: &str, urgency: &str, blocks_orch: bool, deadline_in: Option<f64>, age: f64, question: &str, options: &[(&str, Option<&str>)], recommended: usize, reason: &str, why: &str, blocks: &str) -> Item {
     let t = now();
     Item {

@@ -105,7 +105,7 @@ impl CanvasView {
     }
 
     /// The node's menu, open on the projects (palette, scenes).
-    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code, reason = "only the screenshot scenes call it"))]
     pub(super) fn open_project_menu(&mut self, node_id: usize) {
         let mut m = NodeMenu::new(node_id, View::Project);
         m.cursor = self.menu_rows(&m).iter().position(|r| r.right == "✓").unwrap_or(0);

@@ -1096,7 +1096,7 @@ fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
     }))
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "keeps FAR and NEAR referenced")]
 const _ZOOMS: (f32, f32) = (FAR, NEAR);
 
 /// The HUD's collapse / expand button.

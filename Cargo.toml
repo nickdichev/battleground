@@ -1,32 +1,35 @@
 [package]
 name = "battleground"
-version = "0.0.1"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 # Ghostty's terminal core (VT parser + screen state). Built from source with Zig (see devenv.nix).
 libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["vendored"] }
-anyhow = "1"
-async-channel = "2"
-battleground-config = { path = "crates/config" }
+anyhow.workspace = true
+async-channel.workspace = true
+battleground-config.workspace = true
 # The state layer on herdr-core: one connection to this machine's core, which reaches the others.
-battleground-transport = { path = "crates/transport" }
-battleground-hcclient = { path = "crates/hcclient" }
-battleground-state = { path = "crates/state" }
-battleground-harness = { path = "crates/harness" }
+battleground-transport.workspace = true
+battleground-hcclient.workspace = true
+battleground-state.workspace = true
+battleground-harness.workspace = true
 # Sources: nodes that are data (docs/design/sources.md).
-battleground-source = { path = "crates/source" }
-futures-lite = "2"
+battleground-source.workspace = true
+futures-lite.workspace = true
 # Local time's UTC offset (the fleet heat grid's hours).
-libc = "0.2"
-serde_json = "1"
+libc.workspace = true
+serde_json.workspace = true
 # Kitty images become gpui images (BGRA frames); png for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
 gpui = "0.3.0"
 # runtime_shaders: compile Metal shaders at startup, so the build doesn't need Xcode's `metal` tool.
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+[lints]
+workspace = true
 
 [features]
 # Dev-only: BG_SHOT_DIR=dir BG_SHOT_SCENE=name cargo run --features screenshot
@@ -35,3 +38,50 @@ screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [workspace]
 members = [".", "crates/cli", "crates/config", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+# Ours.
+battleground-config = { path = "crates/config" }
+battleground-harness = { path = "crates/harness" }
+battleground-hcclient = { path = "crates/hcclient" }
+battleground-source = { path = "crates/source" }
+battleground-state = { path = "crates/state" }
+battleground-transport = { path = "crates/transport" }
+# Used by more than one crate.
+anyhow = "1"
+async-channel = "2"
+async-io = "2"
+base64 = "0.22"
+fastrand = "2"
+futures-lite = "2"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+mem_forget = "deny"
+large_futures = "deny"
+undocumented_unsafe_blocks = "warn"
+# Left allowed for now: each has dozens of hits whose fix changes a signature (phase 6).
+needless_pass_by_value = "allow"
+trivially_copy_pass_by_ref = "allow"
+unused_self = "allow"
+unnecessary_wraps = "allow"
+option_option = "allow"
+ignore_without_reason = "warn"
+allow_attributes_without_reason = "warn"

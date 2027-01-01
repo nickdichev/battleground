@@ -3,7 +3,7 @@
 //! core. Two are joined with `hc machine add --via`. The pattern is
 //! hcclient's (`crates/hcclient/tests/client.rs`).
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses a different part of this module")]
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

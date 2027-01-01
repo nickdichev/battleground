@@ -14,6 +14,9 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
   in the app and under `block_on` in `bgr`. A second runtime means extra
   threads and shutdown bugs, and code that needs tokio panics at run time
   here, not at compile time.*
+  One tokio remains in `Cargo.lock`, through gpui's wasm-only
+  `wasm-bindgen-futures`; it is in no target we build, so a `cargo tree
+  --workspace --target all` that finds it is not a violation.
 - **`async fn` in libraries may only wait on channels and `async-io`
   timers.** Blocking work (process I/O, sockets) goes on a named
   `std::thread` that reports back over a channel. *An `await` that blocks
@@ -92,6 +95,16 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
   duties.** *It is how the next reader learns the invariants.*
 - **Git dependencies are pinned by full `rev`.** *A branch can change under
   you.*
+- **Lint clean is the bar:** `cargo clippy --workspace --all-targets -- -D
+  warnings`, and again with `-p battleground --features screenshot`. The
+  lint tables are in the root `Cargo.toml`; each crate opts in with
+  `[lints] workspace = true`.
+- **Declare shared dependencies once** in `[workspace.dependencies]` (and
+  `version`, `edition`, `publish` in `[workspace.package]`). *One place to
+  bump; no drift between crates.*
+- **Gate screenshot-only items** with `#[cfg(feature = "screenshot")]`.
+- **Give every `#[allow]` and `#[ignore]` a `reason`.** *The lint table
+  warns on a bare one.*
 - **Pure decision functions with table tests** for stateful logic: a plain
   struct of observed facts, a function that decides, tests over cases (see
   `attention.rs`, and `new_focus` / `takes_keys` at the end of
@@ -99,18 +112,10 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
 
 ## Proposed
 
-- **Lint clean is the bar:** `cargo clippy --workspace --all-targets -- -D
-  warnings`, and again with `-p battleground --features screenshot`. *Seven
-  warnings stand in the way today.*
 - **One format.** Commit a `rustfmt.toml`, format once in a commit that
   contains nothing else, then enforce `cargo fmt --all --check`. Until then:
   **do not run `cargo fmt`.**
-- **Declare shared dependencies once** in `[workspace.dependencies]`. *One
-  place to bump; no drift between crates.*
 - **Say why next to each new dependency**, and remove it with its last use.
-- **Gate screenshot-only items** with `#[cfg(feature = "screenshot")]`.
-- **`#[expect(lint, reason = "…")]`, not a bare `#[allow]`.** *`expect`
-  warns when the exception is no longer needed.*
 - **`u32::try_from(x)`, not `x as u32`,** for sizes, ids and anything from
   the wire. *`as` silently truncates.*
 - **`.get(i)`, not `[i]`,** when the index comes from outside the function.
@@ -124,8 +129,7 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
 - **New functions under about 100 lines; new features in their own file.**
   *Agents work in parallel; smaller units mean fewer merge conflicts.*
 
-A proposed `[workspace.lints]` block (every `deny` in it has zero hits
-today):
+The `[workspace.lints]` block in the root `Cargo.toml`:
 
 ```toml
 [workspace.lints.rust]
@@ -141,17 +145,18 @@ await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 mem_forget = "deny"
 large_futures = "deny"
-undocumented_unsafe_blocks = "warn"     # one hit in live code (src/theme.rs)
-needless_pass_by_value = "warn"
-trivially_copy_pass_by_ref = "warn"
-unused_self = "warn"
-unnecessary_wraps = "warn"
-option_option = "warn"
+undocumented_unsafe_blocks = "warn"
+# Allowed for now: about 70 hits whose fix changes a signature (phase 6).
+needless_pass_by_value = "allow"
+trivially_copy_pass_by_ref = "allow"
+unused_self = "allow"
+unnecessary_wraps = "allow"
+option_option = "allow"
 ignore_without_reason = "warn"
 allow_attributes_without_reason = "warn"
 ```
 
-Each crate opts in with `[lints] workspace = true`. Left off on purpose:
+Left off on purpose:
 `unwrap_used` (the lock convention), `indexing_slicing` (about 600 sites) and
 the pedantic group as a whole (about 1,600 warnings, mostly documentation
 and `must_use` noise).

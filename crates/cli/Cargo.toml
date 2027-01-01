@@ -1,27 +1,30 @@
 [package]
 name = "battleground-cli"
-version = "0.0.1"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "bgr"
 path = "src/main.rs"
 
 [dependencies]
-battleground-config = { path = "../config" }
-battleground-harness = { path = "../harness" }
-battleground-hcclient = { path = "../hcclient" }
-battleground-state = { path = "../state" }
-battleground-source = { path = "../source" }
-battleground-transport = { path = "../transport" }
-anyhow = "1"
+battleground-config.workspace = true
+battleground-harness.workspace = true
+battleground-hcclient.workspace = true
+battleground-state.workspace = true
+battleground-source.workspace = true
+battleground-transport.workspace = true
+anyhow.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
-futures-lite = "2"
-async-channel = "2"
-async-io = "2"
-serde_json = "1"
+futures-lite.workspace = true
+async-channel.workspace = true
+async-io.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-battleground-source = { path = "../source" }
-libc = "0.2"
+battleground-source.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
