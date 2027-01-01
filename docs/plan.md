@@ -158,7 +158,7 @@ Each with a regression test that fails before the fix.
 
 | # | Item | Notes |
 |---|---|---|
-| 5.1 | `crates/testkit` | One `Root`, `Core`, `Pair`, `via`, `slow_via`, `within`, `until` and one `isolate()` for all six test files; a socket-path length check; a deadline on every child `bgr` so a hang fails instead of hanging; tools (`ps`, `cat`, `script`, `zsh`, `perl`) found on `PATH` instead of `/bin/…`, so the flake `test` check can run the herdr-core tests (2.4) |
+| 5.1 | `crates/testkit` (**done**: the kit and the moves below; the flake `test` check still runs unit tests only, because two herdr-core tests fail in a Nix build, see testing.md) | One `Root`, `Core`, `Pair`, `via`, `slow_via`, `within`, `until` and one `isolate()` for all six test files; a socket-path length check; a deadline on every child `bgr` so a hang fails instead of hanging; tools (`ps`, `cat`, `script`, `zsh`, `perl`) found on `PATH` instead of `/bin/…`, so the flake `test` check can run the herdr-core tests (2.4) |
 | 5.2 | Goldens for `bgr` | `insta` snapshots of every command's JSON and text, every error line with its exit code, `bgr guide` and each `--help`. Changes show in review; there is no compatibility promise. After 3.1 |
 | 5.3 | Properties | `proptest` for the frame codecs, OSC 7577, labels, addresses and ids, document parsing, `config::parse`, the cleaners, `ops` (applied twice equals once; every node in one region) and attention. Build `cargo fuzz` targets for the frame readers; do not run them in checks |
 | 5.4 | Frame goldens | `TerminalSession::offline`, `dump(frame)`, and snapshots for SGR attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, cursor, a Kitty image; two or three committed recordings |
