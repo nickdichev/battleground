@@ -624,7 +624,9 @@ or no `OSC7577_TOKEN`).
   `pid`, no claim names that pid, and its foreground is a **bare shell**:
   `foreground.pid == pid`; `foreground.argv` equals the terminal's own
   `argv` (hc's 7577 launcher is also a root zsh with that pid, until it
-  `exec`s; only its arguments `-lic … __resume …` differ); and
+  `exec`s; only its arguments `-lic … __resume …` differ), or, for a
+  terminal the app started as `LOGIN_SHELL` (`/bin/sh -c 'exec
+  "${SHELL:-/bin/sh}" -l'`), is `<shell> -l`, what that `exec`s; and
   `foreground.name` is `sh`, `bash`, `zsh`, `fish`, `dash`, `ksh`, `csh` or
   `tcsh`, after a leading `-`. Anything else means the text would land in a
   program, so nothing is offered.
