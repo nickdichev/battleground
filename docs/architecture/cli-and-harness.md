@@ -231,8 +231,13 @@ its deadline (24 h at most).
 
 ## The Claude hooks
 
-Not installed in `~/.claude/settings.json`. `bgr spawn` passes them per
-launch as `--settings '{"hooks":{…}}'`: eight events, each running
+Not installed in `~/.claude/settings.json`. `bgr spawn` and the app (its
+start-agent commands) pass them per launch, through one function,
+`state::launch::agent_spec` (hooks, the prompt before the user's flags, a
+worker's note and trust line, the launch environment, the labels). The app
+adds only a login shell around the program (for the user's `PATH`) and names
+the parent itself; its hooks run the `bgr` built next to it, else `bgr` on
+`PATH`. They are passed as `--settings '{"hooks":{…}}'`: eight events, each running
 `<bgr path> hook claude` with a 5 s timeout. `bgr hook claude
 --print-settings` prints that JSON.
 

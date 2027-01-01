@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use battleground_harness::{self as harness, LaunchRequest, State as HState, Status as HStatus};
+use battleground_harness::{self as harness, State as HState, Status as HStatus};
 use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
 use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
@@ -1219,72 +1219,35 @@ struct SpawnSpec {
 /// outliving its parent unless `--die-with-parent`. Returns the prompt to type, for
 /// `--type` ([`type_prompt_in`]).
 fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
-    let h = harness::for_argv(&s.argv);
-    if s.argv.is_empty() {
-        bail!("no command to run (the config's `agent` is empty)");
-    }
-    let mut argv = s.argv.clone();
-    let own_prompt = argv.iter().any(|a| a == "--append-system-prompt" || a.starts_with("--append-system-prompt="));
-    let mut trust = trusts_mail(s.trust_mail, s.parent.as_ref(), own_prompt);
-    if trust && h.name() == "claude" && own_prompt {
-        bail!("--trust-mail can't be combined with your own --append-system-prompt; add this line to yours instead: {}", battleground_harness::TRUST_LINE);
-    }
-    // A worker's note (Claude): who its parent is and how to tell it it's
-    // done, on one line (a multi-line system prompt can't be resumed by OSC
-    // 7577). Not when the user gave a system prompt of their own.
-    if let Some(p) = s.parent.as_ref().filter(|_| c.machine.is_local() && h.name() == "claude")
-        && !own_prompt
-    {
-        let mut note = worker_note(p);
-        if trust {
-            note.push(' ');
-            note.push_str(battleground_harness::TRUST_LINE);
-            trust = false;
-        }
-        argv.splice(1..1, ["--append-system-prompt".to_string(), note]);
-    }
     // The hook runs on the machine the program runs on.
     let hook_command = match &c.machine {
-        Machine::Local => hook::hook_command(h.name()),
-        Machine::Named(_) => format!("bgr hook {}", h.name()),
+        Machine::Local => hook::hook_command(harness::for_argv(&s.argv).name()),
+        Machine::Named(_) => format!("bgr hook {}", harness::for_argv(&s.argv).name()),
     };
-    let launch = h.launch(&LaunchRequest { argv, prompt: s.prompt, hook_command: Some(hook_command), trust_mail: trust, type_prompt: s.type_prompt });
-    let mut labels = BTreeMap::from([("bg".to_string(), "1".to_string())]);
-    if let Some(n) = s.name.filter(|n| !n.is_empty()) {
-        labels.insert("bg.name".into(), n);
-    }
-    if let Some(r) = s.role.filter(|r| !r.is_empty()) {
-        labels.insert("bg.role".into(), r);
-    }
-    if !s.tags.is_empty() {
-        labels.insert("bg.tags".into(), s.tags.join(","));
-    }
-    if let Some(p) = s.project {
-        labels.insert(state::labels::PROJECT.into(), p);
-    }
     // A remote machine may not have the caller's directory; an explicit --cwd is kept.
     let cwd = s.cwd.or_else(|| c.machine.is_local().then(|| std::env::current_dir().ok()).flatten().map(|d| d.display().to_string()));
-    let spec = Spec {
+    let (spec, type_prompt) = state::launch::agent_spec(state::launch::AgentLaunch {
         machine: c.machine.clone(),
-        argv: launch.argv,
+        argv: s.argv,
+        prompt: s.prompt,
+        type_prompt: s.type_prompt,
         cwd,
-        // terminal-browser asks the terminal whether it can show Kitty images.
-        // herdr-core answers for the app and says no, but the app draws them.
-        env: [("PIXEL_SKIP_GRAPHICS_CHECK".to_string(), "1".to_string())].into_iter().chain(launch.env).chain(s.env).collect(),
-        labels,
         size: Some(s.size),
-        // Agents come back after a loss (OSC 7577, else a shell); plain
-        // programs end.
-        keep: h.name() != "generic",
-        parent: match s.parent {
-            Some(p) => Parent::Caller(p),
-            None => Parent::None,
-        },
-        outlive_parent: !s.die_with_parent,
-        ..Spec::default()
-    };
+        name: s.name,
+        role: s.role,
+        tags: s.tags,
+        env: s.env,
+        parent: s.parent,
+        parent_kind: state::launch::ParentKind::Caller,
+        die_with_parent: s.die_with_parent,
+        trust_mail: s.trust_mail,
+        project: s.project,
+        hook_command: Some(hook_command),
+        login_shell: false,
+    })
+    .map_err(|e| anyhow!("{e}"))?;
     let info = block(c.client.create(&spec)).map_err(CallError::write)?;
-    Ok((info.addr, launch.type_prompt))
+    Ok((info.addr, type_prompt))
 }
 
 /// `spawn --type`: the prompt, typed once the program is ready, and never
@@ -1327,23 +1290,6 @@ fn wait_ready(c: &Ctx, a: &Addr) {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// Whether a spawned agent is told to act on the mail its hooks hand over
-/// (the trust line; `--trust-mail`). **The one place its default is
-/// decided**: on for workers (spawned by another terminal), off otherwise
-/// (Nick, 2026-12-24; harness.md, "Open questions" 1). A worker given a
-/// system prompt of its own doesn't get the line: only an explicit
-/// `--trust-mail` may fail over that.
-fn trusts_mail(asked: bool, parent: Option<&Addr>, own_prompt: bool) -> bool {
-    asked || (parent.is_some() && !own_prompt)
-}
-
-/// One line for a worker's system prompt.
-fn worker_note(parent: &Addr) -> String {
-    format!(
-        "You run in a Battleground terminal, started by terminal {parent} (your parent). When your task is done, or you are stuck, tell your parent in one line with `hc send {parent} \"<what happened>\"` before you end your turn; if that says your parent is blocked, use `bgr mail send {parent} \"<what happened>\"` instead (its hooks hand it over)."
-    )
 }
 
 /// `--region R [--at X,Y]`: a real entry in R; `--at` alone: in no region,
@@ -1673,24 +1619,5 @@ mod tests {
         assert!(!words.chars().any(|c| c.is_control() || state::invisible(c)), "{words:?}");
         assert_eq!(clean("li\u{202E}ve\u{FEFF}"), "live");
         assert_eq!(out::clean_text("a\u{2028}b\nc\u{202D}"), "ab\nc");
-    }
-
-    #[test]
-    fn mail_trust_is_on_for_workers_only_unless_asked() {
-        let parent = Addr::local("t3");
-        assert!(!trusts_mail(false, None, false), "off for an agent the user starts");
-        assert!(trusts_mail(false, Some(&parent), false), "on for a worker");
-        assert!(!trusts_mail(false, Some(&parent), true), "a worker's own system prompt still starts");
-        assert!(trusts_mail(true, None, false));
-    }
-
-    #[test]
-    fn the_worker_note_is_one_line() {
-        let n = worker_note(&Addr::local("t3"));
-        assert!(!n.contains('\n') && n.contains("hc send t3") && n.contains("bgr mail send t3"));
-        assert!(
-            battleground_harness::osc7577::encode(&battleground_harness::Resume::Set { argv: vec!["claude".into(), "--append-system-prompt".into(), n], cwd: None }, 1, "x", 1)
-                .is_ok()
-        );
     }
 }
