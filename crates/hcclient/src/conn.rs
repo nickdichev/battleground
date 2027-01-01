@@ -422,14 +422,14 @@ impl Core {
             Some(Ok(l)) => l,
             Some(Err(e)) => {
                 handle.close();
-                // The transport's own report says more (ssh's message).
+                // The command's own report says more (its stderr).
                 let closed = future::or(async { Some(handle.watch().closed().await) }, async {
                     async_io::Timer::after(Duration::from_millis(500)).await;
                     None
                 })
                 .await;
                 return Err(match closed {
-                    Some(c) if !c.stderr.is_empty() || c.code.is_some() => Error::Transport { message: c.to_string(), permanent: c.is_permanent() },
+                    Some(c) if !c.stderr.is_empty() || c.code.is_some() => Error::Transport { message: c.to_string(), permanent: false },
                     _ => e,
                 });
             }
@@ -763,15 +763,11 @@ impl Core {
         let mut backoff: Backoff = self.opts.backoff.clone();
         loop {
             let started = Instant::now();
-            let closed = self.watch(epoch);
+            self.watch(epoch);
             if self.is_closed() {
                 return;
             }
             let lasted = started.elapsed();
-            if let Some(c) = closed.filter(|c| c.is_permanent()) {
-                self.fail(c.to_string());
-                return;
-            }
             let mut wait = backoff.next(Some(lasted));
             epoch = loop {
                 self.sleep_unless_closed(wait);
@@ -798,10 +794,10 @@ impl Core {
     /// While `epoch` is live: poll machines, probe them, subscribe and
     /// attach what's missing, and close the connection if the core stops
     /// answering.
-    fn watch(&self, epoch: u64) -> Option<battleground_transport::Closed> {
+    fn watch(&self, epoch: u64) {
         let handle = match &self.lock().live {
             Some(l) if l.epoch == epoch => l.handle.clone(),
-            _ => return None,
+            _ => return,
         };
         let mut probes: HashMap<String, Probe> = HashMap::new();
         loop {
@@ -831,7 +827,6 @@ impl Core {
             self.pace(epoch, started);
         }
         self.wait_lost(epoch);
-        handle.try_closed()
     }
 
     fn wait_lost(&self, epoch: u64) {
@@ -1102,7 +1097,7 @@ mod tests {
     fn a_call_to_a_silent_machine_may_have_happened() {
         use battleground_transport::{Target, Transports};
         // A connection nothing reads: the client's frames go to `out`.
-        let conn = Transports::new().connect(&Target::new("t", "local", &[("service", "cat")])).unwrap();
+        let conn = Transports::new().connect(&Target::new("t", "cat")).unwrap();
         let core = Core::new(Options::with_dialer(Arc::new(|| Err(battleground_transport::Error::Config("unused".into())))));
         let (out, sent) = async_channel::unbounded();
         {

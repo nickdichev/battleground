@@ -190,7 +190,7 @@ New terminals get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 
 | Variable | Effect |
 |---|---|
-| `BG_HOSTS` | Extra hosts, `;`-separated |
+| `BG_HOSTS` | Extra ssh hosts by name, `;`-separated |
 | `BG_SHOT_DIR`, `BG_SHOT_SCENE`, `BG_STRESS`, `BG_FORCE_DRAW`, `BG_SCENE_GO` | The screenshot and stress harness |
 | `BG_KITTY_DEBUG`, `BG_KITTY_*` | Debugging |
 

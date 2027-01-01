@@ -12,7 +12,7 @@ use std::time::Duration;
 ///         Err(e) if e.is_permanent() => break report(e),   // fix config / install
 ///         Err(_) => sleep(backoff.next(None)),
 ///         Ok(conn) => { run(conn); let closed = handle.closed().await;
-///                       if closed.by_us || closed.is_permanent() { break }
+///                       if closed.by_us { break }
 ///                       sleep(backoff.next(Some(closed.lasted))) }
 ///     }
 /// }

@@ -116,7 +116,7 @@ impl Core {
 
     fn options_with(&self, service: &str) -> HcOptions {
         let t = Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() };
-        HcOptions::new(t, Target::new("local", "local", &[("service", service)]))
+        HcOptions::new(t, Target::new("local", service))
     }
 
     pub fn client(&self) -> Arc<Client> {

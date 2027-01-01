@@ -1,11 +1,11 @@
-//! Transports against fake host commands (shell scripts in a temp dir), and
-//! `local` against an isolated herdr-core when one is installed.
+//! Connections to fake `hc connect` commands (shell scripts in a temp dir),
+//! and to an isolated herdr-core when one is installed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use battleground_transport::{Connection, Error, Target, Transports};
+use battleground_transport::{Connection, Target, Transports};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -51,8 +51,9 @@ impl Drop for Dir {
     }
 }
 
+/// A command line run in place of `hc connect` (split on whitespace).
 fn command(argv: &[&str]) -> Target {
-    Target { host: "fake".into(), transport: "command".into(), command: argv.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    Target::new("fake", &argv.join(" "))
 }
 
 fn read_line(conn: &mut BufReader<battleground_transport::Reader>) -> String {
@@ -74,8 +75,8 @@ fn wait_until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     }
 }
 
-/// A host command that ignores stdin EOF and SIGTERM (like a link proxy
-/// whose far end never closes) and has a child of its own. Writes
+/// A host command that ignores stdin EOF and SIGTERM (like a tunnel whose
+/// far end never closes) and has a child of its own. Writes
 /// "PID CHILDPID" to `pidfile` once running.
 fn stubborn_host(dir: &Dir, pidfile: &Path) -> PathBuf {
     dir.script(
@@ -103,8 +104,12 @@ fn bytes_go_both_ways() {
     });
     assert_eq!(read_line(&mut r), "hello");
     let info = handle.info();
-    assert_eq!((info.host.as_str(), info.transport.as_str()), ("fake", "command"));
+    assert_eq!(info.host, "fake");
     assert!(info.argv[0].ends_with("/cat"), "{:?}", info.argv);
+    // The protocol's round-trip measurements are averaged.
+    handle.note_round_trip(Duration::from_millis(7));
+    handle.note_round_trip(Duration::from_millis(15));
+    assert_eq!(handle.latency(), Some(Duration::from_millis(8)));
     // Closing our end is a normal end: cat exits 0, and we didn't stop it.
     block_on(writer.close()).unwrap();
     let closed = block_on(handle.closed());
@@ -114,7 +119,7 @@ fn bytes_go_both_ways() {
 #[test]
 fn a_dropped_connection_says_why() {
     let dir = Dir::new("drop");
-    dir.script("flaky", "echo ready\necho 'ssh: connect to host box port 22: Connection refused' >&2\nexit 255");
+    dir.script("flaky", "echo ready\necho 'hc: connect: Connection refused' >&2\nexit 255");
     let conn = dir.transports().connect(&command(&["flaky"])).unwrap();
     let mut r = BufReader::new(conn.reader);
     assert_eq!(read_line(&mut r), "ready");
@@ -122,24 +127,10 @@ fn a_dropped_connection_says_why() {
     let mut rest = Vec::new();
     assert_eq!(block_on(r.read_to_end(&mut rest)).unwrap(), 0);
     let closed = block_on(conn.handle.closed());
-    assert_eq!((closed.code, closed.by_us, closed.is_permanent()), (Some(255), false, false));
+    assert_eq!((closed.code, closed.by_us), (Some(255), false));
     assert!(closed.stderr.contains("Connection refused"), "{closed:?}");
     let msg = closed.to_string();
-    assert!(msg.starts_with("fake (command) lost after") && msg.ends_with("exit code 255: ssh: connect to host box port 22: Connection refused"), "{msg}");
-}
-
-#[test]
-fn only_external_transports_report_facts() {
-    let dir = Dir::new("facts");
-    // As if a remote host said it over ssh.
-    dir.script("chatty", "echo 'bg-net: latency-ms=1' >&2\necho ready\nexec cat");
-    let conn = dir.transports().connect(&command(&["chatty"])).unwrap();
-    let mut r = BufReader::new(conn.reader);
-    assert_eq!(read_line(&mut r), "ready");
-    conn.handle.close();
-    let closed = block_on(conn.handle.closed());
-    assert_eq!(conn.handle.latency(), None);
-    assert!(closed.stderr.contains("bg-net: latency-ms=1"), "{closed:?}");
+    assert!(msg.starts_with("fake lost after") && msg.ends_with("exit code 255: hc: connect: Connection refused"), "{msg}");
 }
 
 #[test]
@@ -155,50 +146,6 @@ fn stderr_that_isnt_utf8_doesnt_end_the_connection() {
     conn.handle.close();
     let closed = block_on(conn.handle.closed());
     assert!(closed.stderr.contains("caf\u{fffd}") && closed.stderr.contains("second line"), "{closed:?}");
-}
-
-#[test]
-fn unknown_transports_run_battleground_net_programs() {
-    let dir = Dir::new("ext");
-    dir.script(
-        "battleground-net-fake",
-        "[ \"$1\" = connect ] || exit 2\necho 'bg-net: latency-ms=7 path=direct' >&2\nshift\nfor a in \"$@\"; do echo \"$a\"; done\nexec cat",
-    );
-    let t = Target::new("box", "fake", &[("machine", "m1"), ("session", "bg")]);
-    let conn = dir.transports().connect(&t).unwrap();
-    let mut r = BufReader::new(conn.reader);
-    assert_eq!([read_line(&mut r), read_line(&mut r), read_line(&mut r)], ["box", "hc connect --session bg", "machine=m1"]);
-    wait_until("the latency report", 5, || conn.handle.latency().is_some());
-    let info = conn.handle.info();
-    assert_eq!((info.latency, info.facts.get("path").map(String::as_str)), (Some(Duration::from_millis(7)), Some("direct")));
-    // The protocol's own measurements are averaged in.
-    conn.handle.note_round_trip(Duration::from_millis(15));
-    assert_eq!(conn.handle.latency(), Some(Duration::from_millis(8)));
-
-    // An unknown name with no program behind it, and an entry its program rejects.
-    let e = dir.transports().connect(&Target::new("box", "nope", &[])).err().unwrap();
-    assert!(matches!(e, Error::NotFound { .. }) && e.to_string().contains("battleground-net-nope"), "{e}");
-    // Exit 2 is "the entry is wrong", not worth retrying.
-    dir.script("battleground-net-picky", "echo 'picky: needs machine=' >&2\nexit 2");
-    let conn = dir.transports().connect(&Target::new("box", "picky", &[])).unwrap();
-    let closed = block_on(conn.handle.closed());
-    assert!(closed.is_permanent(), "{closed:?}");
-}
-
-#[test]
-fn ssh_hands_the_service_to_the_remote_shell() {
-    let dir = Dir::new("ssh");
-    // A fake ssh that runs the remote command line locally with sh.
-    dir.script("ssh", "for a in \"$@\"; do last=$a; done\necho \"args: $*\"\nexec sh -c \"$last\"");
-    dir.script("fake-hc", "echo \"hc $*\"\nexec cat");
-    let svc = format!("{} connect", dir.0.join("fake-hc").display());
-    let t = Target::new("box", "ssh", &[("target", "me@box"), ("port", "2222"), ("service", &svc), ("session", "bg one")]);
-    let conn = dir.transports().connect(&t).unwrap();
-    let mut r = BufReader::new(conn.reader);
-    let args = read_line(&mut r);
-    assert!(args.contains("BatchMode=yes") && args.contains("-p 2222 -- me@box"), "{args}");
-    assert_eq!(read_line(&mut r), "hc connect --session bg one");
-    assert!(conn.handle.info().argv[0].starts_with(&dir.0.display().to_string()));
 }
 
 #[test]
@@ -340,7 +287,7 @@ fn local_reaches_an_isolated_core() {
         let _ = c.status();
     };
     let t = Transports { env: isolate.clone(), ..dir.transports() };
-    let target = Target::new("local", "local", &[("service", &format!("{} connect", hc.display()))]);
+    let target = Target::new("local", &format!("{} connect", hc.display()));
     // The isolation wins over anything the local transport sets.
     let launch = t.launch(&target).unwrap();
     let socket = launch.env.iter().rev().find(|(k, _)| k == "HC_SOCKET").and_then(|(_, v)| v.clone());

@@ -54,10 +54,10 @@ pub struct Options {
 }
 
 impl Options {
-    /// Any target `crates/transport` can reach. Battleground's default is
+    /// A `crates/transport` target: this machine's core, or a command in
+    /// place of `hc connect` (the tests' isolated cores). Battleground uses
     /// [`Options::local`]: one connection to this machine's core, which
-    /// reaches the others (`docs/design/transport.md`, option B). A host
-    /// that hc can't reach could get its own client the same way.
+    /// reaches the others (`docs/design/transport.md`).
     pub fn new(transports: Transports, target: Target) -> Self {
         let dial: Dialer = Arc::new(move || transports.connect(&target));
         Self::with_dialer(dial)

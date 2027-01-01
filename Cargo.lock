@@ -621,7 +621,6 @@ version = "0.0.1"
 dependencies = [
  "async-channel",
  "async-io",
- "battleground-config",
  "fastrand",
  "futures-lite",
  "libc",

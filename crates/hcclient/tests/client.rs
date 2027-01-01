@@ -113,7 +113,7 @@ impl Core {
     }
 
     fn target(&self) -> Target {
-        Target::new("local", "local", &[("service", &format!("{} connect", self.hc.display()))])
+        Target::new("local", &format!("{} connect", self.hc.display()))
     }
 
     fn options(&self) -> Options {
@@ -613,7 +613,7 @@ fn hello_has_its_own_timeout() {
     let silent = root.script("silent", "exec sleep 30");
     let junk = root.script("junk", "echo 'not json'; exec sleep 30");
     let t = Transports { forward_stderr: false, grace: Duration::from_millis(200), ..Transports::new() };
-    let target = |p: &Path| Target { host: "x".into(), transport: "command".into(), command: vec![p.display().to_string()], ..Target::default() };
+    let target = |p: &Path| Target::new("x", &p.display().to_string());
 
     let mut opts = Options::new(t.clone(), target(&silent));
     opts.hello_timeout = Duration::from_millis(300);

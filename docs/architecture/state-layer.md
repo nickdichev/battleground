@@ -66,12 +66,12 @@ flowchart TB
 
 ## `transport`
 
-Only the `local` transport is used in production (`Options::local` in the app
-and `bgr`). `ssh`, `iroh`, `command` and external `battleground-net-*`
-transports are built and tested but have no caller: reaching other machines
-became hc's job.
+It runs `hc connect` on this machine (`Options::local` in the app and
+`bgr`); reaching other machines is hc's job. A `Target` may name another
+command line in its place, which the tests use to reach an isolated core.
+`docs/design/transport.md` says what was removed and why.
 
-`Local::launch` decides three things:
+The `local` launch decides three things:
 
 1. **The binary**: `$BG_HC`, else `herdr-core` beside our executable or on
    `PATH`, else `hc`.
