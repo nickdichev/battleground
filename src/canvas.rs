@@ -25,6 +25,7 @@ use crate::ui::text::{TextSize, TextStyle as _};
 
 mod appearance;
 mod arrange;
+mod ask;
 mod attention;
 mod cardedit;
 mod cards;
@@ -1240,7 +1241,7 @@ impl CanvasView {
         if self.over_board(self.local(ev.position).x) {
             return;
         }
-        if self.scroll_terminal(ev) {
+        if self.scroll_terminal(ev) || self.scroll_answer(ev) {
             cx.notify();
             return;
         }
@@ -2303,6 +2304,43 @@ impl CanvasView {
             // BG_SHOT_SCENE=fleetviz: the roster fake (in-process, playing),
             // reached over a websocket: the zoom levels, the HUD and a toast,
             // run nodes.
+            // BG_SHOT_SCENE=ask: ⌘K → Ask agent…: the list, the ask line, the
+            // run streaming (opened by the job id in the reply), the answer.
+            ("ask", 0) => {
+                self.show_sidebar = false;
+                self.sync_fleet();
+                self.fleet_shot_camera(1.0, None);
+                self.palette = None;
+                self.open_ask_picker();
+                Some(("list", 1500))
+            }
+            ("ask", 1) => {
+                let row = self.ask_rows().into_iter().find(|r| r.agent == "o11y-triage")?;
+                self.palette = Some(palette::Palette::asking_agent(row, None).with_text("why did checkout p99 jump at 14:10?"));
+                Some(("ask-line", 600))
+            }
+            ("ask", 2) => {
+                // Enter: the fake accepts with a job id; its run plays with
+                // that id, 0.7 s a step, and ends with an answer.
+                let row = self.ask_rows().into_iter().find(|r| r.agent == "o11y-triage")?;
+                let st = self.fleet.fake.as_ref()?.state.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        if let Some(job) = st.jobs().last().and_then(|j| j["job_id"].as_str().map(String::from)) {
+                            let answer = ask_scene_answer();
+                            battleground_source::fake::play_ask_run(&st, "o11y-triage", &job, "succeeded", Some(&answer), std::time::Duration::from_millis(700));
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+                let sent = self.send_ask(&row, "why did checkout p99 jump at 14:10?", cx);
+                self.palette = None;
+                eprintln!("ask sent: {sent}");
+                Some(("sent", 2500))
+            }
+            ("ask", 3) => Some(("streaming", 2500)),
+            ("ask", 4) => Some(("answer", 3500)),
             ("fleetviz", 0) => {
                 // The agents panel off: the fleet gets the window.
                 self.show_sidebar = false;
@@ -2691,6 +2729,49 @@ impl CanvasView {
                 eprintln!("machine unreachable: sampled {} · reason {:?}", self.board.stats.contains_key(&gone), self.unsampled_reason(&gone));
                 None
             }
+            // The sidebar's machine rings, lined up whatever the names: faked
+            // machines and samples (calm, busy, full, no disk), and the Inbox
+            // row's count in the projects' column.
+            ("rings", 0) => {
+                self.show_minimap = false;
+                self.create_project("alpha".into(), cx);
+                self.create_session(battleground_hcclient::Machine::Local, None, cx);
+                Some(("start", 2500))
+            }
+            ("rings", 1) => {
+                use battleground_hcclient::{Compat, Link, Machine, MachineInfo};
+                let fake = [("local", 0.12, 0.45, Some(0.3)), ("devbox", 0.55, 0.78, Some(0.62)), ("a-much-longer-name", 0.97, 0.93, Some(0.95)), ("nas", 0.02, 0.2, None)];
+                for (name, cpu, mem, disk) in fake {
+                    let m = if name == "local" {
+                        Machine::Local
+                    } else {
+                        let info = MachineInfo {
+                            name: name.into(),
+                            host: name.into(),
+                            id: String::new(),
+                            version: String::new(),
+                            compat: Compat::Ok,
+                            link: Link::Connected,
+                            target: name.into(),
+                            via: false,
+                            session: None,
+                            temporary: false,
+                        };
+                        self.machines.insert(name.into(), hosts::MachineRow { info: Some(info), ..Default::default() });
+                        Machine::named(name)
+                    };
+                    let gb = 1u64 << 30;
+                    let frac = |f: f64| ((f * 100.) as u64 * gb / 100, gb);
+                    let st = self.board.stats.entry(m).or_default();
+                    st.cpu = [cpu * 0.6, cpu].into_iter().collect();
+                    st.mem = Some(frac(mem));
+                    st.disk = disk.map(frac);
+                    st.ncpu = 8;
+                    st.os = "Linux".into();
+                }
+                Some(("rings", 400))
+            }
+            ("rings", 2) => None,
             // Folding and moving the sidebar's levels: a workspace opened to
             // what is in it, sections and an agent group folded, a section
             // moved, a section's menu, a terminal dropped on the Inbox and a
@@ -4858,3 +4939,26 @@ const SCENE_PNG: &[u8] = &[
     0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x56, 0xc7, 0x2f, 0x0d,
     0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
+
+/// The `ask` scene's answer: well over what the answer box shows (about
+/// three thousand characters in paragraphs), so the shot shows the box saying
+/// there is more to scroll to.
+#[cfg(feature = "screenshot")]
+fn ask_scene_answer() -> String {
+    let mut s = String::from("Checkout p99 went from 180 ms to 1.4 s at 14:10, when the payments-gateway pool dropped from 40 to 8 connections after the 14:08 config roll.\n\n");
+    for (k, what) in [
+        "gateway wait time tracks the pool size",
+        "cms-web and search are flat",
+        "the retry rate doubled at 14:11",
+        "no deploy touched checkout itself",
+        "the 14:08 roll changed the pool key",
+        "staging never got the roll",
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.push_str(&format!("Evidence {}: {what}. The query was a 5 minute window around 14:10, grouped by service and pool, compared with the same window a week ago; nothing else moved by more than noise.\n\n", k + 1));
+    }
+    s.push_str("Suggested next step: roll the pool setting back, then check why the roll changed it.\n\nLast line: this is the end of the answer.");
+    s
+}

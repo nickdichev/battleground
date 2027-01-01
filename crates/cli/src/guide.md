@@ -68,8 +68,14 @@ Declared agents and other sources
                                              exit 3 when the source removes it: it took no job)
   bgr send portal:agent/o11y-triage "look at X"    a job for it (exit 1 when refused)
   bgr send portal:agent/o11y-triage "X" --wait --timeout 900
-                                             the job, then until its run (one that started
-                                             after the send) finishes; prints that run
+                                             the job, then until its run finishes; prints that
+                                             run, then "answer:" and the agent's answer when
+                                             it has one ("(answer truncated by the source)"
+                                             after it when the source cut it; an answer that
+                                             comes just after the run ends is waited for, 2 s). An askable agent's reply names the
+                                             job ("job ask-…", "job_id" in --json) and the run
+                                             is the one with that job id; else it is the first
+                                             run that started after the send
   bgr wait portal:agent/o11y-triage          until it has no live run (its counter and its
                                              runs); right after a send it may still be idle,
                                              so wait on the job with send --wait instead
@@ -92,4 +98,6 @@ Declared agents and other sources
 Exit codes
   0 ok; 1 failed, refused or a wait timed out; 2 usage; 3 bgr wait on a source
   run the source removed (it took no job); 75 a write whose outcome is unknown
-  (run it again).
+  (run it again). If the reader of a pipe
+  (`bgr list | head -1`) exits early, bgr dies from SIGPIPE (shell status 141)
+  without a message. `bgr hook` ignores it.

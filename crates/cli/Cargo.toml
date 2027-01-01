@@ -21,10 +21,10 @@ futures-lite.workspace = true
 async-channel.workspace = true
 async-io.workspace = true
 serde_json.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 battleground-source.workspace = true
-libc.workspace = true
 
 [lints]
 workspace = true

@@ -53,6 +53,13 @@ Before `run`, `main` installs the panic log (`config::panics`, see
 never take over 4 s, and capturing a backtrace is slow. A panic still
 prints to stderr and exits 101, as before.
 
+For every command but `hook`, `main` then puts the default `SIGPIPE` back
+(`default_sigpipe`). Rust starts a program with it ignored, so a write to a
+closed pipe would fail and `println!` would panic; with the default,
+`bgr list | head -1` dies quietly from the signal (shell status 141), like
+`ls`, with no panic message and no log entry. `bgr hook` is left out on
+purpose: it keeps Rust's ignoring, so a hook is never killed by a signal.
+
 ### Finding "self" and a target
 
 - "self" is `$HC_TERMINAL_ID`, which herdr-core sets in every terminal.
@@ -309,14 +316,6 @@ values, `card.session`.
   there before (Rust's default, which prints to stderr). It never panics
   (a panic inside a panic hook aborts), ignores every write error and takes
   no lock of ours.
-- In `bgr` only, a failed print to stdout or stderr (std's message starts
-  "failed printing to stdout: " or "failed printing to stderr: ") is
-  neither logged nor counted; the previous hook still runs, so stderr and exit code 101
-  are unchanged. Until `bgr` restores the default SIGPIPE
-  ([plan.md](../plan.md) item 3.6), every `bgr … | head` panics that way,
-  and those entries would push real panics out of the log. The app logs
-  every panic, a failed print too (its `eprintln!`s fail only when
-  something is wrong).
 - Past 1 MiB the log moves to `panic.log.old` (replacing it) before the
   next entry.
 - `panics::count()` is the number of panics logged so far in this process; the

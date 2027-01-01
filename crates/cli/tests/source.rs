@@ -292,3 +292,177 @@ fn source_list_shows_records_that_did_not_parse() {
     assert_eq!(v[0]["last_parse_error"], Value::Null);
     assert!(!ok(&e.bgr(&["source", "list"])).contains("didn't parse"));
 }
+
+// ----- asking an agent: `send --wait` follows the job's run by its job id -----
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// The id of the first job the fake has been asked for.
+fn first_job(e: &Env) -> String {
+    let t0 = Instant::now();
+    loop {
+        if let Some(j) = e.fake.state.jobs().first() {
+            return j["job_id"].as_str().unwrap().to_string();
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no job came");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn ask_env(tag: &str) -> Env {
+    let e = Env::new(tag, None);
+    e.fake.state.set_control(Control::Ask);
+    e
+}
+
+fn run_of(id: &str, started: u64, job: Option<&str>, outcome: &str, answer: Option<&str>) -> battleground_source::Run {
+    let mut r = finished_run("morning-report", id, outcome, started, 2, None);
+    if outcome == "running" {
+        r.ended_at = None;
+    }
+    r.job_id = job.map(String::from);
+    r.trigger_kind = job.map(|_| "operator".to_string());
+    r.answer = answer.map(String::from);
+    r
+}
+
+#[test]
+fn send_wait_follows_the_run_with_the_jobs_id_when_two_start() {
+    let e = ask_env("askpick");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    // Another run starts first and ends first (a timer's); it is not the job's.
+    e.fake.state.push_run(run_of("aaaaaaaaaaaaaaaa", now, None, "running", None));
+    e.fake.state.push_run(run_of("bbbbbbbbbbbbbbbb", now, Some(&job), "running", None));
+    e.fake.state.push_run(run_of("aaaaaaaaaaaaaaaa", now, None, "succeeded", None));
+    std::thread::sleep(Duration::from_millis(800));
+    let mut child = child;
+    assert!(child.try_wait().unwrap().is_none(), "returned when the other run ended");
+    // The answer comes with the final state; the control characters are cleaned.
+    e.fake.state.push_run(run_of("bbbbbbbbbbbbbbbb", now, Some(&job), "succeeded", Some("p99 rose at 14:10\n\u{1b}[2Jbecause of X")));
+    let out = child.wait_with_output().unwrap();
+    let text = ok(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "queued for morning-report");
+    assert_eq!(lines[1], format!("job {job}"));
+    assert!(lines[2].starts_with("portal:run/bbbbbbbbbbbbbbbb succeeded"), "{text}");
+    assert_eq!(&lines[3..], ["answer:", "p99 rose at 14:10", "[2Jbecause of X"], "{text}");
+    assert!(!text.contains('\u{1b}'));
+}
+
+#[test]
+fn send_wait_json_has_the_job_and_the_answer_once() {
+    let e = ask_env("askjson");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    // The run is there, finished, with its answer, before the wait can look.
+    let mut done = run_of("cccccccccccccccc", now, Some(&job), "succeeded", Some("the answer"));
+    done.answer_truncated = Some(true);
+    e.fake.state.push_run(done);
+    let raw = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["reply"]["job_id"], job.as_str());
+    assert_eq!(v["run"]["job_id"], job.as_str());
+    assert_eq!((v["run"]["answer"].as_str(), v["run"]["answer_truncated"].as_bool(), v["run"]["trigger_kind"].as_str()), (Some("the answer"), Some(true), Some("operator")));
+    assert_eq!(v["run"]["node"], "portal:run/cccccccccccccccc");
+    // Each field once: not again from `extra`.
+    for k in ["job_id", "answer", "answer_truncated", "trigger_kind"] {
+        assert_eq!(raw.matches(&format!("\"{k}\"")).count(), if k == "job_id" { 2 } else { 1 }, "{k} in {raw}");
+    }
+}
+
+#[test]
+fn send_wait_takes_a_job_id_that_comes_in_a_later_update() {
+    let e = ask_env("asklate");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    // The run is seen first without its job id (and is not taken for the job's) ...
+    e.fake.state.push_run(run_of("dddddddddddddddd", now, None, "running", None));
+    std::thread::sleep(Duration::from_millis(600));
+    // ... then finished, with the id, in one update: the run already seen.
+    e.fake.state.push_run(run_of("dddddddddddddddd", now, Some(&job), "failed", None));
+    let text = ok(&child.wait_with_output().unwrap());
+    assert!(text.contains("portal:run/dddddddddddddddd failed") && !text.contains("answer:"), "{text}");
+}
+
+#[test]
+fn send_wait_times_out_with_and_without_the_jobs_run() {
+    let e = ask_env("asktimeout");
+    let (code, msg) = err(&e.bgr(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "1"]));
+    assert_eq!(code, 1);
+    let job = first_job(&e);
+    assert!(msg.contains(&format!("no run started for job {job} yet")), "{msg}");
+    // Its run is there and running: the timeout names it.
+    let e = ask_env("asktimeout2");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "2"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now_secs(), Some(&job), "running", None));
+    let (code, msg) = err(&child.wait_with_output().unwrap());
+    assert_eq!(code, 1);
+    assert!(msg.contains("portal:eeeeeeeeeeeeeeee") || msg.contains("run/eeeeeeeeeeeeeeee"), "{msg}");
+    assert!(msg.contains("still running"), "{msg}");
+}
+
+#[test]
+fn send_to_an_agent_that_cannot_be_asked_is_refused() {
+    let e = ask_env("askrefused");
+    e.fake.state.set_askable("morning-report", false);
+    let t0 = Instant::now();
+    while !e.fake.state.0.lock().unwrap().model.agents["agent/morning-report"].actions.iter().all(|a| a != "enqueue_job") {
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (code, msg) = err(&e.bgr(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "1"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("no action \"enqueue_job\""), "{msg}");
+    assert!(e.fake.state.jobs().is_empty());
+    // A refusal from the source is exit 1 too, and there is no job.
+    let (code, msg) = err(&e.bgr(&["action", "portal:agent/o11y-triage", "run_now"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("refused") && msg.contains("only enqueue_job"), "{msg}");
+    assert!(e.fake.state.jobs().is_empty());
+}
+
+#[test]
+fn send_wait_prints_an_answer_that_comes_after_the_final_state() {
+    let e = ask_env("asknatelate");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now, Some(&job), "succeeded", None));
+    std::thread::sleep(Duration::from_millis(700));
+    e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now, Some(&job), "succeeded", Some("late\n\tindented")));
+    let text = ok(&child.wait_with_output().unwrap());
+    assert!(text.contains("portal:run/eeeeeeeeeeeeeeee succeeded"), "{text}");
+    assert!(text.ends_with("answer:\nlate\n    indented\n"), "{text}");
+}
+
+#[test]
+fn send_wait_json_gets_an_answer_that_comes_after_the_final_state() {
+    let e = ask_env("askjsonlate");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    e.fake.state.push_run(run_of("ffffffffffffffff", now, Some(&job), "succeeded", None));
+    std::thread::sleep(Duration::from_millis(700));
+    e.fake.state.push_run(run_of("ffffffffffffffff", now, Some(&job), "succeeded", Some("late")));
+    let v: Value = serde_json::from_str(&ok(&child.wait_with_output().unwrap())).unwrap();
+    assert_eq!(v["run"]["answer"], "late");
+}
+
+#[test]
+fn send_wait_without_an_answer_ends_with_the_runs_exit_code() {
+    let e = ask_env("asknoanswer");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    e.fake.state.push_run(run_of("9999999999999999", now_secs(), Some(&job), "succeeded", None));
+    let t0 = Instant::now();
+    let text = ok(&child.wait_with_output().unwrap());
+    assert!(text.contains("portal:run/9999999999999999 succeeded") && !text.contains("answer:"), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "the grace is bounded");
+}

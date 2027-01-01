@@ -8,8 +8,8 @@
 use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, State};
 use battleground_source::{NodeAddr, text};
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill, point, prelude::*,
-    px, quad, rgb, size,
+    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, Styled, canvas,
+    div, fill, point, prelude::*, px, quad, rgb, size,
 };
 
 use super::fleet::{self, FAR, Level, NEAR, level};
@@ -569,7 +569,9 @@ impl CanvasView {
         let turns = trace.turns.max(r.turns.unwrap_or(0)).max(live.turn.unwrap_or(0));
         let (tin, tout) = live.tokens.as_ref().map_or((trace.tokens_in, trace.tokens_out), |t| (t.input.max(trace.tokens_in), t.out.max(trace.tokens_out)));
         let cost = r.cost_usd.or(live.cost_usd).or(trace.cost_usd);
-        let subject = r.subjects.first().map(viz::subject_label).unwrap_or_else(|| agent.map(viz::trigger_label).unwrap_or_default());
+        // A run an operator asked for (⌘K → Ask agent…) is not the agent's usual trigger.
+        let asked = r.trigger_kind.as_deref() == Some("operator");
+        let subject = r.subjects.first().map(viz::subject_label).unwrap_or_else(|| if asked { "asked".into() } else { agent.map(viz::trigger_label).unwrap_or_default() });
         let host = r.host.clone().or_else(|| agent.and_then(|a| a.host.clone())).unwrap_or_default();
         let session = r.session_id.clone().unwrap_or_else(|| "-".into());
         let st = if running { State::Live } else { State::Last(class) };
@@ -585,7 +587,10 @@ impl CanvasView {
             text::time(started + self.fleet.tz_offset as f64)[11..16].to_string() + if self.fleet.tz_offset == 0 { "Z" } else { "" }
         );
         let row_h = 18.;
-        let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. };
+        // An ask's answer sits under the trace; the trace gives it the room.
+        let answer: Option<std::sync::Arc<Vec<String>>> = r.answer.as_deref().map(|a| self.fleet.answers.rows(&addr, a, ANSWER_COLS)).filter(|l| !l.is_empty());
+        let answer_h = if answer.is_some() { ANSWER_H + 10. } else { 0. };
+        let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. } - answer_h;
         let rows = ((trace_h / row_h) as usize).max(3);
         let mut shown: Vec<&battleground_source::Event> = events.map(|ev| ev.iter().rev().take(rows).collect()).unwrap_or_default();
         shown.reverse();
@@ -649,7 +654,34 @@ impl CanvasView {
                         }))
                     })
                     .children(trace_rows),
-            );
+            )
+            .children(answer.map(|lines| {
+                let note = if r.answer_truncated == Some(true) { " · cut short by the source" } else { "" };
+                let n = lines.len();
+                // More rows than the box shows: the wheel scrolls them once the node is selected.
+                let more = if n > ANSWER_ROWS {
+                    let hint = if self.focused_node == Some(id) { "scroll for the rest" } else { "select the node, then scroll for the rest" };
+                    format!(" · {n} lines · {hint}")
+                } else {
+                    String::new()
+                };
+                let top = self.answer_top(&addr, n);
+                let row_h = u(ANSWER_ROW);
+                div()
+                    .mt(u(10.))
+                    .flex_none()
+                    .h(u(ANSWER_H))
+                    .bg(c(pal::panel2()))
+                    .rounded(u(8.))
+                    .px(u(10.))
+                    .py(u(7.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(mono(TextSize::Caption, pal::dim()).h(u(ANSWER_HEAD)).flex_none().child(format!("answer{note}{more}")))
+                    // Only the rows in view are built, so a 64 KiB answer costs what a short one does.
+                    .children(lines.iter().skip(top).take(ANSWER_ROWS).map(|l| mono(TextSize::Body, pal::text()).h(row_h).flex_none().child(l.clone())))
+            }));
 
         // Right: meters, actions, the command, the note.
         let meter = |k: &str, v: AnyElement| {
@@ -809,13 +841,11 @@ impl CanvasView {
                     .overflow_hidden()
                     .children(term_lines),
             )
-            .child(
-                div()
-                    .mono()
-                    .text_scaled(TextSize::Caption, z)
-                    .text_color(c(pal::faint()))
-                    .child("The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."),
-            );
+            .child(div().mono().text_scaled(TextSize::Caption, z).text_color(c(pal::faint())).child(if r.answer.is_some() {
+                "The digest carries event kinds, tool names, counts and cost, not message text or tool inputs; for those, step in. The answer of an ask is the one exception."
+            } else {
+                "The digest carries event kinds, tool names, counts and cost. It never carries message text or tool inputs; for those, step in."
+            }));
         div().flex_1().w_full().min_h_0().bg(c(pal::panel())).p(u(14.)).flex().gap(u(16.)).overflow_hidden().child(left).child(right).into_any_element()
     }
 
@@ -1152,6 +1182,54 @@ fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
             .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(22. * z)).line_height(px(26. * z)).text_color(c(col)).whitespace_nowrap().child(value))
     }))
 }
+
+impl CanvasView {
+    /// The first row of the answer in view: the scroll kept for the run,
+    /// held between the first row and the last page.
+    fn answer_top(&self, run: &NodeAddr, rows: usize) -> usize {
+        let max = rows.saturating_sub(ANSWER_ROWS);
+        (self.fleet.answer_top.get(run).copied().unwrap_or(0.).max(0.) as usize).min(max)
+    }
+
+    /// The wheel over a selected run node with an answer longer than its
+    /// box scrolls the answer, as it scrolls a selected terminal. True when
+    /// it did; otherwise the canvas gets the wheel (pan, zoom).
+    pub(super) fn scroll_answer(&mut self, ev: &ScrollEvent) -> bool {
+        if ev.modifiers.platform || ev.modifiers.control {
+            return false;
+        }
+        let world = self.camera.screen_to_world(self.local(ev.position));
+        let Some(id) = self.focused_node else { return false };
+        let Some(i) = self.node_index(id) else { return false };
+        // The node on top under the pointer, not one hidden behind another.
+        if self.node_at(world) != Some(i) {
+            return false;
+        }
+        let Some(run) = self.source_node_of(&self.nodes[i]).filter(|a| a.kind() == "run").cloned() else { return false };
+        let Some(rows) = self.fleet.answers.get(&run) else { return false };
+        let max = rows.len().saturating_sub(ANSWER_ROWS) as f32;
+        if max <= 0. {
+            return false;
+        }
+        let line_h = ANSWER_ROW * self.camera.zoom;
+        let moved = match ev.delta {
+            ScrollDelta::Pixels(d) => f32::from(d.y) / line_h,
+            ScrollDelta::Lines(d) => d.y * 3.,
+        };
+        let top = self.fleet.answer_top.entry(run).or_insert(0.);
+        *top = (*top - moved).clamp(0., max);
+        true
+    }
+}
+
+/// The answer box under a run's trace, in world units: its height, the
+/// header line, one row, and how many rows fit (and wrap at this many
+/// columns: 12 px mono in the left column, about 456 units wide).
+const ANSWER_H: f32 = 190.;
+const ANSWER_HEAD: f32 = 16.;
+const ANSWER_ROW: f32 = 16.;
+const ANSWER_ROWS: usize = ((ANSWER_H - 14. - ANSWER_HEAD) / ANSWER_ROW) as usize;
+const ANSWER_COLS: usize = 58;
 
 #[allow(dead_code, reason = "keeps FAR and NEAR referenced")]
 const _ZOOMS: (f32, f32) = (FAR, NEAR);

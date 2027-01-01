@@ -39,6 +39,7 @@ attaches to them.
 | `machines.rs` | The per-machine board and CPU/memory sampling |
 | `panels.rs`, `sidefold.rs`, `sidemenu.rs`, `sideorder.rs` | Sidebar and minimap |
 | `palette.rs`, `nodemenu.rs` | ⌘K palette; a node's ⋯ menu |
+| `ask.rs` | ⌘K → "Ask agent…": rows of askable agents per connected fleet source (`<agent> · <machine>`), the ask line, `enqueue_job`, and following the reply's `job_id` to its run (opened pinned, flown to once; forgotten after 15 min or on refusal). Pending asks live in `Fleet::asks` (the view's, not a pane's). The run node (`fleetviz.rs`) draws the run's `answer` under the trace, cleaned per line |
 | `cards.rs`, `cardedit.rs` | Cards |
 | `arrange.rs`, `sizes.rs`, `nav.rs` | Multi-select and snapping; sizing; ⌥hjkl and ⌘1–9 |
 | `attention.rs` | The "needs you" queue and ⌘J |

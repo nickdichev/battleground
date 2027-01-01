@@ -145,6 +145,20 @@ pub struct Run {
     pub live: Option<Live>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<AttentionInfo>,
+    /// The job this run serves: an ask's `ActionReply::job_id`. A running
+    /// run may already carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// What started the run (`timer`, `webhook`, `operator`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<String>,
+    /// The agent's answer to an ask. Text from another machine: clean it
+    /// before printing or drawing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// The source cut the answer short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_truncated: Option<bool>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -399,6 +413,10 @@ pub struct ActionReply {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawn: Option<Spawn>,
+    /// `enqueue_job` on an askable agent: the job's id, to find its run by
+    /// (`Run::job_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -1352,5 +1370,46 @@ mod tests {
         fresh.merge_history(&json!({"since": 0, "until": 30, "truncated": false, "runs": []}));
         assert!(!fresh.history.contains_key("run/orphan"));
         assert!(fresh.history.contains_key("run/still"));
+    }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_record_without_the_ask_fields_parses_and_the_fields_appear_once() {
+        // An older source: none of the new fields.
+        let r: Run = serde_json::from_value(json!({"id": "run/1", "run_id": "1", "agent": "a", "outcome": "succeeded", "started_at": 5})).unwrap();
+        assert_eq!((r.job_id, r.trigger_kind, r.answer, r.answer_truncated), (None, None, None, None));
+        let a: ActionReply = serde_json::from_value(json!({"status": "accepted", "message": "ok"})).unwrap();
+        assert_eq!(a.job_id, None);
+        assert_eq!(serde_json::to_value(&a).unwrap(), json!({"status": "accepted", "message": "ok"}));
+        // A newer one: the fields move out of `extra` and serialize once.
+        let r: Run =
+            serde_json::from_value(json!({"id": "run/2", "job_id": "ask-1-aa", "trigger_kind": "operator", "answer": "42", "answer_truncated": true, "other": 1})).unwrap();
+        assert_eq!((r.job_id.as_deref(), r.trigger_kind.as_deref(), r.answer.as_deref(), r.answer_truncated), (Some("ask-1-aa"), Some("operator"), Some("42"), Some(true)));
+        assert!(!r.extra.contains_key("job_id") && !r.extra.contains_key("answer") && r.extra["other"] == 1);
+        let back = serde_json::to_string(&r).unwrap();
+        assert_eq!(back.matches("\"job_id\"").count(), 1);
+        assert_eq!(back.matches("\"answer\"").count(), 1);
+        let a: ActionReply = serde_json::from_value(json!({"status": "accepted", "message": "queued", "job_id": "ask-1-aa"})).unwrap();
+        assert_eq!(a.job_id.as_deref(), Some("ask-1-aa"));
+        assert!(!a.extra.contains_key("job_id"));
+        assert_eq!(serde_json::to_string(&a).unwrap().matches("job_id").count(), 1);
+    }
+
+    #[test]
+    fn a_runs_text_ends_with_its_answer() {
+        let mut r = Run { id: "run/1".into(), agent: "a".into(), outcome: "succeeded".into(), job_id: Some("ask-1-aa".into()), ..Run::default() };
+        let m = Model::default();
+        let t = crate::text::run_text(&m, "portal", &r);
+        assert!(t.contains("job        ask-1-aa") && !t.contains("answer"), "{t}");
+        r.answer = Some("p99 jumped at 14:10\nbecause of X\n".into());
+        let t = crate::text::run_text(&m, "portal", &r);
+        assert!(t.ends_with("answer:\np99 jumped at 14:10\nbecause of X\n"), "{t}");
+        r.answer_truncated = Some(true);
+        assert!(crate::text::run_text(&m, "portal", &r).contains("answer (truncated):\n"));
     }
 }

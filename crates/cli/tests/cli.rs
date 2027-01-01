@@ -9,6 +9,7 @@
 //! `bgr` inside a terminal is this build's (`CARGO_BIN_EXE_bgr`), and the
 //! isolated config's default agent is `bin/no-agent`, which only says so.
 
+use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -1432,4 +1433,66 @@ fn step_in_opens_a_terminal_from_the_spawn_spec() {
     let t = c.info(&id);
     assert_eq!(t["role"], "step-in");
     c.bgr(&["kill", &id]);
+}
+
+/// A pipe whose reading end is already closed: a `Stdio` for the child's
+/// stdout, so its first write fails (no race with a reader that exits).
+fn closed_pipe() -> Stdio {
+    let mut fds = [0_i32; 2];
+    // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: both are open descriptors just made here, and owned by no one else.
+    let (read, write) = unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) };
+    drop(read);
+    Stdio::from(write)
+}
+
+/// 3.6: `bgr … | head -1` dies quietly from SIGPIPE (as `ls` does): no panic
+/// message, no entry in the panic log, and the exit is the signal, not 101.
+#[test]
+fn a_closed_output_pipe_kills_bgr_quietly_with_sigpipe() {
+    use std::os::unix::process::ExitStatusExt;
+    let state = std::env::temp_dir().join(format!("bgr-sigpipe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    // `guide` prints a long text and needs no core.
+    let out = Command::new(env!("CARGO_BIN_EXE_bgr"))
+        .arg("guide")
+        .env("XDG_STATE_HOME", &state)
+        .env_remove("HC_TERMINAL_SOCKET")
+        .env_remove("HC_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(closed_pipe())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(libc::SIGPIPE), "status {:?}, stderr: {}", out.status, err(&out));
+    assert!(out.stderr.is_empty(), "no panic message: {}", err(&out));
+    assert!(!state.join("battleground/panic.log").exists(), "no panic log entry");
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// 3.6: a hook keeps Rust's ignoring of SIGPIPE, with its stdout closed:
+/// one with nothing to print exits 0, and one with mail to print is not
+/// killed by the signal. (It still panics on that print and exits 101: a
+/// bug that was there before, listed in the PR for a later phase.)
+#[test]
+fn a_hook_with_a_closed_stdout_is_not_killed_by_sigpipe() {
+    use std::io::Write;
+    use std::os::unix::process::ExitStatusExt;
+    let hc = need_hc!();
+    let c = Core::new("hookpipe", hc);
+    let t = c.spawn(&["--name", "agent", "--", "/bin/cat"]);
+    let run = |payload: Value| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+        c.isolate(&mut cmd).env("HC_TERMINAL_ID", &t).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(closed_pipe()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}));
+    assert_eq!(out.status.code(), Some(0), "nothing to print: {}", err(&out));
+    // Mail at Stop: the hook has something to print to the closed stdout.
+    c.bgr(&["mail", "send", &t, "anything", "--via", "inbox"]);
+    let out = run(json!({"hook_event_name": "Stop", "last_assistant_message": "done"}));
+    assert_eq!(out.status.signal(), None, "a hook is never killed by a signal: {}", err(&out));
 }

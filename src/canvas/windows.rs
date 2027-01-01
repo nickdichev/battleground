@@ -78,7 +78,7 @@ pub const KEYS: &[&[(&str, &[KeyRow])]] = &[
         ],
     )],
     &[
-        ("Agents", &[(&["⌘J"], "Next that needs you"), (&["⌘⇧F"], "Fleet strip"), (&["⌘\\"], "Agents panel")]),
+        ("Agents", &[(&["⌘J"], "Next that needs you"), (&["⌘⇧F"], "Fleet strip"), (&["⌘\\"], "Agents panel"), (&["⌘K"], "Ask agent… (one question to a fleet agent)")]),
         ("Splits", &[(&["⌘D"], "Split side by side"), (&["⌘⇧D"], "Split stacked"), (&["⌘[", "⌘]"], "First · second split"), (&["⌘⇧W"], "Close this split")]),
         ("Terminal", &[(&["⌘C"], "Copy"), (&["⌘V"], "Paste"), (&["⌘A"], "Select all"), (&["⌘-click"], "Open a link"), (&["⌘⇧-click"], "Open a link in the other browser")]),
         ("App", &[(&["⌘K"], "Commands"), (&["⌘/", "?"], "This help"), (&["⌘Q"], "Quit")]),

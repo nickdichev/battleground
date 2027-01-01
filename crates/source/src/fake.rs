@@ -31,6 +31,10 @@ pub enum Control {
     Refuse,
     /// The test Command helper: accept.
     Accept,
+    /// The console with ask control on: `enqueue_job` is accepted with a
+    /// job id (`FakeState::jobs`; `play_ask_run` plays its run), anything
+    /// else is refused, as the helper does.
+    Ask,
 }
 
 pub struct Inner {
@@ -48,6 +52,8 @@ pub struct Inner {
     pub history_close: u32,
     /// Every `action` payload received.
     pub actions: Vec<Value>,
+    /// The jobs `enqueue_job` made under [`Control::Ask`]: `{job_id, agent, message}`.
+    pub jobs: Vec<Value>,
     pub joins: u64,
     /// Raw records the snapshot lists carry besides the model's: `(list, record)`.
     /// For a record that won't parse (fleet topic only).
@@ -74,6 +80,7 @@ impl FakeState {
             history_asks: Vec::new(),
             history_close: 0,
             actions: Vec::new(),
+            jobs: Vec::new(),
             joins: 0,
             raw_snapshot: Vec::new(),
             topic: "fleet".into(),
@@ -156,6 +163,23 @@ impl FakeState {
 
     pub fn history_asks(&self) -> Vec<Value> {
         self.0.lock().unwrap().history_asks.clone()
+    }
+
+    /// The jobs asked for under [`Control::Ask`], oldest first.
+    pub fn jobs(&self) -> Vec<Value> {
+        self.0.lock().unwrap().jobs.clone()
+    }
+
+    /// Make an agent askable (it lists `enqueue_job`) or not, and push it.
+    pub fn set_askable(&self, agent: &str, on: bool) {
+        let a = self.0.lock().unwrap().model.agents.get(&format!("agent/{agent}")).cloned();
+        if let Some(mut a) = a {
+            a.actions.retain(|x| x != "enqueue_job");
+            if on {
+                a.actions.push("enqueue_job".into());
+            }
+            self.push_agent(a);
+        }
     }
 
     pub fn actions(&self) -> Vec<Value> {
@@ -330,7 +354,14 @@ impl FakeState {
                 let node = f.payload.get("node").and_then(Value::as_str).unwrap_or("");
                 let action = f.payload.get("action").and_then(Value::as_str).unwrap_or("");
                 match act(&g.model, g.control, node, action) {
-                    Ok(r) => reply("ok", json!({ "result": r })),
+                    Ok(r) => {
+                        if let Some(j) = &r.job_id {
+                            let agent = node.trim_start_matches("agent/");
+                            let message = f.payload.pointer("/args/message").cloned().unwrap_or(Value::Null);
+                            g.jobs.push(json!({ "job_id": j, "agent": agent, "message": message }));
+                        }
+                        reply("ok", json!({ "result": r }))
+                    }
                     Err(reason) => reply("error", json!({ "reason": reason })),
                 }
             }
@@ -481,6 +512,13 @@ pub fn act(m: &Model, control: Control, node: &str, action: &str) -> Result<Acti
         _ => Ok(match control {
             Control::Refuse => ActionReply { status: "refused".into(), message: format!("control disabled: {action} for {} not run", agent.name), ..ActionReply::default() },
             Control::Accept => ActionReply { status: "accepted".into(), message: "ok".into(), ..ActionReply::default() },
+            Control::Ask if action == "enqueue_job" => ActionReply {
+                status: "accepted".into(),
+                message: format!("queued for {}", agent.name),
+                job_id: Some(format!("ask-{}-{:08x}", now(), fastrand::u32(..))),
+                ..ActionReply::default()
+            },
+            Control::Ask => ActionReply { status: "refused".into(), message: format!("{action} for {} is not run: only enqueue_job is", agent.name), ..ActionReply::default() },
         }),
     }
 }
@@ -856,6 +894,17 @@ pub fn play_removed_run(state: &FakeState, agent: &str, after: Duration) -> Stri
 /// Play one run of `agent` through the fake: begin, events every `step`,
 /// then finish with `outcome`. Returns the run id.
 pub fn play_run(state: &FakeState, agent: &str, outcome: &str, step: Duration) -> String {
+    play_run_as(state, agent, outcome, step, None)
+}
+
+/// [`play_run`] for an ask: the run carries `job_id` (and trigger `operator`)
+/// from its first push, as the console shows it once the ask unit has begun,
+/// and the finished record carries `answer`. Returns the run id.
+pub fn play_ask_run(state: &FakeState, agent: &str, job_id: &str, outcome: &str, answer: Option<&str>, step: Duration) -> String {
+    play_run_as(state, agent, outcome, step, Some((job_id, answer)))
+}
+
+fn play_run_as(state: &FakeState, agent: &str, outcome: &str, step: Duration, ask: Option<(&str, Option<&str>)>) -> String {
     let id = format!("{:016x}", fastrand::u64(..));
     let t = now();
     let mut run = Run {
@@ -867,6 +916,8 @@ pub fn play_run(state: &FakeState, agent: &str, outcome: &str, step: Duration) -
         started_at: Some(t.into()),
         session_id: Some(format!("5e55{}", &id[..8])),
         model: Some("claude-opus-5-5".into()),
+        job_id: ask.map(|(j, _)| j.to_string()),
+        trigger_kind: ask.map(|_| "operator".to_string()),
         ..Run::default()
     };
     let agent_rec = state.0.lock().unwrap().model.agents.get(&format!("agent/{agent}")).cloned();
@@ -925,6 +976,7 @@ pub fn play_run(state: &FakeState, agent: &str, outcome: &str, step: Duration) -
         turns: Some(2),
         cost_usd: Some(cost),
         live: None,
+        answer: ask.and_then(|(_, a)| a).map(String::from),
         failure_reason: failed.then(|| "error_max_turns".into()),
         attention: failed.then(|| AttentionInfo { reason: outcome.into(), text: "error_max_turns".into(), ..AttentionInfo::default() }),
         ..run

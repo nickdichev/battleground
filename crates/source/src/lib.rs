@@ -91,6 +91,7 @@ impl Status {
 }
 
 /// What changed. Read [`Source::model`] for the whole picture.
+#[allow(clippy::large_enum_variant, reason = "`Run` grew with the ask fields; boxing it would change every `Update::Run` match in the app, for an update sent once per run event")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
     Status(Status),
