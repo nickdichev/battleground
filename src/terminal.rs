@@ -2,8 +2,8 @@
 //! and painted by gpui at any zoom level.
 //!
 //! Threading: libghostty-vt objects are `!Send`, so the `Terminal` lives on
-//! gpui's main thread inside the canvas view. PTY output arrives over a
-//! channel and is fed in by a foreground task.
+//! gpui's main thread inside the canvas view. Output arrives over a channel
+//! and is fed in by a foreground task.
 //!
 //! Coordinates: mouse positions passed in here are in *grid-local world
 //! units* (unzoomed pixels, origin at the top-left of the cell grid). They are
@@ -36,7 +36,7 @@ use libghostty_vt::{
     terminal::{CursorStyle, ScrollViewport},
 };
 
-use crate::pty::{LocalPty, PtyBackend};
+use crate::pty::{Offline, PtyBackend};
 
 /// Answers the VT queries a program sends. The pty write is only registered when the
 /// session answers queries itself (see `TermSession::new`).
@@ -201,6 +201,8 @@ pub struct TerminalSession {
     drag_event: DragEvent<'static>,
     epoch: Instant,
     backend: Rc<dyn PtyBackend>,
+    /// The backend again, when it is [`Offline`] (see `TerminalSession::offline`).
+    offline: Option<Rc<Offline>>,
     cols: u16,
     rows: u16,
     /// Cell size in world units (zoom 1.0).
@@ -270,18 +272,24 @@ fn mouse_button(b: MouseButton) -> Option<(mouse::Button, u8)> {
 }
 
 impl TerminalSession {
-    /// Spawn a local process in a PTY and wrap it in a session.
-    pub fn spawn_local(
-        program: &str,
-        args: &[&str],
-        cols: u16,
-        rows: u16,
-        cell_w: f32,
-        cell_h: f32,
-    ) -> Result<(Self, async_channel::Receiver<Vec<u8>>)> {
-        let (pty, rx) = LocalPty::spawn(program, args, cols, rows)?;
-        let session = Self::new(Rc::new(pty), cols, rows, cell_w, cell_h, true)?;
-        Ok((session, rx))
+    /// A terminal with nothing behind it: it owns the libghostty state and
+    /// draws what is passed to [`feed`](Self::feed), with no child process
+    /// and no core. It answers VT queries itself; what it would send to a
+    /// program is kept for [`take_sent`](Self::take_sent). For tests and
+    /// `BG_STRESS`.
+    pub fn offline(cols: u16, rows: u16, cell_w: f32, cell_h: f32) -> Result<Self> {
+        let backend = Rc::new(Offline::default());
+        let mut session = Self::new(backend.clone(), cols, rows, cell_w, cell_h, true)?;
+        session.offline = Some(backend);
+        Ok(session)
+    }
+
+    /// What an offline terminal would have sent to its program since the
+    /// last call (keys, pastes, mouse and focus reports, query replies).
+    /// Always empty for a terminal with another backend.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn take_sent(&self) -> Vec<u8> {
+        self.offline.as_ref().map(|o| o.take_sent()).unwrap_or_default()
     }
 
     /// `answer_queries`: reply to VT queries (cursor position, device
@@ -333,6 +341,7 @@ impl TerminalSession {
             drag_event: DragEvent::new()?,
             epoch: Instant::now(),
             backend,
+            offline: None,
             cols,
             rows,
             cell_w,
@@ -1084,30 +1093,10 @@ fn map_key(name: &str) -> Option<(Key, char)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     pub(crate) fn screen_text(s: &mut TerminalSession) -> String {
         s.dirty = true;
         s.frame().lines.iter().map(|l| l.text().trim_end().to_string()).collect::<Vec<_>>().join("\n")
-    }
-
-    /// Pump PTY output into the terminal until `pred` holds on the screen text.
-    pub(crate) fn pump_until(
-        s: &mut TerminalSession,
-        rx: &async_channel::Receiver<Vec<u8>>,
-        pred: impl Fn(&str) -> bool,
-    ) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            while let Ok(chunk) = rx.try_recv() {
-                s.feed(&chunk);
-            }
-            let text = screen_text(s);
-            if pred(&text) || Instant::now() > deadline {
-                return text;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     fn keystroke(key: &str, ch: Option<&str>) -> Keystroke {
@@ -1127,17 +1116,18 @@ mod tests {
         Keystroke { modifiers: Modifiers::shift(), ..keystroke(key, Some(ch)) }
     }
 
-    /// A clean zsh with a known prompt.
-    fn zsh() -> (TerminalSession, async_channel::Receiver<Vec<u8>>) {
-        let (mut s, rx) = TerminalSession::spawn_local("/bin/zsh", &["-f"], 80, 24, 8., 17.).unwrap();
-        s.write_pty(b"PS1='READY> '\r");
-        pump_until(&mut s, &rx, |t| t.contains("READY> "));
-        (s, rx)
+    /// A terminal with nothing behind it, at the cell size the tests click in.
+    fn offline() -> TerminalSession {
+        TerminalSession::offline(80, 24, 8., 17.).unwrap()
+    }
+
+    fn sent(s: &TerminalSession) -> String {
+        String::from_utf8_lossy(&s.take_sent()).into_owned()
     }
 
     #[test]
-    fn zsh_round_trip_through_libghostty() {
-        let (mut s, rx) = zsh();
+    fn keys_and_colors_through_libghostty() {
+        let mut s = offline();
         for c in "echo $((6*7))".chars() {
             let k = match c {
                 ' ' => keystroke("space", Some(" ")),
@@ -1150,13 +1140,10 @@ mod tests {
             type_key(&mut s, k);
         }
         type_key(&mut s, keystroke("enter", Some("\n")));
+        assert_eq!(sent(&s), "echo $((6*7))\r");
 
-        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "42"));
-        assert!(text.lines().any(|l| l.trim() == "42"), "screen was:\n{text}");
-
-        // Colors come through the render state: print red text and check a red run exists.
-        s.write_pty(b"printf '\\033[31mRED\\033[0m\\n'\r");
-        pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "RED"));
+        // Colors come through the render state: red text makes a red run.
+        s.feed(b"\x1b[31mRED\x1b[0m\r\n");
         let frame = s.frame();
         let red_line = frame.lines.iter().find(|l| l.text().trim() == "RED").expect("RED line");
         let (_, color, _) = red_line.segments[0].runs[0];
@@ -1167,7 +1154,7 @@ mod tests {
 
         // A new scheme recolors it (the one test that changes the scheme:
         // it is global, and tests run at once).
-        let (mut s, _rx) = TerminalSession::spawn_local("/bin/sh", &["-c", "exec cat"], 40, 5, 8., 17.).unwrap();
+        let mut s = TerminalSession::offline(40, 5, 8., 17.).unwrap();
         s.feed(b"\x1b[34mBLUE\x1b[0m plain");
         let before = s.frame();
         assert_eq!(before.background, crate::theme::c(crate::theme::t().background));
@@ -1184,30 +1171,27 @@ mod tests {
 
     #[test]
     fn ctrl_c_and_ime_commit() {
-        let (mut s, rx) = zsh();
+        let mut s = offline();
         // An IME commit (no matching keystroke) is written as raw UTF-8.
         s.commit_text("echo 日本", None);
         type_key(&mut s, keystroke("enter", Some("\n")));
-        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "日本"));
-        assert!(text.lines().any(|l| l.trim() == "日本"), "screen was:\n{text}");
+        assert_eq!(sent(&s), "echo 日本\r");
 
-        // Ctrl-C goes through the encoder and interrupts a running command.
-        s.commit_text("sleep 30", None);
-        type_key(&mut s, keystroke("enter", Some("\n")));
-        std::thread::sleep(Duration::from_millis(200));
+        // Ctrl-C goes through the encoder as ETX.
         let ctrl_c = Keystroke { modifiers: Modifiers::control(), ..keystroke("c", None) };
         assert!(s.key_down(&ctrl_c));
-        s.commit_text("echo after", None);
-        type_key(&mut s, keystroke("enter", Some("\n")));
-        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "after"));
-        assert!(text.lines().any(|l| l.trim() == "after"), "screen was:\n{text}");
+        assert_eq!(s.take_sent(), b"\x03");
+
+        // After the program exits, nothing more is sent.
+        s.feed(&[]);
+        s.commit_text("after", None);
+        assert!(s.take_sent().is_empty());
     }
 
     #[test]
     fn wide_chars_keep_columns() {
-        let (mut s, rx) = zsh();
-        s.write_pty("printf '日本X\\n'\r".as_bytes());
-        pump_until(&mut s, &rx, |t| t.lines().any(|l| l.contains("日本X") && !l.contains("printf")));
+        let mut s = offline();
+        s.feed("日本X\r\n".as_bytes());
         let frame = s.frame();
         let line = frame.lines.iter().find(|l| l.text().starts_with("日本X")).expect("line");
         // Each wide char is its own segment; X lands in column 4.
@@ -1217,8 +1201,7 @@ mod tests {
 
     #[test]
     fn osc8_links_are_found_under_the_pointer() {
-        let (mut s, rx) = zsh();
-        pump_until(&mut s, &rx, |t| !t.trim().is_empty());
+        let mut s = offline();
         // Straight into the emulator: "ab LINK cd" with LINK an OSC 8 link.
         s.feed(b"\r\n\x1b[2Kab \x1b]8;id=1;https://example.com/x\x1b\\LINK\x1b]8;;\x1b\\ cd\r\n");
         let text = screen_text(&mut s);
@@ -1235,11 +1218,9 @@ mod tests {
 
     #[test]
     fn app_mouse_focus_and_bracketed_paste() {
-        let (mut s, rx) = zsh();
-        // Turn on SGR mouse tracking, focus reporting and bracketed paste, then echo raw input.
-        s.write_pty(b"printf '\\033[?1000h\\033[?1006h\\033[?1004h\\033[?2004h'; stty -echo; cat -v\r");
-        std::thread::sleep(Duration::from_millis(300));
-        pump_until(&mut s, &rx, |_| true);
+        let mut s = offline();
+        // The program turns on SGR mouse tracking, focus reporting and bracketed paste.
+        s.feed(b"\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2004h");
         let none = Modifiers::default();
         assert!(s.wants_mouse(&none));
         assert!(!s.wants_mouse(&Modifiers::shift()), "shift should override app mouse");
@@ -1247,21 +1228,19 @@ mod tests {
         // Click at column 4, row 2 (0-based) -> SGR press `ESC[<0;5;3M`.
         s.mouse_down((4.5 * 8., 2.5 * 17.), MouseButton::Left, &none);
         s.mouse_up((4.5 * 8., 2.5 * 17.), MouseButton::Left, &none);
+        assert_eq!(sent(&s), "\x1b[<0;5;3M\x1b[<0;5;3m", "mouse");
         s.set_focus(true);
         s.set_focus(false);
+        assert_eq!(sent(&s), "\x1b[I\x1b[O", "focus");
         s.paste("hi");
-        s.write_pty(b"\r");
-        let t = pump_until(&mut s, &rx, |t| t.contains("^[[201~"));
-        assert!(t.contains("^[[<0;5;3M") && t.contains("^[[<0;5;3m"), "mouse:\n{t}");
-        assert!(t.contains("^[[I^[[O"), "focus:\n{t}");
-        assert!(t.contains("^[[200~hi^[[201~"), "paste:\n{t}");
+        assert_eq!(sent(&s), "\x1b[200~hi\x1b[201~", "paste");
     }
 
     #[test]
     fn selection_paste_and_resize() {
-        let (mut s, rx) = zsh();
-        s.write_pty(b"echo hello-world foo\r");
-        let text = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "hello-world foo"));
+        let mut s = offline();
+        s.feed(b"echo hello-world foo\r\nhello-world foo\r\n");
+        let text = screen_text(&mut s);
         let row = text.lines().position(|l| l.trim() == "hello-world foo").unwrap() as f32;
 
         // Double-click on "world" selects the word under the cursor.
@@ -1276,23 +1255,22 @@ mod tests {
 
         // Drag selects a range.
         s.clear_selection();
-        std::thread::sleep(Duration::from_millis(600)); // past the double-click interval
+        std::thread::sleep(std::time::Duration::from_millis(600)); // past the double-click interval
         s.mouse_down((0.5 * 8., (row + 0.5) * 17.), MouseButton::Left, &none);
         s.mouse_move((4.9 * 8., (row + 0.5) * 17.), &none);
         s.mouse_up((4.9 * 8., (row + 0.5) * 17.), MouseButton::Left, &none);
         assert_eq!(s.selection_text().as_deref(), Some("hello"));
+        // Selecting with the mouse sends nothing to a program that didn't ask.
+        assert!(s.take_sent().is_empty());
 
-        // Paste goes through bracketed-paste encoding.
+        // Without bracketed paste mode, a paste is the text itself.
         s.paste("echo pasted");
-        type_key(&mut s, keystroke("enter", Some("\n")));
-        let t = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "pasted"));
-        assert!(t.lines().any(|l| l.trim() == "pasted"), "screen was:\n{t}");
+        assert_eq!(sent(&s), "echo pasted");
 
-        // Resize reaches the shell.
+        // Resize reflows the grid.
         s.resize(100, 30);
-        s.write_pty(b"stty size\r");
-        let t = pump_until(&mut s, &rx, |t| t.lines().any(|l| l.trim() == "30 100"));
-        assert!(t.lines().any(|l| l.trim() == "30 100"), "screen was:\n{t}");
+        assert_eq!(s.grid_size(), (100, 30));
+        assert_eq!(s.frame().lines.len(), 30);
     }
 }
 
@@ -1306,7 +1284,7 @@ mod bench {
     #[ignore]
     fn bench_frame() {
         let (cols, rows) = (200u16, 60u16);
-        let (mut s, _rx) = TerminalSession::spawn_local("/bin/sh", &[], cols, rows, 8., 17.).unwrap();
+        let mut s = TerminalSession::offline(cols, rows, 8., 17.).unwrap();
         // A screenful of colored text: worst case for run building.
         let mut screen = Vec::new();
         for r in 0..rows as usize {

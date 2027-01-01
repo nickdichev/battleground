@@ -112,8 +112,8 @@ pub struct Node {
     pub accent: crate::theme::Tone,
     /// Small label on the right of the header (which machine).
     pub badge: Option<String>,
-    /// Its place in the state documents; `None` for the app's own local
-    /// shells (`BG_NO_DAEMON`, the stress test).
+    /// Its place in the state documents; `None` for the app's own offline
+    /// terminals (the stress test).
     pub key: Option<Key>,
     /// The terminal behind this node.
     pub addr: Option<Addr>,
@@ -629,16 +629,8 @@ impl CanvasView {
             view.config_note = Some(line);
             eprintln!("config {}:\n  {}", config.path.display(), config.problems.join("\n  "));
         }
-        if std::env::var_os("BG_NO_DAEMON").is_some() {
-            // Shell as a direct child of the app (no persistence).
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-            let title = format!("zsh · {shell}");
-            view.add_terminal(2, title, point(80., 260.), (90, 26), &shell, &["-l"], cx);
-            view.set_focused_node(Some(2));
-        } else {
-            // Terminals live in herdr-core, here and on the machines it reaches.
-            view.init_hosts(cx);
-        }
+        // Terminals live in herdr-core, here and on the machines it reaches.
+        view.init_hosts(cx);
         // Sources: nodes that are data (docs/design/sources.md).
         view.init_fleet(cx);
         // config.kdl is read again when it changes (a Nix switch).
@@ -647,14 +639,51 @@ impl CanvasView {
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize =
             std::env::var("BG_STRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let script = r#"i=0; while :; do i=$((i+1)); printf '\033[3%dm%06d \033[1mbusy agent output\033[0m \033[4%dm  \033[0m %s\n' $((i%7+1)) $i $((i%7+1)) "$(date +%T)"; done"#;
-        for k in 0..stress {
-            let id = view.next_id;
-            view.next_id += 1;
-            let pos = point(1200. + (k % 6) as f32 * 780., (k / 6) as f32 * 520.);
-            view.add_terminal(id, format!("stress {k}"), pos, (90, 26), "/bin/sh", &["-c", script], cx);
-        }
+        view.start_stress(stress, cx);
         view
+    }
+
+    /// `BG_STRESS`: `n` offline terminals (no program, no core) on the right
+    /// of the canvas, each fed colored lines every 16 ms on the main thread.
+    fn start_stress(&mut self, n: usize, cx: &mut Context<Self>) {
+        let mut sessions = Vec::new();
+        for k in 0..n {
+            let id = self.next_id;
+            self.next_id += 1;
+            let pos = point(1200. + (k % 6) as f32 * 780., (k / 6) as f32 * 520.);
+            if let Some(index) = self.add_offline_terminal(id, format!("stress {k}"), pos, (90, 26)) {
+                sessions.push(index);
+            }
+        }
+        if sessions.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut i: u64 = 0;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let clock = format!("{:02}:{:02}:{:02}", now / 3600 % 24, now / 60 % 60, now % 60);
+                let ok = this.update(cx, |view, cx| {
+                    for &s in &sessions {
+                        let mut chunk = String::new();
+                        for _ in 0..40 {
+                            i = i.wrapping_add(1);
+                            let c = i % 7 + 1;
+                            chunk.push_str(&format!("\x1b[3{c}m{i:06} \x1b[1mbusy agent output\x1b[0m \x1b[4{c}m  \x1b[0m {clock}\r\n"));
+                        }
+                        if let Some(t) = view.terminals.get_mut(s) {
+                            t.feed(chunk.as_bytes());
+                        }
+                    }
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Node size that exactly fits a terminal grid.
@@ -689,54 +718,22 @@ impl CanvasView {
         (((w - pad) / cw).floor().max(10.) as u16, ((h - pad) / ch).floor().max(3.) as u16)
     }
 
-    /// Spawn `program` in a PTY and add it to the canvas as a terminal node.
-    #[allow(clippy::too_many_arguments)]
-    fn add_terminal(
-        &mut self,
-        id: usize,
-        title: String,
-        pos: Point<f32>,
-        (cols, rows): (u16, u16),
-        program: &str,
-        args: &[&str],
-        cx: &mut Context<Self>,
-    ) {
+    /// Add an offline terminal (`TerminalSession::offline`) to the canvas as
+    /// a terminal node. Returns its session index.
+    fn add_offline_terminal(&mut self, id: usize, title: String, pos: Point<f32>, (cols, rows): (u16, u16)) -> Option<usize> {
         let (cell_w, cell_h) = self.cell;
-        let (session, rx) =
-            match TerminalSession::spawn_local(program, args, cols, rows, cell_w, cell_h) {
-                Ok(x) => x,
-                Err(e) => {
-                    eprintln!("failed to start terminal: {e:#}");
-                    return;
-                }
-            };
+        let session = match TerminalSession::offline(cols, rows, cell_w, cell_h) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("failed to make a terminal: {e:#}");
+                return None;
+            }
+        };
         let index = self.terminals.len();
         self.terminals.push(session);
         let node_size = self.terminal_node_size(cols, rows);
         self.nodes.push(Node::new(id, title, NodeKind::Terminal { session: index }, pos, node_size, crate::theme::Tone::Ok));
-        // Feed PTY output into the terminal on the main thread, batching
-        // whatever has queued up so a burst becomes one redraw.
-        cx.spawn(async move |this, cx| {
-            while let Ok(mut chunk) = rx.recv().await {
-                let mut eof = chunk.is_empty();
-                while !eof && let Ok(more) = rx.try_recv() {
-                    eof = more.is_empty();
-                    chunk.extend_from_slice(&more);
-                }
-                let ok = this.update(cx, |view, cx| {
-                    let t = &mut view.terminals[index];
-                    t.feed(&chunk);
-                    if eof {
-                        t.feed(&[]);
-                    }
-                    cx.notify();
-                });
-                if ok.is_err() || eof {
-                    break;
-                }
-            }
-        })
-        .detach();
+        Some(index)
     }
 
     fn session_of(&self, node_index: usize) -> Option<usize> {
@@ -2178,7 +2175,7 @@ impl CanvasView {
     }
 }
 
-/// Scripted demo steps used by the `screenshot` feature to exercise the canvas headlessly.
+/// Synthetic keys for the `screenshot` feature's scenes.
 #[cfg(feature = "screenshot")]
 impl CanvasView {
     fn synth_key(key: &str, ch: Option<&str>, control: bool) -> KeyDownEvent {
@@ -2191,81 +2188,6 @@ impl CanvasView {
             is_held: false,
             prefer_character_input: false,
         }
-    }
-
-    pub fn demo_step(&mut self, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) {
-        let center = point(viewport.width / 2., viewport.height / 2.);
-        match step {
-            // Save the starting view to F1, type a command, move the sticky, zoom out.
-            1 => {
-                self.handle_camera_key(&Self::synth_key("f1", None, true), cx);
-                if let Some(s) = self.focused_terminal() {
-                    let cmd = "printf '\\033[1;32mhello\\033[0m from \\033[35mlibghostty\\033[0m in %s\\n' $TERM";
-                    for c in cmd.chars() {
-                        let (k, t) = match c {
-                            ' ' => ("space".to_string(), " ".to_string()),
-                            c => (c.to_ascii_lowercase().to_string(), c.to_string()),
-                        };
-                        let shift = !c.is_ascii_lowercase() && !c.is_ascii_digit() && c != ' ';
-                        let mut ev = Self::synth_key(&k, Some(&t), false);
-                        ev.keystroke.modifiers.shift = shift && c.is_ascii_uppercase();
-                        if !self.terminals[s].key_down(&ev.keystroke) {
-                            self.terminals[s].commit_text(&t, Some(&ev.keystroke));
-                        }
-                    }
-                    let enter = Self::synth_key("enter", Some("\n"), false).keystroke;
-                    self.terminals[s].key_down(&enter);
-                    // Through the text-input (IME) path: CJK, then switch to a bar cursor.
-                    self.terminals[s].commit_text(
-                        "printf '日本語 wide ✓ | \\033[7mreverse\\033[0m | done\\n'; printf '\\033[5 q'",
-                        None,
-                    );
-                    self.terminals[s].key_down(&enter);
-                    // Grow the terminal as if dragged by its corner grip.
-                    self.terminals[s].resize(110, 28);
-                    if let Some(i) = self.node_index(2) {
-                        self.nodes[i].size = self.terminal_node_size(110, 28);
-                    }
-                }
-                if let Some(n) = self.nodes.iter_mut().find(|n| n.id == 1) {
-                    n.pos = point(900., 160.);
-                }
-                self.camera.zoom_at(center, 0.55);
-            }
-            // Jump back to F1 (animated).
-            2 => {
-                self.handle_camera_key(&Self::synth_key("f1", None, false), cx);
-                // Triple-click the "hello from libghostty" output line to select it.
-                if let Some(s) = self.focused_terminal() {
-                    let frame = self.terminals[s].frame();
-                    let row = frame.lines.iter().position(|l| {
-                        let t: String = l.segments.iter().map(|s| s.text.as_str()).collect();
-                        t.starts_with("hello from")
-                    });
-                    if let Some(row) = row {
-                        let at = (2.5 * self.cell.0, (row as f32 + 0.5) * self.cell.1);
-                        let m = gpui::Modifiers::default();
-                        for _ in 0..3 {
-                            self.terminals[s].mouse_down(at, MouseButton::Left, &m);
-                            self.terminals[s].mouse_up(at, MouseButton::Left, &m);
-                        }
-                        if let Some(text) = self.terminals[s].selection_text() {
-                            self.status = format!("Selected: {text:?}");
-                        }
-                    }
-                }
-            }
-            // Zoom way in on the terminal.
-            3 => {
-                self.camera.zoom_at(point(200., 420.), 2.2);
-            }
-            // Far out: terminals switch to colored blocks.
-            4 => {
-                self.camera = Camera { pos: point(-150., -100.), zoom: 0.4 };
-            }
-            _ => {}
-        }
-        cx.notify();
     }
 }
 

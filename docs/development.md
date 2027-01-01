@@ -87,7 +87,6 @@ Isolate first (above).
 
 ```sh
 cargo run                            # the app; needs hc on PATH, retries every 3 s without it
-BG_NO_DAEMON=1 cargo run             # the app with one local shell and no herdr-core
 ./target/debug/bgr guide
 ```
 
@@ -103,7 +102,8 @@ projects, terminals and cards, and nothing in the code checks the core is an
 isolated one, so the isolation rule matters most here.
 
 `BG_STRESS=24 BG_SHOT_DIR=/tmp/s cargo run --release --features screenshot`
-prints frame timing for 24 busy local terminals.
+prints frame timing for 24 busy offline terminals (no program and no core
+behind them).
 
 ### Which `bgr`
 

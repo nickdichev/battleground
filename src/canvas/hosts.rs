@@ -1131,7 +1131,7 @@ impl CanvasView {
 
     fn start_agent_at(&mut self, orchestrator: bool, prompt: String, dir: Option<String>, cx: &mut Context<Self>) {
         if self.hc.is_none() {
-            self.status = "No herdr-core (BG_NO_DAEMON is set, or not connected yet)".into();
+            self.status = "No herdr-core (not connected yet)".into();
             return;
         }
         let m = if dir.is_some() { Machine::Local } else { self.current_machine() };
@@ -1193,7 +1193,7 @@ impl CanvasView {
     /// machine (`--ssh`), so `localhost:3000` is the remote agent's dev server.
     pub(super) fn start_browser(&mut self, url: String, cx: &mut Context<Self>) {
         if self.hc.is_none() {
-            self.status = "No herdr-core (BG_NO_DAEMON is set, or not connected yet)".into();
+            self.status = "No herdr-core (not connected yet)".into();
             return;
         }
         let url = match url.trim() {

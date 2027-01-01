@@ -7,8 +7,6 @@ publish = false
 [dependencies]
 # Ghostty's terminal core (VT parser + screen state). Built from source with Zig (see devenv.nix).
 libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["vendored"] }
-# PTY spawning.
-portable-pty = "0.9"
 anyhow = "1"
 async-channel = "2"
 battleground-config = { path = "crates/config" }
@@ -31,8 +29,8 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [features]
-# Dev-only: BG_SHOT_DIR=dir cargo run --features screenshot
-# runs a short scripted demo and saves rendered frames as PNGs (no screen-recording permission needed).
+# Dev-only: BG_SHOT_DIR=dir BG_SHOT_SCENE=name cargo run --features screenshot
+# runs a named scene (`scene_step` in src/canvas.rs) and saves rendered frames as PNGs (no screen-recording permission needed).
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [workspace]

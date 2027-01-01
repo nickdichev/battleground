@@ -16,7 +16,7 @@ attaches to them.
 | `src/kitty.rs` | Kitty graphics protocol images to gpui images |
 | `src/camera.rs` | World ↔ screen maths, animated jumps. `screen = (world − pos) × zoom`, zoom 0.1–4.0 |
 | `src/remote.rs` | Config hosts to hc machines (`HostPlan`), `HcPty` (an hc terminal seen as a PTY), `clean` for untrusted text |
-| `src/pty.rs` | `PtyBackend` trait; `LocalPty` (only for `BG_NO_DAEMON`, `BG_STRESS` and unit tests) |
+| `src/pty.rs` | `PtyBackend` trait; `Offline` (no program behind the terminal: `TerminalSession::offline`, for `BG_STRESS` and unit tests) |
 | `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`) |
 | `src/settings.rs` | Loads `config.kdl` once into a static |
 | `nix/launcher.c` | The `.app` bundle's executable: adds Nix profile dirs to `PATH`, then `execv`s the real binary |
@@ -69,8 +69,7 @@ flowchart LR
 ### Start-up
 
 1. `main` opens the window and creates `CanvasView::new`.
-2. `new` loads the config, then calls `init_hosts` (or spawns one local shell
-   under `BG_NO_DAEMON`).
+2. `new` loads the config, then calls `init_hosts`.
 3. `connect` opens the one connection to this machine's core and retries
    every 3 s on failure.
 4. `connected` lists this machine's terminals (so they can be shown before
@@ -191,17 +190,16 @@ New terminals get `TERM=xterm-256color`, `COLORTERM=truecolor`,
 
 | Variable | Effect |
 |---|---|
-| `BG_NO_DAEMON` | No herdr-core; one local shell as a child of the app (a dev tool; the name is from the old design) |
 | `BG_HOSTS` | Extra hosts, `;`-separated |
 | `BG_SHOT_DIR`, `BG_SHOT_SCENE`, `BG_STRESS`, `BG_FORCE_DRAW`, `BG_SCENE_GO` | The screenshot and stress harness |
-| `BG_DEBUG_PTY`, `BG_KITTY_DEBUG`, `BG_KITTY_*` | Debugging |
+| `BG_KITTY_DEBUG`, `BG_KITTY_*` | Debugging |
 
 `HC_*`, `XDG_*` and `BG_CONFIG` are read by the transport and config crates.
 
 ## Screenshots
 
 Built only with `--features screenshot`. With `BG_SHOT_DIR` set the window is
-a pop-up and one of three runners starts:
+a pop-up and one of two runners starts:
 
 - `BG_SHOT_SCENE=name`: `run_scene` loops `step = 0, 1, 2…` calling
   `CanvasView::scene_step(scene, step, viewport)`. Each step changes the view
@@ -209,8 +207,10 @@ a pop-up and one of three runners starts:
   the runner forces a draw, calls `window.render_to_image()` and saves
   `<dir>/<scene>-<step>-<name>.png`. A scene can ask for a real synthesized
   mouse drag.
-- `BG_STRESS=N`: N local terminals printing constantly, with frame timing.
-- Neither: the original five-shot demo, which is stale and broken.
+- `BG_STRESS=N`: N offline terminals fed colored lines every 16 ms, with frame timing.
+
+With `BG_SHOT_DIR` set but neither `BG_SHOT_SCENE` nor `BG_STRESS`, the app
+prints an error and exits with code 2 before it opens the window.
 
 There are about 45 scenes in one `match (scene, step)`. They print reports to
 stderr; **nothing is asserted**. Scenes create and delete real projects,
