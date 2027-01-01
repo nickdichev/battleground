@@ -644,6 +644,204 @@ fn mail_addressing_inbox_and_injection() {
     }
 }
 
+/// A shell node (`/bin/sh -i`) with a stand-in `claude` (a symlink to
+/// `target`, so hc's `foreground` has argv[0] `.../bin/claude`, as for a
+/// real Claude typed at the prompt) and a sender whose `bg.name` is a
+/// command substitution. Returns (core, shell, sender, stand-in).
+fn shell_with_a_claude_stand_in(tag: &str, hc: PathBuf, target: &str) -> (Core, String, String, PathBuf) {
+    let c = Core::new(tag, hc);
+    let stand_in = c.dir.join("bin/claude");
+    std::os::unix::fs::symlink(target, &stand_in).unwrap();
+    let sh = c.spawn(&["--name", "sh", "--", "/bin/sh", "-i"]);
+    let from = c.spawn(&["--name", "sender", "--", "/bin/cat"]);
+    let hostile = format!("bg.name=x$(touch {})", c.dir.join("PWNED_BY_NAME").display());
+    assert!(c.hc(&["label", &from, &hostile]).status.success());
+    wait_for("prompt", || !c.bgr(&["read", &sh]).trim().is_empty());
+    (c, sh, from, stand_in)
+}
+
+/// herdr-core's `foreground.argv[0]` of `t`.
+fn fg_argv0(c: &Core, t: &str) -> Option<String> {
+    serde_json::from_slice::<Value>(&c.hc(&["get", t, "--json"]).stdout).ok().and_then(|t| t["foreground"]["argv"][0].as_str().map(String::from))
+}
+
+/// Plan 3.2, the review of #60: a `claude` that does not read the tty
+/// (`claude -p`; stand-in: `sleep`) in the foreground of a shell has no
+/// status from herdr-core, so nothing is typed: neither the nudge (the
+/// sender's name in it ran as a command substitution) nor `--via inject`
+/// (the body ran as commands), both of which waited in the tty's input
+/// for the shell. The mail is stored, and the sender is told.
+#[test]
+fn mail_types_nothing_into_a_claude_that_does_not_read_the_tty() {
+    let hc = need_hc!();
+    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgquiet", hc, "/bin/sleep");
+    c.bgr(&["type", "-e", &sh, &format!("{} 6", stand_in.display())]);
+    wait_for("claude in the foreground", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str());
+
+    let out = c.run_as(&from, &["mail", "send", "sh", "hello"]);
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool(), sent[0]["inbox_only"].as_bool()), (Some("inbox"), Some(false), Some(true)), "{sent:#}");
+    assert!(err(&out).contains("has neither hooks nor a nudge"), "{}", err(&out));
+    let body = format!("hello; touch {}", c.dir.join("PWNED_BY_BODY").display());
+    let out = c.run_as(&from, &["mail", "send", "sh", &body, "--via", "inject"]);
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool(), sent[0]["inbox_only"].as_bool()), (Some("inbox"), Some(false), Some(true)), "{sent:#}");
+
+    // The stand-in ends; the shell reads what waited in the tty.
+    wait_for("the shell back in the foreground", || fg_argv0(&c, &sh).is_some_and(|a| Some(a.as_str()) != stand_in.to_str()));
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!c.dir.join("PWNED_BY_NAME").exists(), "the sender's name ran");
+    assert!(!c.dir.join("PWNED_BY_BODY").exists(), "the body ran");
+    let screen = c.bgr(&["read", &sh]);
+    assert!(!screen.contains("Battleground") && !screen.contains("mail from"), "typed: {screen}");
+    assert_eq!(c.info(&sh)["unread"], 2);
+}
+
+/// Plan 3.2: a Claude typed into a shell node (root `/bin/sh`) gets the
+/// nudge only while herdr-core's status says it is an idle `claude-code`,
+/// and then a fixed line without the sender's name; never `--via inject`.
+/// The stand-in is a symlink `claude` to `cat`, with the status a real
+/// Claude reports (OSC 7501 `app=claude-code`, `state=idle`) printed just
+/// before it; hc drops that status when the stand-in leaves the
+/// foreground. What no test shows: that a real Claude's status is exactly
+/// this while it waits at its prompt (the review saw `app: claude-code`).
+#[test]
+fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
+    let hc = need_hc!();
+    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgmail", hc, "/bin/cat");
+    let on_screen = |s: &str| c.bgr(&["read", &sh]).contains(s);
+    let send = |body: &str, via: &str| -> Value {
+        let out = c.run_as(&from, &["mail", "send", "sh", body, "--via", via]);
+        assert!(out.status.success(), "{}", err(&out));
+        assert_eq!(err(&out).contains("has neither hooks nor a nudge"), serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["inbox_only"] == true, "{}", err(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()[0].clone()
+    };
+    let got = |s: &Value| (s["delivery"].as_str().map(String::from), s["nudged"].as_bool(), s["inbox_only"].as_bool());
+    let nothing = (Some("inbox".to_string()), Some(false), Some(true));
+
+    // No status from hc: not an interactive Claude by its word. Nothing.
+    c.bgr(&["type", "-e", &sh, stand_in.to_str().unwrap()]);
+    wait_for("claude in the foreground", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str());
+    assert_eq!(got(&send("first", "auto")), nothing);
+    assert!(c.hc(&["keys", &sh, "ctrl+d"]).status.success());
+    wait_for("the shell in the foreground", || fg_argv0(&c, &sh).is_some_and(|a| Some(a.as_str()) != stand_in.to_str()));
+    assert!(!on_screen("[Battleground]"));
+
+    // An idle claude-code by hc's status: the fixed nudge, no name.
+    c.bgr(&["type", "-e", &sh, &format!("printf '\\033]7501;state=idle:app=claude-code\\007'; {}", stand_in.display())]);
+    let status_app = || serde_json::from_slice::<Value>(&c.hc(&["get", &sh, "--json"]).stdout).ok().and_then(|t| t["status"]["app"].as_str().map(String::from));
+    wait_for("an idle claude-code", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str() && status_app().as_deref() == Some("claude-code"));
+    assert_eq!(got(&send("second", "auto")), (Some("inbox".into()), Some(true), Some(false)));
+    wait_for("nudged", || on_screen(": '[Battleground] New mail from someone. Run bgr mail read and act on it.'"));
+    // Never an inject, even into an idle one.
+    assert_eq!(got(&send("third body", "inject")), nothing);
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = c.bgr(&["read", &sh]);
+    assert!(!screen.contains("third body") && !screen.contains("PWNED") && !screen.contains("[mail from"), "{screen}");
+
+    // Back at the shell prompt: hc's status is gone, nothing is typed.
+    assert!(c.hc(&["keys", &sh, "ctrl+d"]).status.success());
+    wait_for("the shell in the foreground", || fg_argv0(&c, &sh).is_some_and(|a| Some(a.as_str()) != stand_in.to_str()));
+    let before = c.bgr(&["read", &sh]);
+    assert_eq!(got(&send("fourth", "auto")), nothing);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.bgr(&["read", &sh]), before, "typed into a shell");
+    assert!(!c.dir.join("PWNED_BY_NAME").exists());
+    assert_eq!(c.info(&sh)["unread"], 4);
+}
+
+/// Plan 3.2, the re-review of #60: the fixed line typed into a Claude in a
+/// shell can land at the shell's prompt (the user quit Claude while hc
+/// waited, or a status printed before a `claude -p` made hc type into it).
+/// There it must run nothing: at an interactive `sh`, `zsh` and `bash`
+/// prompt, in a directory that holds, and puts first on `PATH`, an
+/// executable named for each word of the line (and `t`, `B`, `bgr`, `New`,
+/// `:`), none of them runs, no file there changes, and the shell reads on
+/// past the line. The old line ran `bgr mail read` (its backticks) and,
+/// through the glob `[Battleground]`, the file `t` with the mail as its
+/// arguments.
+#[test]
+fn the_fixed_nudge_runs_nothing_at_a_shell_prompt() {
+    use battleground_harness::Harness;
+    let line = battleground_harness::CLAUDE.fixed_nudge_text();
+    let on_path = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join(name)).find(|p| p.is_file());
+    let Some(zsh) = on_path("zsh") else {
+        skip("zsh isn't on PATH");
+        return;
+    };
+    let mut shells = vec![(PathBuf::from("/bin/sh"), vec!["-i"]), (zsh, vec!["-f", "-i"])];
+    match on_path("bash") {
+        Some(bash) => shells.push((bash, vec!["--norc", "-i"])),
+        None => eprintln!("note: bash isn't on PATH; the line was run only in sh and zsh"),
+    }
+    let root = std::env::temp_dir().join(format!("bgcli-inert-{}", std::process::id()));
+    let (dir, home, ran) = (root.join("cwd"), root.join("home"), root.join("RAN"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let quoted = line.split('\'').nth(1).map(String::from);
+    let names = line.split_whitespace().map(String::from).chain(["t", "B", "bgr", "New", ":"].map(String::from)).chain(quoted);
+    for name in names {
+        let p = dir.join(&name);
+        std::fs::write(&p, format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let listing = || {
+        let mut l: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect();
+        l.sort();
+        l
+    };
+    let before = listing();
+    let path = std::env::join_paths([dir.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
+    for (shell, args) in &shells {
+        let mut child = Command::new(shell)
+            .args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!("{line}\necho read-past-it\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = format!("{}: {}{}", shell.display(), String::from_utf8_lossy(&out.stdout), err(&out));
+        assert!(!ran.exists(), "ran: {}\n{said}", std::fs::read_to_string(&ran).unwrap_or_default());
+        assert_eq!(listing(), before, "{said}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("read-past-it"), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Plan 3.2: `bgr mail send` says, on stderr and as `"inbox_only": true`,
+/// when a recipient has neither hooks nor a nudge; the mail is stored and
+/// the exit code is 0. To an agent, neither.
+#[test]
+fn mail_send_says_when_nothing_will_tell_the_recipient() {
+    let hc = need_hc!();
+    let c = Core::new("inboxonly", hc);
+    let plain = c.spawn(&["--name", "plain", "--", "/bin/cat"]);
+    let stand_in = c.script("claude", "exec cat");
+    c.spawn(&["--name", "ag", "--", stand_in.to_str().unwrap()]);
+
+    let out = c.run(&["mail", "send", "plain", "hello", "--via", "inbox"]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sent[0]["inbox_only"], true, "{sent:#}");
+    assert_eq!(err(&out).trim(), format!("bgr: {plain} has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`"));
+    assert_eq!(c.info(&plain)["unread"], 1);
+
+    let out = c.run(&["mail", "send", "ag", "hello", "--via", "inbox"]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sent[0]["inbox_only"], false, "{sent:#}");
+    assert!(err(&out).is_empty(), "{}", err(&out));
+}
+
 /// B1: nothing is typed into an agent that any signal calls blocked (here
 /// its hook: a question, which hc's own status doesn't show), neither a
 /// nudge nor an injected message: the Enter would answer the dialog. The

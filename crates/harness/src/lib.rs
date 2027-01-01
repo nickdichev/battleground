@@ -28,6 +28,11 @@ pub use status::{Picked, Source, State, Status, pick};
 /// starts with it is a nudge, so hooks leave the mail for `bgr mail read`.
 pub const MAIL_NUDGE: &str = "[Battleground] New mail from";
 
+/// The sender named in the nudge typed into an agent that is only the
+/// foreground program of another root command (a Claude typed into a shell):
+/// fixed, so nothing a sender chooses is typed there ([`Harness::fixed_nudge_text`]).
+pub const FIXED_NUDGE_SENDER: &str = "someone";
+
 /// What the caller wants started.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchRequest {
@@ -179,6 +184,25 @@ pub trait Harness: Send + Sync {
         format!("{MAIL_NUDGE} {from}. Run `bgr mail read` and act on it.")
     }
 
+    /// The nudge for an agent that is only the foreground program of a
+    /// shell: fixed bytes, no sender-chosen text, and inert at a shell
+    /// prompt, since if the agent is gone by the time the line lands, the
+    /// shell runs it. It is the no-op builtin `:` with the notice as one
+    /// single-quoted argument: sh, bash and zsh look `:` up before any file
+    /// or `PATH`, and expand nothing inside single quotes (no glob, no
+    /// command substitution, no `!`), so nothing runs and `bgr mail read`
+    /// is not run. An alias or function named `:` is the user's own.
+    fn fixed_nudge_text(&self) -> String {
+        format!(": '{MAIL_NUDGE} {FIXED_NUDGE_SENDER}. Run bgr mail read and act on it.'")
+    }
+
+    /// The `app` herdr-core's status names while this program runs and
+    /// reports itself (`claude-code`). None: no such word, so mail is never
+    /// typed into it as a foreground program.
+    fn status_app(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The text typed in for mail delivered whole.
     fn inject_text(&self, from: &str, body: &str) -> String {
         format!("[mail from {from}] {body}")
@@ -202,6 +226,27 @@ pub fn by_name(name: &str) -> Option<&'static dyn Harness> {
 pub fn for_argv(argv: &[String]) -> &'static dyn Harness {
     let program = argv.first().map(String::as_str).unwrap_or("");
     all().into_iter().find(|h| h.runs(program)).unwrap_or(&GENERIC)
+}
+
+/// The specific harness that runs a terminal's **foreground** program, by
+/// its `argv[0]`, else by its process name (`name`, `argv`: herdr-core's
+/// `foreground`). None for a shell or any program no specific harness
+/// claims. Mail uses it for a terminal whose root command is not an agent
+/// (a Claude typed into a shell node): such a program has no hooks (they
+/// come only with a launch through `bgr` or the app), and the caller types
+/// only [`Harness::fixed_nudge_text`] into it, only while herdr-core's
+/// status says it is [`Harness::status_app`] and idle.
+pub fn for_foreground_program(name: &str, argv: &[String]) -> Option<&'static dyn Harness> {
+    let specific = |program: &str| all().into_iter().find(|h| h.name() != GENERIC.name() && h.runs(program));
+    argv.first().and_then(|p| specific(p)).or_else(|| specific(process_name(name)))
+}
+
+/// A process name as the OS reports it, without a login shell's leading
+/// `-` or a Nix wrapper's `.X-wrapped` (what `ps` shows for a wrapped
+/// `claude`).
+fn process_name(name: &str) -> &str {
+    let name = name.strip_prefix('-').unwrap_or(name);
+    name.strip_prefix('.').and_then(|n| n.strip_suffix("-wrapped")).unwrap_or(name)
 }
 
 /// The file name of a program given as a name or a path.
@@ -232,6 +277,29 @@ mod tests {
         assert_eq!(for_argv(&[]).name(), "generic");
         assert_eq!(by_name("claude").map(|h| h.name()), Some("claude"));
         assert!(by_name("codex").is_none());
+    }
+
+    /// Plan 3.2: the agent in the foreground of a shell node (a Claude
+    /// typed at its prompt), by argv[0] or by process name; a shell or any
+    /// other program is none. The fixed nudge names no sender.
+    #[test]
+    fn the_agent_in_the_foreground_of_a_shell() {
+        let claude = argv(&["claude", "--model", "opus"]);
+        let name = |fg: Option<&'static dyn Harness>| fg.map(|h| h.name());
+        assert_eq!(name(for_foreground_program("claude", &claude)), Some("claude"));
+        // By argv[0] when hc shows a wrapper's process name (Nix), and by
+        // the process name when argv is empty.
+        assert_eq!(name(for_foreground_program(".claude-wrapped", &argv(&["/nix/store/x/bin/claude"]))), Some("claude"));
+        assert_eq!(name(for_foreground_program(".claude-wrapped", &[])), Some("claude"));
+        assert_eq!(name(for_foreground_program("claude", &[])), Some("claude"));
+        // A shell, or any other program: none.
+        assert_eq!(name(for_foreground_program("-zsh", &argv(&["-zsh"]))), None);
+        assert_eq!(name(for_foreground_program("vim", &argv(&["vim", "claude"]))), None);
+        assert_eq!(name(for_foreground_program("node", &argv(&["node", "cli.js"]))), None);
+        assert_eq!(CLAUDE.status_app(), Some("claude-code"));
+        assert_eq!(GENERIC.status_app(), None);
+        assert_eq!(CLAUDE.fixed_nudge_text(), ": '[Battleground] New mail from someone. Run bgr mail read and act on it.'");
+        assert!(CLAUDE.fixed_nudge_text().contains(MAIL_NUDGE));
     }
 
     #[test]
