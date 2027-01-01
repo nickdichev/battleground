@@ -1086,6 +1086,23 @@ mod tests {
         String::from_utf8_lossy(&s.take_sent()).into_owned()
     }
 
+    /// Finding 3 of the 2026-12-31 scan: a terminal closed on the canvas
+    /// left its Kitty images in gpui's sprite atlas. Dropping the session
+    /// puts them on the list the next render frees (`kitty::drop_orphans`).
+    #[test]
+    fn a_dropped_terminal_releases_its_kitty_images() {
+        let mut s = offline();
+        // A 2x1 RGBA image (red, green), transmitted and placed.
+        s.feed(b"\x1b_Ga=T,f=32,s=2,v=1,i=7,q=2;/wAA/wD/AP8=\x1b\\");
+        let shown = s.frame().images.iter().map(|p| p.image.clone()).collect::<Vec<_>>();
+        assert_eq!(shown.len(), 1);
+        let _ = crate::kitty::take_orphans();
+        drop(s);
+        let orphans = crate::kitty::take_orphans();
+        assert_eq!(orphans.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&orphans[0], &shown[0]));
+    }
+
     #[test]
     fn keys_and_colors_through_libghostty() {
         let mut s = offline();

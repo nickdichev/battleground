@@ -45,6 +45,16 @@ pub fn why_words(why: &Why, m: &Machine) -> String {
     }
 }
 
+/// A terminal closed here (`CanvasView::killed`) is kept off the canvas
+/// only while the state still lists it. Once the state drops it, hc has
+/// removed it (the close succeeded), so nothing can show it again, and the
+/// set would otherwise grow by one with every terminal closed. The canvas
+/// kept for a lost connection (`last_canvas`) is read from the same state,
+/// so it does not have it either.
+fn forget_killed(killed: &mut HashSet<Addr>, known: &HashSet<Addr>) {
+    killed.retain(|a| known.contains(a));
+}
+
 fn parse_color(c: Option<&str>) -> Option<Hsla> {
     let h = c?.strip_prefix('#')?;
     (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(crate::theme::workspace_color(v)).into())
@@ -140,6 +150,7 @@ impl CanvasView {
                 // dropped later without one).
                 let known: HashSet<Addr> = s.terminals().into_iter().map(|t| t.addr).collect();
                 self.records.retain(|a, _| known.contains(a));
+                forget_killed(&mut self.killed, &known);
                 let c = s.canvas();
                 self.last_canvas = Some(c.clone());
                 c
@@ -895,4 +906,28 @@ struct RegionKeys {
     selected: Vec<RegionKey>,
     dragging: Option<RegionKey>,
     gliding: Vec<(usize, Option<RegionKey>)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 3's note in the 2026-12-31 scan: `killed` only grew. An
+    /// entry stays while the state lists the terminal (the close's cleanup
+    /// is still arriving) and goes once it does not.
+    #[test]
+    fn a_closed_terminal_is_forgotten_once_the_state_drops_it() {
+        let a = |t: &str| Addr::local(t);
+        let mut killed: HashSet<Addr> = HashSet::new();
+        for k in 0..100 {
+            let t = format!("t{k}");
+            killed.insert(a(&t));
+            // Still listed right after the close: kept off the canvas.
+            forget_killed(&mut killed, &HashSet::from([a(&t), a("other")]));
+            assert!(killed.contains(&a(&t)));
+            // The state drops it: forgotten.
+            forget_killed(&mut killed, &HashSet::from([a("other")]));
+        }
+        assert!(killed.is_empty());
+    }
 }
