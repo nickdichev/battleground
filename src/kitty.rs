@@ -6,6 +6,8 @@
 //! generation (a retransmission bumps the generation). Replaced images go on
 //! a stale list so the paint code can free them from gpui's sprite atlas;
 //! terminal-browser replaces its frame many times a second.
+//! When a terminal is dropped, all its images go on a list the canvas frees
+//! at its next render (`drop_orphans`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;

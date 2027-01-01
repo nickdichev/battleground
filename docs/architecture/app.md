@@ -101,6 +101,12 @@ flowchart LR
    `terminal::paint_frame`. Below a 6 px on-screen font it paints one colored
    block per word instead of glyphs.
 
+   Sessions live in `CanvasView::terminals` (`src/canvas/sessions.rs`), keyed
+   by node id; `remove_node` drops a node's session with it, and attaching
+   again replaces it. A dropped session's Kitty images go on a main-thread
+   list (`kitty::drop_orphans`) that the next `render` frees from gpui's
+   sprite atlas, which frees only images it is told to.
+
 ### Input
 
 - Handlers are registered on the root element in `render`: key down, a
@@ -199,9 +205,10 @@ one lock is not, it recovers.
    them by hand. **A new per-pane field must be added to `CanvasView`,
    `PaneState` and `swap_pane`.** Use `on_pane(second, |v| …)` to act on a
    given split.
-8. **Three identities.** Node **id** (a stable counter), node **index** into
+8. **Two identities.** Node **id** (a stable counter, never reused; also the
+   key of its terminal session in `terminals`) and node **index** into
    `self.nodes` (changes: clicking a node moves it to the end, which is also
-   the z-order) and terminal **session index**. `Drag` variants hold indices;
+   the z-order). `Drag` variants hold indices;
    `selected`, pins and glides hold ids.
 9. **Set `canvas_dirty`** when records, cards, machines or documents change.
 10. **Clean untrusted text** with `remote::clean` before showing it.
