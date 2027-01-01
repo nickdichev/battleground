@@ -1,8 +1,8 @@
 # Plan: one canvas on every machine (a sync engine)
 
 Checked against `main` at `1c004a1` (after #63), hc 0.1.23. **Status:
-proposed, waiting for the owner's approval on agent-desk.** Nothing here has
-been started. The research behind it, with measurements and sources, is
+approved on agent-desk 2027-01-01 (desk:item/742e73fc-8bd1-4360-bcd7-4f47c0950422);
+the run is started with `/battleground-orchestrator`.** The research behind it, with measurements and sources, is
 [docs/design/sync-research.md](../design/sync-research.md).
 
 ## Goal
@@ -60,16 +60,16 @@ CRDT library instead of hand-written conflict rules.
 
 ## Decisions
 
-The first five are on agent-desk now; the plan below is written with the
-recommended answer and changes if the owner picks otherwise.
+The first five were answered by the owner on agent-desk on 2027-01-01, each
+with the recommended option; the sixth is settled after S0.
 
-| # | Question | Recommended | Where |
+| # | Question | Decided | Where |
 |---|---|---|---|
-| 1 | Every machine gets equal authority over the whole canvas (any machine can rename or delete any project, move any node) | Yes: herdr-core has no permissions and every machine is the owner's; keeping per-core ownership is the hand-written rule this removes | desk |
-| 2 | Edits to an unreachable machine's nodes | Allow them and merge later (today they are refused) | desk |
-| 3 | Who wins when two machines move the same node at the same moment | The library's rule first; a wall-clock rule can be added later without a migration | desk |
-| 4 | Rollout | Update every machine together; an old `bgr` fails loudly (`ReadOnly`) instead of writing where nobody reads | desk |
-| 5 | Scope | Projects, workspaces and placement only. Cards' text and `bg-view` stay per core; remote mail to the Mac is a separate follow-up (M1); a second app computer is tested with two cores but not by hand | desk |
+| 1 | Every machine gets equal authority over the whole canvas (any machine can rename or delete any project, move any node) | Yes: herdr-core has no permissions and every machine is the owner's; keeping per-core ownership is the hand-written rule this removes | answered, desk:item/4898467c-afba-412c-8c7b-784f19833b1a |
+| 2 | Edits to an unreachable machine's nodes | Allow them and merge later (today they are refused) | answered, desk:item/da4ee9a5-df6e-425d-bf62-295fd12fd80f |
+| 3 | Who wins when two machines move the same node at the same moment | The library's rule first; a wall-clock rule can be added later without a migration | answered, desk:item/4e301235-55c9-4e72-b6ae-1df14afc1eb4 |
+| 4 | Rollout | Update every machine together; an old `bgr` fails loudly (`ReadOnly`) instead of writing where nobody reads | answered, desk:item/f20536a0-5f81-4870-9caf-59d2263fb688 |
+| 5 | Scope | Projects, workspaces and placement only. Cards' text and `bg-view` stay per core; remote mail to the Mac is a separate follow-up (M1); a second app computer is tested with two cores but not by hand | answered, desk:item/4d538c30-d683-448c-a9cc-9fbf34020327 |
 | 6 | Library: Yrs or Loro | Yrs (smallest, drops overwritten values by itself, an old copy still merges), unless S0 finds panics on bad input or a format break between releases | after S0, escalated by the orchestrator |
 
 ## Order, and why
@@ -114,8 +114,7 @@ owner for.
 ## How it is run
 
 `/battleground-orchestrator docs/plans/sync-engine.md`, in its own
-Battleground terminal on the Linux machine, once the owner approves on
-agent-desk. Workers build and test on Linux; every item marked Mac becomes
+Battleground terminal on the Linux machine (desk:item/26d7b417-82c3-4ac5-8567-048e41447325). Workers build and test on Linux; every item marked Mac becomes
 a desk item asking the owner for the Mac build and the manual check before
 its PR merges. The orchestrator stops before S7.
 
