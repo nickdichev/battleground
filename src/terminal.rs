@@ -1086,6 +1086,22 @@ mod tests {
         String::from_utf8_lossy(&s.take_sent()).into_owned()
     }
 
+    /// Finding 3 of the 2026-12-31 scan: a terminal closed on the canvas
+    /// kept its Kitty images. Once the session is dropped nothing of ours
+    /// holds them, and gpui 0.3.0 frees the atlas tiles of an image whose
+    /// last `Arc` is gone by itself (`reap_dropped_images`).
+    #[test]
+    fn a_dropped_terminal_releases_its_kitty_images() {
+        let mut s = offline();
+        // A 2x1 RGBA image (red, green), transmitted and placed.
+        s.feed(b"\x1b_Ga=T,f=32,s=2,v=1,i=7,q=2;/wAA/wD/AP8=\x1b\\");
+        let shown = s.frame().images.iter().map(|p| std::sync::Arc::downgrade(&p.image)).collect::<Vec<_>>();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].upgrade().is_some(), "held while the session lives");
+        drop(s);
+        assert!(shown[0].upgrade().is_none(), "nothing holds the image once the session is dropped");
+    }
+
     #[test]
     fn keys_and_colors_through_libghostty() {
         let mut s = offline();

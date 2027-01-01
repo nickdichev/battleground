@@ -43,6 +43,7 @@ mod panels;
 mod panics;
 mod prefs;
 mod projects;
+mod sessions;
 mod settings;
 mod sidefold;
 mod sidemenu;
@@ -68,7 +69,8 @@ const SLOT_COUNT: usize = 4;
 pub enum NodeKind {
     /// `todo`: the body is checkable items (blue cards).
     Card { body: String, todo: bool },
-    /// Index into `CanvasView::terminals`.
+    /// Its key in `CanvasView::terminals`: always the node's own id
+    /// (`sessions.rs`).
     Terminal { session: usize },
     /// Nothing to show here, only why: a member this computer can't reach,
     /// a kind it doesn't know, or a terminal not attached (yet).
@@ -270,7 +272,7 @@ pub struct CanvasView {
     drag: Option<Drag>,
     focus: FocusHandle,
     status: String,
-    terminals: Vec<TerminalSession>,
+    terminals: sessions::Sessions,
     /// Terminal cell size in world units.
     cell: (f32, f32),
     /// Node id that receives keyboard input (if it's a terminal).
@@ -542,7 +544,7 @@ impl CanvasView {
             drag: None,
             focus: cx.focus_handle(),
             status: "Click a terminal to type · scroll or drag to pan · pinch to zoom · ⌘/ for all keys".into(),
-            terminals: Vec::new(),
+            terminals: sessions::Sessions::default(),
             cell: terminal_cell_size(cx),
             focused_node: None,
             user_focused: false,
@@ -730,7 +732,7 @@ impl CanvasView {
     }
 
     /// Add an offline terminal (`TerminalSession::offline`) to the canvas as
-    /// a terminal node. Returns its session index.
+    /// a terminal node. Returns its session key (`id`).
     fn add_offline_terminal(&mut self, id: usize, title: String, pos: Point<f32>, (cols, rows): (u16, u16)) -> Option<usize> {
         let (cell_w, cell_h) = self.cell;
         let session = match TerminalSession::offline(cols, rows, cell_w, cell_h) {
@@ -740,8 +742,8 @@ impl CanvasView {
                 return None;
             }
         };
-        let index = self.terminals.len();
-        self.terminals.push(session);
+        self.terminals.insert(id, session);
+        let index = id;
         let node_size = self.terminal_node_size(cols, rows);
         self.nodes.push(Node::new(id, title, NodeKind::Terminal { session: index }, pos, node_size, crate::theme::Tone::Ok));
         Some(index)

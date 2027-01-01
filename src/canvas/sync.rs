@@ -45,6 +45,29 @@ pub fn why_words(why: &Why, m: &Machine) -> String {
     }
 }
 
+/// A terminal closed here (`CanvasView::killed`) is kept off the canvas
+/// while the state still lists it or a region still places it. The state
+/// drops the record before the close's cleanup removes the region entries,
+/// and that write can fail (the region's machine unreachable); until it
+/// lands, the entry alone would bring the terminal back as "attaching…".
+/// Once neither has it, nothing can show it again, and the set would
+/// otherwise grow by one with every terminal closed. The canvas kept for a
+/// lost connection (`last_canvas`) is the same `canvas`, so it does not
+/// have it either.
+fn forget_killed(killed: &mut HashSet<Addr>, known: &HashSet<Addr>, canvas: &Canvas) {
+    let placed: HashSet<&Addr> = canvas
+        .regions
+        .iter()
+        .flat_map(|r| &r.nodes)
+        .chain(&canvas.unplaced)
+        .filter_map(|nv| match &nv.what {
+            NodeWhat::Terminal(a) => Some(a),
+            _ => None,
+        })
+        .collect();
+    killed.retain(|a| known.contains(a) || placed.contains(a));
+}
+
 fn parse_color(c: Option<&str>) -> Option<Hsla> {
     let h = c?.strip_prefix('#')?;
     (h.len() == 6).then(|| u32::from_str_radix(h, 16).ok()).flatten().map(|v| rgb(crate::theme::workspace_color(v)).into())
@@ -141,6 +164,7 @@ impl CanvasView {
                 let known: HashSet<Addr> = s.terminals().into_iter().map(|t| t.addr).collect();
                 self.records.retain(|a, _| known.contains(a));
                 let c = s.canvas();
+                forget_killed(&mut self.killed, &known, &c);
                 self.last_canvas = Some(c.clone());
                 c
             }
@@ -895,4 +919,58 @@ struct RegionKeys {
     selected: Vec<RegionKey>,
     dragging: Option<RegionKey>,
     gliding: Vec<(usize, Option<RegionKey>)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 3's note in the 2026-12-31 scan: `killed` only grew. An
+    /// entry stays while the state lists the terminal (the close's cleanup
+    /// is still arriving) and goes once it does not.
+    #[test]
+    fn a_closed_terminal_is_forgotten_once_the_state_drops_it() {
+        let a = |t: &str| Addr::local(t);
+        let mut killed: HashSet<Addr> = HashSet::new();
+        for k in 0..100 {
+            let t = format!("t{k}");
+            killed.insert(a(&t));
+            // Still listed right after the close: kept off the canvas.
+            forget_killed(&mut killed, &HashSet::from([a(&t), a("other")]), &Canvas::default());
+            assert!(killed.contains(&a(&t)));
+            // The state drops it: forgotten.
+            forget_killed(&mut killed, &HashSet::from([a("other")]), &Canvas::default());
+        }
+        assert!(killed.is_empty());
+    }
+
+    /// #48's review: the state drops a closed terminal's record before the
+    /// close's cleanup removes its region entries, and that write can fail.
+    /// While a region still places it, it stays in `killed` (else it comes
+    /// back as "attaching…"); once the entry goes, it is forgotten.
+    #[test]
+    fn a_closed_terminal_still_placed_in_a_region_stays_killed() {
+        let a = Addr::local("t1");
+        let mut killed = HashSet::from([a.clone()]);
+        let node = NodeView { region: Some(st::RegionKey::new(Machine::Local, "r1")), ..unplaced_terminal(st::NodeRef::terminal("core", "t1"), a.clone()) };
+        let region = st::RegionView {
+            key: st::RegionKey::new(Machine::Local, "r1"),
+            home: false,
+            name: "work".into(),
+            color: None,
+            rect: st::doc::Rect { x: 0.0, y: 0.0, w: 1000.0, h: 640.0 },
+            meta: Default::default(),
+            access: st::Access::Dimmed(Why::Unreachable { silent: false }),
+            ms: 0,
+            created_by: None,
+            nodes: vec![node],
+        };
+        let placed = Canvas { regions: vec![region], ..Default::default() };
+        // No record any more, but the region's entry is still there.
+        forget_killed(&mut killed, &HashSet::new(), &placed);
+        assert!(killed.contains(&a), "kept off the canvas while a region places it");
+        // The cleanup landed: forgotten.
+        forget_killed(&mut killed, &HashSet::new(), &Canvas::default());
+        assert!(killed.is_empty());
+    }
 }

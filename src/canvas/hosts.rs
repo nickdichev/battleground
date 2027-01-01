@@ -825,13 +825,10 @@ impl CanvasView {
                 return;
             }
         };
-        match self.nodes[ni].kind {
-            NodeKind::Terminal { session: s } => self.terminals[s] = session,
-            _ => {
-                self.nodes[ni].kind = NodeKind::Terminal { session: self.terminals.len() };
-                self.terminals.push(session);
-            }
-        }
+        // Keyed by the node's id: this replaces (and frees) any session it had.
+        let id = self.nodes[ni].id;
+        self.terminals.insert(id, session);
+        self.nodes[ni].kind = NodeKind::Terminal { session: id };
         if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
             self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
         }
@@ -1398,7 +1395,8 @@ impl CanvasView {
             }
             self.selected.retain(|&id| id != node_id);
             self.drag = None;
-            let n = self.nodes.remove(ni);
+            // Its terminal session goes with it (emulator, scrollback, images).
+            let n = super::sessions::take_node(&mut self.nodes, &mut self.terminals, ni);
             if let Some(k) = &n.key {
                 self.node_keys.remove(k);
             }
