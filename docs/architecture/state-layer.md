@@ -317,7 +317,7 @@ signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
 | `HC_SOCKET`, `HC_SESSION`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | hc itself | Which core, and where it keeps state |
 | `XDG_CONFIG_HOME` | hc, `crates/config` | Config location |
 | `BG_HC` | transport | Another hc binary |
-| `BGR_TEST_HOLD` | state, cli (debug builds) | A test pause before a write |
+| `BGR_TEST_HOLD` | state, cli (debug builds) | A test pause before a write, or after a `bgr wait` read |
 
 An hc terminal exports `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SCOPE` and
 `OSC7577_TOKEN`. It does not export `HC_SOCKET`.

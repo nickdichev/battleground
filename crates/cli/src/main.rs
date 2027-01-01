@@ -1062,6 +1062,8 @@ fn run(cli: Cli) -> Result<()> {
                 if met && c.state.settled(&a, &att) {
                     return print_terminal(&c, &a);
                 }
+                // Tests: the reads so far are done (`BGR_TEST_HOLD`).
+                ctx::test_hold();
                 let info = c.get(&a)?;
                 if !info.is_live() {
                     bail!("{a} has ended");

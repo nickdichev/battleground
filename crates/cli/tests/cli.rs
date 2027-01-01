@@ -515,13 +515,7 @@ fn attention_status_and_declarations() {
 fn wait_ends_when_a_turn_ends() {
     let hc = need_hc!();
     let c = Core::new("turnend", hc);
-    let wait =
-        |t: &str| c.isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr"))).args(["wait", t, "--timeout", "20"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let ended_as = |child: std::process::Child| {
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", err(&out));
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()["attention"]["state"].as_str().unwrap().to_string()
-    };
+    let waits = Waits::new(&c);
 
     // Idle before the wait began, and no turn runs: it times out.
     let t = c.spawn(&["--name", "w", "--", "/bin/cat"]);
@@ -532,23 +526,65 @@ fn wait_ends_when_a_turn_ends() {
 
     // A turn runs while it waits and ends in idle (the interrupted Claude).
     c.bgr(&["status", "working", "--on", &t]);
-    let child = wait(&t);
-    std::thread::sleep(Duration::from_secs(1));
+    let child = waits.start(&t);
     c.bgr(&["status", "idle", "--on", &t]);
-    assert_eq!(ended_as(child), "idle");
+    assert_eq!(waits.ended_as(child), "idle");
 
     // An orchestrator's turn ends while its worker works: waiting.
     let orch = c.spawn(&["--name", "orch", "--", "/bin/cat"]);
     let w = serde_json::from_str::<Value>(&c.bgr_as(&orch, &["spawn", "--name", "w2", "--", "/bin/cat"])).unwrap()["id"].as_str().unwrap().to_string();
     c.bgr(&["status", "working", "--on", &w]);
     c.bgr(&["status", "working", "--on", &orch]);
-    let child = wait(&orch);
-    std::thread::sleep(Duration::from_secs(1));
+    let child = waits.start(&orch);
     c.bgr(&["status", "done", "--on", &orch]);
-    assert_eq!(ended_as(child), "waiting");
+    assert_eq!(waits.ended_as(child), "waiting");
     // `--until` is as before: waiting isn't done.
     let out = c.run(&["wait", &orch, "--until", "blocked,done", "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+}
+
+/// Default `bgr wait`s, each started only once its first read is done
+/// (`BGR_TEST_HOLD`), so what follows comes after that read.
+struct Waits<'a> {
+    c: &'a Core,
+    hold: PathBuf,
+}
+
+impl<'a> Waits<'a> {
+    fn new(c: &'a Core) -> Self {
+        Waits { c, hold: c.dir.join("wait-hold") }
+    }
+
+    fn at(&self) -> PathBuf {
+        self.hold.with_extension("at")
+    }
+
+    /// Started, its first read done, and held there.
+    fn start_held(&self, t: &str) -> std::process::Child {
+        std::fs::write(&self.hold, "").unwrap();
+        let _ = std::fs::remove_file(self.at());
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bgr"));
+        let child = self.c.isolate(&mut cmd).env("BGR_TEST_HOLD", &self.hold).args(["wait", t, "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        wait_for("the wait's first read", || self.at().exists());
+        child
+    }
+
+    /// Started, its first read done; it goes on at once.
+    fn start(&self, t: &str) -> std::process::Child {
+        let child = self.start_held(t);
+        self.release();
+        child
+    }
+
+    fn release(&self) {
+        let _ = std::fs::remove_file(&self.hold);
+    }
+
+    fn ended_as(&self, child: std::process::Child) -> String {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", err(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["attention"]["state"].as_str().unwrap().to_string()
+    }
 }
 
 #[test]

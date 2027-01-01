@@ -199,9 +199,10 @@ Two "tests" are helpers that re-run the test binary as a child
 (`helper_client` in `connect.rs`, `helper` in `osc7577_hc.rs`); they return
 at once on their own.
 
-`BGR_TEST_HOLD=FILE` makes a debug-build `bgr` pause before a write until the
-file is removed. It exists for the tests and is compiled out of release
-builds.
+`BGR_TEST_HOLD=FILE` makes a debug-build `bgr` pause before a write, or
+after a read of `bgr wait` that didn't end the wait, until the file is
+removed; it writes `FILE.at` when it gets there. It exists for the tests and
+is compiled out of release builds.
 
 ## What is deliberately not tested
 
