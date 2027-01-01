@@ -24,9 +24,9 @@
     let
       inherit (nixpkgs) lib;
       eachSystem = f: lib.genAttrs [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ] (system: f (import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; }));
-    in
-    {
-      packages = eachSystem (
+      # Per system, the packages and the checks, which share the vendored crates
+      # and the app's build inputs.
+      bySystem = eachSystem (
         pkgs:
         let
           craneLib = (crane.mkLib pkgs).overrideToolchain (p: p.rust-bin.stable."1.100.1".minimal);
@@ -85,34 +85,39 @@
               meta.mainProgram = "bgr";
             }
           );
+          # What building the app needs beyond `common`: Zig and the macOS SDK for
+          # libghostty and gpui. The app's package and its checks use it.
+          appArgs = {
+            nativeBuildInputs = [
+              pkgs.pkg-config
+              pkgs.zig_0_17
+              # The zig build runs `libtool` and `xcrun nmedit` (xcrun falls
+              # back to PATH). Just those two, not cctools' ar and ld.
+              (pkgs.runCommand "ghostty-cctools" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.cctools}/bin/{nmedit,libtool} $out/bin/
+              '')
+            ];
+            buildInputs = [
+              pkgs.apple-sdk_15
+            ];
+            # Zig is only a tool for libghostty-vt-sys here.
+            dontUseZigConfigure = true;
+            dontUseZigBuild = true;
+            dontUseZigCheck = true;
+            dontUseZigInstall = true;
+            # The same path in both builds: libghostty-vt-sys's build script
+            # reruns (rebuilding libghostty) when it changes.
+            env.GHOSTTY_SOURCE_DIR = "${ghostty}";
+            env.GHOSTTY_ZIG_SYSTEM_DIR = pkgs.callPackage "${ghostty}/deps/packages.nix" { };
+          };
           app = build (
             common
+            // appArgs
             // {
               pname = "battleground-unwrapped";
               # bgr too: the app looks for it beside itself.
               cargoExtraArgs = "--locked -p battleground -p battleground-cli";
-              nativeBuildInputs = [
-                pkgs.pkg-config
-                pkgs.zig_0_17
-                # The zig build runs `libtool` and `xcrun nmedit` (xcrun falls
-                # back to PATH). Just those two, not cctools' ar and ld.
-                (pkgs.runCommand "ghostty-cctools" { } ''
-                  mkdir -p $out/bin
-                  ln -s ${pkgs.cctools}/bin/{nmedit,libtool} $out/bin/
-                '')
-              ];
-              buildInputs = [
-                pkgs.apple-sdk_15
-              ];
-              # Zig is only a tool for libghostty-vt-sys here.
-              dontUseZigConfigure = true;
-              dontUseZigBuild = true;
-              dontUseZigCheck = true;
-              dontUseZigInstall = true;
-              # The same path in both builds: libghostty-vt-sys's build script
-              # reruns (rebuilding libghostty) when it changes.
-              env.GHOSTTY_SOURCE_DIR = "${ghostty}";
-              env.GHOSTTY_ZIG_SYSTEM_DIR = pkgs.callPackage "${ghostty}/deps/packages.nix" { };
               meta = {
                 mainProgram = "battleground";
                 platforms = [ "aarch64-darwin" ];
@@ -146,15 +151,105 @@
             cp ${infoPlist} $contents/Info.plist
             $CC -O2 -Wall -Werror '-DAPP="${app}/bin/battleground"' ${./nix/launcher.c} -o $contents/MacOS/Battleground
           '';
+          herdr-core = pkgs.callPackage ./nix/herdr-core.nix { };
+
+          # ----- checks (`nix flake check`; Nixbot builds checks.x86_64-linux) -----
+
+          # The same Rust with clippy and rustfmt. Its own toolchain, so the
+          # packages above keep their hashes (and their cached builds).
+          craneChecks = craneLib.overrideToolchain (p: p.rust-bin.stable."1.100.1".minimal.override { extensions = [ "clippy" "rustfmt" ]; });
+          checkArgs = common // {
+            pname = "battleground-checks";
+            # Cargo's own profiles, not crane's default of release: the checks
+            # compile what `cargo clippy` and `cargo test` compile in the dev
+            # shell, debug assertions (and the BGR_TEST_HOLD test hook) included.
+            CARGO_PROFILE = "";
+          };
+          # Every crate but the app: they need neither gpui nor Zig, and build on Linux.
+          crates = "--locked --workspace --exclude battleground";
+          cratesArgs = checkArgs // { cargoExtraArgs = crates; };
+          # Their dependencies, once, for clippy, doc and test: checked (clippy
+          # and rustdoc read that) and built for the tests.
+          cratesDeps = craneChecks.buildDepsOnly (
+            cratesArgs
+            // {
+              buildPhaseCargoCommand = ''
+                cargo check ${crates} --all-targets
+                cargo test ${crates} --no-run
+              '';
+            }
+          );
+          # The same for the app, with and without the screenshot feature (it
+          # turns on gpui's test support, so other dependencies).
+          appCheckArgs =
+            checkArgs
+            // appArgs
+            // {
+              pname = "battleground-app-checks";
+              cargoExtraArgs = "--locked -p battleground";
+              # The dev shell's setting: libghostty built optimized under the dev profile.
+              env = appArgs.env // { LIBGHOSTTY_VT_SYS_OPTIMIZE = "ReleaseFast"; };
+            };
+          appDeps = craneChecks.buildDepsOnly (
+            appCheckArgs
+            // {
+              buildPhaseCargoCommand = ''
+                cargo check --locked -p battleground --all-targets
+                cargo check --locked -p battleground --features screenshot
+                cargo test --locked -p battleground --no-run
+              '';
+            }
+          );
+          # The tests, with the pinned herdr-core on PATH, and BG_REQUIRE_HC=1 so a
+          # test that cannot find hc, python3 or script fails instead of skipping.
+          testArgs = {
+            doCheck = true;
+            nativeCheckInputs = [ herdr-core pkgs.python3 ];
+            BG_REQUIRE_HC = "1";
+          };
+          checks = {
+            package-bgr = bgr;
+            clippy = craneChecks.cargoClippy (cratesArgs // { cargoArtifacts = cratesDeps; cargoClippyExtraArgs = "--all-targets -- -D warnings"; });
+            fmt = craneChecks.cargoFmt {
+              inherit (common) version;
+              pname = "battleground";
+              src = lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./rustfmt.toml ./src ./crates ];
+              };
+              cargoExtraArgs = "--all";
+            };
+            doc = craneChecks.cargoDoc (cratesArgs // { cargoArtifacts = cratesDeps; env.RUSTDOCFLAGS = "-D warnings"; });
+            # Unit tests only, less one (docs/testing.md, "The flake checks"): the
+            # herdr-core tests and that one run /bin/ps, which a Nix build on macOS
+            # may not run and the Linux sandbox has not, and the herdr-core tests
+            # also /bin/cat and /usr/bin/script, also missing there.
+            test = craneChecks.cargoTest (cratesArgs // testArgs // { cargoArtifacts = cratesDeps; cargoTestExtraArgs = "--lib --bins -- --skip process::tests::a_failed_exec_is_an_error_and_retires_the_watchdog"; });
+          }
+          // lib.optionalAttrs pkgs.stdenv.isDarwin {
+            package-battleground = battleground;
+            clippy-app = craneChecks.cargoClippy (appCheckArgs // { cargoArtifacts = appDeps; cargoClippyExtraArgs = "--all-targets -- -D warnings"; });
+            clippy-app-screenshot = craneChecks.cargoClippy (appCheckArgs // { cargoArtifacts = appDeps; cargoClippyExtraArgs = "--features screenshot -- -D warnings"; });
+            test-app = craneChecks.cargoTest (appCheckArgs // testArgs // { cargoArtifacts = appDeps; });
+          };
         in
-        { inherit bgr; herdr-core = pkgs.callPackage ./nix/herdr-core.nix { }; default = bgr; }
-        // lib.optionalAttrs pkgs.stdenv.isDarwin {
-          inherit battleground;
-          default = battleground;
+        {
+          packages = {
+            inherit bgr herdr-core;
+            default = bgr;
+          }
+          // lib.optionalAttrs pkgs.stdenv.isDarwin {
+            inherit battleground;
+            default = battleground;
+          };
+          inherit checks;
         }
       );
-
-      # nixbot builds checks.<system>: every package but the default alias.
-      checks = lib.mapAttrs (_: ps: removeAttrs ps [ "default" ]) self.packages;
+    in
+    {
+      packages = lib.mapAttrs (_: s: s.packages) bySystem;
+      # nixbot builds checks.<system>: every package but the default alias, and
+      # the lint and test checks above.
+      checks = lib.mapAttrs (system: s: removeAttrs self.packages.${system} [ "default" ] // s.checks) bySystem;
     };
 }

@@ -306,7 +306,7 @@ pub struct Trace {
     pub tool: Option<String>,
     /// The `result`/`error` event's summary, once there is one.
     pub result: Option<String>,
-    /// When it was last changed ([`Model::touch`] order): eviction takes the
+    /// When it was last changed (`Model::touch` order): eviction takes the
     /// least recently touched.
     pub touched: u64,
     /// Its backlog was asked for (`run:<id>`: a run node shows it): evicted

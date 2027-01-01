@@ -4,6 +4,23 @@ cache := env_var_or_default("NIKS3_SERVER_URL", "https://nix-cache.tailb22a98.ts
 default:
     @just --list
 
+# The cargo commands cover the whole workspace on a Mac; elsewhere every crate but the app (macOS only).
+workspace := if os() == "macos" { "--workspace" } else { "--workspace --exclude battleground" }
+
+# Every flake check for this computer, in Nix builds (docs/development.md, "Check"): what Nixbot builds on Linux, and the app on a Mac.
+check:
+    nix flake check -L
+
+# The tests, in the dev shell; arguments replace the default, e.g. `just test -p battleground-state`. A test that cannot find hc fails.
+test *args=workspace:
+    BG_REQUIRE_HC=1 cargo test {{args}}
+
+# Formatting and both clippy runs, warnings as errors, in the dev shell.
+lint:
+    cargo fmt --all --check
+    cargo clippy {{workspace}} --all-targets -- -D warnings
+    {{ if os() == "macos" { "cargo clippy -p battleground --features screenshot -- -D warnings" } else { "true" } }}
+
 # Build the flake's default package (Battleground.app on macOS, bgr elsewhere) and push it to the
 # cache, with its compiled dependencies (crane's cargoArtifacts), so other machines skip those too.
 publish attr="default":

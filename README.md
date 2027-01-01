@@ -36,6 +36,11 @@ their own herdr-core, so `hc` (0.1.23 or later) must be on `PATH`. The dev
 shell provides the pinned one and sets `BG_REQUIRE_HC=1`, so a test that
 cannot find `hc` fails; outside it, such tests skip and pass.
 
+`just lint` (fmt and clippy), `just test` (every test, a skip failing) and
+`just check` (the flake checks: Nix builds of `bgr`, the app on a Mac,
+clippy, fmt, docs and the unit tests) are the checks to run before a pull
+request; there is no CI yet.
+
 - [AGENTS.md](AGENTS.md): rules and commands for coding agents.
 - [docs/architecture/](docs/architecture/README.md): how the code works today.
 - [docs/development.md](docs/development.md), [docs/testing.md](docs/testing.md),

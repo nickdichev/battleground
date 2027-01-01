@@ -16,7 +16,7 @@
 //! `panic.log.old` (replacing the last one) and a new one started.
 //!
 //! In `bgr` only, a failed print to stdout or stderr is neither logged nor
-//! counted (see [`skipped`]): until `bgr` restores the default SIGPIPE
+//! counted (see `skipped`): until `bgr` restores the default SIGPIPE
 //! (plan item 3.6), every `bgr … | head` panics that way, and its entries
 //! would push real panics out of the log. The app logs every panic: its
 //! `eprintln!`s fail only when something is wrong.
