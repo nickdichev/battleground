@@ -20,7 +20,7 @@ attaches to them.
 | `src/pty.rs` | `PtyBackend` trait; `Offline` (no program behind the terminal: `TerminalSession::offline`, for `BG_STRESS` and unit tests) |
 | `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`) |
 | `src/ui/` | Small pieces shared by menus and lists. `confirm.rs`: the one confirm rule (`needs_confirm`) and the armed-action type (`Confirm`) |
-| `src/settings.rs` | Loads `config.kdl` once into a static |
+| `src/settings.rs` | Loads `config.kdl` once into a static; under `cfg(test)` every setting is its default, whoever runs the tests |
 | `nix/launcher.c` | The `.app` bundle's executable: adds Nix profile dirs to `PATH`, then `execv`s the real binary |
 
 `src/canvas/` by feature:
@@ -45,6 +45,7 @@ attaches to them.
 | `arrange.rs`, `sizes.rs`, `nav.rs` | Multi-select and snapping; sizing; ⌥hjkl and ⌘1–9 |
 | `attention.rs` | The "needs you" queue and ⌘J |
 | `windows.rs`, `settings.rs`, `appearance.rs` | Minimize/maximize/text size, the ⌘, overlay, scheme picker |
+| `harness.rs`, `tests.rs`, `tests/` | Tests only: the headless harness (`CanvasView::for_test`: the view in gpui's test platform with no core) and the tests on it, one file per feature ([../testing.md](../testing.md#writing-a-harness-test)) |
 
 ## Threads and flow
 
@@ -75,7 +76,10 @@ flowchart LR
 ### Start-up
 
 1. `main` opens the window and creates `CanvasView::new`.
-2. `new` loads the config, then calls `init_hosts`.
+2. `new` builds the view with nothing started (`bare`: every field at its
+   start value; the headless tests build on it, `for_test`), then `start`
+   shows the config's first problem and calls `init_hosts`, `init_fleet`
+   and the watchers.
 3. `connect` opens the one connection to this machine's core and retries
    every 3 s on failure.
 4. `connected` lists this machine's terminals (so they can be shown before
@@ -336,6 +340,11 @@ There are about 45 scenes in one `match (scene, step)`. They print reports to
 stderr; **nothing is asserted**. Scenes create and delete real projects,
 terminals and cards, so they must run against an isolated core: `just shot
 <scene>` makes one.
+
+The headless tests (`src/canvas/harness.rs`, `src/canvas/tests/`) are where
+scenes go to assert: `tests/nav.rs` is the `nav` scene ported. They need no
+core and run in `cargo test -p battleground`; see
+[../testing.md](../testing.md#writing-a-harness-test).
 
 ## Platform
 

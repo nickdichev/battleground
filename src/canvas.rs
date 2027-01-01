@@ -35,6 +35,8 @@ mod deploys_act;
 mod desk;
 mod fleet;
 mod fleetviz;
+#[cfg(test)]
+mod harness;
 mod hosts;
 mod links;
 mod machines;
@@ -53,6 +55,8 @@ mod sideorder;
 mod sizes;
 mod splits;
 mod sync;
+#[cfg(test)]
+mod tests;
 mod transfer;
 mod wfilter;
 mod widgets;
@@ -460,6 +464,10 @@ pub struct CanvasView {
     pane_inactive: bool,
     /// The whole window's size at the last render, in pixels.
     window_px: (f32, f32),
+    /// The headless tests' documents (`harness.rs`), read in place of a
+    /// `State`'s (which needs a core).
+    #[cfg(test)]
+    fixed_canvas: Option<battleground_state::Canvas>,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -539,6 +547,15 @@ enum Zone {
 
 impl CanvasView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut view = Self::bare(cx);
+        view.start(cx);
+        view
+    }
+
+    /// The view with nothing started: no core, no sources, no watchers.
+    /// [`Self::new`] starts them ([`Self::start`]); the headless
+    /// tests (`harness.rs`) build on this instead.
+    fn bare(cx: &mut Context<Self>) -> Self {
         let (write_errors, refused) = async_channel::unbounded::<(Option<usize>, String)>();
         cx.spawn(async move |this, cx| {
             while let Ok((node, line)) = refused.recv().await {
@@ -555,7 +572,7 @@ impl CanvasView {
             }
         })
         .detach();
-        let mut view = Self {
+        Self {
             camera: Camera::default(),
             flight: None,
             slots: [None; SLOT_COUNT],
@@ -657,34 +674,39 @@ impl CanvasView {
             pane_origin: point(0., 0.),
             pane_inactive: false,
             window_px: (0., 0.),
+            #[cfg(test)]
+            fixed_canvas: None,
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
             nudged: None,
-        };
+        }
+    }
 
+    /// What [`Self::new`] starts on a bare view: the config's first problem
+    /// shown, the core, the sources, the watchers, `BG_STRESS`.
+    fn start(&mut self, cx: &mut Context<Self>) {
         let config = crate::settings::loaded();
         if let Some(first) = config.problems.first() {
             let more = config.problems.len() - 1;
             let more = if more > 0 { format!(" (+{more} more, see `bgr config check`)") } else { String::new() };
             let line = format!("{}: {}{more}", config.path.display(), crate::remote::clean(first));
-            view.status = line.clone();
-            view.config_note = Some(line);
+            self.status = line.clone();
+            self.config_note = Some(line);
             eprintln!("config {}:\n  {}", config.path.display(), config.problems.join("\n  "));
         }
         // Terminals live in herdr-core, here and on the machines it reaches.
-        view.init_hosts(cx);
+        self.init_hosts(cx);
         // Sources: nodes that are data (docs/design/sources.md).
-        view.init_fleet(cx);
+        self.init_fleet(cx);
         // config.kdl is read again when it changes (a Nix switch).
-        view.watch_config(cx);
+        self.watch_config(cx);
         // A panic on a background thread: a note asks for a restart.
-        view.watch_panics(cx);
+        self.watch_panics(cx);
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize = std::env::var("BG_STRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        view.start_stress(stress, cx);
-        view
+        self.start_stress(stress, cx);
     }
 
     /// `BG_STRESS`: `n` offline terminals (no program, no core) on the right

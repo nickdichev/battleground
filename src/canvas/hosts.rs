@@ -878,25 +878,7 @@ impl CanvasView {
                 return;
             }
         };
-        // Keyed by the node's id: this replaces (and frees) any session it had.
-        let id = self.nodes[ni].id;
-        self.terminals.insert(id, session);
-        self.nodes[ni].kind = NodeKind::Terminal { session: id };
-        if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
-            self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
-        }
-        // Nothing has the focus: this terminal takes it, if it can be seen
-        // where the keys are typed (not one shown only in the other split).
-        let seen = IdleFocusSeen {
-            focus_empty: self.focused_node.is_none(),
-            pending_here: self.focus_new.as_ref().is_some_and(|f| f.0 == addr),
-            placed: !self.pending_pos.contains_key(&addr) && !self.pending_project.contains_key(&addr),
-            can_take_keys: self.can_take_keys(ni),
-        };
-        if takes_idle_focus(&seen) {
-            let id = self.nodes[ni].id;
-            self.set_focused_node(Some(id));
-        }
+        self.show_session(&addr, ni, session, (cols, rows));
         self.link_gen += 1;
         let epoch = self.link_gen;
         let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
@@ -926,6 +908,31 @@ impl CanvasView {
             }
         })
         .detach();
+    }
+
+    /// A terminal's session is ready: it becomes node `ni`'s body, the node
+    /// takes its grid's size, and it takes the focus if nothing has it.
+    /// The headless tests attach their offline terminals through it too.
+    pub(super) fn show_session(&mut self, addr: &Addr, ni: usize, session: TerminalSession, (cols, rows): (u16, u16)) {
+        // Keyed by the node's id: this replaces (and frees) any session it had.
+        let id = self.nodes[ni].id;
+        self.terminals.insert(id, session);
+        self.nodes[ni].kind = NodeKind::Terminal { session: id };
+        if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
+            self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
+        }
+        // Nothing has the focus: this terminal takes it, if it can be seen
+        // where the keys are typed (not one shown only in the other split).
+        let seen = IdleFocusSeen {
+            focus_empty: self.focused_node.is_none(),
+            pending_here: self.focus_new.as_ref().is_some_and(|f| &f.0 == addr),
+            placed: !self.pending_pos.contains_key(addr) && !self.pending_project.contains_key(addr),
+            can_take_keys: self.can_take_keys(ni),
+        };
+        if takes_idle_focus(&seen) {
+            let id = self.nodes[ni].id;
+            self.set_focused_node(Some(id));
+        }
     }
 
     fn on_output(&mut self, addr: &Addr, epoch: u64, batch: Vec<Output>, cx: &mut Context<Self>) {
@@ -1070,7 +1077,7 @@ impl CanvasView {
 
     /// The grid to attach a terminal at: as it was laid out, else as hc
     /// runs it (unless that is hc's unwatched default), else the default.
-    fn wanted_grid(&self, a: &Addr) -> (u16, u16) {
+    pub(super) fn wanted_grid(&self, a: &Addr) -> (u16, u16) {
         let node = self.terminal_node(a).and_then(|id| self.node_index(id)).map(|i| &self.nodes[i]);
         if let Some(n) = node
             && let NodeKind::Terminal { session } = n.kind

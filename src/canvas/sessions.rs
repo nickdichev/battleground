@@ -36,6 +36,11 @@ impl<T> Sessions<T> {
         self.by_node.remove(&node)
     }
 
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the headless tests read one this way"))]
+    pub fn get(&self, node: usize) -> Option<&T> {
+        self.by_node.get(&node)
+    }
+
     pub fn get_mut(&mut self, node: usize) -> Option<&mut T> {
         self.by_node.get_mut(&node)
     }
