@@ -297,7 +297,7 @@ values, `card.session`, a bare number meaning a terminal.
   `main`. Each panic appends one entry: a `---` line with the UTC time, the
   program (`app` or `bgr`), the version, the pid and the thread name; then
   `panicked at <file:line:col>:`, the message (control characters but line
-  breaks replaced by `?`), and a backtrace captured whatever
+  breaks and tabs replaced by `?`), and a backtrace captured whatever
   `RUST_BACKTRACE` says.
 - The hook **chains**: it writes the log, then calls the hook that was
   there before (Rust's default, which prints to stderr). It never panics

@@ -40,7 +40,10 @@ pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
         .spawn(move || {
             let tell = inner.clone();
             if let Some(why) = ended(|| futures_lite::future::block_on(run(inner, sub))) {
-                tell.emit(Change::Ended { why });
+                // Not if it was asked to end meanwhile (a panic after that).
+                if !tell.closed.load(Ordering::SeqCst) {
+                    tell.emit(Change::Ended { why });
+                }
             }
         })
         .map_err(|e| Error::Client(hc::Error::Protocol(format!("thread: {e}"))))?;

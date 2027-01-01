@@ -174,6 +174,9 @@ mod tests {
         assert!(first.contains("hook_writes_the_panic_and_a_backtrace_to_the_log"), "a frame of this test: {first}");
         assert!(log.contains("thread 'bg-test-any'") && log.contains("(no message)"), "{log}");
         assert!(!log.contains("bg-test-pipe") && !log.contains("failed printing"), "{log}");
+        // Back to the default hook, the one before ours in a test binary: a
+        // later panic here must not make the deleted folder again.
+        let _ = std::panic::take_hook();
         let _ = fs::remove_dir_all(&dir);
     }
 
