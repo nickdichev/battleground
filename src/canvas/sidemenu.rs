@@ -3,8 +3,10 @@
 //! itself: Enter saves, Esc leaves it) and delete (× too; a second click
 //! deletes). Everything moves up and down its list and folds where there
 //! is something under it; a section's menu also folds the other sections,
-//! unfolds them all and puts them back in their usual order.
+//! unfolds them all and puts them back in their usual order. Another
+//! machine's menu also refreshes its connection (`refresh_machine`).
 
+use battleground_hcclient::Machine;
 use battleground_state::{self as st, RegionChange, RegionKey};
 use gpui::{AnyElement, Context, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, Point, SharedString, div, point, prelude::*, px, rgb};
 
@@ -25,14 +27,15 @@ pub enum SideItem {
     Section(&'static str),
     /// An agent status group (its title).
     Group(String),
-    /// A machine (its name).
-    Machine(String),
+    /// A machine.
+    Machine(Machine),
 }
 
 /// What a menu row does.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     Rename,
+    Refresh,
     Fold,
     FoldOthers,
     UnfoldAll,
@@ -97,7 +100,7 @@ impl CanvasView {
             SideItem::Workspace(k) => self.regions.iter().find(|r| &r.key == k).map(|r| r.label.clone()).unwrap_or_default(),
             SideItem::Section(k) => SECTIONS.iter().find(|s| s.0 == *k).map_or(k.to_string(), |s| s.1.to_string()),
             SideItem::Group(t) => t.clone(),
-            SideItem::Machine(m) => m.clone(),
+            SideItem::Machine(m) => self.machine_label(m),
         }
     }
 
@@ -116,6 +119,9 @@ impl CanvasView {
         let editable = self.side_editable(&m.item);
         if editable {
             out.push(Act::Rename);
+        }
+        if matches!(m.item, SideItem::Machine(Machine::Named(_))) {
+            out.push(Act::Refresh);
         }
         if m.item.fold().is_some() {
             out.push(Act::Fold);
@@ -145,6 +151,7 @@ impl CanvasView {
         let folded = m.item.fold().is_some_and(|f| self.is_folded(&f));
         match a {
             Act::Rename => ("Rename…".into(), "", false),
+            Act::Refresh => ("Refresh connection".into(), "", false),
             Act::Fold => match (&m.item, folded) {
                 (SideItem::Workspace(_), true) => ("Show what is in it".into(), "", false),
                 (SideItem::Workspace(_), false) => ("Hide what is in it".into(), "", false),
@@ -342,6 +349,12 @@ impl CanvasView {
         // Moves and folds keep the menu open (to press again); the rest close it.
         match act {
             Act::Rename => self.start_side_rename(item),
+            Act::Refresh => {
+                self.side_menu = None;
+                if let SideItem::Machine(m) = item {
+                    self.refresh_machine(m, cx);
+                }
+            }
             Act::Delete => {
                 let asks = rule::needs_confirm(rule::Act::Delete, &[Target::Region]);
                 let Some(m) = &mut self.side_menu else { return };
