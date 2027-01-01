@@ -236,7 +236,7 @@ impl CanvasView {
             let new_on = m.clone();
             let mut place = SideDrag::new("machines", "machines", key(&m), &name);
             place.shown = shown.clone();
-            let item = SideItem::Machine(name.clone());
+            let item = SideItem::Machine(m.clone());
             let group: gpui::SharedString = format!("side-machine-{}", key(&m)).into();
             let group_name = group.clone();
             let (menu_item, menu_place) = (item.clone(), place.clone());

@@ -40,6 +40,17 @@ fn json_strings(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
 }
 
+/// The status line after a machine is refreshed: its line now and, when it
+/// can't be used, what to do (`label` is cleaned already).
+fn link_line(label: &str, info: Option<&MachineInfo>, problem: Option<&str>) -> String {
+    match (info, remote::link_word(info), problem) {
+        (None, _, _) => format!("{label}: not added to herdr-core"),
+        (Some(_), None, _) => format!("{label}: connected"),
+        (Some(_), Some(w), Some(p)) => format!("{label}: {w} · {}", remote::clean(p)),
+        (Some(_), Some(w), None) => format!("{label}: {w}"),
+    }
+}
+
 pub fn card_color(c: &str) -> Hsla {
     theme::card_tone(c).hsla()
 }
@@ -423,9 +434,18 @@ impl CanvasView {
     }
 
     fn ensure_host(&mut self, plan: HostPlan, cx: &mut Context<Self>) {
+        self.add_host(plan, true, cx);
+    }
+
+    /// Add a configured host unless hc has it. `chain`: this is the host's
+    /// one attempt or retry chain (it owns `adding` and tries again later);
+    /// otherwise a single extra try now (a refresh while a retry waits).
+    fn add_host(&mut self, plan: HostPlan, chain: bool, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else {
             // Not connected: `connected` starts it again.
-            self.adding.remove(&plan.name);
+            if chain {
+                self.adding.remove(&plan.name);
+            }
             return;
         };
         let name = plan.name.clone();
@@ -455,10 +475,18 @@ impl CanvasView {
                         row.problem = remote::machine_problem(&info).map(with_note);
                         if let hc::Ensured::Added(_) = e {
                             v.status = format!("Added {} to herdr-core", plan.name);
+                        } else if !chain {
+                            v.status = link_line(&remote::clean(&plan.name), Some(&info), row.problem.as_deref());
                         }
                         row.info = Some(info);
                     }
-                    Err(Err(why)) => row.problem = Some(format!("{}: {why}", plan.name)),
+                    Err(Err(why)) => {
+                        let line = format!("{}: {why}", plan.name);
+                        if !chain {
+                            v.status = remote::clean(&line);
+                        }
+                        row.problem = Some(line);
+                    }
                     Err(Ok(e)) => {
                         let line = with_note(remote::add_problem(&plan.name, &e));
                         row.problem = Some(line.clone());
@@ -466,14 +494,53 @@ impl CanvasView {
                         retry = remote::add_retries(&e);
                     }
                 }
-                if retry {
+                if chain && retry {
                     v.later(cx, ADD_RETRY, move |v, cx| v.ensure_host(plan, cx));
-                } else {
+                } else if chain {
                     v.adding.remove(&plan.name);
                 }
                 v.canvas_dirty = true;
             },
         );
+    }
+
+    /// A machine menu's "Refresh connection": ask hc for the machine's line
+    /// now and say it, rather than wait for the next change. A configured
+    /// host that isn't added is tried again at once (not after the minute a
+    /// retry waits). Its terminals may attach again and its cards and
+    /// meter are read again. hc reconnects on its own; this only reads.
+    pub(super) fn refresh_machine(&mut self, m: Machine, cx: &mut Context<Self>) {
+        let Some(c) = self.hc.clone() else {
+            self.status = "Not connected to herdr-core yet: trying again".into();
+            return;
+        };
+        let Machine::Named(name) = m.clone() else { return };
+        let label = remote::clean(&name);
+        self.status = format!("{label}: refreshing…");
+        self.attach_failed.retain(|a, _| a.machine != m);
+        if let Some(st) = self.board.stats.get_mut(&m) {
+            st.error = None;
+        }
+        let not_added = self.machines.get(&name).is_some_and(|r| r.configured && r.info.is_none());
+        if not_added && let Some(plan) = HostPlan::configured().into_iter().find(|p| p.name == name) {
+            // A chain already waiting to retry keeps its turn; this is one more try.
+            let chain = self.adding.insert(name);
+            self.add_host(plan, chain, cx);
+            return;
+        }
+        self.run(cx, async move { c.machines().await }, move |v, r, cx| match r {
+            Ok(ms) => {
+                let info = ms.into_iter().find(|i| i.name == name);
+                let usable = info.as_ref().is_some_and(MachineInfo::usable);
+                v.set_machine(&name, info.clone());
+                let problem = v.machines.get(&name).and_then(|r| r.problem.clone());
+                v.status = link_line(&label, info.as_ref(), problem.as_deref());
+                if usable {
+                    v.refresh_cards(Machine::Named(name), cx);
+                }
+            }
+            Err(e) => v.status = format!("{label}: not refreshed: {}", remote::clean(&e.to_string())),
+        });
     }
 
     fn refresh_machines(&mut self, cx: &mut Context<Self>) {
@@ -1719,6 +1786,29 @@ fn cwd_of(t: &TerminalInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refresh says the machine's line now, and what to do when it is down.
+    #[test]
+    fn a_refreshed_machine_says_its_line() {
+        assert_eq!(link_line("box", None, None), "box: not added to herdr-core");
+        let mut m = MachineInfo {
+            name: "box".into(),
+            host: "box".into(),
+            id: "x".into(),
+            version: "0.1.23".into(),
+            compat: hc::Compat::Ok,
+            link: hc::Link::Connected,
+            target: "box".into(),
+            via: false,
+            session: None,
+            temporary: false,
+        };
+        assert_eq!(link_line("box", Some(&m), None), "box: connected");
+        m.link = hc::Link::Unreachable { since_ms: None, why: None };
+        assert_eq!(link_line("box", Some(&m), None), "box: unreachable");
+        m.link = hc::Link::NeedsLogin { why: None };
+        assert_eq!(link_line("box", Some(&m), Some("run\x1b[31m it")), "box: needs a login · run[31m it");
+    }
 
     /// Keys reach only a node seen where they're typed: not one on the other
     /// split's canvas, minimized, behind a maximized node or under a machine canvas.
