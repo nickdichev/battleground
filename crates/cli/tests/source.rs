@@ -193,6 +193,7 @@ fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
 
 /// Says why a test can't run. When `required`, that is a failure, not a skip.
 fn skip(required: bool, why: &str) {
+    assert!(!required, "BG_REQUIRE_HC is set, but: {why}");
     eprintln!("skipped: {why}");
 }
 
@@ -213,13 +214,15 @@ fn a_command_source() {
     // bg-fake-fleet sits beside bgr once the workspace is built.
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-fleet");
     if !fake.is_file() {
-        eprintln!("skipped: {} isn't built", fake.display());
+        skip(hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), &format!("{} isn't built", fake.display()));
         return;
     }
     let dir = std::env::temp_dir().join(format!("bgr-source-cmd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.kdl"), format!("source \"fake\" command=\"{} --stdio\"\n", fake.display())).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_bgr")).args(["read", "fake:agent/o11y-triage", "--json"]).env("BG_CONFIG", dir.join("config.kdl")).output().unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    c.args(["read", "fake:agent/o11y-triage", "--json"]);
+    let o = isolated(c, &dir).output().unwrap();
     let v = json_of(&o);
     assert_eq!(v["node"], "fake:agent/o11y-triage");
     let _ = std::fs::remove_dir_all(&dir);
