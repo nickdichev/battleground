@@ -20,7 +20,7 @@ the harness.
 | `crates/cli/src/hook.rs` | `bgr hook claude`: one hook call, with a 4 s budget, that never fails |
 | `crates/cli/src/out.rs` | Everything `bgr` prints: JSON shapes and text formats; cleans untrusted strings |
 | `crates/cli/src/source.rs` | `source list`, and `read`/`wait`/`send`/`action` on source nodes |
-| `crates/harness/src/lib.rs` | The `Harness` trait; `for_argv`, `by_name` |
+| `crates/harness/src/lib.rs` | The `Harness` trait; `for_argv`, `for_foreground` (mail), `by_name` |
 | `crates/harness/src/claude.rs` | Claude Code: launch argv, hook event map, resume argv, mail replies |
 | `crates/harness/src/generic.rs` | Any other program: argv as given, no hooks, mail to the inbox only |
 | `crates/harness/src/status.rs` | `State`, `Status`, `pick` (newer of hook report and program report wins) |
@@ -122,9 +122,24 @@ Stored in one mailbox document per terminal (`bg-mail-<id>`).
 | `inbox` | Inbox only | Inbox only |
 | `inject` | The whole message typed in, and marked read | Inbox only |
 
+Which column applies is picked from the **foreground program** (herdr-core's
+`foreground`: its `argv[0]`, else its process name, when a specific harness
+runs it), else from the root command (`harness::for_foreground`). So a Claude
+typed into a shell node (root `/bin/sh`) is Claude for mail: it has no hooks
+(they need a launch through `bgr` or the app), so the nudge is what reaches
+it. Back at the shell prompt it is generic again.
+
 Nothing is typed when the recipient is working with live hooks (its next
 hook hands the mail over), is blocked, or has changed program. The mail
 waits in the inbox.
+
+A recipient whose harness has neither hooks nor a nudge (generic: a plain
+shell, or an agent Battleground has no harness for) is told of nothing: the
+mail is stored anyway (exit 0), its JSON entry has `"inbox_only": true`, and
+`bgr mail send` prints one line per such recipient on stderr:
+``bgr: <address> has neither hooks nor a nudge: nothing will tell it of this
+mail, which waits until it runs `bgr mail read` ``. It depends on the
+recipient only, not on `--via`.
 
 Text format: a header `--- message N from NAME`, then every body line
 indented by two spaces. The indent is a security rule: a body cannot forge a
@@ -275,7 +290,7 @@ one line on stderr starting `bgr: `. The terminal object, printed by `list`,
 | Command | Output |
 |---|---|
 | `spawn` | `{"id": "t7"}` |
-| `mail send` | An array, one per recipient: `{"id", "to", "from", "from_name", "address", "delivery": "typed"\|"inbox", "nudged"}` |
+| `mail send` | An array, one per recipient: `{"id", "to", "from", "from_name", "address", "delivery": "typed"\|"inbox", "nudged", "inbox_only"}` (`inbox_only`: nothing will tell it; see [Mail](#mail)) |
 | `mail read --json` | An array of `{"id", "to", "from", "from_name", "address", "body", "sent_ms", "delivery", "read"}` |
 | `region create` | `{"id", "name", "project"}` |
 | `region list` | An array with `id`, `project`, `machine`, `name`, `color`, `rect`, `meta`, `access`, `nodes` |
@@ -325,8 +340,10 @@ values, `card.session`.
 ## Things that break silently
 
 1. **The harness is picked from the program's file name.** A wrapper script
-   not named `claude`, or a shell that later runs `claude`, is `generic`: no
-   hooks, no mail typing, no resume. Nothing warns.
+   not named `claude` is `generic`: no hooks, no mail typing, no resume. A
+   shell that later runs `claude` is Claude for mail (the nudge, picked from
+   the foreground program) but has no hooks and no resume. `bgr mail send`
+   warns about a recipient nothing will tell (`inbox_only`).
 2. **The user's own `--settings` turns Battleground's hooks off entirely.**
 3. **The user's own `--append-system-prompt` removes the worker note and the
    trust line.**

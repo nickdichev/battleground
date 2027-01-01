@@ -312,6 +312,11 @@ pub struct Sent {
     pub typed: bool,
     /// A nudge saying to read it was typed (`Delivery::Auto`).
     pub nudged: bool,
+    /// Its harness has neither hooks nor a nudge (a plain shell, or a
+    /// program Battleground has no harness for): nothing will tell it of
+    /// the mail, which waits until it runs `bgr mail read`. The same for
+    /// every `Delivery`.
+    pub inbox_only: bool,
 }
 
 /// One message.
@@ -367,6 +372,13 @@ pub fn clean(s: &str) -> String {
 /// can use them to look like something else ("evil" shown as "live").
 pub fn invisible(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{FEFF}' | '\u{2028}' | '\u{2029}')
+}
+
+/// The harness that says how mail reaches `t`: its foreground program's
+/// when a specific harness runs it (a Claude typed into a shell node),
+/// else its root command's ([`harness::for_foreground`]).
+pub(crate) fn mail_harness(t: &TerminalInfo) -> &'static dyn harness::Harness {
+    harness::for_foreground(&t.argv, t.foreground.as_ref().map(|f| (f.name.as_str(), f.argv.as_slice())))
 }
 
 /// A mail body as typed into a program: without control characters but
@@ -914,13 +926,15 @@ impl State {
             let name = keys::mailbox_doc(&r.addr.id);
             let rid = r.addr.id.clone();
             let result = self.inner.update(on, &name, |c| ops::mail_add(c, &msg, &rid)).await;
-            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false });
+            let policy = mail_harness(r).mail();
+            sent.push(Sent { to: r.addr.clone(), result, typed: false, nudged: false, inbox_only: !policy.nudge && !policy.hooks });
         }
         // Delivery: only inside the sender's send.
         for s in &mut sent {
             let Ok(n) = s.result else { continue };
             let Some(t) = recipients.iter().find(|t| t.addr == s.to) else { continue };
-            let policy = harness::for_argv(&t.argv).mail();
+            let h = mail_harness(t);
+            let policy = h.mail();
             let att = self.attention(&t.addr, now_ms());
             // Working, with hooks that run (whichever of the hook and the
             // program's own status is newer): its next hook (PostToolUse,
@@ -928,7 +942,6 @@ impl State {
             // a dialog it opens while hc waits for quiet (hc sees no hook's
             // status, and the program's own may still say working).
             let hooked_and_busy = policy.hooks && att.state == Shown::Working && attention::hook_live(t);
-            let h = harness::for_argv(&t.argv);
             let text = match d {
                 Delivery::Inject if policy.inject && !hooked_and_busy => Some(h.inject_text(&from_name, &typed(body))),
                 Delivery::Auto if policy.nudge && !hooked_and_busy => Some(h.nudge_text(&from_name)),
@@ -939,7 +952,7 @@ impl State {
             // The record can be stale: read the recipient again, and type
             // only into the same live program, never into a bare shell.
             let Ok(now) = self.inner.term(&t.addr, self.inner.client.get(&t.addr)).await else { continue };
-            if !now.is_live() || attention::is_bare_shell(&now) || harness::for_argv(&now.argv).name() != h.name() {
+            if !now.is_live() || attention::is_bare_shell(&now) || mail_harness(&now).name() != h.name() {
                 continue;
             }
             // Never into a blocked recipient, whichever signal says so (the

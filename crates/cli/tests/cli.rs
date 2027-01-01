@@ -644,6 +644,73 @@ fn mail_addressing_inbox_and_injection() {
     }
 }
 
+/// Plan 3.2: a Claude typed into a shell node (root command `/bin/sh`) is
+/// reached by the nudge, because mail picks the harness from the
+/// foreground program. The stand-in is a symlink named `claude` to `cat`
+/// (a copy of `/bin/cat` is killed by macOS), typed at an interactive
+/// shell's prompt: herdr-core's `foreground` is the terminal's foreground
+/// process, with its `argv` (here `[".../bin/claude"]`, as for a real
+/// Claude typed at the prompt) and its process name (here `cat`). Once the
+/// user is back at the shell prompt, the mail waits in the inbox again: a
+/// typed line would run as a command.
+#[test]
+fn mail_reaches_an_agent_typed_into_a_shell() {
+    let hc = need_hc!();
+    let c = Core::new("fgmail", hc);
+    let stand_in = c.dir.join("bin/claude");
+    std::os::unix::fs::symlink("/bin/cat", &stand_in).unwrap();
+    let sh = c.spawn(&["--name", "sh", "--", "/bin/sh", "-i"]);
+    wait_for("prompt", || !c.bgr(&["read", &sh]).trim().is_empty());
+    let fg = || serde_json::from_slice::<Value>(&c.hc(&["get", &sh, "--json"]).stdout).ok().and_then(|t| t["foreground"]["argv"][0].as_str().map(String::from));
+    c.bgr(&["type", "-e", &sh, stand_in.to_str().unwrap()]);
+    wait_for("claude in the foreground", || fg().as_deref() == stand_in.to_str());
+
+    let out = c.run(&["mail", "send", "sh", "look at t3"]);
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool()), (Some("inbox"), Some(true)), "{sent:#}");
+    assert_eq!(sent[0]["inbox_only"], false, "{sent:#}");
+    assert!(!err(&out).contains("neither hooks nor a nudge"), "{}", err(&out));
+    wait_for("nudged", || c.bgr(&["read", &sh]).contains("[Battleground] New mail from user"));
+
+    // Back at the shell prompt: nothing is typed, and the sender is told.
+    assert!(c.hc(&["keys", &sh, "ctrl+d"]).status.success());
+    wait_for("the shell in the foreground", || fg().is_some_and(|a| Some(a.as_str()) != stand_in.to_str()));
+    let before = c.bgr(&["read", &sh]);
+    let out = c.run(&["mail", "send", "sh", "second"]);
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((sent[0]["nudged"].as_bool(), sent[0]["inbox_only"].as_bool()), (Some(false), Some(true)), "{sent:#}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.bgr(&["read", &sh]), before, "typed into a shell");
+    assert_eq!(c.info(&sh)["unread"], 2);
+}
+
+/// Plan 3.2: `bgr mail send` says, on stderr and as `"inbox_only": true`,
+/// when a recipient has neither hooks nor a nudge; the mail is stored and
+/// the exit code is 0. To an agent, neither.
+#[test]
+fn mail_send_says_when_nothing_will_tell_the_recipient() {
+    let hc = need_hc!();
+    let c = Core::new("inboxonly", hc);
+    let plain = c.spawn(&["--name", "plain", "--", "/bin/cat"]);
+    let stand_in = c.script("claude", "exec cat");
+    c.spawn(&["--name", "ag", "--", stand_in.to_str().unwrap()]);
+
+    let out = c.run(&["mail", "send", "plain", "hello", "--via", "inbox"]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sent[0]["inbox_only"], true, "{sent:#}");
+    assert_eq!(err(&out).trim(), format!("bgr: {plain} has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`"));
+    assert_eq!(c.info(&plain)["unread"], 1);
+
+    let out = c.run(&["mail", "send", "ag", "hello", "--via", "inbox"]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sent[0]["inbox_only"], false, "{sent:#}");
+    assert!(err(&out).is_empty(), "{}", err(&out));
+}
+
 /// B1: nothing is typed into an agent that any signal calls blocked (here
 /// its hook: a question, which hc's own status doesn't show), neither a
 /// nudge nor an injected message: the Enter would answer the dialog. The

@@ -454,7 +454,11 @@ enum CardCmd {
 #[derive(Subcommand)]
 enum MailCmd {
     /// Send a message. TO: an id (t7, t2q, or box/t7 on machine box), a name (one terminal: several with it is an error), role:ROLE, tag:TAG, or all.
-    /// Prints who got it as JSON.
+    /// Prints who got it as JSON. A recipient that neither has hooks nor takes a nudge (a plain
+    /// shell; a program Battleground has no harness for) gets "inbox_only": true and a line on
+    /// stderr: nothing will tell it of the mail, which is stored anyway (exit 0). The harness is
+    /// the foreground program's (a Claude typed into a shell is reached by the nudge), else the
+    /// root command's.
     Send {
         to: String,
         /// Message text ("-" = stdin).
@@ -963,13 +967,18 @@ fn run(cli: Cli) -> Result<()> {
                         "id": n, "to": out::addr(&s.to), "from": me.as_ref().map(out::addr),
                         "from_name": from_name.clone().unwrap_or_else(|| "user".into()), "address": clean(&to.to_string()),
                         // typed: in whole, and marked read; inbox: for `bgr mail read` or its next hook.
+                        // inbox_only: nothing will tell it (no hooks, no nudge); see the stderr line.
                         "delivery": if s.typed { "typed" } else { "inbox" }, "nudged": s.nudged,
+                        "inbox_only": s.inbox_only,
                     })),
                     Err(e) => {
                         v.push(json!({"to": out::addr(&s.to), "error": ctx::one_line(&e.to_string())}));
                         failed.get_or_insert_with(|| (s.to.clone(), e.clone()));
                     }
                 }
+            }
+            for s in sent.iter().filter(|s| s.inbox_only && s.result.is_ok()) {
+                eprintln!("bgr: {} has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`", s.to);
             }
             print_json(&Value::Array(v));
             match failed {

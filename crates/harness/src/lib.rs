@@ -204,6 +204,34 @@ pub fn for_argv(argv: &[String]) -> &'static dyn Harness {
     all().into_iter().find(|h| h.runs(program)).unwrap_or(&GENERIC)
 }
 
+/// The harness for what runs in a terminal **now**, for mail: the
+/// foreground program's when a specific harness runs it (by its `argv[0]`,
+/// else by its process name), else the root command's. So a Claude typed
+/// into a shell node (root `/bin/sh`) is `claude`, and a shell the user came
+/// back to, or a foreground hc doesn't report, is the root's. `fg` is
+/// herdr-core's `foreground`: (process name, argv).
+///
+/// It says how mail may reach the program, not that it has hooks: hooks
+/// come only with a launch through `bgr` or the app, and a hook report
+/// counts only while its pid is the terminal's.
+pub fn for_foreground(root: &[String], fg: Option<(&str, &[String])>) -> &'static dyn Harness {
+    if let Some((name, argv)) = fg {
+        let specific = |program: &str| all().into_iter().find(|h| h.name() != GENERIC.name() && h.runs(program));
+        if let Some(h) = argv.first().and_then(|p| specific(p)).or_else(|| specific(process_name(name))) {
+            return h;
+        }
+    }
+    for_argv(root)
+}
+
+/// A process name as the OS reports it, without a login shell's leading
+/// `-` or a Nix wrapper's `.X-wrapped` (what `ps` shows for a wrapped
+/// `claude`).
+fn process_name(name: &str) -> &str {
+    let name = name.strip_prefix('-').unwrap_or(name);
+    name.strip_prefix('.').and_then(|n| n.strip_suffix("-wrapped")).unwrap_or(name)
+}
+
 /// The file name of a program given as a name or a path.
 pub(crate) fn program_name(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
@@ -232,6 +260,31 @@ mod tests {
         assert_eq!(for_argv(&[]).name(), "generic");
         assert_eq!(by_name("claude").map(|h| h.name()), Some("claude"));
         assert!(by_name("codex").is_none());
+    }
+
+    /// Plan 3.2: a Claude typed into a shell node (root `/bin/sh`) gets
+    /// Claude's mail policy (a nudge), not the shell's (inbox only).
+    #[test]
+    fn an_agent_in_the_foreground_of_a_shell_gets_the_agents_mail_policy() {
+        let sh = argv(&["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\" -l"]);
+        let claude = argv(&["claude", "--model", "opus"]);
+        let h = for_foreground(&sh, Some(("claude", &claude)));
+        assert_eq!(h.name(), "claude");
+        assert_eq!(h.mail(), CLAUDE.mail());
+        // By argv[0] when hc shows a wrapper's process name (Nix), and by
+        // the process name when argv is empty.
+        assert_eq!(for_foreground(&sh, Some((".claude-wrapped", &argv(&["/nix/store/x/bin/claude"])))).name(), "claude");
+        assert_eq!(for_foreground(&sh, Some((".claude-wrapped", &[]))).name(), "claude");
+        assert_eq!(for_foreground(&sh, Some(("claude", &[]))).name(), "claude");
+        // A shell, or any other program, in the foreground: the root's.
+        assert_eq!(for_foreground(&sh, Some(("-zsh", &argv(&["-zsh"])))).name(), "generic");
+        assert_eq!(for_foreground(&sh, Some(("vim", &argv(&["vim", "claude"])))).name(), "generic");
+        assert_eq!(for_foreground(&sh, None).name(), "generic");
+        // Unknown foreground, or one no harness claims: the root command.
+        assert_eq!(for_foreground(&claude, None).name(), "claude");
+        assert_eq!(for_foreground(&claude, Some(("node", &argv(&["node", "cli.js"])))).name(), "claude");
+        assert_eq!(for_foreground(&sh, Some(("claude", &claude))).mail(), MailPolicy { inject: true, nudge: true, hooks: true });
+        assert!(!for_foreground(&sh, Some(("sh", &sh))).mail().nudge);
     }
 
     #[test]
