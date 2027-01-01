@@ -100,7 +100,9 @@ choice!(
 choice!(
     /// A terminal whose program ended.
     OnExit {
-        /// Its pane closes, as ⌘W would.
+        /// A plain shell's pane closes, as ⌘W would. An agent's or a role's
+        /// stays as "exited" (with its exit code) until closed, and so does one
+        /// whose record is not known.
         Close = "close",
         /// It stays, showing the last output.
         Keep = "keep",
