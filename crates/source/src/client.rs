@@ -102,6 +102,35 @@ fn now_secs() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// How a source's token was set up, to explain an HTTP 401 or 403: the
+/// `token-env` variable's name (never its value) and whether a token was
+/// sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenHint {
+    /// The `token-env` variable configured for the source.
+    pub env: Option<String>,
+    /// A token was read from it and sent.
+    pub sent: bool,
+}
+
+impl TokenHint {
+    /// `reason` with the hint added when it is a refusal with HTTP 401 or
+    /// 403 (the text [`wire`](crate::wire) makes of one); else `reason` as is.
+    /// The source's own words stay in it.
+    pub fn annotate(&self, reason: &str) -> String {
+        if !(reason.starts_with("refused: HTTP 401") || reason.starts_with("refused: HTTP 403")) {
+            return reason.to_string();
+        }
+        let env = self.env.as_deref().map(|v| v.chars().filter(|c| !c.is_control()).collect::<String>());
+        let hint = match (&env, self.sent) {
+            (Some(v), true) => format!("the token was rejected: check ${v}"),
+            (Some(v), false) => format!("the source wants a token but ${v} is not set or is empty"),
+            (None, _) => "the source wants a token and none is configured (add token-env= to the source)".to_string(),
+        };
+        format!("{reason}; {hint}")
+    }
+}
+
 struct Shared {
     name: String,
     endpoint: Endpoint,
@@ -109,6 +138,8 @@ struct Shared {
     topic: String,
     /// How a `wss://` certificate is checked; `None`: the system's roots.
     tls: Option<Tls>,
+    /// What to say when the source refuses the token (`None`: no hint).
+    token: Option<TokenHint>,
     /// Copy on write: readers get an `Arc` (no copy on the caller's
     /// thread); the engine copies when it changes a model someone holds.
     model: Mutex<Arc<Model>>,
@@ -136,6 +167,10 @@ impl Shared {
     }
 
     fn set_status(&self, s: Status) {
+        let s = match (s, &self.token) {
+            (Status::Down { reason }, Some(h)) => Status::Down { reason: h.annotate(&reason) },
+            (s, _) => s,
+        };
         match &s {
             Status::Down { reason } => *self.last_down.lock().unwrap() = Some(reason.clone()),
             Status::Connected => *self.last_down.lock().unwrap() = None,
@@ -179,11 +214,17 @@ impl Client {
     /// Join `topic` rather than `fleet`: `queue` is agent-desk's decision
     /// queue (items, no runs; no `history` request).
     pub fn start_on(name: impl Into<String>, endpoint: Endpoint, topic: &str, tls: Option<Tls>) -> Client {
+        Client::start_hinted(name, endpoint, topic, tls, None)
+    }
+
+    /// [`Client::start_on`], a refusal with HTTP 401 or 403 explained by `token` (see [`TokenHint`]).
+    pub fn start_hinted(name: impl Into<String>, endpoint: Endpoint, topic: &str, tls: Option<Tls>, token: Option<TokenHint>) -> Client {
         let shared = Arc::new(Shared {
             name: name.into(),
             endpoint,
             topic: topic.to_string(),
             tls,
+            token,
             model: Mutex::new(Arc::new(Model::default())),
             status: Mutex::new(Status::Connecting),
             last_down: Mutex::new(None),

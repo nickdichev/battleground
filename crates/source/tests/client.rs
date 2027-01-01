@@ -630,3 +630,57 @@ fn an_ask_is_a_job_whose_run_streams_and_ends_with_an_answer() {
     assert_eq!((done.job_id.as_deref(), done.answer.as_deref()), (Some(job.as_str()), Some("it was the deploy")));
     assert!(c.read(&format!("run/{id}")).wait(T).unwrap().trim_end().ends_with("answer:\nit was the deploy"));
 }
+
+// --- The hint when a source refuses the token (HTTP 401 or 403) ---
+
+use battleground_source::client::TokenHint;
+
+/// The down reason after the first refusal.
+fn refused(c: &Client) -> String {
+    let _ = c.wait_connected(Duration::from_millis(800));
+    c.last_down().unwrap_or_default()
+}
+
+// 403 (the fleet fake's bad token) and 401 (the deploys fake's bad bearer):
+// the reason keeps the source's words, says the token was rejected, names
+// the variable, and never holds the token.
+#[test]
+fn a_refused_token_names_its_variable_and_not_the_token() {
+    let hint = Some(TokenHint { env: Some("BG_HINT_TEST_TOKEN".into()), sent: true });
+    let f = fake(Some("s3cret-real"));
+    let c = Client::start_hinted("portal", Endpoint::Url { url: f.url(), token: Some("wr0ng-token".into()), bearer: false }, "fleet", None, hint.clone());
+    let down = refused(&c);
+    assert!(down.contains("HTTP 403") && down.contains("bad token"), "{down}");
+    assert!(down.contains("the token was rejected") && down.contains("$BG_HINT_TEST_TOKEN"), "{down}");
+    assert!(!down.contains("wr0ng-token") && !down.contains("s3cret-real"), "{down}");
+    assert_eq!(c.status(), Status::Down { reason: down.clone() });
+
+    let d = deploys(Some("dca_real"));
+    let c = Client::start_hinted("deploy", Endpoint::Url { url: d.url(), token: Some("dca_wrong".into()), bearer: true }, "deploys", None, hint);
+    let down = refused(&c);
+    assert!(down.contains("HTTP 401") && down.contains("invalid_credential"), "{down}");
+    assert!(down.contains("the token was rejected") && down.contains("$BG_HINT_TEST_TOKEN"), "{down}");
+    assert!(!down.contains("dca_wrong") && !down.contains("dca_real"), "{down}");
+}
+
+// A configured source (`source::start`, as `bgr` and the app start one): a
+// variable that is unset, and no `token-env` at all, each say so. Other
+// refusals and other failures get no hint.
+#[test]
+fn a_source_wanting_a_token_says_what_is_missing() {
+    let f = fake(Some("s3cret-real"));
+    let entry =
+        |token_env: Option<&str>| battleground_config::SourceEntry { name: "portal".into(), url: Some(f.url()), token_env: token_env.map(String::from), ..Default::default() };
+    let down = refused(&battleground_source::start(&entry(Some("BG_HINT_TEST_SURELY_UNSET"))));
+    assert!(down.contains("HTTP 403") && down.contains("$BG_HINT_TEST_SURELY_UNSET is not set or is empty"), "{down}");
+    assert!(!down.contains("was rejected"), "{down}");
+    let down = refused(&battleground_source::start(&entry(None)));
+    assert!(down.contains("HTTP 403") && down.contains("none is configured"), "{down}");
+
+    let hint = TokenHint { env: Some("V".into()), sent: true };
+    assert_eq!(hint.annotate("refused: HTTP 500 (oops)"), "refused: HTTP 500 (oops)");
+    assert_eq!(hint.annotate("connect 127.0.0.1:1: refused"), "connect 127.0.0.1:1: refused");
+    let d = deploys(None);
+    let down = refused(&Client::start_hinted("deploy", Endpoint::Url { url: d.url(), token: Some("x".into()), bearer: false }, "deploys", None, Some(hint)));
+    assert!(down.contains("HTTP 400") && !down.contains("token was rejected"), "{down}");
+}

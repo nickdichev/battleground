@@ -87,9 +87,21 @@ fn source_list() {
     // Without the token: unreachable, and why.
     let v = json_of(&e.bgr(&["source", "list", "--json"]));
     assert_eq!(v[0]["status"], "unreachable");
-    assert!(v[0]["reason"].as_str().unwrap().contains("403"), "{v}");
+    let reason = v[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("403") && reason.contains("$BG_TEST_PORTAL_TOKEN is not set or is empty"), "{v}");
+    // A wrong token: rejected, the variable named, the token not printed.
+    let v = json_of(&e.with_token("wr0ng-tok", &["source", "list", "--json"]));
+    let reason = v[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("403") && reason.contains("bad token") && reason.contains("the token was rejected") && reason.contains("$BG_TEST_PORTAL_TOKEN"), "{v}");
+    assert!(!v.to_string().contains("wr0ng-tok"), "{v}");
+    let shown = ok(&e.with_token("wr0ng-tok", &["source", "list"]));
+    assert!(shown.contains("the token was rejected: check $BG_TEST_PORTAL_TOKEN") && !shown.contains("wr0ng-tok"), "{shown}");
     let text = ok(&e.with_token("tok", &["source", "list"]));
     assert!(text.starts_with("portal") && text.contains("3 agents"), "{text}");
+    // No token-env in the config: say the source wants one.
+    std::fs::write(e.dir.join("config.kdl"), format!("source \"portal\" url=\"{}\"\n", e.fake.url())).unwrap();
+    let shown = ok(&e.bgr(&["source", "list"]));
+    assert!(shown.contains("none is configured"), "{shown}");
 }
 
 #[test]

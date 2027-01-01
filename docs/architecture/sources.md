@@ -61,6 +61,13 @@ reply can be matched. A reply is event `phx_reply` with payload
 `Authorization: Bearer …`. Never both. `vsn=2.0.0` is always appended to the
 URL.
 
+When a source answers HTTP 401 or 403 the down reason (`bgr source list`,
+the app's Settings row) keeps the source's words and adds why: "the token was
+rejected: check $NAME", or "$NAME is not set or is empty" when the variable
+held nothing, or "none is configured" without `token-env`. One function does
+it for every topic (`client::TokenHint`, set by `source::start`), so `bgr` and
+the app say the same; it names the variable and never holds the token.
+
 **TLS.** rustls with certificates checked by the operating system's verifier.
 There is no option to skip verification. The TLS handshake is done before the
 websocket upgrade so a refused certificate gives a readable reason.
