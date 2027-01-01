@@ -143,7 +143,8 @@ fn reconnects_after_the_server_drops() {
     f.state.drop_all();
     next(&rx, |u| matches!(u, Update::Status(Status::Down { .. })));
     // A change made while it was down arrives with the new snapshot.
-    f.state.0.lock().unwrap().model.upsert_run(finished_run("morning-report", "0000000000000001", "succeeded", 1_766_600_000, 60, None));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    f.state.0.lock().unwrap().model.upsert_run(finished_run("morning-report", "0000000000000001", "succeeded", now - 3600, 60, None));
     next(&rx, |u| matches!(u, Update::Snapshot));
     assert_eq!(c.status(), Status::Connected);
     assert_eq!(f.state.joins(), 2);
