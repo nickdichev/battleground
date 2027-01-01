@@ -409,7 +409,7 @@ pub fn card_set(cur: Cur, n: u64, ch: &CardChange, now: u64) -> Result<Edit<()>,
             c.insert("color".into(), col.clone().into());
         }
         CardChange::Size { w, h } => {
-            // A non-finite side is ignored (as a non-finite font is), never stored: NaN would become null.
+            // A non-finite side is ignored and the old value kept (unlike a font, which is cleared), never stored: NaN would become null.
             for (k, v) in [("w", w), ("h", h)] {
                 if v.is_finite() {
                     c.insert(k.into(), v.clamp(40.0, 4000.0).into());
@@ -880,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_finite_card_size_is_ignored_like_a_non_finite_font() {
+    fn a_non_finite_card_size_side_is_ignored_and_the_old_value_kept() {
         let cards = json!({"bg": "cards", "v": 1, "next": 4, "cards": {"3": {"text": "t", "w": 100.0, "h": 200.0}}});
         let set = |w: f64, h: f64| val(card_set(Cur::new(2, &cards), 3, &CardChange::Size { w, h }, 1).unwrap())["cards"]["3"].clone();
         let v = set(f64::NAN, f64::INFINITY);
