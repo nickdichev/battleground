@@ -2,7 +2,8 @@
 # Point 4: bytes from the previous library releases load in the current one, and the reverse.
 # Builds src/bin/compat.rs against the current release and each release under compat/, then
 # exchanges snapshots and deltas both ways and compares each side's canonical JSON.
-# Also refreshes fixtures/ (the old releases' bytes, which tests/compat.rs loads offline).
+# Leaves the tracked fixtures/ alone (their bytes differ on every run); set REFRESH_FIXTURES=1 to
+# rewrite them (the old releases' bytes, which tests/compat.rs loads offline).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR=$PWD/compat/target
@@ -35,8 +36,10 @@ for dir in compat/*/; do
     "$old" more "$lib" "$W/new.bin" "$W/old2"
     check "old edits current's copy; current reads the snapshot" "$W/old2.json" "$cur" read "$lib" "$W/old2.bin"
     check "old's delta merged into current's own copy by current" "$W/old2.json" "$cur" merge "$lib" "$W/new.bin" "$W/old2.delta"
-    cp "$W/old.bin" "fixtures/$rel.$lib.bin"
-    cp "$W/old.json" "fixtures/$rel.$lib.json"
+    if [ "${REFRESH_FIXTURES:-0}" = 1 ]; then
+      cp "$W/old.bin" "fixtures/$rel.$lib.bin"
+      cp "$W/old.json" "fixtures/$rel.$lib.json"
+    fi
   done
 done
 exit $fail
