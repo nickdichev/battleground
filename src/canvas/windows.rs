@@ -24,10 +24,13 @@ impl Maximized {
     }
 }
 
+/// One row of the help: the key chips and what they do.
+type KeyRow = (&'static [&'static str], &'static str);
+
 /// Shown by `?` / ⌘/, one inner list per column: (section, rows of (key
 /// chips, what it does)). Keep in step with the key handlers; commands
 /// without a key are found in the ⌘K palette.
-pub const KEYS: &[&[(&str, &[(&[&str], &str)])]] = &[
+pub const KEYS: &[&[(&str, &[KeyRow])]] = &[
     &[
         (
             "Canvas",

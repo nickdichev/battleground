@@ -389,6 +389,7 @@ pub struct CanvasView {
     side_fold: sidefold::SideFold,
     /// Screenshot scenes: a drag (from, to, in window pixels) for the
     /// runner to make with mouse events.
+    #[cfg(feature = "screenshot")]
     pub scene_drag: Option<(Point<f32>, Point<f32>)>,
     show_minimap: bool,
     /// Where the minimap was drawn last frame (for clicks on it).
@@ -441,7 +442,7 @@ pub struct FrameStats {
     paint_acc: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
-#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+#[cfg_attr(not(feature = "screenshot"), allow(dead_code, reason = "only the screenshot scenes read the frame stats"))]
 impl FrameStats {
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -595,6 +596,7 @@ impl CanvasView {
             show_sidebar: true,
             side_order: Default::default(),
             side_fold: Default::default(),
+            #[cfg(feature = "screenshot")]
             scene_drag: None,
             show_minimap: true,
             minimap_xf: None,

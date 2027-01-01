@@ -47,7 +47,7 @@ cargo build -p battleground-cli'
 |---|---|
 | Build `bgr` | `cargo build -p battleground-cli` (fast: no Zig, no gpui) |
 | Build the app | `cargo build` (aarch64-darwin, needs Zig 0.17) |
-| Lint | `cargo clippy --workspace --all-targets`, then `cargo clippy -p battleground --features screenshot` |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings`, then `cargo clippy -p battleground --features screenshot -- -D warnings` |
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli`, and `-p battleground` for the app) |
 | Test everything | `cargo test --workspace` (about 4 minutes) |

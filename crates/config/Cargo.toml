@@ -1,8 +1,11 @@
 [package]
 name = "battleground-config"
-version = "0.0.1"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 
 [dependencies]
 kdl = "6"
+
+[lints]
+workspace = true

@@ -214,7 +214,7 @@ mod tests {
 
     /// BG_KITTY_REPLAY=path/to/session-N.raw: feed a recording through and print what's placed.
     #[test]
-    #[ignore]
+    #[ignore = "needs a recording; run by hand"]
     fn replay_recording() {
         let path = std::env::var("BG_KITTY_REPLAY").expect("set BG_KITTY_REPLAY");
         let bytes = std::fs::read(path).unwrap();
@@ -228,7 +228,7 @@ mod tests {
         if let (Ok(out), Some(p)) = (std::env::var("BG_KITTY_PNG"), placed.first()) {
             let s = p.image.size(0);
             let mut rgba = p.image.as_bytes(0).unwrap().to_vec();
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             image::RgbaImage::from_raw(s.width.0 as u32, s.height.0 as u32, rgba).unwrap().save(out).unwrap();

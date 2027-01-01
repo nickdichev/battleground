@@ -23,7 +23,9 @@ use crate::{remote, theme};
 
 /// Screenshot scenes: the Inbox row's middle and the project rows' pitch,
 /// in window pixels.
+#[cfg(feature = "screenshot")]
 pub const INBOX_ROW_Y: f32 = 54.;
+#[cfg(feature = "screenshot")]
 pub const PROJECT_ROW_H: f32 = 27.;
 
 /// The `bg-view` field.

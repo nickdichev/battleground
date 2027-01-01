@@ -33,18 +33,18 @@ run.
 | 1.5 | Remove unused harness code | `install_hooks`, `uninstall_hooks` and helpers, `osc7577::send`, `osc7577::agent_pid`, `spawn --outlive-parent`; `model::Unknown` and `addr::KINDS` in `crates/source`; the unused `serde` dependency in `crates/cli` |
 | 1.6 | Docs | Move `docs/spike-findings.md` and `docs/plan-state-layer.md` to `docs/archive/` with a "historical" line. Correct `docs/design/sources.md` (unknown kinds and protocol refusal are not built; status; the "Not built" list), `desk.md`, `harness.md`, `fleet-viz.md`, `state.md`'s API outline. Fix the `--help` gaps (exit code 3, `--until` words, `open` kinds) |
 
-Checks for this phase: `cargo clippy --workspace --all-targets`,
-`cargo clippy -p battleground --features screenshot`, `cargo test
+Checks for this phase: `cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo clippy -p battleground --features screenshot -- -D warnings`, `cargo test
 --workspace` with `hc` on `PATH` and no `skipped:` lines.
 
 ### Found during phase 1
 
 Not fixed in phase 1; each fits a later phase, except the archive note, which records a move already made.
 
-- **Phase 2 (clippy, 2.1):** the `scene_drag` field (`src/canvas.rs`) is never
+- **Phase 2 (clippy, 2.1; done):** the `scene_drag` field (`src/canvas.rs`) is never
   read outside the `screenshot` feature, which is one of the known clippy warnings (2.1);
   gate it with the scenes.
-- **Phase 2 (conventions):** after 1.1, `cargo tree --workspace --target all`
+- **Phase 2 (conventions; done in 2.1):** after 1.1, `cargo tree --workspace --target all`
   still finds one tokio, through gpui's wasm-only `wasm-bindgen-futures`. It is
   in no target we build and only in `Cargo.lock`. Say so where the conventions
   say "no tokio" (`docs/rust-conventions.md`), so the next check for tokio
@@ -64,7 +64,7 @@ Not fixed in phase 1; each fits a later phase, except the archive note, which re
 
 | # | Item | Notes |
 |---|---|---|
-| 2.1 | Clippy clean | Fix the 6 warnings on `main` (they were 7 until 1.1 deleted a legacy crate; they include screenshot-only items to gate, a type alias, item orders and a test lint: list them with `cargo clippy --workspace --all-targets`). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs` |
+| 2.1 | Clippy clean (**finished**) | Fix the 6 warnings on `main` (they were 7 until 1.1 deleted a legacy crate; they include screenshot-only items to gate, a type alias, item orders and a test lint: list them with `cargo clippy --workspace --all-targets`). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs`. Done: both clippy commands pass with `-D warnings`. Five lints of the proposed block (`needless_pass_by_value`, `trivially_copy_pass_by_ref`, `unused_self`, `unnecessary_wraps`, `option_option`) had about 70 hits that change signatures, so they are `allow` in `[workspace.lints]` until phase 6 |
 | 2.2 | Format once | `rustfmt.toml` (`edition = "2024"`, `max_width = 180`, `use_small_heuristics = "Max"`), one commit that is only `cargo fmt --all`, its hash in `.git-blame-ignore-revs`. **Nothing else may be open when this lands.** Then remove "do not run `cargo fmt`" from `AGENTS.md` |
 | 2.3 | Pin herdr-core | Package it the way the owner's Nix config does (`dotfiles/pkgs/herdr-core`: the release tarball from `releases.herdr.dev/core/<version>/`, installing `herdr-core` with an `hc` link), as `nix/herdr-core.nix` here at the same version, used by `devenv.nix` and the flake's checks. `BG_REQUIRE_HC=1` in the dev shell turns `need_hc!` into a failure; the same for missing `python3` and `script`. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` in the dev shell |
 | 2.4 | Flake `checks` and `just check` | Below. After 2.1–2.3 |

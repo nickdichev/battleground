@@ -1286,7 +1286,7 @@ impl CanvasView {
 
     /// The orchestrator (or the user) mails someone; the envelope flies when
     /// the mailbox changes.
-    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code, reason = "only the screenshot scenes call it"))]
     pub(super) fn send_mail(&mut self, from: Addr, to: Address, body: String, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else { return };
         self.run_write(cx, "a message", &[], async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
@@ -1702,6 +1702,15 @@ pub(super) fn takes_idle_focus(s: &IdleFocusSeen) -> bool {
     s.focus_empty && !s.pending_here && s.placed && s.can_take_keys
 }
 
+/// A blocked card's text until a reason is typed (Esc keeps it).
+pub const BLOCKED_STAND_IN: &str = "Don't touch";
+
+/// Where a terminal is now: its foreground program's folder, else the one it
+/// started in.
+fn cwd_of(t: &TerminalInfo) -> Option<String> {
+    t.foreground.as_ref().map(|f| f.cwd.clone()).filter(|p| !p.is_empty()).or_else(|| Some(t.cwd.clone())).filter(|p| !p.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,13 +1791,4 @@ mod tests {
         assert!(n.contains("the move of b/t1, a card") && n.contains("may not have been saved"), "{n}");
         assert_eq!(unsaved_list(&v).len(), 2);
     }
-}
-
-/// A blocked card's text until a reason is typed (Esc keeps it).
-pub const BLOCKED_STAND_IN: &str = "Don't touch";
-
-/// Where a terminal is now: its foreground program's folder, else the one it
-/// started in.
-fn cwd_of(t: &TerminalInfo) -> Option<String> {
-    t.foreground.as_ref().map(|f| f.cwd.clone()).filter(|p| !p.is_empty()).or_else(|| Some(t.cwd.clone())).filter(|p| !p.is_empty())
 }

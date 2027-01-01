@@ -42,6 +42,7 @@ pub fn t() -> &'static Theme {
         Err(other) => {
             // SAFETY: `fresh` was never shared; `other` is leaked like any other.
             drop(unsafe { Box::from_raw(fresh) });
+            // SAFETY: `other` was leaked by the winning call and is never freed.
             unsafe { &*other }
         }
     }

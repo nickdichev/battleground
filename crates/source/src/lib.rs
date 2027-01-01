@@ -114,7 +114,7 @@ pub enum Update {
 
 /// One pushed Deploys record.
 // Sizes differ by kind; it travels boxed (`Update::Deploy`).
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant, reason = "sizes differ by kind; it travels boxed")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeployRecord {
     Target(Target),

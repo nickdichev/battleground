@@ -186,7 +186,7 @@ pub struct Segment {
 
 impl FrameLine {
     /// Plain text of the line with columns preserved (wide spacers dropped).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
     pub fn text(&self) -> String {
         let mut out = String::new();
         let mut col = 0u16;
@@ -303,7 +303,7 @@ impl TerminalSession {
     /// What an offline terminal would have sent to its program since the
     /// last call (keys, pastes, mouse and focus reports, query replies).
     /// Always empty for a terminal with another backend.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
     pub fn take_sent(&self) -> Vec<u8> {
         self.offline.as_ref().map(|o| o.take_sent()).unwrap_or_default()
     }
@@ -1297,7 +1297,7 @@ mod bench {
 
     /// cargo test --release bench_frame -- --ignored --nocapture
     #[test]
-    #[ignore]
+    #[ignore = "a benchmark; run by hand"]
     fn bench_frame() {
         let (cols, rows) = (200u16, 60u16);
         let mut s = TerminalSession::offline(cols, rows, 8., 17.).unwrap();
