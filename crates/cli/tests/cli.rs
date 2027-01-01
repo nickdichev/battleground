@@ -545,7 +545,7 @@ fn ids_with_letters_are_addresses() {
     // No terminal has id t9z: the name, for resolve and for mail alike.
     wait_for("output", || c.bgr(&["read", "t9z"]).contains("i-am-t1c"));
     assert_eq!(c.json(&["mail", "send", "t9z", "by-name", "--via", "inbox"])[0]["to"], "t1c");
-    // Neither an id nor a name: the id, as before.
+    // Neither an id nor a name: an error from the resolver.
     let out = c.run(&["read", "t8z"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(err(&out).contains("no terminal \"t8z\""), "{}", err(&out));
@@ -601,12 +601,14 @@ fn mail_addressing_inbox_and_injection() {
     assert_eq!(c.json(&["mail", "read", "--on", "o2", "--all", "--json"]).as_array().unwrap().len(), 2);
     // Peek leaves them unread.
     c.bgr(&["mail", "send", "w1", "first", "--via", "inbox"]);
-    assert!(c.bgr(&["mail", "read", "--on", "w1", "--peek"]).contains("first"));
+    // By name, the mail records the name as typed: "(to w1)", not the id.
+    assert!(c.bgr(&["mail", "read", "--on", "w1", "--peek"]).contains("from user (to w1)\n  first"));
     assert_eq!(c.info("w1")["unread"], 2);
 
     // A plain program never gets mail typed in (it would run as a command):
     // it waits in the inbox.
     let sent = c.json(&["mail", "send", "w1", "rebase on main", "--via", "inject"]);
+    assert_eq!(sent[0]["address"], "w1", "{sent:#}");
     assert_eq!((sent[0]["delivery"].as_str(), sent[0]["nudged"].as_bool()), (Some("inbox"), Some(false)), "{sent:#}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(!c.bgr(&["read", "w1"]).contains("rebase on main"));
@@ -632,6 +634,13 @@ fn mail_addressing_inbox_and_injection() {
     let out = c.run(&["mail", "send", "role:nobody", "x"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(err(&out).contains("role:nobody"), "{}", err(&out));
+
+    // A role or tag may contain `/`: still a group, not machine/terminal.
+    c.spawn(&["--name", "slashed", "--role", "r/1", "--tag", "feat/x", "--", "/bin/cat"]);
+    for to in ["tag:feat/x", "role:r/1"] {
+        let sent = c.json(&["mail", "send", to, "x", "--via", "inbox"]);
+        assert_eq!((sent.as_array().map(Vec::len), sent[0]["address"].as_str()), (Some(1), Some(to)), "{sent:#}");
+    }
 }
 
 /// B1: nothing is typed into an agent that any signal calls blocked (here

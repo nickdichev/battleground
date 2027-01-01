@@ -646,11 +646,13 @@ fn delivery_of(s: &str) -> Result<Delivery> {
 /// duplicate name is the same error here as for `read`, and mail goes to
 /// exactly one terminal.
 fn mail_target(c: &Ctx, s: &str) -> Result<(Machine, Address)> {
-    if !s.contains('/') && (s == "*" || s == "all" || s.starts_with("role:") || s.starts_with("tag:")) {
+    if s == "*" || s == "all" || s.starts_with("role:") || s.starts_with("tag:") {
         return Ok((c.machine.clone(), s.parse::<Address>().map_err(|e| anyhow!(e))?));
     }
     let a = c.resolve(s)?;
-    Ok((a.machine, Address::Terminal(a.id)))
+    // By id as typed: the id. By name: delivered by id, recorded as the name typed.
+    let to = if s == a.id { Address::Terminal(a.id) } else { Address::Named { id: a.id, name: s.into() } };
+    Ok((a.machine, to))
 }
 
 fn read_body(body: String) -> Result<String> {

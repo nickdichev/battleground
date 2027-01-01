@@ -239,6 +239,9 @@ pub struct NewCard {
 pub enum Address {
     /// One terminal (`t7`).
     Terminal(String),
+    /// One terminal, already resolved to its id, that the sender wrote as a
+    /// name: delivered by id, recorded as the name (`(to w)` for the reader).
+    Named { id: String, name: String },
     /// By `bg.name`.
     Name(String),
     Role(String),
@@ -265,7 +268,7 @@ impl std::str::FromStr for Address {
 impl std::fmt::Display for Address {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Address::Terminal(t) | Address::Name(t) => f.write_str(t),
+            Address::Terminal(t) | Address::Name(t) | Address::Named { name: t, .. } => f.write_str(t),
             Address::Role(r) => write!(f, "role:{r}"),
             Address::Tag(t) => write!(f, "tag:{t}"),
             Address::All => f.write_str("all"),
@@ -857,7 +860,7 @@ impl State {
         if !self.inner.watch {
             self.refresh().await?;
         }
-        if let Address::Terminal(id) = to {
+        if let Address::Terminal(id) | Address::Named { id, .. } = to {
             // Not there: as on a listed machine. Other errors: the mail is
             // still sent (by id it needs no listing).
             if let Err(Error::Client(hc::Error::NotFound { .. })) = self.read_unlisted(&Addr::on(on.clone(), id.clone())).await {
@@ -869,9 +872,9 @@ impl State {
         let label = |t: &TerminalInfo, k: &str| t.labels.get(k).cloned().unwrap_or_default();
         let recipients: Vec<&TerminalInfo> = terms
             .iter()
-            .filter(|t| matches!(to, Address::Terminal(_)) || Some(&t.addr) != from)
+            .filter(|t| matches!(to, Address::Terminal(_) | Address::Named { .. }) || Some(&t.addr) != from)
             .filter(|t| match to {
-                Address::Terminal(id) => &t.addr.id == id,
+                Address::Terminal(id) | Address::Named { id, .. } => &t.addr.id == id,
                 Address::Name(n) => ours(t) && (&label(t, labels::NAME) == n || t.name.as_deref() == Some(n)),
                 Address::Role(r) => ours(t) && &label(t, labels::ROLE) == r,
                 Address::Tag(g) => ours(t) && label(t, labels::TAGS).split(',').any(|x| x == g),
