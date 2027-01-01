@@ -42,7 +42,7 @@ pub fn camera_key(p: Option<&RegionKey>) -> String {
 
 pub(super) fn parse_camera(c: &Value) -> Option<Camera> {
     let (x, y, z) = (c["x"].as_f64()?, c["y"].as_f64()?, c["zoom"].as_f64()?);
-    (x.is_finite() && y.is_finite() && z.is_finite() && z > 0.).then(|| Camera { pos: gpui::point(x as f32, y as f32), zoom: (z as f32).clamp(0.05, 8.0) })
+    (x.is_finite() && y.is_finite() && z.is_finite() && z > 0.).then(|| Camera { pos: gpui::point(x as f32, y as f32), zoom: (z as f32).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM) })
 }
 
 /// The project a typed name means: exact (any case), else the first whose
