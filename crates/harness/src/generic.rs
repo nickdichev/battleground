@@ -74,7 +74,6 @@ mod tests {
         assert_eq!(out, Default::default());
         assert!(Generic.hook_settings("x").is_none());
         assert!(Generic.mail_in_hook(&MailPoint::Stop, "hi").is_none());
-        assert!(Generic.install_hooks(std::path::Path::new("/nonexistent/settings.json"), "x hook claude").is_err());
         let m = Generic.mail();
         assert!(!m.inject && !m.nudge && !m.hooks);
     }

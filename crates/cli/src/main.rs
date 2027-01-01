@@ -89,15 +89,12 @@ enum Cmd {
         #[arg(long = "env")]
         env: Vec<String>,
         /// No parent: it isn't this terminal's worker.
-        #[arg(long, conflicts_with_all = ["die_with_parent", "outlive_parent"])]
+        #[arg(long, conflicts_with = "die_with_parent")]
         no_parent: bool,
         /// End it when this terminal's program ends (a helper, such as a dev
         /// server).
-        #[arg(long, conflicts_with = "outlive_parent")]
-        die_with_parent: bool,
-        /// Keep it running when this terminal's program ends (the default).
         #[arg(long)]
-        outlive_parent: bool,
+        die_with_parent: bool,
         /// Tell the agent to act on Battleground mail its hooks hand over
         /// (Claude: a line in its system prompt). On by default for an agent
         /// that another terminal spawns, off otherwise.
@@ -733,7 +730,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     let c = Ctx::open(cli.host.as_deref(), PENDING, start)?;
     match cli.cmd {
-        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, outlive_parent: _, trust_mail, command } => {
+        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, trust_mail, command } => {
             let prompt = match prompt_file.as_deref() {
                 Some("-") => Some(read_body("-".into())?),
                 Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read {path}"))?),
@@ -1117,7 +1114,7 @@ struct SpawnSpec {
 
 /// Start a terminal through its harness: hooks and the prompt where the
 /// harness wants them, labels for Battleground, `parent` = the caller, and
-/// `--outlive-parent` unless asked not to. Returns the prompt to type, for
+/// outliving its parent unless `--die-with-parent`. Returns the prompt to type, for
 /// `--type` ([`type_prompt_in`]).
 fn spawn(c: &Ctx, s: SpawnSpec) -> Result<(Addr, Option<String>)> {
     let h = harness::for_argv(&s.argv);

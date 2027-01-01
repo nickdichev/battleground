@@ -646,7 +646,6 @@ dependencies = [
  "clap",
  "futures-lite",
  "libc",
- "serde",
  "serde_json",
 ]
 

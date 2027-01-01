@@ -19,7 +19,7 @@ answers through hc and `crates/state`:
 | How to launch | `launch(LaunchRequest) -> Launch` | Adds `--settings <hooks>`, and a trust line only if asked. Puts the prompt right after them, before the user's flags (or types it, with `type_prompt`). Saves the flags and program in `BG_CLAUDE_FLAGS` and `BG_AGENT_PROGRAM`. | Runs argv as given, the prompt as argv[1] (as `bgr spawn` always did); typed only with `type_prompt`. |
 | How to resume | `on_hook(..).resume` gives `Resume::Set{argv,cwd}` or `Clear`; `osc7577::send_in` sends it | SessionStart gives argv[0] from `BG_AGENT_PROGRAM` (default `claude`), the saved flags (our `--settings` dropped, the user's kept) and `--resume <id>`. The hook sends it to hc as **OSC 7577**. | None. hc `keep` starts a shell in the last folder. |
 | How status is learned | `Status::from_program(..)` reads hc's OSC 7501 record; `on_hook(..).status` reads hooks; `pick()` keeps the newer one and says whose it was | OSC 7501 plus hooks. | OSC 7501 only. A shell reports nothing, so it stays `unknown`. |
-| Hook installation | `hook_settings`, `install_hooks(path)`, `uninstall_hooks(path)` | Per launch with `--settings` by default. A file install is optional, at a path the caller gives. | None. |
+| Hook installation | `hook_settings` | Per launch with `--settings` by default. | None. |
 | Mail | `mail() -> MailPolicy`, `mail_in_hook`, `nudge_text`, `inject_text` | Typed delivery (inject or nudge), plus hook delivery. Hook mail is followed only with a trust line (§12), which is **off by default**. | Inbox only. Typed text would run as a shell command. (A change: the old daemon nudged any session. Codex and Pi get no wake-up until they have a harness.) |
 
 **Screen-text rules are dropped**, as the plan asks. So are the title spinner,
@@ -60,8 +60,8 @@ program (OSC 7501) and its hooks.
   2.1.333), Codex 0.172 has 7501 too, and hc never guesses.
 - **Writing hooks into `~/.claude/settings.json` by default**: rejected.
   `--settings` per launch touches nothing of the user's, and goes away with
-  the session. `install_hooks` exists for Claude sessions started outside
-  Battleground, but it only writes to the path it is given.
+  the session. (A file install for Claude sessions started outside
+  Battleground, `install_hooks`, was built and never called; removed.)
 - **Waiting for Claude to send OSC 7577 itself**: rejected. 2.1.333 has no
   `7577` anywhere in its binary. Our SessionStart hook sends it instead, which
   works today (verified below). When Claude adds it, the hook's `Resume` can
@@ -101,7 +101,7 @@ program (OSC 7501) and its hooks.
     agent only if Claude runs the hook with no shell between, and a compound
     hook command doesn't promise that. Get it from hc (`Terminal.pid` of
     `$HC_TERMINAL_ID`, the agent when it is the terminal's root, as launched
-    here) or with `osc7577::agent_pid("claude")` (walks up with `ps`; what
+    here) or with `osc7577::ancestor_pid` (walks up with `ps`; what
     Claude shows up as is unchecked).
   - Hand tests on 0.1.23 (kept terminal, emitter, then SIGTERM to the root):
 
@@ -147,11 +147,10 @@ program (OSC 7501) and its hooks.
     1 KiB at a time, and a frame with Claude's `--settings` is about 4 KiB).
     Otherwise the hook keeps `bg.restore`. Tested with a Python pty wrapper
     that drops 7577 frames (`osc7577_hc.rs`, and `cli.rs` for the label).
-    `osc7577::send` stays, unchecked, for API compatibility.
   - **The pid.** hc's `Terminal.pid` is Claude itself when `bgr spawn`
     started it; `ps -o comm=` calls it `claude` (hc's `foreground.name` is
     `.claude-wrapped`, the Nix wrapper's exec name), so
-    `osc7577::agent_pid("claude")` finds it. Linux is unchecked, and `comm`
+    `osc7577::ancestor_pid` finds it. Linux is unchecked, and `comm`
     is cut at 15 characters there. `ancestor_pid` runs `ps` from PATH, like
     the hook itself.
   - **SIGTERM is not a loss for Claude:** it catches the signal and exits

@@ -11,9 +11,6 @@
 //!   with the trust line in the system prompt (spike §12). The line is off
 //!   unless the caller asks (`LaunchRequest.trust_mail`).
 
-use std::path::Path;
-
-use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 
 use crate::{
@@ -176,53 +173,6 @@ impl Claude {
     }
 }
 
-fn read_settings(path: &Path) -> Result<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(s) if s.trim().is_empty() => Ok(json!({})),
-        Ok(s) => serde_json::from_str(&s).with_context(|| format!("{} is not JSON", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-    }
-}
-
-/// Write `v` over `path`, keeping its permissions. Refuses a symlink: the real
-/// `~/.claude/settings.json` can be a home-manager link into the Nix store,
-/// and renaming a file over it would replace the link.
-fn write_settings(path: &Path, v: &Value) -> Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let meta = std::fs::symlink_metadata(path).ok();
-    anyhow::ensure!(
-        !meta.as_ref().is_some_and(|m| m.file_type().is_symlink()),
-        "{} is a symlink (managed elsewhere?); not replacing it",
-        path.display()
-    );
-    let tmp = path.with_extension("json.bg-tmp");
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        // 0600 from the start: settings can hold secrets in `env`. A file
-        // left over from a crash (or a symlink planted there) is removed
-        // first, so the new one is ours, made with that mode.
-        match std::fs::remove_file(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).with_context(|| format!("remove {}", tmp.display())),
-            _ => {}
-        }
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.write_all((serde_json::to_string_pretty(v)? + "\n").as_bytes())?;
-    }
-    // Then the original's mode, if there was one.
-    if let Some(m) = meta {
-        std::fs::set_permissions(&tmp, m.permissions())?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))
-}
-
-fn is_ours(group: &Value) -> bool {
-    group["hooks"].as_array().is_some_and(|hs| hs.iter().any(|h| h["command"].as_str().is_some_and(|c| c.ends_with(HOOK_SUFFIX))))
-}
-
 impl Harness for Claude {
     fn name(&self) -> &'static str {
         "claude"
@@ -294,50 +244,6 @@ impl Harness for Claude {
             map.insert(event.into(), json!([group]));
         }
         Some(json!({ "hooks": map }))
-    }
-
-    fn install_hooks(&self, path: &Path, hook_command: &str) -> Result<bool> {
-        anyhow::ensure!(hook_command.ends_with(HOOK_SUFFIX), "hook command must end with {HOOK_SUFFIX:?}");
-        let mut v = read_settings(path)?;
-        let ours = self.hook_settings(hook_command).unwrap_or_default();
-        let before = v.clone();
-        let root = v.as_object_mut().context("settings are not a JSON object")?;
-        let hooks = root.entry("hooks").or_insert_with(|| json!({}));
-        let hooks = hooks.as_object_mut().context("\"hooks\" is not an object")?;
-        for (event, groups) in ours["hooks"].as_object().into_iter().flatten() {
-            let list = hooks.entry(event.clone()).or_insert_with(|| json!([]));
-            let list = list.as_array_mut().with_context(|| format!("hooks.{event} is not a list"))?;
-            // Replace an older Battleground entry (another bgr path) in place.
-            list.retain(|g| !is_ours(g));
-            list.extend(groups.as_array().into_iter().flatten().cloned());
-        }
-        if v == before {
-            return Ok(false);
-        }
-        write_settings(path, &v)?;
-        Ok(true)
-    }
-
-    fn uninstall_hooks(&self, path: &Path) -> Result<bool> {
-        if !path.exists() {
-            return Ok(false);
-        }
-        let mut v = read_settings(path)?;
-        let before = v.clone();
-        if let Some(hooks) = v.get_mut("hooks").and_then(Value::as_object_mut) {
-            for list in hooks.values_mut().filter_map(Value::as_array_mut) {
-                list.retain(|g| !is_ours(g));
-            }
-            hooks.retain(|_, list| list.as_array().is_none_or(|l| !l.is_empty()));
-            if hooks.is_empty() {
-                v.as_object_mut().map(|o| o.remove("hooks"));
-            }
-        }
-        if v == before {
-            return Ok(false);
-        }
-        write_settings(path, &v)?;
-        Ok(true)
     }
 
     fn mail(&self) -> MailPolicy {
@@ -485,72 +391,5 @@ mod tests {
         let v: Value = serde_json::from_str(&ctx_reply.stdout).unwrap();
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         assert_eq!(ctx_reply.status, None);
-    }
-
-    #[test]
-    fn installs_into_a_settings_file_and_out_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub/settings.json");
-        assert!(Claude.install_hooks(&path, "/bin/rm -rf").is_err(), "only a `... hook claude` command");
-        // A user's own file with their own hook and other settings.
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let theirs = json!({"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}});
-        std::fs::write(&path, theirs.to_string()).unwrap();
-
-        assert!(Claude.install_hooks(&path, "/old/bgr hook claude").unwrap());
-        assert!(Claude.install_hooks(&path, "/new/bgr hook claude").unwrap());
-        assert!(!Claude.install_hooks(&path, "/new/bgr hook claude").unwrap(), "idempotent");
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["model"], "opus");
-        let stop = v["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 2, "theirs plus one of ours: {stop:?}");
-        assert_eq!(stop[1]["hooks"][0]["command"], "/new/bgr hook claude");
-        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
-
-        assert!(Claude.uninstall_hooks(&path).unwrap());
-        assert!(!Claude.uninstall_hooks(&path).unwrap());
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v, theirs);
-        assert!(!Claude.uninstall_hooks(&dir.path().join("missing.json")).unwrap());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn install_keeps_the_mode_and_refuses_a_symlink() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        std::fs::write(&path, r#"{"env":{"TOKEN":"x"}}"#).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(Claude.install_hooks(&path, "/bin/bgr hook claude").unwrap());
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(Claude.uninstall_hooks(&path).unwrap());
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-
-        // A temp file left over from a crash, world-readable, with no
-        // settings file yet: the new file is still 0600.
-        let fresh = dir.path().join("fresh.json");
-        let tmp = fresh.with_extension("json.bg-tmp");
-        std::fs::write(&tmp, "stale").unwrap();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Claude.install_hooks(&fresh, "/bin/bgr hook claude").unwrap());
-        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!tmp.exists());
-        // A symlink planted at the temp path isn't followed.
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, "keep").unwrap();
-        let fresh2 = dir.path().join("fresh2.json");
-        symlink(&victim, fresh2.with_extension("json.bg-tmp")).unwrap();
-        assert!(Claude.install_hooks(&fresh2, "/bin/bgr hook claude").unwrap());
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-        assert!(!std::fs::symlink_metadata(&fresh2).unwrap().file_type().is_symlink());
-
-        let target = dir.path().join("store.json");
-        std::fs::write(&target, "{}").unwrap();
-        let link = dir.path().join("link.json");
-        symlink(&target, &link).unwrap();
-        assert!(Claude.install_hooks(&link, "/bin/bgr hook claude").is_err());
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
     }
 }

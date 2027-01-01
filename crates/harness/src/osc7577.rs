@@ -26,11 +26,10 @@
 //! exits with the hook is gone 2 s later and the resume silently never
 //! happens. `getppid()` is the agent only when the agent runs the hook with
 //! no shell in between, which a compound hook command does not guarantee.
-//! Get it with [`agent_pid`], or from hc: `Terminal.pid` of `$HC_TERMINAL_ID`
+//! Get it with [`ancestor_pid`], or from hc: `Terminal.pid` of `$HC_TERMINAL_ID`
 //! (the agent when it is the terminal's root, which is how Battleground
 //! launches it).
 
-use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -138,43 +137,8 @@ pub fn ancestor_pid(is_agent: impl Fn(&str) -> bool) -> Option<u32> {
     None
 }
 
-/// [`ancestor_pid`] for a program by file name (`"claude"`).
-pub fn agent_pid(program: &str) -> Option<u32> {
-    ancestor_pid(|comm| crate::program_name(comm) == program)
-}
-
-/// Send `resume` for process `pid` to its terminal, unchecked. Prefer
-/// [`send_in`], which makes sure the frame reaches the herdr-core terminal
-/// and not a multiplexer nested in it. A hook's stdout goes to its program,
-/// not the terminal, so this opens `/dev/tty`, else the terminal device of
-/// `pid` ([`tty_of`]).
-///
-/// Claude Code 2.1.333 runs its hooks in a session of their own, without a
-/// controlling terminal (`/dev/tty`: "Device not configured"; checked with a
-/// real Claude in T5), so for a hook the second way is the one that works:
-/// the agent's own terminal, written to as any program of the user's can.
-/// Errors when there is no token (not under herdr-core) or neither terminal
-/// can be opened.
-///
-/// **`pid` must be the agent's own process** (see the module docs), not the
-/// hook's parent: the core drops the record 2 s after its owner exits.
-pub fn send(resume: &Resume, pid: u32) -> Result<()> {
-    let token = token_from_env().context("no OSC7577_TOKEN: not in a herdr-core terminal")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let frame = encode(resume, pid, &token, now)?;
-    let open = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).open(p);
-    let mut tty = match open(std::path::Path::new("/dev/tty")) {
-        Ok(t) => t,
-        Err(e) => {
-            let dev = tty_of(pid).with_context(|| format!("open /dev/tty: {e}; and process {pid} has no terminal"))?;
-            open(&dev).with_context(|| format!("open /dev/tty: {e}; open {}", dev.display()))?
-        }
-    };
-    tty.write_all(&frame)?;
-    Ok(())
-}
-
-/// [`send`], but only into the herdr-core terminal itself, whose root
+/// Send `resume` for process `pid` to its terminal, but only into the
+/// herdr-core terminal itself, whose root
 /// process is `terminal_root` (hc's `Terminal.pid`): the device written to
 /// is `pid`'s own terminal ([`tty_of`]), and it must be the root's. When the
 /// agent runs inside tmux, screen or any terminal nested in the herdr one,

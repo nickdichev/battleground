@@ -580,13 +580,6 @@ pub fn item_path(item_id: &str) -> String {
     if item_id.starts_with("item/") { item_id.to_string() } else { format!("item/{item_id}") }
 }
 
-/// A record of a kind Battleground doesn't know, or one that didn't parse.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Unknown {
-    pub id: String,
-    pub raw: Value,
-}
-
 /// Everything a client knows about one source: the last snapshot plus the
 /// changes since.
 #[derive(Clone, Debug, Default, PartialEq)]
