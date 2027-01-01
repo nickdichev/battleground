@@ -199,6 +199,33 @@ pub enum LayoutChange {
     },
     /// A source widget's filter; `None` (or empty) takes it out.
     Filter(Option<String>),
+    /// Pin an item of a source widget (by its path) at an offset from the
+    /// widget's corner; `None` takes its pin out. Several may be queued for
+    /// one widget and are written together.
+    ItemAt {
+        path: String,
+        at: Option<(f64, f64)>,
+    },
+    /// Take out every pin of a source widget.
+    ItemsCleared,
+}
+
+impl LayoutChange {
+    /// Whether it edits `items` (applied by `ops::node_items`, in order).
+    fn is_item(&self) -> bool {
+        matches!(self, LayoutChange::ItemAt { .. } | LayoutChange::ItemsCleared)
+    }
+
+    /// Whether queueing `self` makes the earlier `old` pointless: the same
+    /// kind of change, or for pins the same path (a clear replaces all pins).
+    fn replaces(&self, old: &LayoutChange) -> bool {
+        match (self, old) {
+            (LayoutChange::ItemAt { path: a, .. }, LayoutChange::ItemAt { path: b, .. }) => a == b,
+            (LayoutChange::ItemsCleared, o) => o.is_item(),
+            (a, b) if a.is_item() || b.is_item() => false,
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
 }
 
 /// A region to make.
@@ -833,7 +860,7 @@ impl State {
     pub fn set_layout(&self, n: &NodeRef, c: LayoutChange) {
         let mut st = self.inner.lock();
         let q = st.layout.entry(n.clone()).or_default();
-        q.changes.retain(|o| std::mem::discriminant(o) != std::mem::discriminant(&c));
+        q.changes.retain(|o| !c.replaces(o));
         q.changes.push(c);
         q.since = Some(Instant::now());
     }
@@ -1527,6 +1554,8 @@ impl Inner {
                     let f: Option<String> = f.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(|f| f.chars().take(doc::MAX_FILTER).collect());
                     set.insert("filter".into(), f.map(Value::from).unwrap_or(Value::Null));
                 }
+                // Written below, all in one edit.
+                LayoutChange::ItemAt { .. } | LayoutChange::ItemsCleared => {}
             }
         }
         let key = n.key();
@@ -1536,7 +1565,16 @@ impl Inner {
             }
             self.update(&region.machine, &region.doc(), |c| ops::node_put_if_absent(c, true, &key, &set)).await?;
         }
-        self.update(&region.machine, &region.doc(), |c| Ok(ops::node_layout(c, &key, &set))).await
+        let items: Vec<LayoutChange> = changes.iter().filter(|c| c.is_item()).cloned().collect();
+        if !set.is_empty() || items.is_empty() {
+            self.update(&region.machine, &region.doc(), |c| Ok(ops::node_layout(c, &key, &set))).await?;
+        }
+        if !items.is_empty() {
+            // The time is read once, here: a retry after a conflict runs the edit again with the same one.
+            let ms = crate::engine::now_ms();
+            self.update(&region.machine, &region.doc(), |c| Ok(ops::node_items(c, &key, &items, ms))).await?;
+        }
+        Ok(())
     }
 }
 

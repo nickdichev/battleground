@@ -50,6 +50,8 @@ pub struct Layout {
     pub w: Option<f64>,
     pub h: Option<f64>,
     pub filter: Option<String>,
+    /// A source widget's pinned items, by item path: offsets from its corner.
+    pub items: std::collections::BTreeMap<String, crate::doc::ItemPin>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -332,6 +334,7 @@ pub fn build(s: &Snapshot) -> Canvas {
                 w: f.entry.w,
                 h: f.entry.h,
                 filter: f.entry.filter.clone(),
+                items: f.entry.items.clone(),
             },
             label: f.entry.label.clone(),
             placed: f.entry.placed,

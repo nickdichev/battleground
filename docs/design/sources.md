@@ -406,7 +406,11 @@ and their items move is in
 
 ## Widgets as containers
 
-**Proposed** (2027-01-01; nothing here is built). The owner's complaint:
+**Proposed** (2027-01-01). **Built so far:** step 2 of
+[the plan](../plans/widget-containers.md), the `items` pins in the state
+crate (`Entry::items`, `LayoutChange::ItemAt` and `ItemsCleared`,
+`Layout::items`; see [state-layer.md](../architecture/state-layer.md)).
+Nothing else here is built: the app does not read or write pins yet. The owner's complaint:
 everything in a widget feels outside the node, pane and terminal system.
 It can't be grabbed, lassoed or reorganized like the rest of the canvas.
 

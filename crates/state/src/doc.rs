@@ -173,10 +173,43 @@ pub struct Entry {
     pub h: Option<f64>,
     /// A source widget's filter (untrusted text); `None`: everything.
     pub filter: Option<String>,
+    /// A source widget's pinned items, by item path: where each one sits,
+    /// as an offset from the widget's corner. At most [`MAX_ITEMS`].
+    pub items: BTreeMap<String, ItemPin>,
+}
+
+/// Where a widget keeps one item (`items/<path>` on its entry).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ItemPin {
+    pub x: f64,
+    pub y: f64,
+    /// When it was pinned (ms); the oldest goes first past the limit.
+    pub at: u64,
 }
 
 /// The longest widget filter kept.
 pub const MAX_FILTER: usize = 200;
+
+/// The most pins a widget keeps.
+pub const MAX_ITEMS: usize = 200;
+
+/// The longest item path kept.
+pub const MAX_ITEM_PATH: usize = 512;
+
+/// Whether an item path can be a key in `items`: not empty, not too long,
+/// and no empty segment (`a//b`, `/a`, `a/`).
+pub fn valid_item_path(p: &str) -> bool {
+    !p.is_empty() && p.len() <= MAX_ITEM_PATH && p.split('/').all(|s| !s.is_empty())
+}
+
+impl ItemPin {
+    /// `None` when unusable: not an object, a missing or non-finite `x` or
+    /// `y`, or an `at` that isn't an integer in [0, 2^53].
+    pub fn parse(v: &Value) -> Option<ItemPin> {
+        let o = v.as_object()?;
+        Some(ItemPin { x: clamp_pos(num(o.get("x")?)?), y: clamp_pos(num(o.get("y")?)?), at: o.get("at")?.as_u64().filter(|&a| a <= MAX_STAMP)? })
+    }
+}
 
 impl Entry {
     /// `None` when unusable: a known field of the wrong type, a
@@ -206,6 +239,16 @@ impl Entry {
             w: field(o, "w", |v| num(v).map(|n| n.clamp(1.0, MAX_SIZE)))?,
             h: field(o, "h", |v| num(v).map(|n| n.clamp(1.0, MAX_SIZE)))?,
             filter: field(o, "filter", |v| v.as_str().map(|s| s.chars().take(MAX_FILTER).collect()))?,
+            // Not `field`: a bad `items`, or a bad pin in it, costs only the pins.
+            items: o
+                .get("items")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| valid_item_path(k))
+                .filter_map(|(k, v)| Some((k.clone(), ItemPin::parse(v)?)))
+                .take(MAX_ITEMS)
+                .collect(),
         })
     }
 }
@@ -455,6 +498,23 @@ mod tests {
         assert_eq!((w.w, w.h, w.filter.map(|f| f.len())), (Some(900.0), Some(1.0), Some(MAX_FILTER)));
         assert_eq!(Entry::parse(&json!({"placed": 1, "w": "wide"})), None);
         assert_eq!(Entry::parse(&json!({"placed": 1, "filter": 3})), None);
+        // Pins: a bad one is skipped, the rest kept; positions clamped.
+        let e = Entry::parse(&json!({"placed": 1, "items": {
+            "agent/a": {"x": 5, "y": -6.5, "at": 9, "later": 1},
+            "agent/far": {"x": 1e99, "y": 0, "at": 1},
+            "agent/noat": {"x": 1, "y": 1},
+            "agent/str": {"x": "1", "y": 1, "at": 1},
+            "agent//b": {"x": 1, "y": 1, "at": 1},
+            "agent/null": null}}))
+        .unwrap();
+        assert_eq!(e.items.keys().collect::<Vec<_>>(), ["agent/a", "agent/far"]);
+        assert_eq!(e.items["agent/a"], ItemPin { x: 5.0, y: -6.5, at: 9 });
+        assert_eq!(e.items["agent/far"].x, MAX_POS);
+        // Not an object: no pins, and the entry is still usable.
+        assert!(Entry::parse(&json!({"placed": 1, "items": [1]})).unwrap().items.is_empty());
+        // At most 200.
+        let many: Map<String, Value> = (0..250).map(|i| (format!("a/{i:03}"), json!({"x": 0, "y": 0, "at": i}))).collect();
+        assert_eq!(Entry::parse(&json!({"placed": 1, "items": many})).unwrap().items.len(), MAX_ITEMS);
         for bad in [
             json!({"x": 1, "placed": 1}),
             json!({"x": "1", "y": 1, "placed": 1}),
