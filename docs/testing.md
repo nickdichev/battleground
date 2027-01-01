@@ -1,0 +1,401 @@
+# Testing
+
+What the test suite covers today, how to run it, the rules its tests follow,
+and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
+`1c8733f` with herdr-core 0.1.23.
+
+## Where it stands
+
+- **Green and stable**: 349 tests passed, 0 failed, 3 ignored, in 3 min 48 s
+  for `cargo test --workspace`. The five slowest binaries passed a second
+  time with near-identical times.
+- **Strong where the product is riskiest for agents**: `bgr` end to end, the
+  mail and typing rules, machines that freeze, slow down or vanish. These
+  tests use real herdr-core processes in temp directories.
+- **Absent where the product is biggest**: the gpui app. No test builds a
+  `CanvasView`. `src/canvas.rs`, `sync.rs`, `fleet.rs`, `fleetviz.rs`,
+  `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
+- **Nothing runs it automatically.** No CI; the Nix build sets
+  `doCheck = false`; and every herdr-core test passes silently when `hc` is
+  not installed.
+
+## Three layers
+
+1. **Unit tests beside the code** (`#[cfg(test)] mod tests` in `src/` files)
+   check pure logic: layout maths, attention rules, document operations,
+   config parsing, hook payloads. They can reach private functions and need
+   no core.
+2. **Integration tests** in `crates/*/tests/` run the real `bgr` binary and
+   the real client libraries against real, isolated herdr-core processes, and
+   against the in-process fake source server. Each file there is its own
+   program and sees only the crate's public API.
+3. **Screenshot scenes** (`--features screenshot`) drive the real app
+   through 49 scripted scenes and save PNGs. They are not tests: nothing
+   asserts and nothing compares the PNGs.
+
+| Test binary | Tests | Time | Needs |
+|---|---|---|---|
+| App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | `/bin/zsh`, a pty |
+| `crates/cli` unit | 9 | 0.0 s | |
+| `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
+| `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
+| `crates/config` unit | 17 | 0.1 s | |
+| `crates/harness` unit | 22 | 0.0 s | |
+| `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
+| `crates/hcclient` unit | 16 | 0.0 s | |
+| `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
+| `crates/source` unit | 25 | 0.0 s | |
+| `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
+| `crates/state` unit | 55 | 0.0 s | |
+| `crates/state/tests/local.rs` | 17 | 15.7 s | hc |
+| `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
+| `crates/state/tests/frozen.rs` | 4 | 41.7 s | hc, three cores |
+| `crates/transport` unit, `tests/connect.rs` | 12, 13 | 3.4 s, 2.5 s | `/bin/sh`; hc for 1 |
+| Legacy (`daemon`, `hc`, `proto`) | 18 | about 8 s | zsh; hc |
+
+Cargo runs test binaries one after another, so the wall time is about the
+sum of each binary's slowest test. The slow ones are slow by design: they
+wait out herdr-core's own timers (its 3 s listing wait, 2 s exit grace) or
+add real delay to a line. The slowest is
+`a_machine_too_slow_to_be_listed_is_said_so` at 93 s.
+
+## Running
+
+Set up the shell as in [development.md](development.md). `cargo test`
+isolates itself from the real core.
+
+| Purpose | Command |
+|---|---|
+| Fast loop, no core | `cargo test --workspace --lib --bins` (unit tests only, a few seconds) |
+| One crate | `cargo test -p battleground-state` |
+| One integration file | `cargo test -p battleground-cli --test cli` |
+| One test | `cargo test -p battleground-cli --test cli mail_addressing` |
+| Everything | `cargo test --workspace` (about 4 minutes) |
+| Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
+| Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
+| Scenes still compile | `cargo check -p battleground --features screenshot` |
+
+The usual loop: unit tests, then the one integration file for the crate you
+changed, then everything before a pull request.
+
+## How a herdr-core test is wired
+
+```mermaid
+flowchart LR
+  t["#[test] fn"] -- "Command + isolated env" --> bgr["target/debug/bgr (CARGO_BIN_EXE_bgr)"]
+  bgr -- "hc connect" --> hc["herdr-core, started on first use"]
+  subgraph D["/tmp/bgcli-TAG-XXXXXX (removed on drop)"]
+    cfg["config.kdl: agent = a stand-in script"]
+    sock["hc.sock"]
+    st["state/"]
+  end
+  hc --- sock
+  hc --> pty["terminals: /bin/cat, sh scripts, a stand-in 'claude'"]
+  t -- "second core + via script" --> hcb["isolated core 'b'"]
+  t -. "SIGSTOP / SIGKILL the via script" .-> hcb
+```
+
+- `Core::new` makes a temp directory under `/tmp` and writes a config whose
+  default agent is a stand-in script.
+- `Core::isolate` sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION`,
+  `HC_SOCKET`, `PATH` and `SHELL`, and removes `HC_TERMINAL_SOCKET`,
+  `HC_TERMINAL_ID` and the `BG_*` variables.
+- A "remote machine" is a second core on the same computer, joined with
+  `hc machine add --via SCRIPT`. The script records its pid, so a test can
+  freeze the line (`SIGSTOP`) or cut it (`SIGKILL`). A slow machine is the
+  same script behind a Python relay that delays every chunk.
+- `Drop` thaws the line, stops the core and removes the directory.
+
+The recipe lives in `crates/cli/tests/cli.rs` and
+`crates/state/tests/common/mod.rs`, and again in four other test files.
+
+## Rules for tests
+
+- **Never the real core.** Every core a test uses is one it started in its
+  own temp directory.
+- **Never the real Claude Code, never an installed `bgr`.** Terminals get the
+  user's login `PATH`, so tests run stand-ins by absolute path. A program
+  counts as Claude when its file name is `claude`; tests make a script with
+  that name.
+- **Keep socket paths short.** A unix socket path is limited to about 103
+  bytes on macOS. Make temp directories under `/tmp`, not `$TMPDIR`.
+- **Poll with a deadline; do not sleep to wait for something to happen**
+  (`wait_for`, `until`, `within`, `expect`). A fixed sleep is right only to
+  prove that something did *not* happen.
+- **Test names are sentences**: `a_hook_does_not_start_a_stopped_core`.
+- **Unit tests go beside the code.** A test that needs a core goes in
+  `crates/X/tests/`.
+- **Do not change or assert the process-wide color scheme in an app test**
+  unless it is the one test that already does; results would depend on test
+  order.
+- **A skipped test is not a passed test.** `need_hc!()` prints `skipped:` and
+  returns, and Rust hides the output of passing tests. If `hc`, `python3` or
+  `script` is missing, say so in your report.
+
+Two "tests" are helpers that re-run the test binary as a child
+(`helper_client` in `connect.rs`, `helper` in `osc7577_hc.rs`); they return
+at once on their own.
+
+`BGR_TEST_HOLD=FILE` makes a debug-build `bgr` pause before a write until the
+file is removed. It exists for the tests and is compiled out of release
+builds.
+
+## What is deliberately not tested
+
+Real ssh, real iroh, a real remote machine, the real Claude Code, and the
+real fleet, desk and deploy services. "Remote" always means two cores on one
+computer.
+
+## What is missing
+
+| Gap | Detail |
+|---|---|
+| Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` |
+| No automation | No CI, no flake check |
+| A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
+| Scenes are not compiled by any routine check | They sit behind a feature |
+| Six copies of the isolation recipe | They already differ in which variables they remove |
+| The app | Key routing, drag and drop, the minimap, quit-after-writes, reconnect, how state becomes nodes |
+| Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
+| Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
+| `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
+| Config | `parse` is tested on strings; `path()` and `load()` are not tested |
+| Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
+| The hc version | Tests depend on 0.1.23's timings; none prints or checks the version |
+
+## The plan
+
+Ranked by value for the cost. Three references were studied for it.
+
+**Ghostty** ([ghostty-org/ghostty](https://github.com/ghostty-org/ghostty)),
+whose VT core this app embeds:
+
+- Tests sit at the bottom of the file they test; thousands in
+  `src/terminal/`.
+- Terminal tests feed bytes and compare a plain-text dump of the screen.
+- AFL++ fuzz targets for the parsers, with a committed corpus and a
+  crash-replay script; CI builds the fuzzers but does not fuzz.
+- Whole-screenshot comparison tests were removed in 2026; pixel goldens
+  remain only for sprite glyphs.
+- Committed goldens for the C API, with the rule "never update the goldens
+  to get past a failure".
+- One required CI job that depends on all the others; a path filter that
+  skips CI for non-code changes.
+- An `AGENTS.md` that gives the test command and says to prefer a filter
+  because the full suite is slow; more `AGENTS.md` files in subdirectories.
+
+**Rex** is Superlogical's terminal multiplexer built on libghostty. Its code
+is closed and there is no written account of how it is tested. What exists is
+what Mitchell Hashimoto has said and written, mainly in
+[The Peterman Pod, episode 79](https://www.developing.dev/p/e079-mitchell-hashimoto)
+(2026-12-14) and on [his blog](https://mitchellh.com/writing). The points
+below are paraphrased from those through a summarizing tool; check them
+against the source before quoting.
+
+About Rex:
+
+- **Differential testing against reference terminals.** Rex's agent-written
+  bindings to libghostty are checked by running the same input through
+  Ghostty itself and about a dozen other terminals and comparing. Bugs found
+  this way were mostly in the references, and were fixed upstream.
+- **Review depth follows verifiability.** The core is read in full by a
+  person; code whose output a suite can check is left to agents.
+- **Small tasks, and a second, adversarial review** by another agent after
+  the first is accepted.
+- **Bug reports are reproduced from first principles**, not trusted as
+  written.
+- **Benchmarks run on an idle machine.**
+- **Scale runs**: thousands of live terminals against one server, with
+  memory and responsiveness budgets.
+
+About Ghostty and in general:
+
+- **Fault injection for error paths**
+  ([tripwire](https://mitchellh.com/writing/tripwire)): named failure points
+  force cleanup code to run under a leak-detecting allocator.
+- **Leak checking on every commit**, and a regression test with every fix.
+- **A committed baseline for the public interface**, enforced in CI.
+- **Harness engineering**
+  ([post](https://mitchellh.com/writing/my-ai-adoption-journey)): give the
+  agent fast, reliable tools that tell it when it is wrong, such as filtered
+  test runs and a screenshot script; add a line to `AGENTS.md` each time an
+  agent makes a mistake worth preventing.
+
+The open project
+[shuv1337/rex-rune](https://github.com/shuv1337/rex-rune), an unofficial Rust
+client for Rex with a stack close to this one, was also read:
+
+- Headless UI tests build the workspace, inject a model as JSON and assert
+  on the commands the UI sends out.
+- An in-process mock server on `127.0.0.1:0`; probes against a real server
+  are opt-in.
+- Written rules for determinism (bundled fonts, timers moved by hand, no
+  sleeps and no retries) and for fixtures (a test owns the files it writes; a
+  budget for socket path length).
+- Rendered captures fail on a blank frame and measure ink bounds instead of
+  diffing whole images.
+
+What transfers here beyond the numbered plan below: a regression test with
+every bug fix; a scale test (N live terminals against one isolated core, with
+budgets); fault injection on the write engine's error paths, asserting no
+leaked processes or sockets; and differential tests of this app's frame
+building against Ghostty's own text dump for the same bytes.
+
+The claims about all three were gathered by research agents and have not
+been re-checked line by line.
+
+### 1. Make the suite run, and make skips fail (half a day)
+
+- `need_hc!` panics when `BG_REQUIRE_HC=1`. Put herdr-core in `devenv.nix`.
+- A `just test` recipe that sets the isolation variables.
+- CI, wherever it runs: clippy with `-D warnings` on all targets and
+  features; `cargo check -p battleground --features screenshot`; the tests
+  with `BG_REQUIRE_HC=1`.
+- A Linux job: `nix build .#bgr` and the tests of the crates that do not need
+  gpui. The README says `bgr` supports Linux; nothing checks it.
+
+### 2. One shared test kit (half a day)
+
+A `crates/testkit` crate (`publish = false`, a dev-dependency only) holding
+`Root`, `Core`, `Pair`, `via`, `slow_via`, `within` and `until`, with one
+`isolate()` that removes every `HC_*`, `BG_*` and `OSC7577_TOKEN` variable
+and checks the socket path is under 100 bytes. This is the code that keeps
+tests away from the real core; it should exist once.
+
+### 3. Golden tests for `bgr`'s output (one day)
+
+A golden (snapshot) test keeps the expected output as a file in git; the
+test fails on any difference and a reviewer approves changes. With the
+`insta` crate in `crates/cli/tests/golden.rs`:
+
+```rust
+#[test]
+fn list_json_shape() {
+    let c = Core::new("gold", need_hc!());
+    c.spawn(&["--name", "w1", "--role", "worker", "--", "/bin/cat"]);
+    insta::assert_json_snapshot!(c.json(&["list"]), {
+        "[].id" => "[id]", "[].pwd" => "[pwd]", "[].attention.since_ms" => "[ms]",
+    });
+}
+```
+
+One snapshot each for `list`, `list -H`, `whoami`, `region list`,
+`card list`, `mail read --json`, `mail send`, `wait`, `source list`, every
+error line with its exit code, and `bgr guide` and `--help`. This output is
+the contract agents parse. Rule to adopt with it: never update a golden to
+get past a failure; say in the pull request why it changed.
+
+### 4. A headless harness for the app (three to five days; the largest gap)
+
+gpui 0.3.0 ships what is needed behind the `test-support` feature the
+screenshot build already turns on: `TestAppContext`, `VisualTestContext`,
+`simulate_keystrokes`, `simulate_event`, `run_until_parked` and a clock the
+test moves by hand.
+
+1. Add gpui with `test-support` under `[dev-dependencies]`.
+2. Give `CanvasView` a constructor that takes its backend instead of
+   connecting: no core, a `StaticSource` for fleet data, a fake terminal fed
+   with bytes.
+3. Tests in `src/canvas/tests.rs`:
+
+```rust
+#[gpui::test]
+fn alt_l_moves_the_keys_to_the_right_neighbour(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, cx| CanvasView::for_test(two_by_two(), cx));
+    cx.simulate_keystrokes("alt-l");
+    view.read_with(cx, |v, _| assert_eq!(v.focused_name().as_deref(), Some("top-right")));
+}
+```
+
+Then port the scenes: a scene is already a script of steps, and each step
+becomes a test that asserts on view state instead of saving a PNG. Start
+with `nav`, `newfocus`, `splits`, `sideorder`, `sidefold`, `quitslow`. This
+also moves 2,000 lines out of `src/canvas.rs`. A cheaper first step in the
+same direction: more pure decision functions with table tests (the hold
+decision in `sync_node`, `save_layout`'s diff, and a test that fails when
+`PaneState` and `swap_pane` disagree).
+
+### 5. Golden tests for terminal rendering (two days)
+
+Do not re-test Ghostty's parser; test this app's layer, from
+`TerminalSession::feed` to `frame()`. It needs a constructor without a pty
+(today every terminal test spawns a shell) and a `dump(frame) -> String`
+that prints the rows, then the style runs, cursor and selection:
+
+```rust
+#[test]
+fn sgr_attributes() {
+    let mut s = TerminalSession::offline(40, 5);
+    s.feed(b"\x1b[1mbold\x1b[0m \x1b[4munder\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m");
+    insta::assert_snapshot!(dump(&s.frame()));
+}
+```
+
+Cases: every SGR attribute, 256 and true color, wide and combining
+characters, wrap then resize, the alternate screen, scrollback, selection
+across a wrap, cursor shapes, a Kitty image at an offset. This would have
+shown that only bold and inverse are drawn. Pixel goldens are a later,
+optional step for three or four scenes; Ghostty removing its
+whole-screenshot tests is a warning about their upkeep.
+
+### 6. Property tests and fuzzing for parsers and wire formats (one to two days)
+
+A property test generates many random inputs and checks a rule that must
+always hold. `proptest` is already in the dependency tree.
+
+| Target | Rule |
+|---|---|
+| `hcclient/src/frame.rs` | Any bytes give a frame, "need more" or an error; never a panic. Encode then read is the identity. Splitting at any byte gives the same frames |
+| `source/src/frame.rs` | `decode` never panics; round trip |
+| `harness/src/osc7577.rs` | `decode` never panics; a wrong token, an old time or one flipped bit is refused |
+| `state/src/labels.rs` | Parse of a written label gives it back; never panics, including on huge numbers |
+| `Addr::parse`, `NodeRef::parse`, `source::addr::parse`, terminal ids | Round trip; never panics; ids with letters are ids |
+| `state/src/doc.rs` | Any JSON parses without panic; unknown fields survive a write |
+| `config::parse` | Any text gives a `Config` and a list of problems |
+| `state::clean`, `out::clean_text` | Output holds no control or bidi character; cleaning twice equals cleaning once |
+| `state/src/ops.rs` | Random sequences of operations keep every node in exactly one region; every operation applied twice equals once |
+| `state/src/attention.rs` | Random trees of terminals: a blocked terminal always holds typing; no input panics |
+
+Two of these would have caught bugs from the scan: the label overflow and
+the letter ids. Fuzzing proper (`cargo fuzz` targets for the frame readers
+and `config::parse`) can come later, built in CI and run by hand.
+
+### 7. Fakes beside the real services (two days, optional)
+
+- Keep the real-core tests: they found behavior a fake would have hidden.
+- A contract test, `crates/hcclient/tests/hc_facts.rs`, that asserts the
+  facts table in `docs/design/state.md` and prints the hc version. When hc
+  is upgraded it says what changed before sixty other tests fail in
+  confusing ways.
+- A scripted fake core for `hcclient` only, for error paths the real hc
+  cannot produce on demand: a malformed reply, an unknown event, a late
+  reply.
+- For sources: a recorded session from each real service, replayed over the
+  command transport as a test.
+
+### 8. Speed (half a day)
+
+- `cargo nextest` runs test binaries in parallel, so wall time becomes about
+  the slowest test (93 s) instead of the sum (228 s), and it kills hung
+  tests.
+- Split the 93 s test into three.
+- Mark tests over 30 s as a slow set so the inner loop stays under 20 s.
+- Give the "must be fast" limits a multiplier from an environment variable
+  for CI. Do not shorten the waits that prove a negative.
+
+### 9. Benchmarks (half a day)
+
+`bench_frame` and `BG_STRESS` exist. Add a `just bench` recipe and record
+its numbers in the pull request when `src/terminal.rs` or the paint path
+changes. No CI gate: shared runners are too noisy.
+
+### What CI should run
+
+| Job | Runner | Commands | Blocks merge |
+|---|---|---|---|
+| lint | macOS | `cargo clippy --workspace --all-targets --all-features -- -D warnings` (and `cargo fmt --check` once a format is committed) | yes |
+| test | macOS | `BG_REQUIRE_HC=1 cargo nextest run --workspace`; `cargo test --doc --workspace` | yes |
+| scenes compile | macOS | `cargo check -p battleground --features screenshot` | yes |
+| linux | Linux | `nix build .#bgr`; tests for the non-gpui crates | yes |
+| package | macOS | `nix build .#battleground` | on main only |
+| slow and ignored | macOS, nightly | `cargo nextest run --workspace --run-ignored all` | no |

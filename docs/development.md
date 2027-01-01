@@ -1,0 +1,173 @@
+# Development
+
+How to build, run and check Battleground. For how the code is put together
+see [architecture/](architecture/README.md); for the tests see
+[testing.md](testing.md).
+
+## The dev shell
+
+The dev shell is [devenv](https://devenv.sh): `devenv shell`, or direnv. It
+provides Rust 1.100.1 (rustc, cargo, clippy, rustfmt, rust-analyzer), Zig
+0.17, python3 and the macOS SDK.
+
+It does **not** provide herdr-core. `hc` and `herdr-core` come from the
+user's own profile and must be on `PATH` (or named by `BG_HC`) to run the
+app, `bgr` or the integration tests. The minimum version is 0.1.23
+(`MIN_VERSION` in `crates/hcclient/src/client.rs`).
+
+### From an agent's shell
+
+`devenv` and `cargo` are not on `PATH` in a coding agent's shell. Source the
+cached shell in bash:
+
+```sh
+bash -c 'PS1= source .devenv/shell-*.sh
+export PATH=$PATH:/etc/profiles/per-user/nick/bin:/usr/bin   # hc; libtool for libghostty
+cargo build -p battleground-cli'
+```
+
+In a worktree, source the primary checkout's `.devenv/shell-*.sh` and `cd`
+into the worktree (see `.claude/skills/managing-worktree/SKILL.md`).
+
+## The isolation rule
+
+**Never let a test run, the app, `bgr` or `hc` started by hand reach the
+user's real herdr-core.**
+
+Why this is easy to get wrong: herdr-core sets `HC_TERMINAL_SOCKET` in every
+terminal it runs. Anything started from such a terminal inherits it, and
+`crates/transport` passes it on to `hc connect` as `HC_SOCKET`. A socket path
+beats `HC_SESSION` and `XDG_STATE_HOME`, and it beats an `HC_SOCKET` you set
+yourself. Coding agents run inside the user's herdr terminals, so this is the
+default for them. On 2026-12-29 a screenshot run reached the real core this
+way and left stray terminals and a region there.
+
+Before running anything by hand:
+
+```sh
+D=$(mktemp -d /tmp/bg-XXXXXX)            # keep it short: unix socket paths are limited to about 104 bytes
+mkdir -p $D/config/battleground && : > $D/config/battleground/config.kdl
+unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN
+export XDG_STATE_HOME=$D/state XDG_CONFIG_HOME=$D/config HC_SESSION=bg-$$ HC_SOCKET=$D/hc.sock
+# start the isolated core, check its socket is under $D, then run
+# …
+hc server stop                            # with the same environment, when done
+```
+
+`cargo test` is safe without this: every integration test builds its own
+isolated core and overrides the environment itself (`Core::isolate` in
+`crates/cli/tests/cli.rs`, `crates/state/tests/common/mod.rs`). The app and
+`bgr` run by hand are not.
+
+Read-only `bgr` commands are safe on the real core: `guide`, `--help`,
+`list`, `whoami`, `read`, `mail read --peek`, `config path|check|default`,
+`source list`, `region list`, `card list`.
+
+## Build
+
+```sh
+cargo build -p battleground-cli      # ./target/debug/bgr; no Zig, no gpui, builds on Linux
+cargo build                          # the root package: the app (aarch64-darwin only)
+cargo build --workspace              # everything, including the four legacy crates (tokio, iroh)
+```
+
+What the app build needs: Zig 0.17 (libghostty-vt builds from source), and on
+macOS `libtool` and `nmedit`. The dev shell supplies `nmedit`; `libtool` is
+`/usr/bin/libtool`.
+
+**A dev build runs a debug-mode terminal core.** libghostty's build script
+picks Zig `Debug` under cargo's dev profile, which runs integrity checks on
+every scroll. Render and scroll speed under `cargo run` is not the installed
+app's. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` overrides it (one libghostty
+rebuild).
+
+## Run
+
+Isolate first (above).
+
+```sh
+cargo run                            # the app; needs hc on PATH, retries every 3 s without it
+BG_NO_DAEMON=1 cargo run             # the app with one local shell and no herdr-core
+./target/debug/bgr guide
+```
+
+### Screenshots
+
+```sh
+BG_SHOT_DIR=out BG_SHOT_SCENE=<scene> cargo run --features screenshot
+```
+
+Scenes are the arms of `scene_step` in `src/canvas.rs`. Each run saves
+`<dir>/<scene>-<step>-<name>.png` and quits. Scenes create and delete real
+projects, terminals and cards, and nothing in the code checks the core is an
+isolated one, so the isolation rule matters most here.
+
+`BG_STRESS=24 BG_SHOT_DIR=/tmp/s cargo run --release --features screenshot`
+prints frame timing for 24 busy local terminals.
+
+### Which `bgr`
+
+There are usually two: the installed one on `PATH` (a Nix build, possibly
+older than `main`) and `./target/debug/bgr`. Agents get the installed one,
+and their hooks call whichever `bgr` spawned them, by absolute path, for as
+long as they live. Spawn real agents with the installed `bgr`; use the dev
+build against an isolated core.
+
+## Check
+
+Nothing is enforced today: there is no CI, no flake `checks` and no
+pre-commit hook. Run these by hand before a pull request.
+
+```sh
+cargo clippy --workspace --all-targets
+cargo clippy -p battleground --features screenshot    # the feature compiles different code
+cargo test --workspace                                # see testing.md
+```
+
+**Do not run `cargo fmt`.** There is no `rustfmt.toml` and the code is not
+written to rustfmt's defaults: `cargo fmt` rewrites every file (about 3,100
+hunks). Match the surrounding style by hand.
+
+Integration tests **skip and pass** when `hc` (or for some, `python3` or
+`script`) is missing. A green run does not prove they ran; look for
+`skipped:` lines in the output.
+
+## Pins that move together
+
+| What | Where |
+|---|---|
+| Rust version | `devenv.nix` and `flake.nix` |
+| nixpkgs and rust-overlay revisions | `flake.nix` and `devenv.lock` |
+| libghostty-rs git revision | `Cargo.toml` and `crates/daemon/Cargo.toml` |
+| Ghostty commit | the `ghostty` input in `flake.nix` and `GHOSTTY_COMMIT` in libghostty-rs's `build.rs` |
+| Package version `0.0.1` | every `Cargo.toml` and `flake.nix` |
+
+A mismatch in the Ghostty commit breaks only the Nix build, because the
+sandboxed build cannot fetch.
+
+## The Nix build
+
+`flake.nix` builds packages only (no `checks`, `devShells` or `formatter`),
+with crane:
+
+- Dependencies build in one derivation and the workspace crates in a second.
+- `nix build .#bgr` is `cargo build --locked -p battleground-cli`, on Linux
+  and macOS.
+- `nix build .#battleground` builds the app and `bgr` together, then a
+  `Battleground.app` bundle with `Info.plist` and the compiled
+  `nix/launcher.c`. aarch64-darwin only.
+- Tests never run in Nix (`doCheck = false`): they need a running herdr-core.
+- The flake patches `gpui_platform_apple`'s build script with
+  `substituteInPlace --replace-fail`. A gpui upgrade that changes that line
+  fails the Nix build loudly.
+
+`just publish` builds the default package and pushes it, with its compiled
+dependencies, to the private niks3 cache. `just push` pushes the installed
+build as it is.
+
+## Worktrees
+
+Parallel work uses Worktrunk (`wt`); the project skill is
+`.claude/skills/managing-worktree/SKILL.md`. A new worktree gets a
+copy-on-write clone of `target/`, so its first build recompiles only the
+`battleground-*` crates.

@@ -1,0 +1,313 @@
+# The state layer (`crates/transport`, `crates/hcclient`, `crates/state`)
+
+Battleground keeps no state of its own. Three crates store everything in
+herdr-core:
+
+- `transport` starts `hc connect` as a child process and hands back its
+  stdin/stdout as a byte stream.
+- `hcclient` speaks herdr-core's JSON-RPC over that stream.
+- `state` turns documents and labels into a typed API (`State`) that the app
+  and `bgr` both use.
+
+`docs/design/state.md` has the full reasoning and the facts measured against
+hc 0.1.23. This page is the map.
+
+## herdr-core, as this code sees it
+
+- One server per (machine, session). `hc connect` bridges stdio to its unix
+  socket and starts the server if it is stopped.
+- **Terminals**: ids that are never reused; a record with `argv`, `cwd`,
+  `pid`, `labels`, `status` (reported by the program with OSC 7501),
+  `foreground`, `parent`, `turn`, `keep`.
+- **Documents**: a name (1–32 of `a-z 0-9 - _ .`), a JSON value up to 1 MiB,
+  and a version. `doc.set` succeeds only at the version you read, else
+  `conflict`. Writing `null` deletes the value but bumps the version. There
+  is no way to list documents, so Battleground keeps an index.
+- **Labels**: merged per key, last writer wins, no compare-and-swap. An empty
+  value removes the key.
+- **Events**: `events.subscribe` with a filter; a `doc` event carries only
+  the name and version.
+- **Machines**: `machine.add`, `machine.list`, and `on: "box"` forwarding.
+- **No permissions**: anything that can reach a core's socket can write any
+  document and label on it.
+
+The minimum supported version is `MIN_VERSION` in
+`crates/hcclient/src/client.rs` (0.1.23). Method names, error kinds, the 3 s
+listing wait and the link-lost banner text are observed behavior of that
+version, not a published contract.
+
+## Picture
+
+```mermaid
+flowchart TB
+  subgraph proc["App process (or one bgr run)"]
+    UI["caller: gpui (app) or block_on (bgr)"]
+    W["thread bg-state-watch (app only)"]
+    ST["State / Inner: cache of documents and terminals"]
+    SUP["thread hcclient-supervisor: poll machines, probe, reconnect"]
+    CONN["thread hcclient-conn-N: read frames, route, write"]
+    TR["threads bg-transport-wait / -err"]
+  end
+  DOG["sh watchdog: kills the group if we die"]
+  HCC["child: hc connect (own session and process group)"]
+  LC[("local herdr-core")]
+  RC[("box's herdr-core")]
+  UI --> ST
+  W --> ST
+  ST --> CONN
+  SUP --> CONN
+  CONN <-->|"stdin/stdout, framed"| HCC
+  TR -.-> HCC
+  DOG -.-> HCC
+  HCC <-->|unix socket| LC
+  LC <-->|"ssh, owned by hc"| RC
+  W -->|Change events| UI
+```
+
+## `transport`
+
+Only the `local` transport is used in production (`Options::local` in the app
+and `bgr`). `ssh`, `iroh`, `command` and external `battleground-net-*`
+transports are built and tested but have no caller: reaching other machines
+became hc's job.
+
+`Local::launch` decides three things:
+
+1. **The binary**: `$BG_HC`, else `herdr-core` beside our executable or on
+   `PATH`, else `hc`.
+2. **Environment scrubbing**: variables that describe the terminal we were
+   launched from (`HERDR_*`, `GHOSTTY_*`, `KITTY_*`, `TMUX*`, …) are removed,
+   because `hc connect` may start the core and its terminals would inherit
+   them.
+3. **Which core**: if `HC_TERMINAL_SOCKET` is set, it is passed on as
+   `HC_SOCKET`. So a program inside an hc terminal talks to the core that
+   owns that terminal. **This beats an `HC_SOCKET` you set by hand, and
+   `HC_SESSION` and `XDG_STATE_HOME` too.** See the isolation rule in
+   [../development.md](../development.md).
+
+`process::spawn` is the careful part:
+
+- The child runs in its own session and process group.
+- A small `sh` **watchdog** holds the read end of a pipe whose write end only
+  we hold. If our process dies in any way, even `kill -9`, the pipe closes
+  and the watchdog kills the group. Rust cannot run cleanup on SIGKILL; this
+  is the only way to guarantee no orphaned `hc connect`.
+- Between `fork` and `exec` the code must not allocate memory, which is why a
+  pid is formatted by hand there.
+- The connection lives while any `Reader`, `Writer` or `Handle` is alive.
+  Dropping the last one stops the child.
+
+## `hcclient`
+
+| File | Job |
+|---|---|
+| `client.rs` | The public `Client` and `Options`: `connect`, `list`, `create`, `kill`, `label`, `read`, `send_text`, `attach`, `doc_get`, `doc_set`, `subscribe`, `machines`, `exec` |
+| `conn.rs` | The connection: shared state behind one `Mutex`, the conn thread, the supervisor, probes |
+| `frame.rs` | Framed mode: a 9-byte header `channel u32 LE, kind u8, len u32 LE`; kinds DATA, CREDIT, CLOSE, RESIZE, FACTS |
+| `addr.rs` | `Machine` (`Local` or `Named`) and `Addr` (`t7`, `box/t7`) |
+| `events.rs`, `sub.rs` | Events, and a subscription's queue with flow-control credit |
+| `terminal.rs` | An attached terminal: `recv`, `input`, `resize`; `Output::{Data, Restored, LinkLost, LinkBack, Resize, Ended}` |
+| `types.rs`, `error.rs` | Records as hc sends them; typed errors |
+
+How it runs:
+
+- **Handshake**: one JSON line `hello` with `framed: true`. Older cores are
+  refused.
+- **One multiplexed connection**: channel 0 carries requests and replies;
+  each attach and subscription opens another channel.
+- **Flow control**: hc sends at most 256 KiB ahead of the credit it got
+  back. The client returns credit as the caller takes data, so a slow reader
+  slows hc down instead of growing memory.
+- **Machine lines**: hc sends no event when its line to another machine
+  drops. The supervisor polls `machine.list` every 500 ms and **probes** each
+  machine with a `doc.get` of the reserved document `hcclient-probe`. A
+  machine hc calls connected that has not answered for 5 s is `Link::Silent`,
+  and input to its terminals is refused, because hc would accept the keys and
+  drop them.
+- **Resync**: `Event::Resync` arrives first on every subscription, when hc
+  says `missed`, and after a reconnect. It means "read everything again".
+- **Errors**: `MachineUnreachable`, `NotConnected`, `MachineSilent`,
+  `MachineTooOld` mean nothing was sent. `ConnectionLost` and `LineLost` mean
+  the outcome is unknown.
+
+## `state`
+
+| File | Job |
+|---|---|
+| `state.rs` | The public `State`: constructors, regions, nodes, cards, mail, status, resume, import, view |
+| `engine.rs` | The cache and the write engine: `gate`, `read`, `update`, `set_at` |
+| `ops.rs` | The fixed list of operations, each a pure function from one document to an edit |
+| `doc.rs` | The document envelope, limits, read-only typed views |
+| `keys.rs` | `NodeRef`, `RegionKey`, `CardRef`, document names, `Cores` (core id ↔ machine) |
+| `rank.rs` | Which of a node's entries shows it; which hidden entries repair may drop |
+| `canvas.rs` | `Canvas`: regions in drawing order, one `NodeView` per node, projects |
+| `attention.rs` | `attention()`: the pure "needs the user?" function |
+| `labels.rs` | The `bg.*` labels |
+| `resume.rs`, `import.rs`, `watch.rs` | The resume fallback; the old-daemon importer; the watch loop |
+
+### Documents
+
+All names start with `bg-`. Each is a JSON object with `"bg"` (its kind) and
+`"v"` (schema version, 1).
+
+| Document | On | Holds |
+|---|---|---|
+| `bg-regions` | every core | The index of region ids and creation times |
+| `bg-r-<id>` | every core | One region: `name`, `color`, `rect`, `meta`, `created`, `nodes` |
+| `bg-cards` | every core | That core's cards |
+| `bg-mail-<terminal id>` | every core | One terminal's mailbox |
+| `bg-restore` | every core | Resume-fallback claims |
+| `bg-view` | local core | Camera, panels, current project, theme, source switches, `open` requests |
+| `bg-import` | local core | What the importer did |
+
+Node keys inside a region's `nodes`:
+
+| Key | Node |
+|---|---|
+| `t/<core id>/<terminal id>` | A terminal |
+| `c/<core id>/<n>` | A free card |
+| `s/<source>/<path>` | A source's node |
+| anything else | Unknown: kept, drawn as a placeholder |
+
+A project is a region with `meta.kind = "project"`; a workspace joins it with
+`meta.project`.
+
+Labels on terminals: `bg` (`1` = Battleground made it), `bg.name`, `bg.role`,
+`bg.tags`, `bg.hook` (the hook's status report), `bg.turn`, `bg.seen`,
+`bg.decl` (`need-user` / `waiting`), `bg.restore`.
+
+### Three kinds of client
+
+| Constructor | For | At start | Cleans up and repairs? |
+|---|---|---|---|
+| `State::watch` | the app | Subscribes, reads every machine's documents and terminals, starts `bg-state-watch` | Yes |
+| `State::once` | `bgr` commands that list | One listing of every machine | No |
+| `State::bare` | hooks and one-terminal commands | Nothing | No |
+
+`bare` exists because hc's listing waits about 3 s for any machine that does
+not answer, which made every hook take 3 s.
+
+### The write engine
+
+Every document change goes through `Inner::update(machine, name, f)`:
+
+1. **Gate**: refuse at once unless the machine is connected.
+2. **Read** the document (cached on the first try, fresh after a failure).
+3. **Apply** `f` from `ops.rs`. If nothing changed, stop.
+4. **Write** at the version read.
+   - Conflict: read and apply again with backoff, for 5 s, then `Busy`.
+   - Outcome unknown: wait for the line, read and apply again. A write that
+     did go in then changes nothing in step 3. After the pending expiry it
+     gives up with `MayNotHaveBeenSaved` (exit 75 in `bgr`).
+
+This works only because every operation is safe to apply twice.
+
+Moving a node between regions has no transaction: `State::place` writes the
+target first with a `placed` stamp, then drops the source entry. A crash in
+between leaves two entries. Readers show one, chosen by `rank::compare`, and
+the watch client's repair later removes the loser.
+
+### The watch loop
+
+One thread, `bg-state-watch`. On every 100 ms tick or event it handles hc
+events (reading a document unless the cache already has that version, which
+is how our own writes are skipped), keeps terminal records current, places a
+new child terminal in its parent's region, recomputes attention and resume
+offers, flushes queued layout, and, once documents have been quiet 500 ms,
+repairs and cleans up.
+
+**Gone has a strict meaning.** Only `terminal.get` answering `not_found`
+while the machine is usable proves a terminal is gone. A `removed` event or a
+terminal missing from a listing only says whom to ask, because hc lists a
+slow machine as connected with no terminals.
+
+### Attention
+
+A pure function of a terminal's record, its children, its parent and the
+time; ten rules, first match wins. `needs_user` is the only thing the badge
+and ⌘J count. The rule table is in
+[cli-and-harness.md](cli-and-harness.md#attention).
+
+### Mail and typing
+
+`send_mail` writes one mailbox document per recipient, then may type a nudge
+or the message into the recipient. Before typing it reads the recipient
+again and checks: same live program, not a bare shell, not blocked by any
+signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
+
+## Rules for changing it
+
+### Documents
+
+1. **Collections are objects keyed by id, never arrays**, so two writers
+   that touch different entries merge cleanly.
+2. **Operations edit the JSON in place and touch only their own fields.**
+   The typed structs in `doc.rs` are for reading only. Writing a document by
+   serializing a typed struct silently deletes fields a newer client wrote.
+3. **Every operation must be pure and safe to apply twice.** The engine
+   calls it again after a conflict or an unknown outcome. A new operation
+   needs a token or an "already there?" check.
+4. **`"v"` rises only when an existing field changes meaning.** A document
+   with a higher `v` is read-only for this client. Adding a field needs no
+   bump.
+5. **Deleted is `null` above version 0; never-written is `null` at 0.**
+6. **A new document type needs an entry in `Kind::of_name`**, or it is
+   treated as a region.
+7. **Key any cache by (machine, document name).**
+
+### Machines
+
+8. **Never store an `Addr` or `Machine` in a document.** Store a `NodeRef`.
+9. **A region lives for ever on the core it was made on.**
+10. **Never clean up because something is missing from a listing.**
+11. **Three words for a bad line, kept apart:** *unreachable* (hc says so),
+    *silent* (hc says connected, our probe disagrees), *too old*.
+
+### Labels and typing
+
+12. **Labels have no compare-and-swap.** Anything that must happen exactly
+    once goes through a version-checked document claim first.
+13. **`pid` in `bg.hook`, `bg.decl`, `bg.restore` is the terminal's pid as hc
+    reports it**, never `getppid()`. A label counts only while its pid is the
+    terminal's current pid.
+14. **Any new path that types must go through `State::typing_held`** and the
+    bare-shell check.
+15. **Pass strings from documents, labels and other machines through
+    `state::clean`** before printing.
+
+### Concurrency
+
+16. **No tokio.** Code that needs a tokio runtime panics at run time, not at
+    compile time.
+17. **Lock order in hcclient:** the connection state first, then a
+    terminal's or subscription's own lock.
+18. **Never hold a lock across `.await`.** Copy what you need out first.
+19. **The watch thread is one loop.** Anything slow inside it delays every
+    other change.
+20. **Dropping is an action.** Dropping a `Terminal` detaches; a
+    `Subscription`, unsubscribes; the last `Client`, kills `hc connect`; the
+    last `State`, stops the watch thread. A dropped `doc_set` future may
+    still have written.
+
+### Hand-kept lists
+
+- `FORWARDED` and `WAITS` in `hcclient/src/conn.rs` are lists of hc method
+  names. A forwarded method missing from `FORWARDED` does not count as
+  hearing from that machine.
+- The link-lost banner is matched as the literal bytes `[line to NAME lost`.
+- `is_bare_shell` knows eight shell names.
+
+## Environment
+
+| Variable | Read by | Meaning |
+|---|---|---|
+| `HC_TERMINAL_ID` | `bgr` | Set by hc in each terminal: who "self" is |
+| `HC_TERMINAL_SOCKET` | transport, `bgr hook` | Set by hc in each terminal: the owning core's socket. Passed on as `HC_SOCKET` |
+| `HC_SOCKET`, `HC_SESSION`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | hc itself | Which core, and where it keeps state |
+| `XDG_CONFIG_HOME` | hc, `crates/config` | Config location |
+| `BG_HC` | transport | Another hc binary |
+| `BG_CANVAS_FILE`, `BATTLEGROUND_SOCKET` | the importer | The old app's files |
+| `BGR_TEST_HOLD` | state, cli (debug builds) | A test pause before a write |
+
+An hc terminal exports `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SCOPE` and
+`OSC7577_TOKEN`. It does not export `HC_SOCKET`.
