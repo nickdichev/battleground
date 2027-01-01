@@ -19,7 +19,7 @@ that to reach an isolated core. Variables that describe the terminal we were
 started from (`HERDR_*`, `GHOSTTY_*`, `TMUX*`, …) are removed from the
 child's environment, and inside an hc terminal `HC_TERMINAL_SOCKET` is passed
 on as `HC_SOCKET`, so a program in that terminal talks to the core that owns
-it.
+it. An `HC_SOCKET` set by hand wins and is left as it is.
 
 **Removed (2026-12-31).** This crate used to have five transports: `local`,
 `ssh`, `iroh` (the `battleground-link` tunnel), `command` (a `command=` host,

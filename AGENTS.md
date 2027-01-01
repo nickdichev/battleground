@@ -14,8 +14,9 @@ than changing it, run `bgr guide`.
 
 1. **Never let a run reach the user's real herdr-core.** You are almost
    certainly inside one of the user's herdr terminals, so `HC_TERMINAL_SOCKET`
-   is inherited, and it beats `HC_SOCKET`, `HC_SESSION` and `XDG_STATE_HOME`.
-   Before running the app, a dev `bgr`, a screenshot scene or `hc` by hand:
+   is inherited, and it beats `HC_SESSION` and `XDG_STATE_HOME`; only an
+   `HC_SOCKET` you set beats it. Before running the app, a dev `bgr` or `hc`
+   by hand:
 
    ```sh
    D=$(mktemp -d /tmp/bg-XXXXXX)
@@ -28,6 +29,8 @@ than changing it, run `bgr guide`.
    `hc server stop` with the same environment afterwards. `cargo test`
    isolates itself and is safe. Read-only `bgr` commands (`list`, `whoami`,
    `read`, `guide`, `region list`, `source list`) are safe on the real core.
+   For a screenshot scene, `just shot <scene>` does all of this; a scene
+   refuses to start unless the core is isolated (`src/isolation.rs`).
 2. **Do not run `cargo fmt`.** There is no `rustfmt.toml`; it rewrites every
    file. Match the surrounding style by hand.
 3. **A green `cargo test` may have tested nothing.** Integration tests skip
@@ -53,7 +56,7 @@ cargo build -p battleground-cli'
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli`, and `-p battleground` for the app) |
 | Test everything | `cargo test --workspace` (about 4 minutes) |
-| Screenshot a scene | `BG_SHOT_DIR=out BG_SHOT_SCENE=<scene> cargo run --features screenshot`, isolated; scenes are the arms of `scene_step` in `src/canvas.rs` |
+| Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are the arms of `scene_step` in `src/canvas.rs` |
 
 There is no CI. Run lint and the tests of the crates you touched before a
 pull request, and say in the PR what you ran. More in

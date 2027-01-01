@@ -1,5 +1,7 @@
 mod camera;
 mod canvas;
+#[cfg(any(test, feature = "screenshot"))]
+mod isolation;
 mod kitty;
 mod pty;
 mod remote;
@@ -21,6 +23,15 @@ fn main() {
     #[cfg(feature = "screenshot")]
     if std::env::var_os("BG_SHOT_DIR").is_some() && std::env::var_os("BG_SHOT_SCENE").is_none() && std::env::var_os("BG_STRESS").is_none() {
         eprintln!("BG_SHOT_DIR is set but BG_SHOT_SCENE is not: name a scene (the arms of `scene_step` in src/canvas.rs), or set BG_STRESS=N");
+        std::process::exit(2);
+    }
+    // A scene (or the stress run) works on the core it reaches: refuse one
+    // that isn't isolated, before anything connects (src/isolation.rs).
+    #[cfg(feature = "screenshot")]
+    if std::env::var_os("BG_SHOT_DIR").is_some()
+        && let Err(why) = isolation::check(|k| std::env::var_os(k), &isolation::temp_dirs())
+    {
+        eprintln!("refusing to run a screenshot scene: {why}. Scenes create and delete real projects and terminals, so they run only against a core of their own: use `just shot <scene>`, or the isolation block in AGENTS.md");
         std::process::exit(2);
     }
     gpui_platform::application().run(|cx: &mut App| {

@@ -36,3 +36,20 @@ push *paths:
       exit 1
     fi
     niks3 push --server-url "{{cache}}" --auth-token-path "$token" "${paths[@]}"
+
+# Run a screenshot scene (the arms of `scene_step` in src/canvas.rs) against a temp core of its own, never
+# yours, saving to dir; the core is stopped afterwards, also when the scene fails. The isolation block in AGENTS.md.
+shot scene dir="target/shots":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    D="$(mktemp -d /tmp/bg-XXXXXX)"   # short: unix socket paths are limited to about 104 bytes
+    mkdir -p "$D/config/battleground" && : > "$D/config/battleground/config.kdl"
+    unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET XDG_RUNTIME_DIR OSC7577_TOKEN BG_HC
+    export XDG_STATE_HOME="$D/state" XDG_CONFIG_HOME="$D/config" HC_SESSION="bg-$$" HC_SOCKET="$D/hc.sock"
+    stop() { hc server stop >/dev/null 2>&1 || true; echo "stopped the temp core; its files are in $D"; }
+    trap stop EXIT
+    trap 'exit 130' INT TERM
+    hc server start >/dev/null
+    [[ -S "$HC_SOCKET" ]] || { echo "the temp core has no socket at $HC_SOCKET" >&2; exit 1; }
+    echo "temp core: $HC_SOCKET"
+    BG_SHOT_DIR="{{dir}}" BG_SHOT_SCENE="{{scene}}" cargo run --features screenshot
