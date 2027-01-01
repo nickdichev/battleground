@@ -994,6 +994,10 @@ impl CanvasView {
         let n = &self.nodes[i];
         let id = n.id;
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
+        // A terminal you are not in is a handle: a drag anywhere on it moves
+        // it and a click only focuses it. Inside the focused one, a drag
+        // selects text (or goes to its program).
+        let handle = self.focused_node != Some(id) && self.session_of(i).is_some();
         self.set_focused_node(Some(id));
         self.user_focused = true;
         self.target_machine = None;
@@ -1010,22 +1014,22 @@ impl CanvasView {
             (Zone::Header, MouseButton::Left) if ev.click_count == 2 => {
                 self.toggle_maximize(id);
             }
-            (Zone::Header, MouseButton::Left) if !maximized && self.selection_count() > 1 => {
-                self.drag = Some(Drag::Group { last: world, nodes: self.selection_movers() });
-            }
-            (Zone::Header, MouseButton::Left) if !maximized => {
-                // A locked orchestrator carries its workers: remember where they sit relative to it.
-                let origin = self.nodes[i].pos;
-                let followers = self
-                    .followers(i)
-                    .into_iter()
-                    .filter_map(|fid| self.node_index(fid).map(|k| (fid, self.nodes[k].pos)))
-                    .map(|(fid, p)| (fid, point(p.x - origin.x, p.y - origin.y)))
-                    .collect();
-                self.drag = Some(Drag::Node { index: i, grab, followers });
-            }
+            (Zone::Header, MouseButton::Left) if !maximized => self.start_move(i, world, grab),
             (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
             (Zone::Header, MouseButton::Right) => self.toggle_node_menu(id),
+            (Zone::Body, MouseButton::Left) if handle => {
+                // ⌘-click still opens a link: ⌘ says which you meant.
+                let local = self.grid_local(i, world);
+                if self.click_link(i, local, &ev.modifiers, cx) {
+                    cx.notify();
+                    return;
+                }
+                if !maximized {
+                    self.start_move(i, world, grab);
+                }
+            }
+            // The click that focuses a terminal never reaches its program.
+            (Zone::Body, _) if handle => {}
             (Zone::Body, button) => {
                 if let Some(s) = self.session_of(i) {
                     let local = self.grid_local(i, world);
@@ -1040,6 +1044,24 @@ impl CanvasView {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Start moving node `i`, grabbed at `grab` (world units from its
+    /// corner): with the rest of the selection, or with its followers.
+    fn start_move(&mut self, i: usize, world: Point<f32>, grab: Point<f32>) {
+        if self.selection_count() > 1 {
+            self.drag = Some(Drag::Group { last: world, nodes: self.selection_movers() });
+            return;
+        }
+        // A locked orchestrator carries its workers: remember where they sit relative to it.
+        let origin = self.nodes[i].pos;
+        let followers = self
+            .followers(i)
+            .into_iter()
+            .filter_map(|fid| self.node_index(fid).map(|k| (fid, self.nodes[k].pos)))
+            .map(|(fid, p)| (fid, point(p.x - origin.x, p.y - origin.y)))
+            .collect();
+        self.drag = Some(Drag::Node { index: i, grab, followers });
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1241,7 +1263,8 @@ impl CanvasView {
         let Some(id) = self.focused_node else { return false };
         let Some(i) = self.node_index(id) else { return false };
         let Some(s) = self.session_of(i) else { return false };
-        if self.node_at(world) != Some(i) {
+        // Zoomed out to its preview there is no scrollback to read: pan.
+        if self.node_at(world) != Some(i) || terminal::is_preview(self.camera.zoom * self.text_scale(i)) {
             return false;
         }
         let line_h = self.cell_of(i).1 * self.camera.zoom;
@@ -1589,6 +1612,8 @@ impl CanvasView {
                 // Its own text size: drawn at camera zoom × its scale.
                 let z = z * self.text_scale(i);
                 let link = self.link_hover.as_ref().filter(|h| h.node == self.nodes[i].id).map(|h| h.link.clone());
+                // Not the focused one: a drag on it moves it (`on_mouse_down`).
+                let handle = self.focused_node != Some(self.nodes[i].id);
                 let t = &mut self.terminals[session];
                 if let Some(t) = t.title() {
                     title = t;
@@ -1612,6 +1637,8 @@ impl CanvasView {
                     .relative()
                     .cursor(if link.is_some() {
                         CursorStyle::PointingHand
+                    } else if handle {
+                        CursorStyle::OpenHand
                     } else if app_mouse {
                         CursorStyle::Arrow
                     } else {
