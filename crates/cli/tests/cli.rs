@@ -734,7 +734,7 @@ fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
     let status_app = || serde_json::from_slice::<Value>(&c.hc(&["get", &sh, "--json"]).stdout).ok().and_then(|t| t["status"]["app"].as_str().map(String::from));
     wait_for("an idle claude-code", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str() && status_app().as_deref() == Some("claude-code"));
     assert_eq!(got(&send("second", "auto")), (Some("inbox".into()), Some(true), Some(false)));
-    wait_for("nudged", || on_screen("[Battleground] New mail from someone. Run `bgr mail read` and act on it."));
+    wait_for("nudged", || on_screen(": '[Battleground] New mail from someone. Run bgr mail read and act on it.'"));
     // Never an inject, even into an idle one.
     assert_eq!(got(&send("third body", "inject")), nothing);
     std::thread::sleep(Duration::from_millis(500));
@@ -750,6 +750,71 @@ fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
     assert_eq!(c.bgr(&["read", &sh]), before, "typed into a shell");
     assert!(!c.dir.join("PWNED_BY_NAME").exists());
     assert_eq!(c.info(&sh)["unread"], 4);
+}
+
+/// Plan 3.2, the re-review of #60: the fixed line typed into a Claude in a
+/// shell can land at the shell's prompt (the user quit Claude while hc
+/// waited, or a status printed before a `claude -p` made hc type into it).
+/// There it must run nothing: at an interactive `sh`, `zsh` and `bash`
+/// prompt, in a directory that holds, and puts first on `PATH`, an
+/// executable named for each word of the line (and `t`, `B`, `bgr`, `New`,
+/// `:`), none of them runs, no file there changes, and the shell reads on
+/// past the line. The old line ran `bgr mail read` (its backticks) and,
+/// through the glob `[Battleground]`, the file `t` with the mail as its
+/// arguments.
+#[test]
+fn the_fixed_nudge_runs_nothing_at_a_shell_prompt() {
+    use battleground_harness::Harness;
+    let line = battleground_harness::CLAUDE.fixed_nudge_text();
+    let on_path = |name: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join(name)).find(|p| p.is_file());
+    let Some(zsh) = on_path("zsh") else {
+        skip("zsh isn't on PATH");
+        return;
+    };
+    let mut shells = vec![(PathBuf::from("/bin/sh"), vec!["-i"]), (zsh, vec!["-f", "-i"])];
+    match on_path("bash") {
+        Some(bash) => shells.push((bash, vec!["--norc", "-i"])),
+        None => eprintln!("note: bash isn't on PATH; the line was run only in sh and zsh"),
+    }
+    let root = std::env::temp_dir().join(format!("bgcli-inert-{}", std::process::id()));
+    let (dir, home, ran) = (root.join("cwd"), root.join("home"), root.join("RAN"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let quoted = line.split('\'').nth(1).map(String::from);
+    let names = line.split_whitespace().map(String::from).chain(["t", "B", "bgr", "New", ":"].map(String::from)).chain(quoted);
+    for name in names {
+        let p = dir.join(&name);
+        std::fs::write(&p, format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let listing = || {
+        let mut l: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect();
+        l.sort();
+        l
+    };
+    let before = listing();
+    let path = std::env::join_paths([dir.clone(), "/usr/bin".into(), "/bin".into()]).unwrap();
+    for (shell, args) in &shells {
+        let mut child = Command::new(shell)
+            .args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!("{line}\necho read-past-it\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = format!("{}: {}{}", shell.display(), String::from_utf8_lossy(&out.stdout), err(&out));
+        assert!(!ran.exists(), "ran: {}\n{said}", std::fs::read_to_string(&ran).unwrap_or_default());
+        assert_eq!(listing(), before, "{said}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("read-past-it"), "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Plan 3.2: `bgr mail send` says, on stderr and as `"inbox_only": true`,

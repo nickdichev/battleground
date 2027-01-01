@@ -184,11 +184,16 @@ pub trait Harness: Send + Sync {
         format!("{MAIL_NUDGE} {from}. Run `bgr mail read` and act on it.")
     }
 
-    /// The nudge with no sender-chosen text in it, for an agent that is only
-    /// the foreground program of a shell: if it is gone by the time the line
-    /// lands, the shell runs the line. The wording is [`Self::nudge_text`]'s.
+    /// The nudge for an agent that is only the foreground program of a
+    /// shell: fixed bytes, no sender-chosen text, and inert at a shell
+    /// prompt, since if the agent is gone by the time the line lands, the
+    /// shell runs it. It is the no-op builtin `:` with the notice as one
+    /// single-quoted argument: sh, bash and zsh look `:` up before any file
+    /// or `PATH`, and expand nothing inside single quotes (no glob, no
+    /// command substitution, no `!`), so nothing runs and `bgr mail read`
+    /// is not run. An alias or function named `:` is the user's own.
     fn fixed_nudge_text(&self) -> String {
-        self.nudge_text(FIXED_NUDGE_SENDER)
+        format!(": '{MAIL_NUDGE} {FIXED_NUDGE_SENDER}. Run bgr mail read and act on it.'")
     }
 
     /// The `app` herdr-core's status names while this program runs and
@@ -293,8 +298,8 @@ mod tests {
         assert_eq!(name(for_foreground_program("node", &argv(&["node", "cli.js"]))), None);
         assert_eq!(CLAUDE.status_app(), Some("claude-code"));
         assert_eq!(GENERIC.status_app(), None);
-        assert_eq!(CLAUDE.fixed_nudge_text(), "[Battleground] New mail from someone. Run `bgr mail read` and act on it.");
-        assert!(CLAUDE.fixed_nudge_text().starts_with(MAIL_NUDGE));
+        assert_eq!(CLAUDE.fixed_nudge_text(), ": '[Battleground] New mail from someone. Run bgr mail read and act on it.'");
+        assert!(CLAUDE.fixed_nudge_text().contains(MAIL_NUDGE));
     }
 
     #[test]
