@@ -1,5 +1,7 @@
 # Tech stack spike: gpui + libghostty
 
+> **Historical (archived 2026-12-31).** Written in October 2026 about the pre-herdr-core app (the old daemon, `canvas.json`, three scenes). It is kept as a record of what was measured, not as a description of the code. For how it works now, read [docs/architecture/](../architecture/README.md).
+
 Started 2026-10-21. Goal: find out whether **gpui** (Zed's Rust UI framework) plus
 **libghostty** (Ghostty's terminal library) is a workable stack for Battleground.
 

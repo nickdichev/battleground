@@ -5,7 +5,8 @@ pieces Nick approved in the mockups (`docs/design/fleet-node-mockups/`,
 options **D**, **E**, **F**, **G**). One data path, rendered four ways.
 Code: `crates/source/src/viz.rs` (what is drawn, computed and tested),
 `src/canvas/fleet.rs` (data, layout, actions) and `src/canvas/fleetviz.rs`
-(painting). Status: **built** on `fleet/spike`, 2026-12-25.
+(painting). Status: **built** (first on the `fleet/spike` branch, 2026-12-25;
+it has been on `main` since).
 
 Screenshots: `docs/fleet/viz/` (`BG_SHOT_SCENE=fleetviz`, below).
 
@@ -48,9 +49,11 @@ Screenshots: `docs/fleet/viz/` (`BG_SHOT_SCENE=fleetviz`, below).
    update. The client drops rows past 7 days every 30 s, and the heat
    grid's local UTC offset is read again every 30 s (summer time).
 
-Outcome classes: `succeeded` green `#3fb950`, `failed` red `#f85149`,
-**timeout** (`failed` whose `failure_reason` says timeout) amber `#d29922`,
-`interrupted` grey `#7d8590`, running blue `#4aa8ff`; accent `#a78bfa`. An
+Outcome classes (the mockups' hex colors are now theme tokens, so they
+follow the scheme; `src/canvas/fleetviz.rs`): `succeeded` is `ok`, `failed`
+is `err`, **timeout** (`failed` whose `failure_reason` says timeout) is
+`warn`, `interrupted` is `text-dim`, running is `info`, any other outcome is
+`text-faint`; the accent is `accent`. An
 agent's timeout is its `timeout_sec` (the console sends it), else what its
 runs' deadlines say, else 30 min; a run's is the agent's `timeout_sec`, else
 its deadline − start. Timer triggers are put in words (`*-*-* 00/2:10:00

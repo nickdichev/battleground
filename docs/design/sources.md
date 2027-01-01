@@ -6,8 +6,11 @@ agents act on them with the same verbs as on terminals. Code:
 `crates/source` (the client), `bgr source`, and `src/canvas/fleet.rs` (the
 app). Written 2026-12-24 for the Fleet Live spike
 (`clan:docs/plans/2026-12-24-1749-feat-fleet-live-plan.md`, units B1–B4).
-Status: **proposal**. It amends the Plugin System note's runtime decision
-for this kind of plugin; see [Plugins](#how-this-relates-to-the-plugin-notes).
+Status: **built**, except what "Not built" near the end lists and two things
+called out below (unknown node kinds and a newer protocol version; both were
+left out on purpose, decision of 2026-12-31). It amends the Plugin System
+note's runtime decision for this kind of plugin; see
+[Plugins](#how-this-relates-to-the-plugin-notes).
 
 The second source, agent-desk's decision queue (topic `queue`, `item`
 nodes, answered in the app), is `desk.md`; the third, deploy-control's
@@ -27,8 +30,9 @@ deploys (topic `deploys`, target cards and deployment nodes), is `deploys.md`.
    orchestrator agent waits on a headless run exactly as it waits on a
    worker. Every source verb has `--json`.
 4. **Nodes are declarative records with a few rich views.** The source sends
-   typed JSON (`Agent`, `Run`, `Event`); unknown fields and unknown kinds are
-   kept and shown as placeholders. Views are built in: badges, a timeline, a
+   typed JSON (`Agent`, `Run`, `Event`, and the desk's and deploys' records);
+   unknown fields are kept (`--json` shows them). Unknown *kinds* are not
+   built: the model has a place only for the kinds it knows. Views are built in: badges, a timeline, a
    text view. **No source code runs in the app or in `bgr`.**
 5. **Actions are the source's.** Each node lists its `actions`; Battleground
    sends `{node, action, args}` and shows the reply (`accepted` / `refused`
@@ -171,8 +175,11 @@ typed for the fields above and carry every other field through
 (`#[serde(flatten)] extra`), so `--json` output shows a newer console's
 fields and nothing is lost on the way to the app.
 
-**A protocol other than 1** in the join reply: the client reads what it can
-and refuses actions (the same rule as a document with a newer `v`).
+**A protocol other than 1** in the join reply: **not built**. The client
+stores the number (`SourceInfo.protocol`) and never looks at it, so a newer
+source is read as version 1 and its actions are not refused. The rule that
+was proposed: read what it can and refuse actions, as for a document with a
+newer `v`.
 
 ### Additions to the protocol
 
@@ -211,7 +218,8 @@ Recorded here and in `console:README.md` as the plan asks.
 |---|---|---|---|---|---|
 | `agent` | `Agent` | name · host | trigger (`timer 07:00`, `manual`, `webhook`), model, `slots N` | live run (`turn 3 · Bash · $0.12`) or last run (`failed 2h ago: timeout`) | by last run's outcome; blue while a run is live |
 | `run` | `Run` | agent · short run id | outcome, turns, cost, model | timeline: one line per `Event.summary`, newest last; `failure_reason` and `attention.text` on top | by outcome |
-| anything else | the record | its `id` | none | the record's `title` or `text` field if any, else "unknown kind" | grey |
+| `item`, `target`, `deployment`, `promotion`, `request` | the desk's and deploys' records | see `desk.md`, `deploys.md` | | | |
+| anything else | not built (a generic `title`/`text` card for unknown kinds was proposed): the client has no record for it | | | | |
 
 Outcomes (the ledger's): `running` blue, `succeeded` green, `failed` red,
 `interrupted` orange, `skipped` grey; anything else grey.
@@ -487,7 +495,7 @@ this first real plugin is a remote service, not a local process.
 | A manifest declares `needs: [nodes:create, …]` | The snapshot says what it has (`source`, node kinds); each node lists its `actions` |
 | A scoped token issued by Battleground | The **source's own auth** (a token from the environment, Tailscale login); Battleground holds no plugin capabilities |
 | `runs-on: local \| any \| host:<name>` | A source runs wherever it likes; **what it opens runs on the spawn spec's `host`** |
-| Declarative cards (`title, body, badges, actions, color`) | Typed records with built-in views for known kinds; a generic `title`/`text` fallback for unknown kinds, which is the card idea |
+| Declarative cards (`title, body, badges, actions, color`) | Typed records with built-in views for known kinds (a generic `title`/`text` fallback for unknown kinds was proposed and is not built) |
 | Hook into events | Pushes (`run`, `event`) on the source's own feed |
 
 Why: it is the only shape that works when the plugin is a web service run
@@ -527,8 +535,8 @@ HUD (⌘⇧F) and failure toasts; `bgr open <source>:run/<id>` (or `agent/…`)
 asks the app on this computer to show a node (through `bg-view`'s `open`
 field, which hc reports as `Change::View`).
 
-**Not built:** `bgr seen` for source nodes, the `bg-seen` document, layout
-in region documents (`s/<source>/<path>`), the `machine` map,
+**Not built:** `bgr seen` for source nodes, the `bg-seen` document, the
+`machine` map,
 "Send" in the app (agents get jobs from `bgr send` only), a confirm before
 `run_now`, and the agent's next timer and spool depth (not in protocol v1).
 

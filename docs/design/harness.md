@@ -1,6 +1,9 @@
 # Harness interface
 
-Status: proposal for the T2 gate. Code: `crates/harness`. Written 2026-12-23.
+Status: **built** (`crates/harness`); written 2026-12-23 as the proposal for
+the T2 gate. The "Inventory" section below is a record of the old daemon's
+code as it was then: its file and line numbers point at the pre-migration
+tree and are not kept up to date.
 
 ## Decision
 

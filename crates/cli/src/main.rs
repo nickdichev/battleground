@@ -38,7 +38,7 @@ use out::print_json;
 const PENDING: Duration = Duration::from_secs(10);
 
 #[derive(Parser)]
-#[command(name = "bgr", about = "Control Battleground terminals, regions, cards and mail", version, after_help = "Agents: `bgr guide` says how to work with Battleground.")]
+#[command(name = "bgr", about = "Control Battleground terminals, regions, cards and mail", version, after_help = "Agents: `bgr guide` says how to work with Battleground.\n\nExit codes: 0 ok, 1 failed (or a wait timed out), 2 usage, 3 `bgr wait` on a source run the source removed (it took no job), 75 a write whose outcome is unknown (run it again).")]
 struct Cli {
     /// The machine to act on: one this machine's herdr-core added (`hc
     /// machine ls`). Default: this machine.
@@ -164,8 +164,10 @@ enum Cmd {
     },
     /// Show a source node in the app on this computer: a run opens its run
     /// node (trace, meters, Step in), an agent's card or an item's is flown to.
+    /// A deploy node is shown too.
     Open {
-        /// <source>:run/<id>, <source>:agent/<name> or <source>:item/<id>.
+        /// <source>:<kind>/<id> where kind is run, agent, item, target,
+        /// deployment, promotion or request.
         target: String,
     },
     /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`;
@@ -299,7 +301,9 @@ enum Cmd {
         /// Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>,
         /// <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>.
         target: String,
-        /// States to wait for (default: blocked, done). `waiting` isn't done.
+        /// Terminal states to wait for, comma-separated: working, waiting,
+        /// blocked, done, idle, unknown (default: blocked,done). `waiting`
+        /// isn't done. Not for source nodes.
         #[arg(long = "until", value_delimiter = ',')]
         until: Vec<String>,
         /// Give up after this many seconds (exit 1).
