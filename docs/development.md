@@ -14,6 +14,9 @@ in `nix/herdr-core.nix` (0.1.23, the release tarball; also the flake's
 
 - `BG_REQUIRE_HC=1` (any value but empty or `0` counts): a test that needs
   `hc`, `python3` or `script` and does not find it fails instead of skipping.
+  `cargo test -p battleground-cli` alone also fails there on a target directory without
+  `bg-fake-fleet`; build it first with `cargo build -p battleground-source --bin bg-fake-fleet`
+  (or test with `--workspace`).
 - `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`, see below.
 
 Outside the dev shell, `hc` and `herdr-core` must come from your own profile

@@ -21,7 +21,9 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
   which cannot run in a Nix build (see [The flake checks](#the-flake-checks)). Those run
   only in `cargo test` / `just test`, where every one of them passes silently
   when `hc` is not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`;
-  the dev shell and `just test` set `1`).
+  the dev shell and `just test` set `1`). Under `BG_REQUIRE_HC`, `cargo test -p battleground-cli`
+  alone also fails on a target directory without `bg-fake-fleet`; build it with
+  `cargo build -p battleground-source --bin bg-fake-fleet`, or test with `--workspace`.
 
 ## Three layers
 

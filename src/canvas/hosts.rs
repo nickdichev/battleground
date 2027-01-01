@@ -300,7 +300,7 @@ impl CanvasView {
             && z > 0.
         {
             self.camera.pos = point(x as f32, y as f32);
-            self.camera.zoom = (z as f32).clamp(0.05, 8.0);
+            self.camera.zoom = (z as f32).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
             self.view_saved = (self.camera, Instant::now());
         }
         self.apply_project_view(view);
