@@ -10,7 +10,7 @@ Read [docs/architecture/README.md](docs/architecture/README.md) before a
 change that crosses crates. If you are an agent *using* Battleground rather
 than changing it, run `bgr guide`.
 
-## Three rules that have already cost something
+## Two rules that have already cost something
 
 1. **Never let a run reach the user's real herdr-core.** You are almost
    certainly inside one of the user's herdr terminals, so `HC_TERMINAL_SOCKET`
@@ -31,9 +31,7 @@ than changing it, run `bgr guide`.
    `read`, `guide`, `region list`, `source list`) are safe on the real core.
    For a screenshot scene, `just shot <scene>` does all of this; a scene
    refuses to start unless the core is isolated (`src/isolation.rs`).
-2. **Do not run `cargo fmt`.** There is no `rustfmt.toml`; it rewrites every
-   file. Match the surrounding style by hand.
-3. **A green `cargo test` may have tested nothing.** Integration tests skip
+2. **A green `cargo test` may have tested nothing.** Integration tests skip
    and pass when `hc` (or `python3`, or `script`) is missing, unless
    `BG_REQUIRE_HC` (non-empty and not `0`; the dev shell sets `1`) turns the skip into a failure.
    The cached shell below may predate that: look for `skipped:` in the output.
@@ -52,7 +50,7 @@ cargo build -p battleground-cli'
 |---|---|
 | Build `bgr` | `cargo build -p battleground-cli` (fast: no Zig, no gpui) |
 | Build the app | `cargo build` (aarch64-darwin, needs Zig 0.17) |
-| Lint | `cargo clippy --workspace --all-targets -- -D warnings`, then `cargo clippy -p battleground --features screenshot -- -D warnings` |
+| Lint | `cargo fmt --all --check` (must pass; `cargo fmt --all` fixes it), `cargo clippy --workspace --all-targets -- -D warnings`, then `cargo clippy -p battleground --features screenshot -- -D warnings` |
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli`, and `-p battleground` for the app) |
 | Test everything | `cargo test --workspace` (about 4 minutes) |
