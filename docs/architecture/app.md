@@ -129,7 +129,9 @@ flowchart LR
   terminal on its machine (`Client::put`, at most 8 MB each) and pastes
   the paths that come back, if the terminal still has the keyboard by
   then (`src/canvas/transfer.rs`); files pasted into a terminal on this
-  computer are only named. A program copies with OSC 52 (or iTerm2's OSC 1337 Copy, Kitty's
+  computer are only named. Files dropped from Finder on a terminal give
+  it the keyboard and are pasted the same way (`on_file_drop`). The
+  `clipboard` scene checks all of this in the running app. A program copies with OSC 52 (or iTerm2's OSC 1337 Copy, Kitty's
   OSC 5522), which arrives in the terminal's output from any machine:
   libghostty hands it to `OnClipboardWrite` in `src/terminal.rs`, and
   `on_output` writes the clipboard from `take_copy`. Only the terminal with

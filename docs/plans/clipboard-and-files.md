@@ -84,10 +84,15 @@ Measured: the files are removed when the finished terminal is removed
 Still to confirm: Claude Code attaches an image whose path is pasted
 through hc (it does for a file dragged into other terminals).
 
-### 3. Drop files on a terminal
+### 3. Drop files on a terminal (done)
 
-An `ExternalPaths` drop on a terminal node calls `paste_files` in
-`src/canvas/transfer.rs`, the code of step 2.
+Files dropped from Finder on a terminal (`on_file_drop` in
+`src/canvas/transfer.rs`) give it the keyboard and are pasted as step 2
+pastes copied files. A drop anywhere else does nothing but say so.
+
+`just shot clipboard` runs steps 1 to 3 in the real app against a core of
+its own and prints `clipboard scene: PASS` or what failed. It uses this
+Mac's clipboard for a few seconds and puts it back.
 
 ### 4. Fetch a file from a machine
 

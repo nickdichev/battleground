@@ -102,7 +102,7 @@ fn main() {
 mod screenshot {
     use std::{path::PathBuf, time::Duration};
 
-    use gpui::{App, AppContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowHandle, point, px, size};
+    use gpui::{App, AppContext, ExternalPaths, FileDropEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, WindowHandle, point, px, size};
 
     use crate::canvas::CanvasView;
 
@@ -138,6 +138,22 @@ mod screenshot {
                     for e in events {
                         let _ = cx.update_window(window.into(), |_, window, cx| {
                             window.dispatch_event(e, cx);
+                            window.draw(cx).clear(cx);
+                        });
+                        executor.timer(Duration::from_millis(30)).await;
+                    }
+                }
+                // Files the scene asked to be dropped: as a drag from Finder arrives.
+                if let Ok(Some((at, paths))) = window.update(cx, |v, _, _| v.scene_drop.take()) {
+                    let position = point(px(at.x), px(at.y));
+                    let events = [
+                        FileDropEvent::Entered { position, paths: ExternalPaths(paths.into_iter().collect()) },
+                        FileDropEvent::Pending { position },
+                        FileDropEvent::Submit { position },
+                    ];
+                    for e in events {
+                        let _ = cx.update_window(window.into(), |_, window, cx| {
+                            window.dispatch_event(PlatformInput::FileDrop(e), cx);
                             window.draw(cx).clear(cx);
                         });
                         executor.timer(Duration::from_millis(30)).await;

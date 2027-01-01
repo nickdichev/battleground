@@ -7,9 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use battleground_hcclient::{self as hc, Addr, Client, Machine, PUT_MAX};
-use gpui::{ClipboardEntry, ClipboardItem, Context, ImageFormat};
+use gpui::{ClipboardEntry, ClipboardItem, Context, ExternalPaths, ImageFormat, Window};
 
-use super::CanvasView;
+use super::{CanvasView, panels};
 use crate::remote;
 
 /// The most files one paste sends.
@@ -38,10 +38,7 @@ pub(super) enum Pasted {
 pub(super) fn pasted(item: &ClipboardItem, local: bool) -> Pasted {
     let paths: Vec<&PathBuf> = item.entries().iter().filter_map(|e| if let ClipboardEntry::ExternalPaths(p) = e { Some(p.paths()) } else { None }).flatten().collect();
     if !paths.is_empty() {
-        if local {
-            return Pasted::Text(paths.iter().map(|p| shell_quote(&p.to_string_lossy())).collect::<Vec<_>>().join(" "));
-        }
-        return Pasted::Send(paths.into_iter().map(|p| Upload::File(p.clone())).collect());
+        return files(&paths, local);
     }
     if let Some(text) = item.text().filter(|t| !t.is_empty()) {
         return Pasted::Text(text);
@@ -51,6 +48,18 @@ pub(super) fn pasted(item: &ClipboardItem, local: bool) -> Pasted {
         Some(i) => Pasted::Send(vec![Upload::Bytes { name: format!("pasted.{}", image_ext(i.format)), data: i.bytes.clone() }]),
         None => Pasted::Nothing,
     }
+}
+
+/// Files of this computer, copied or dropped: named for a terminal here,
+/// sent to one on another machine.
+pub(super) fn files(paths: &[&PathBuf], local: bool) -> Pasted {
+    if paths.is_empty() {
+        return Pasted::Nothing;
+    }
+    if local {
+        return Pasted::Text(paths.iter().map(|p| shell_quote(&p.to_string_lossy())).collect::<Vec<_>>().join(" "));
+    }
+    Pasted::Send(paths.iter().map(|p| Upload::File((*p).clone())).collect())
 }
 
 fn image_ext(f: ImageFormat) -> &'static str {
@@ -163,13 +172,61 @@ impl CanvasView {
     /// ⌘V on terminal session `s`, the one keys go to.
     pub(super) fn paste_clipboard(&mut self, s: usize, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
+        let (addr, local) = self.paste_target();
+        self.paste(s, pasted(&item, local), addr, cx);
+    }
+
+    /// Where a paste goes: the focused terminal, and whether it is on this computer.
+    fn paste_target(&self) -> (Option<Addr>, bool) {
         let addr = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.nodes[i].addr.clone());
         let local = addr.as_ref().is_none_or(|a| a.machine == Machine::Local);
-        match pasted(&item, local) {
+        (addr, local)
+    }
+
+    fn paste(&mut self, s: usize, what: Pasted, addr: Option<Addr>, cx: &mut Context<Self>) {
+        match what {
             Pasted::Text(text) => self.terminals[s].paste(&text),
             Pasted::Send(uploads) => self.paste_files(addr, uploads, cx),
             Pasted::Nothing => {}
         }
+    }
+
+    /// Files dropped on the window (from Finder). On a terminal, they are
+    /// pasted there as ⌘V pastes copied files, and the terminal takes the
+    /// keyboard. Anywhere else nothing happens.
+    pub(super) fn on_file_drop(&mut self, dropped: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_help || self.palette.is_some() || self.node_menu.is_some() || self.side_menu.is_some() || self.fleet.settings_open {
+            return;
+        }
+        let at = window.mouse_position();
+        if self.over_other_split(at) {
+            self.commit_card_edit(cx);
+            self.commit_side_rename(cx);
+            self.activate_other_split(cx);
+        }
+        let screen = self.local(at);
+        let world = self.camera.screen_to_world(screen);
+        let on = if panels::is_over(self, screen) { None } else { self.node_at(world).filter(|&i| self.session_of(i).is_some()) };
+        let Some(i) = on else {
+            self.status = "Drop files on a terminal to paste them there".into();
+            cx.notify();
+            return;
+        };
+        window.focus(&self.focus, cx);
+        let id = self.nodes[i].id;
+        self.set_focused_node(Some(id));
+        self.user_focused = true;
+        self.mark_seen(id, cx);
+        match self.typing_terminal() {
+            Some(s) => {
+                let (addr, local) = self.paste_target();
+                let paths: Vec<&PathBuf> = dropped.paths().iter().collect();
+                self.paste(s, files(&paths, local), addr, cx);
+                self.after_input();
+            }
+            None => self.status = "Open the terminal to drop files on it".into(),
+        }
+        cx.notify();
     }
 
     /// Send `uploads` beside the focused terminal, then paste their paths
@@ -220,7 +277,7 @@ impl CanvasView {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{ClipboardString, ExternalPaths, Image};
+    use gpui::{ClipboardString, Image};
 
     use super::*;
 
