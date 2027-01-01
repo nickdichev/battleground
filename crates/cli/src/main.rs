@@ -650,8 +650,10 @@ fn mail_target(c: &Ctx, s: &str) -> Result<(Machine, Address)> {
         return Ok((c.machine.clone(), s.parse::<Address>().map_err(|e| anyhow!(e))?));
     }
     let a = c.resolve(s)?;
-    // By id as typed: the id. By name: delivered by id, recorded as the name typed.
-    let to = if s == a.id { Address::Terminal(a.id) } else { Address::Named { id: a.id, name: s.into() } };
+    // By id as typed (`t1` or `b/t1`, which `resolve_in` takes as a literal id): the id.
+    // By name: delivered by id, recorded as the name typed.
+    let s = s.trim();
+    let to = if s == a.id || s.contains('/') { Address::Terminal(a.id) } else { Address::Named { id: a.id, name: s.into() } };
     Ok((a.machine, to))
 }
 
