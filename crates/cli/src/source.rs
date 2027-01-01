@@ -233,7 +233,7 @@ pub fn read(e: &SourceEntry, n: &NodeAddr, lines: Option<usize>, json: bool) -> 
     let all: Vec<&str> = t.lines().collect();
     let from = lines.map_or(0, |k| all.len().saturating_sub(k));
     for l in &all[from..] {
-        println!("{}", battleground_state::clean(l.trim_end()));
+        println!("{}", battleground_state::clean(&l.trim_end().replace('\t', "    ")));
     }
     Ok(())
 }
@@ -542,13 +542,33 @@ pub fn send(e: &SourceEntry, n: &NodeAddr, text: &str, wait: Option<Duration>, j
         bail!("timed out; {what}{}", down_note(&c));
     };
     let rn = NodeAddr::new(&n.source, &run.id);
+    // The answer may be pushed just after the final state: a succeeded ask
+    // run with no answer yet gets a short grace (inside the timeout). It only
+    // adds time; the exit code stays the run's.
+    if job.is_some() && run.outcome == "succeeded" && !has_answer(&run) {
+        let grace = end.min(Instant::now() + ANSWER_GRACE);
+        until(&c, &updates, grace, |m| m.runs.get(&rn.path).filter(|r| has_answer(r)).map(|_| ()));
+    }
     if json {
         print_json(&json!({ "reply": serde_json::to_value(&r)?, "run": node_json(&c, &rn)? }));
     } else {
-        println!("{}", battleground_state::clean(&wait_line(&c.model(), &rn)));
+        // Read the run again: the snapshot from when it ended may predate the answer.
+        let model = c.model();
+        let run = match c.run(&rn.path).wait(REPLY) {
+            Ok((fresh, _)) if has_answer(&fresh) || !model.runs.get(&rn.path).is_some_and(has_answer) => fresh,
+            _ => model.runs.get(&rn.path).cloned().unwrap_or(run),
+        };
+        println!("{}", battleground_state::clean(&wait_line(&model, &rn)));
         print_answer(&run);
     }
     Ok(())
+}
+
+/// How long `send --wait` waits for an answer that comes after the final state.
+const ANSWER_GRACE: Duration = Duration::from_secs(2);
+
+fn has_answer(r: &source::Run) -> bool {
+    r.answer.as_deref().is_some_and(|a| !a.trim().is_empty())
 }
 
 /// A finished ask run's answer, after the outcome line: `answer:` and its
@@ -557,7 +577,8 @@ fn print_answer(r: &source::Run) {
     let Some(a) = r.answer.as_deref().filter(|a| !a.trim().is_empty()) else { return };
     println!("answer:");
     for l in a.trim_end().lines() {
-        println!("{}", battleground_state::clean(l.trim_end()));
+        // Tabs are expanded first: `clean` drops them, and code is indented with them.
+        println!("{}", battleground_state::clean(&l.trim_end().replace('\t', "    ")));
     }
     if r.answer_truncated == Some(true) {
         println!("(answer truncated by the source)");

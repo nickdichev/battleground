@@ -204,7 +204,7 @@ pub fn run_text(m: &Model, source: &str, r: &Run) -> String {
         }
     }
     if let Some(a) = r.answer.as_deref().filter(|a| !a.is_empty()) {
-        s.push_str(&format!("answer{}\n{}\n", if r.answer_truncated == Some(true) { " (truncated)" } else { "" }, a.trim_end()));
+        s.push_str(&format!("answer{}:\n{}\n", if r.answer_truncated == Some(true) { " (truncated)" } else { "" }, a.trim_end()));
     }
     s
 }

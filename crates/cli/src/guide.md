@@ -67,7 +67,9 @@ Declared agents and other sources
   bgr send portal:agent/o11y-triage "X" --wait --timeout 900
                                              the job, then until its run finishes; prints that
                                              run, then "answer:" and the agent's answer when
-                                             it has one. An askable agent's reply names the
+                                             it has one ("(answer truncated by the source)"
+                                             after it when the source cut it; an answer that
+                                             comes just after the run ends is waited for, 2 s). An askable agent's reply names the
                                              job ("job ask-…", "job_id" in --json) and the run
                                              is the one with that job id; else it is the first
                                              run that started after the send

@@ -415,6 +415,7 @@ fn send_to_an_agent_that_cannot_be_asked_is_refused() {
     let t0 = Instant::now();
     while !e.fake.state.0.lock().unwrap().model.agents["agent/morning-report"].actions.iter().all(|a| a != "enqueue_job") {
         assert!(t0.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
     }
     let (code, msg) = err(&e.bgr(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "1"]));
     assert_eq!(code, 1);
@@ -425,4 +426,43 @@ fn send_to_an_agent_that_cannot_be_asked_is_refused() {
     assert_eq!(code, 1);
     assert!(msg.contains("refused") && msg.contains("only enqueue_job"), "{msg}");
     assert!(e.fake.state.jobs().is_empty());
+}
+
+#[test]
+fn send_wait_prints_an_answer_that_comes_after_the_final_state() {
+    let e = ask_env("asknatelate");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now, Some(&job), "succeeded", None));
+    std::thread::sleep(Duration::from_millis(700));
+    e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now, Some(&job), "succeeded", Some("late\n\tindented")));
+    let text = ok(&child.wait_with_output().unwrap());
+    assert!(text.contains("portal:run/eeeeeeeeeeeeeeee succeeded"), "{text}");
+    assert!(text.ends_with("answer:\nlate\n    indented\n"), "{text}");
+}
+
+#[test]
+fn send_wait_json_gets_an_answer_that_comes_after_the_final_state() {
+    let e = ask_env("askjsonlate");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30", "--json"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    let now = now_secs();
+    e.fake.state.push_run(run_of("ffffffffffffffff", now, Some(&job), "succeeded", None));
+    std::thread::sleep(Duration::from_millis(700));
+    e.fake.state.push_run(run_of("ffffffffffffffff", now, Some(&job), "succeeded", Some("late")));
+    let v: Value = serde_json::from_str(&ok(&child.wait_with_output().unwrap())).unwrap();
+    assert_eq!(v["run"]["answer"], "late");
+}
+
+#[test]
+fn send_wait_without_an_answer_ends_with_the_runs_exit_code() {
+    let e = ask_env("asknoanswer");
+    let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let job = first_job(&e);
+    e.fake.state.push_run(run_of("9999999999999999", now_secs(), Some(&job), "succeeded", None));
+    let t0 = Instant::now();
+    let text = ok(&child.wait_with_output().unwrap());
+    assert!(text.contains("portal:run/9999999999999999 succeeded") && !text.contains("answer:"), "{text}");
+    assert!(t0.elapsed() < Duration::from_secs(10), "the grace is bounded");
 }

@@ -627,5 +627,5 @@ fn an_ask_is_a_job_whose_run_streams_and_ends_with_an_answer() {
     }
     let done = c.model().runs[&format!("run/{id}")].clone();
     assert_eq!((done.job_id.as_deref(), done.answer.as_deref()), (Some(job.as_str()), Some("it was the deploy")));
-    assert!(c.read(&format!("run/{id}")).wait(T).unwrap().trim_end().ends_with("answer\nit was the deploy"));
+    assert!(c.read(&format!("run/{id}")).wait(T).unwrap().trim_end().ends_with("answer:\nit was the deploy"));
 }

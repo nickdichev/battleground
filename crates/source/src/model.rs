@@ -1318,8 +1318,8 @@ mod ask_tests {
         assert!(t.contains("job        ask-1-aa") && !t.contains("answer"), "{t}");
         r.answer = Some("p99 jumped at 14:10\nbecause of X\n".into());
         let t = crate::text::run_text(&m, "portal", &r);
-        assert!(t.ends_with("answer\np99 jumped at 14:10\nbecause of X\n"), "{t}");
+        assert!(t.ends_with("answer:\np99 jumped at 14:10\nbecause of X\n"), "{t}");
         r.answer_truncated = Some(true);
-        assert!(crate::text::run_text(&m, "portal", &r).contains("answer (truncated)\n"));
+        assert!(crate::text::run_text(&m, "portal", &r).contains("answer (truncated):\n"));
     }
 }
