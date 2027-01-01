@@ -511,7 +511,7 @@ fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
     let path = battleground_config::path();
     match cmd {
         ConfigCmd::Path => println!("{}", path.display()),
-        ConfigCmd::Default => print!("{}", battleground_config::TEMPLATE),
+        ConfigCmd::Default => print!("{}", battleground_config::template()),
         ConfigCmd::Init => {
             if path.exists() {
                 bail!("{} already exists", path.display());
@@ -519,7 +519,7 @@ fn config_cmd(cmd: &ConfigCmd) -> Result<()> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(&path, battleground_config::TEMPLATE)?;
+            std::fs::write(&path, battleground_config::template())?;
             println!("wrote {}", path.display());
         }
         ConfigCmd::Check => {

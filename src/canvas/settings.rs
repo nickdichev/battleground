@@ -1,8 +1,9 @@
 //! Settings (⌘,, ⌘K → Settings, the gear in the sidebar): the configured
 //! sources, each on or off with its connection, where its fleet is and
 //! "Place on this canvas"; the fleet HUD on this canvas and collapsed; the
-//! color scheme (Appearance, `appearance.rs`). All of it is saved in
-//! `bg-view`, never in the config file (Nix writes that).
+//! color scheme (Appearance, `appearance.rs`); the config's settings
+//! (`prefs.rs`). All of it is saved in `bg-view`, never in the config file
+//! (Nix writes that).
 //! Also the sidebar's WIDGETS list and ⌘K's "Go to widget".
 
 use battleground_source::{NodeAddr, Status};
@@ -19,12 +20,12 @@ use crate::theme;
 
 const PANEL_W: f32 = 440.;
 
-fn c(hex: u32) -> Hsla {
+pub(super) fn c(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
 /// An on/off switch, flat.
-fn switch(on: bool) -> gpui::Div {
+pub(super) fn switch(on: bool) -> gpui::Div {
     div()
         .flex_none()
         .w(px(28.))
@@ -41,7 +42,7 @@ fn switch(on: bool) -> gpui::Div {
         .child(div().size(px(10.)).rounded_full().bg(c(if on { pal::run() } else { pal::faint() })))
 }
 
-fn button(label: impl Into<String>) -> gpui::Div {
+pub(super) fn button(label: impl Into<String>) -> gpui::Div {
     div()
         .flex_none()
         .px(px(8.))
@@ -361,6 +362,7 @@ impl CanvasView {
                 }))
                 .into_any_element(),
         );
+        body.extend(self.config_rows(cx));
         body.push(section("APPEARANCE · COLOR SCHEME".into()).into_any_element());
         body.extend(self.appearance_rows(cx));
         body.push(
@@ -371,18 +373,23 @@ impl CanvasView {
                 .border_color(c(pal::line()))
                 .text_size(px(11.))
                 .text_color(c(pal::faint()))
-                .child("Sources and your own schemes come from config.kdl. On, off, the HUD and the scheme are saved on this computer.")
+                .child("Sources, hosts and your own schemes come from config.kdl. What you change here is saved on this computer, on top of it.")
                 .into_any_element(),
         );
-        let rows = self.fleet.makers.len() as f32;
-        self.fleet.settings_rect = Some((point(left, 70.), size(PANEL_W, 230. + rows * 52. + crate::theme::names().len() as f32 * 26.)));
+        // It scrolls when taller than the window; the rect is the most it covers.
+        let (_, vh) = self.last_viewport;
+        let max_h = (vh - 70. - 16.).max(200.);
+        self.fleet.settings_rect = Some((point(left, 70.), size(PANEL_W, max_h)));
         Some(
             div()
+                .id("settings-panel")
                 .absolute()
                 .top(px(70.))
                 .left(px(left))
                 .w(px(PANEL_W))
                 .max_w(px((vw - 16.).max(240.)))
+                .max_h(px(max_h))
+                .overflow_y_scroll()
                 .px(px(14.))
                 .py(px(12.))
                 .rounded(px(8.))
