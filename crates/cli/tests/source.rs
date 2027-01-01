@@ -271,3 +271,24 @@ fn wait_on_a_removed_run_says_so() {
     assert_eq!(code, 3);
     assert!(msg.contains("portal:run/4444444444444444: run removed (took no job)"), "{msg}");
 }
+
+#[test]
+fn source_list_shows_records_that_did_not_parse() {
+    let e = Env::new("badrec", None);
+    e.fake.state.add_raw_snapshot_record("agents", json!({"name": "no id\u{1b}[31m"}));
+    let v = json_of(&e.bgr(&["source", "list", "--json"]));
+    assert_eq!(v[0]["status"], "connected");
+    assert_eq!(v[0]["agents"], 3, "the good records arrive");
+    assert_eq!(v[0]["parse_failures"], 1);
+    let last = v[0]["last_parse_error"].as_str().unwrap();
+    assert!(last.starts_with("agents: ") && last.contains("id"), "{last}");
+    let text = ok(&e.bgr(&["source", "list"]));
+    assert!(text.contains("1 record didn't parse; last: agents: "), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    // A clean source says nothing in text, and 0 / null in JSON.
+    let e = Env::new("goodrec", None);
+    let v = json_of(&e.bgr(&["source", "list", "--json"]));
+    assert_eq!(v[0]["parse_failures"], 0);
+    assert_eq!(v[0]["last_parse_error"], Value::Null);
+    assert!(!ok(&e.bgr(&["source", "list"])).contains("didn't parse"));
+}

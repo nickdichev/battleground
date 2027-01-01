@@ -554,36 +554,41 @@ fn fail(w: Want, e: Error) {
 fn push(shared: &Shared, f: &Frame) {
     let p = &f.payload;
     match f.event.as_str() {
-        "target" | "deployment" | "promotion" | "request" => {
-            if let Some(r) = crate::DeployRecord::from_push(&f.event, p) {
+        "target" | "deployment" | "promotion" | "request" => match crate::DeployRecord::from_push(&f.event, p) {
+            Some(Ok(r)) => {
                 shared.edit(|m| r.clone().apply(m));
                 shared.tell(Update::Deploy(Box::new(r)));
             }
-        }
+            Some(Err(e)) => shared.edit(|m| m.note_parse_failure(&f.event, &e)),
+            None => {}
+        },
         "fence" => {
             if let Some(fenced) = p.get("fenced").and_then(Value::as_bool) {
                 shared.edit(|m| m.fenced = fenced);
                 shared.tell(Update::Fence(fenced));
             }
         }
-        "item" => {
-            if let Ok(i) = serde_json::from_value::<Item>(p.get("item").cloned().unwrap_or_default()) {
+        "item" => match serde_json::from_value::<Item>(p.get("item").cloned().unwrap_or_default()) {
+            Ok(i) => {
                 shared.edit(|m| m.upsert_item(i.clone()));
                 shared.tell(Update::Item(Box::new(i)));
             }
-        }
-        "agent" => {
-            if let Ok(a) = serde_json::from_value::<Agent>(p.get("agent").cloned().unwrap_or_default()) {
+            Err(e) => shared.edit(|m| m.note_parse_failure("item", &e)),
+        },
+        "agent" => match serde_json::from_value::<Agent>(p.get("agent").cloned().unwrap_or_default()) {
+            Ok(a) => {
                 shared.edit(|m| m.upsert_agent(a.clone()));
                 shared.tell(Update::Agent(a));
             }
-        }
-        "run" => {
-            if let Ok(r) = serde_json::from_value::<Run>(p.get("run").cloned().unwrap_or_default()) {
+            Err(e) => shared.edit(|m| m.note_parse_failure("agent", &e)),
+        },
+        "run" => match serde_json::from_value::<Run>(p.get("run").cloned().unwrap_or_default()) {
+            Ok(r) => {
                 shared.edit(|m| m.upsert_run(r.clone()));
                 shared.tell(Update::Run(r));
             }
-        }
+            Err(e) => shared.edit(|m| m.note_parse_failure("run", &e)),
+        },
         "run_removed" => {
             let Some(id) = p.get("run_id").and_then(Value::as_str).map(String::from).or_else(|| f.topic.strip_prefix("run:").map(String::from)) else { return };
             if shared.edit(|m| m.remove_run(&id)) {
@@ -592,7 +597,14 @@ fn push(shared: &Shared, f: &Frame) {
         }
         "event" => {
             let run_id = p.get("run_id").and_then(Value::as_str).map(String::from).or_else(|| f.topic.strip_prefix("run:").map(String::from));
-            let (Some(run_id), Ok(e)) = (run_id, serde_json::from_value::<Event>(p.get("event").cloned().unwrap_or_default())) else { return };
+            let Some(run_id) = run_id else { return };
+            let e = match serde_json::from_value::<Event>(p.get("event").cloned().unwrap_or_default()) {
+                Ok(e) => e,
+                Err(e) => {
+                    shared.edit(|m| m.note_parse_failure("event", &e));
+                    return;
+                }
+            };
             let new = shared.edit(|m| m.add_event(&run_id, e.clone()));
             if new {
                 shared.tell(Update::Event { run: run_path(&run_id), event: e });

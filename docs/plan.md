@@ -140,7 +140,7 @@ Each with a regression test that fails before the fix.
 | 3.4 | Text attributes not drawn | Carry italic, underline (with style), strikethrough, faint and invisible through `build_frame` to `paint_frame`. Tested by the frame goldens of 5.4, so land after it or with it |
 | 3.5 | Overflow on label numbers | **Done.** `saturating_add` in `attention.rs` (three sums were unchecked; the other uses were already saturating), with two tests using `ms = u64::MAX`. No other unchecked label arithmetic was left in the file |
 | 3.6 | `bgr` panics on a closed pipe | Restore default `SIGPIPE` at the start of `main`, not in `bgr hook`. Test: `bgr list` into a reader that exits. Then drop the panic log's filter for `bgr`'s failed prints to stdout or stderr (`skipped` and `failed_print` in `crates/config/src/panics.rs`, from 2.6) |
-| 3.7 | Source records vanish silently | Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
+| 3.7 | Source records vanish silently | **Done.** Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
 | 3.8 | `Model::runs` grows for ever | Prune finished runs with the history |
 | 3.9 | Small ones, one pull request | Zoom clamp from `MIN_ZOOM`/`MAX_ZOOM`; `strip_prefix` in `watch.rs`; the CLI source test that skips itself and misses the isolation; the `401` token hint; `card_set` size check |
 

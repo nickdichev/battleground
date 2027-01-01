@@ -468,7 +468,9 @@ enum MailCmd {
 
 #[derive(Subcommand)]
 enum SourceCmd {
-    /// Each configured source: connected or why not, and its counts.
+    /// Each configured source: connected or why not, and its counts. Records
+    /// the source sent that didn't parse are counted (`parse_failures`) with
+    /// the last reason (`last_parse_error`).
     List {
         #[arg(long)]
         json: bool,

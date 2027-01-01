@@ -393,6 +393,8 @@ impl CanvasView {
                     (n, 0) => format!("{n} widget{} · none on {here}", if n == 1 { "" } else { "s" }),
                     (n, h) => format!("{n} widget{} · {h} on {here}", if n == 1 { "" } else { "s" }),
                 };
+                // Records the source sent that didn't parse, and the last reason.
+                let note = self.fleet_source(&name).and_then(|s| s.model_arc().parse_note());
                 let act = if self.fleet_source(&name).is_some() { "Add to this canvas" } else { "" };
                 let place_name = name.clone();
                 body.push(
@@ -404,6 +406,7 @@ impl CanvasView {
                         .pb(px(4.))
                         .text_size(px(11.5))
                         .child(div().flex_1().min_w_0().truncate().text_color(c(pal::dim())).child(line))
+                        .when_some(note, |d, n| d.child(div().flex_1().min_w_0().truncate().text_color(c(pal::fail())).child(crate::remote::clean(&n))))
                         .when(!act.is_empty(), |d| {
                             d.child(button(act).text_size(px(11.)).on_mouse_down(
                                 MouseButton::Left,

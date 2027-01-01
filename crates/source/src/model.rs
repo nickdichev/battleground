@@ -4,7 +4,8 @@
 //! Every record is typed for the fields Battleground uses and carries every
 //! other field through `extra`, so a newer source's fields survive into
 //! `--json` output and the app. Lists are parsed record by record: one bad
-//! record is skipped (and counted), never the whole snapshot.
+//! record is dropped (and counted, see [`Model::parse_note`]), never the whole
+//! snapshot.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -595,8 +596,12 @@ pub struct Model {
     pub runs: BTreeMap<String, Run>,
     /// By run `id`, newest last, at most [`EVENTS_PER_RUN`].
     pub events: BTreeMap<String, VecDeque<Event>>,
-    /// Records that didn't parse, by list (`"agents"`, `"runs"`), for a warning.
-    pub skipped: usize,
+    /// Records that didn't parse (in a snapshot or a push), counted while the
+    /// client lives: a rejoin adds to it. See [`Model::parse_note`].
+    pub parse_failures: usize,
+    /// Why the latest one failed: `<list>: <serde's message>`, cut short.
+    /// Untrusted text: clean it before printing or drawing.
+    pub last_parse_error: Option<String>,
     /// Every run known, by path: the `history` reply, the snapshot's runs
     /// and live `run` pushes (a week; see [`Model::prune_history`]).
     pub history: BTreeMap<String, HistoryRun>,
@@ -639,14 +644,31 @@ pub fn run_path(run_id: &str) -> String {
     if run_id.starts_with("run/") { run_id.to_string() } else { format!("run/{run_id}") }
 }
 
-fn parse_list<T: for<'de> Deserialize<'de>>(v: Option<&Value>, skipped: &mut usize) -> Vec<T> {
+/// How long the kept error text may be, in characters.
+const PARSE_ERROR_CHARS: usize = 200;
+
+/// Records that failed to parse while one list or snapshot was read.
+#[derive(Default)]
+struct Failures {
+    count: usize,
+    last: Option<String>,
+}
+
+impl Failures {
+    fn note(&mut self, what: &str, e: &dyn std::fmt::Display) {
+        self.count += 1;
+        self.last = Some(format!("{what}: {e}").chars().take(PARSE_ERROR_CHARS).collect());
+    }
+}
+
+fn parse_list<T: for<'de> Deserialize<'de>>(v: Option<&Value>, what: &str, failed: &mut Failures) -> Vec<T> {
     let Some(Value::Array(items)) = v else { return Vec::new() };
     items
         .iter()
         .filter_map(|i| match serde_json::from_value(i.clone()) {
             Ok(t) => Some(t),
-            Err(_) => {
-                *skipped += 1;
+            Err(e) => {
+                failed.note(what, &e);
                 None
             }
         })
@@ -654,34 +676,60 @@ fn parse_list<T: for<'de> Deserialize<'de>>(v: Option<&Value>, skipped: &mut usi
 }
 
 impl Model {
+    fn add_failures(&mut self, f: Failures) {
+        if f.count > 0 {
+            self.parse_failures = self.parse_failures.saturating_add(f.count);
+            self.last_parse_error = f.last;
+        }
+    }
+
+    /// A pushed record that didn't parse: counted, its reason kept.
+    pub fn note_parse_failure(&mut self, what: &str, e: &dyn std::fmt::Display) {
+        let mut f = Failures::default();
+        f.note(what, e);
+        self.add_failures(f);
+    }
+
+    /// One line for a status display when records were dropped (`None` when
+    /// none was): the count and the last reason. Untrusted: clean it.
+    pub fn parse_note(&self) -> Option<String> {
+        if self.parse_failures == 0 {
+            return None;
+        }
+        let n = self.parse_failures;
+        let last = self.last_parse_error.as_deref().map(|e| format!(", last: {e}")).unwrap_or_default();
+        Some(format!("{n} record{} didn't parse{last}", if n == 1 { "" } else { "s" }))
+    }
+
     /// From a `fleet` join reply: `{"source", "agents", "runs"}`.
     pub fn from_snapshot(v: &Value) -> Model {
         let mut m = Model { source: serde_json::from_value(v.get("source").cloned().unwrap_or_default()).unwrap_or_default(), ..Model::default() };
-        let mut skipped = 0;
-        for a in parse_list::<Agent>(v.get("agents"), &mut skipped) {
+        let mut failed = Failures::default();
+        for a in parse_list::<Agent>(v.get("agents"), "agents", &mut failed) {
             m.agents.insert(a.id.clone(), a);
         }
-        for r in parse_list::<Run>(v.get("runs"), &mut skipped) {
+        for r in parse_list::<Run>(v.get("runs"), "runs", &mut failed) {
             m.history.insert(r.id.clone(), HistoryRun::from_run(&r));
             m.runs.insert(r.id.clone(), r);
         }
-        for i in parse_list::<Item>(v.get("items"), &mut skipped) {
+        for i in parse_list::<Item>(v.get("items"), "items", &mut failed) {
             m.items.insert(i.id.clone(), i);
         }
-        for t in parse_list::<Target>(v.get("targets"), &mut skipped) {
+        for t in parse_list::<Target>(v.get("targets"), "targets", &mut failed) {
             m.targets.insert(t.id.clone(), t);
         }
-        for d in parse_list::<Deployment>(v.get("deployments"), &mut skipped) {
+        for d in parse_list::<Deployment>(v.get("deployments"), "deployments", &mut failed) {
             m.deployments.insert(d.id.clone(), d);
         }
-        for p in parse_list::<Promotion>(v.get("promotions"), &mut skipped) {
+        for p in parse_list::<Promotion>(v.get("promotions"), "promotions", &mut failed) {
             m.promotions.insert(p.id.clone(), p);
         }
-        for r in parse_list::<Request>(v.get("requests"), &mut skipped) {
+        for r in parse_list::<Request>(v.get("requests"), "requests", &mut failed) {
             m.requests.insert(r.id.clone(), r);
         }
         m.fenced = v.get("fenced").and_then(Value::as_bool).unwrap_or(false);
-        m.skipped = skipped;
+        m.parse_failures = failed.count;
+        m.last_parse_error = failed.last;
         m
     }
 
@@ -689,6 +737,11 @@ impl Model {
     /// doesn't carry (the history, traces and events), under the new
     /// snapshot's runs.
     pub fn carry_over(&mut self, old: Model) {
+        // Failures add up over the client's life; the newest reason stays.
+        self.parse_failures = self.parse_failures.saturating_add(old.parse_failures);
+        if self.last_parse_error.is_none() {
+            self.last_parse_error = old.last_parse_error;
+        }
         // A run the old model saw running that the new snapshot doesn't list
         // is gone (removed, or ended unseen): its row goes; the history reply,
         // if the source has one, brings it back as it ended.
@@ -736,8 +789,9 @@ impl Model {
     /// finished row is not replaced by a running one. Returns how many rows
     /// were read.
     pub fn merge_history(&mut self, v: &Value) -> usize {
-        let mut skipped = 0;
-        let rows = parse_list::<HistoryRun>(v.get("runs"), &mut skipped);
+        let mut failed = Failures::default();
+        let rows = parse_list::<HistoryRun>(v.get("runs"), "history", &mut failed);
+        self.add_failures(failed);
         let n = rows.len();
         // A row we hold as running, neither a live record nor in the reply,
         // has ended or gone without us hearing: drop it.
@@ -1047,7 +1101,8 @@ mod tests {
             "runs": [{"id": "run/1", "run_id": "1", "agent": "a", "outcome": "failed", "started_at": 1766491200, "attention": {"reason": "failed", "text": "timeout"}, "new_field": [1, 2]}]
         });
         let m = Model::from_snapshot(&v);
-        assert_eq!(m.skipped, 1);
+        assert_eq!(m.parse_failures, 1);
+        assert!(m.last_parse_error.as_deref().unwrap().starts_with("agents: missing field `id`"), "{:?}", m.last_parse_error);
         assert_eq!(m.source.extra["since"], 5);
         assert_eq!(m.agents["agent/a"].extra["color"], "red");
         assert_eq!(m.agents["agent/a"].trigger.as_ref().unwrap().extra["tz"], "UTC");
