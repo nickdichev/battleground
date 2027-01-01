@@ -1,0 +1,528 @@
+//! The headless harness: the real [`CanvasView`] in gpui's test platform,
+//! with no core, no network and no window server.
+//!
+//! A test describes a canvas ([`Scene`]: projects, workspaces, terminals,
+//! sources), opens it in a test window ([`Harness::new`]), sends keys and
+//! clicks as the platform would, and asserts on what the view holds: the
+//! focus, the canvas on screen, nodes' places, what a terminal was sent.
+//! `docs/testing.md` ("Writing a harness test") says how to write one.
+//!
+//! What stands in for the core:
+//!
+//! - **The documents** are a fixed [`battleground_state::Canvas`] built
+//!   from the scene, read by the same `sync_canvas` a `State`'s read goes
+//!   through (`fixed_canvas` in `sync_from_state`). [`Harness::documents`]
+//!   changes them, as another computer's write would.
+//! - **Terminals** are offline (`TerminalSession::offline`, made in one
+//!   place: [`offline_session`]): no program behind them. What they draw
+//!   is what a test feeds them; what they would send their program is
+//!   kept ([`Harness::sent`]). The records (`bg.name`, `bg.role`) are made
+//!   from the scene.
+//! - **Sources** are `battleground_source::StaticSource`s, started as a
+//!   configured source is.
+//!
+//! What it doesn't do yet: document writes. With no `State`, a write the
+//! user makes (a move, a resize, a project) is refused with "still
+//! reading"; [`Harness::unsaved`] tells what `save_layout` would write.
+
+use std::sync::Arc;
+
+use battleground_hcclient::{Addr, Machine, TerminalInfo};
+use battleground_source::{Source, StaticSource};
+use battleground_state::canvas::{Layout, NodeView, NodeWhat, RegionView};
+use battleground_state::{Access, Canvas, NodeRef, RegionKey, doc::Rect};
+use gpui::{Context, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+
+use super::{CanvasView, HEADER_H, NodeKind};
+use crate::terminal::TerminalSession;
+
+/// The core id the scene's documents are on.
+const CORE: &str = "c0ffee00c0ffee00c0ffee00c0ffee00";
+
+/// The test window's size, in pixels (the screenshot scenes' size).
+pub const WINDOW: (f32, f32) = (1200., 800.);
+
+/// A canvas to open: what the documents and the terminal records say.
+#[derive(Default)]
+pub struct Scene {
+    regions: Vec<RegionSpec>,
+    terminals: Vec<Term>,
+    sources: Vec<Arc<StaticSource>>,
+    show: Option<String>,
+}
+
+/// A project (no rect) or a workspace (a rect, and the project it is in).
+struct RegionSpec {
+    name: String,
+    rect: Option<(f64, f64, f64, f64)>,
+    project: Option<String>,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A project (a canvas of its own, a row in the sidebar).
+    pub fn project(mut self, name: &str) -> Self {
+        self.regions.push(RegionSpec { name: name.into(), rect: None, project: None });
+        self
+    }
+
+    /// A workspace (a box) at `x, y` sized `w × h`, in `project` (`None`:
+    /// the Inbox).
+    pub fn workspace(mut self, name: &str, (x, y, w, h): (f64, f64, f64, f64), project: Option<&str>) -> Self {
+        self.regions.push(RegionSpec { name: name.into(), rect: Some((x, y, w, h)), project: project.map(String::from) });
+        self
+    }
+
+    pub fn terminal(mut self, t: Term) -> Self {
+        self.terminals.push(t);
+        self
+    }
+
+    /// A source, connected, serving its model. The test keeps its own `Arc`
+    /// to change the model later (`StaticSource::apply`).
+    pub fn source(mut self, s: Arc<StaticSource>) -> Self {
+        self.sources.push(s);
+        self
+    }
+
+    /// Open on this project's canvas (else the Inbox).
+    pub fn show(mut self, project: &str) -> Self {
+        self.show = Some(project.into());
+        self
+    }
+
+    /// The documents, as `State::canvas` would read them.
+    pub fn canvas(&self) -> Canvas {
+        let key = |name: &str| RegionKey::new(Machine::Local, format!("r-{name}"));
+        let home = RegionKey::home(Machine::Local);
+        let mut regions = vec![region(home.clone(), "home", Rect::HOME, true, Default::default())];
+        for RegionSpec { name, rect, project } in &self.regions {
+            let (rect, meta) = match (rect, project) {
+                (None, _) => (Rect::HOME, battleground_state::canvas::project_meta()),
+                (Some((x, y, w, h)), p) => {
+                    let meta = p.iter().map(|p| (battleground_state::canvas::META_PROJECT.to_string(), format!("r-{p}"))).collect();
+                    (Rect { x: *x, y: *y, w: *w, h: *h }, meta)
+                }
+            };
+            regions.push(region(key(name), name, rect, false, meta));
+        }
+        for t in &self.terminals {
+            let k = t.region.as_deref().map(key).unwrap_or_else(|| home.clone());
+            let Some(r) = regions.iter_mut().find(|r| r.key == k) else { panic!("terminal {:?} is in {k:?}, which the scene doesn't have", t.name) };
+            r.nodes.push(NodeView {
+                r: NodeRef::terminal(CORE, t.id()),
+                region: Some(k.clone()),
+                pos: t.pos,
+                layout: Layout { cols: t.grid.map(|g| g.0), rows: t.grid.map(|g| g.1), min: t.min.then_some(true), ..Default::default() },
+                label: None,
+                placed: 1,
+                what: NodeWhat::Terminal(t.addr()),
+            });
+        }
+        Canvas { regions, unplaced: Vec::new(), pinned: Vec::new() }
+    }
+
+    /// The terminals' records, as herdr-core would list them.
+    fn records(&self) -> Vec<TerminalInfo> {
+        self.terminals.iter().enumerate().map(|(k, t)| t.record(k, &self.terminals)).collect()
+    }
+}
+
+fn region(key: RegionKey, name: &str, rect: Rect, home: bool, meta: std::collections::BTreeMap<String, String>) -> RegionView {
+    RegionView { key, home, name: name.into(), color: None, rect, meta, access: Access::Write, ms: 0, created_by: None, nodes: Vec::new() }
+}
+
+/// A terminal in a [`Scene`], named (`bg.name`): tests find it by name.
+#[derive(Clone, Debug)]
+pub struct Term {
+    name: String,
+    pos: Option<(f64, f64)>,
+    grid: Option<(u16, u16)>,
+    region: Option<String>,
+    role: Option<String>,
+    parent: Option<String>,
+    min: bool,
+}
+
+/// A terminal named `name`: placed automatically in the Inbox, at the
+/// default grid, until told otherwise.
+pub fn term(name: &str) -> Term {
+    Term { name: name.into(), pos: None, grid: None, region: None, role: None, parent: None, min: false }
+}
+
+impl Term {
+    /// Its place on the canvas, in world units.
+    pub fn at(mut self, x: f64, y: f64) -> Self {
+        self.pos = Some((x, y));
+        self
+    }
+
+    pub fn grid(mut self, cols: u16, rows: u16) -> Self {
+        self.grid = Some((cols, rows));
+        self
+    }
+
+    /// In this project or workspace (by name).
+    pub fn inside(mut self, region: &str) -> Self {
+        self.region = Some(region.into());
+        self
+    }
+
+    /// `bg.role`: `orchestrator`, `worker`, ...
+    pub fn role(mut self, role: &str) -> Self {
+        self.role = Some(role.into());
+        self
+    }
+
+    /// Started by the terminal named `parent` (an orchestrator's worker).
+    pub fn child_of(mut self, parent: &str) -> Self {
+        self.parent = Some(parent.into());
+        self
+    }
+
+    pub fn minimized(mut self) -> Self {
+        self.min = true;
+        self
+    }
+
+    /// Its herdr-core id: from its name, so a test's failure names it.
+    fn id(&self) -> String {
+        format!("t-{}", self.name)
+    }
+
+    fn addr(&self) -> Addr {
+        Addr::local(self.id())
+    }
+
+    fn record(&self, k: usize, all: &[Term]) -> TerminalInfo {
+        let mut labels = std::collections::BTreeMap::from([("bg".to_string(), "1".to_string()), ("bg.name".to_string(), self.name.clone())]);
+        if let Some(r) = &self.role {
+            labels.insert("bg.role".into(), r.clone());
+        }
+        let parent = self.parent.as_ref().map(|p| all.iter().find(|t| &t.name == p).unwrap_or_else(|| panic!("no terminal {p:?} in the scene")).id());
+        let (cols, rows) = self.grid.unwrap_or(super::hosts::DEFAULT_GRID);
+        TerminalInfo {
+            addr: self.addr(),
+            name: None,
+            labels,
+            argv: vec!["/bin/zsh".into()],
+            cwd: "/".into(),
+            state: "live".into(),
+            cols,
+            rows,
+            pid: None,
+            title: String::new(),
+            status: None,
+            status_ms: None,
+            foreground: None,
+            exit_code: None,
+            signal: None,
+            reason: None,
+            keep: false,
+            created_ms: k as u64 + 1,
+            finished_ms: None,
+            parent,
+            die_with_parent: false,
+            turn: 0,
+            reported: false,
+            raw: serde_json::Value::Null,
+        }
+    }
+}
+
+/// A terminal with nothing behind it, for the harness's terminals: the one
+/// place the harness makes one.
+fn offline_session(cols: u16, rows: u16, cell_w: f32, cell_h: f32) -> TerminalSession {
+    TerminalSession::offline(cols, rows, cell_w, cell_h).expect("an offline terminal")
+}
+
+impl CanvasView {
+    /// The canvas view with no core: `scene`'s documents and records, its
+    /// terminals offline and attached, its sources started. Nothing
+    /// connects, and no thread that needs a core is started.
+    pub(super) fn for_test(scene: &Scene, cx: &mut Context<Self>) -> Self {
+        let mut v = Self::bare(cx);
+        v.status.clear();
+        for t in scene.records() {
+            v.records.insert(t.addr.clone(), t);
+        }
+        v.fixed_canvas = Some(scene.canvas());
+        v.sync_from_state(cx);
+        v.attach_offline();
+        for s in &scene.sources {
+            let s = s.clone();
+            v.fleet.makers.push((s.name().to_string(), Arc::new(move || s.clone() as Arc<dyn Source>)));
+        }
+        v.fleet.prefs_read = true;
+        v.start_enabled_sources(cx);
+        if let Some(p) = &scene.show {
+            let k = v.projects.iter().position(|(_, n)| n == p).unwrap_or_else(|| panic!("no project {p:?} in the scene"));
+            v.switch_to_row(k + 1, cx);
+        }
+        v
+    }
+
+    /// Attach every terminal shown that isn't yet, offline, as an attach
+    /// through herdr-core would (`attached`).
+    fn attach_offline(&mut self) {
+        let want: Vec<(Addr, usize)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !matches!(n.kind, NodeKind::Terminal { .. }))
+            .filter_map(|(i, n)| Some((n.addr.clone()?, i)))
+            .filter(|(a, _)| self.records.get(a).is_some_and(|t| t.is_live()))
+            .collect();
+        for (a, ni) in want {
+            let (cols, rows) = self.wanted_grid(&a);
+            let (cw, ch) = self.cell_of(ni);
+            self.show_session(&a, ni, offline_session(cols, rows, cw, ch), (cols, rows));
+        }
+        self.try_focus_new();
+    }
+}
+
+/// The canvas view in a test window, and the test's handle on it.
+pub struct Harness<'a> {
+    pub view: Entity<CanvasView>,
+    pub cx: &'a mut VisualTestContext,
+}
+
+impl<'a> Harness<'a> {
+    /// Open `scene` in a test window of [`WINDOW`]'s size, with the
+    /// keyboard on the canvas, drawn once.
+    pub fn new(cx: &'a mut TestAppContext, scene: Scene) -> Self {
+        let window = cx.open_window(size(px(WINDOW.0), px(WINDOW.1)), |window, cx| {
+            let v = CanvasView::for_test(&scene, cx);
+            window.focus(&v.focus, cx);
+            v
+        });
+        let view = window.root(cx).expect("the window's view");
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let mut h = Harness { view, cx };
+        h.draw();
+        h
+    }
+
+    /// Run what is queued, and draw a frame (`render` runs; layout that
+    /// depends on the window, such as the viewport, is then known).
+    pub fn draw(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    /// Keys as the platform sends them, space-separated:
+    /// `"alt-l"`, `"cmd-k down enter"`. Then what they queued runs.
+    pub fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.draw();
+    }
+
+    /// Text typed, as the platform delivers it (key, then text input).
+    pub fn type_text(&mut self, text: &str) {
+        self.cx.simulate_input(text);
+        self.draw();
+    }
+
+    /// Frame everything on the canvas on screen (as ⌘L F does), landed.
+    pub fn fit_all(&mut self) {
+        self.update(|v, _| v.fly_to_fit_all());
+        self.land();
+    }
+
+    /// A left click at a world point of the canvas on screen. It must be
+    /// on the canvas part of the window (not under the sidebar or the
+    /// status bar): [`Self::fit_all`] first if it may not be.
+    pub fn click_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let (p, free) = self.read(|v| {
+            let s = v.camera.world_to_screen(point(x, y));
+            let (w, h) = v.last_viewport;
+            let free = s.x >= v.sidebar_width() && s.x < w && s.y >= 0. && s.y < h - super::STATUS_H;
+            (point(px(s.x + v.pane_origin.x), px(s.y + v.pane_origin.y)), free)
+        });
+        assert!(free, "the world point ({x}, {y}) is not on the canvas on screen (at {p:?}): fit_all() first?");
+        self.cx.simulate_click(p, modifiers);
+        self.draw();
+    }
+
+    /// A left click in the middle of the named terminal's body.
+    pub fn click(&mut self, name: &str) {
+        self.click_with(name, Modifiers::default());
+    }
+
+    /// The same, with modifiers held.
+    pub fn click_with(&mut self, name: &str, modifiers: Modifiers) {
+        let (x, y, w, h) = self.rect(name);
+        self.click_world(x + w / 2., y + HEADER_H + (h - HEADER_H) / 2., modifiers);
+    }
+
+    /// A click on the named terminal's header, left of its buttons
+    /// (`Modifiers::shift()` picks it).
+    pub fn click_header(&mut self, name: &str, modifiers: Modifiers) {
+        let (x, y, w, _) = self.rect(name);
+        self.click_world(x + w * 0.3, y + HEADER_H / 2., modifiers);
+    }
+
+    pub fn read<R>(&mut self, f: impl FnOnce(&CanvasView) -> R) -> R {
+        self.cx.read(|cx| f(self.view.read(cx)))
+    }
+
+    /// Change the view directly (a step no key or click reaches), then
+    /// let what it queued run.
+    pub fn update<R>(&mut self, f: impl FnOnce(&mut CanvasView, &mut Context<CanvasView>) -> R) -> R {
+        let r = self.cx.update(|_, cx| self.view.update(cx, f));
+        self.draw();
+        r
+    }
+
+    /// Change the documents (as another computer's write would) and let
+    /// the view read them again. New terminals are attached offline.
+    pub fn documents(&mut self, f: impl FnOnce(&mut Canvas)) {
+        self.update(|v, cx| {
+            if let Some(c) = v.fixed_canvas.as_mut() {
+                f(c);
+            }
+            v.sync_from_state(cx);
+            v.attach_offline();
+        });
+    }
+
+    /// Finish the camera's flight now (flights are timed by the wall clock).
+    pub fn land(&mut self) {
+        self.update(|v, _| {
+            if let Some(f) = v.flight.take() {
+                v.camera = f.to();
+            }
+        });
+    }
+
+    /// The node index of the terminal named `name`.
+    fn index(v: &CanvasView, name: &str) -> usize {
+        v.nodes.iter().position(|n| v.term_name(n).as_deref() == Some(name)).unwrap_or_else(|| panic!("no terminal named {name:?} on the canvas"))
+    }
+
+    /// The node id of the terminal named `name`.
+    pub fn id(&mut self, name: &str) -> usize {
+        self.read(|v| v.nodes[Self::index(v, name)].id)
+    }
+
+    /// The name of the node with the keyboard focus (a terminal's
+    /// `bg.name`, else its title).
+    pub fn focused(&mut self) -> Option<String> {
+        self.read(|v| {
+            let n = &v.nodes[v.node_index(v.focused_node?)?];
+            Some(v.term_name(n).unwrap_or_else(|| n.title.clone()))
+        })
+    }
+
+    /// The canvas on screen: a project's name, or `Inbox`.
+    pub fn canvas_name(&mut self) -> String {
+        self.read(|v| v.project_name(v.project.as_ref()))
+    }
+
+    /// The named terminals on the canvas on screen, back to front.
+    pub fn shown(&mut self) -> Vec<String> {
+        self.read(|v| v.nodes.iter().filter(|n| v.shown(n)).filter_map(|n| v.term_name(n)).collect())
+    }
+
+    /// The source nodes on the canvas on screen, as `source:path`, back to front.
+    pub fn source_nodes(&mut self) -> Vec<String> {
+        self.read(|v| {
+            v.nodes
+                .iter()
+                .filter(|n| v.shown(n))
+                .filter_map(|n| match &n.kind {
+                    NodeKind::Source { node } => Some(format!("{}:{}", node.source, node.path)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// The named terminals picked (⇧-click, the wand, a lasso).
+    pub fn selected(&mut self) -> Vec<String> {
+        self.read(|v| v.selected.iter().filter_map(|&id| v.node_index(id)).filter_map(|i| v.term_name(&v.nodes[i])).collect())
+    }
+
+    /// The terminal filling the window, if one does.
+    pub fn maximized(&mut self) -> Option<String> {
+        self.read(|v| {
+            let i = v.node_index(v.maximized.as_ref()?.node)?;
+            v.term_name(&v.nodes[i])
+        })
+    }
+
+    /// The named terminal's place and size on the canvas (x, y, w, h), in
+    /// world units, as drawn (minimized: its header).
+    pub fn rect(&mut self, name: &str) -> (f32, f32, f32, f32) {
+        self.read(|v| {
+            let n = &v.nodes[Self::index(v, name)];
+            let s = n.shown_size();
+            (n.pos.x, n.pos.y, s.width, s.height)
+        })
+    }
+
+    /// The status bar's line.
+    pub fn status(&mut self) -> String {
+        self.read(|v| v.status.clone())
+    }
+
+    /// Output from the named terminal's program (it draws it).
+    pub fn feed(&mut self, name: &str, bytes: &[u8]) {
+        self.update(|v, _| {
+            let id = v.nodes[Self::index(v, name)].id;
+            if let Some(t) = v.terminals.get_mut(id) {
+                t.feed(bytes);
+            }
+        });
+    }
+
+    /// What the named terminal would have sent its program since the last
+    /// call: keys, pastes, replies to queries.
+    pub fn sent(&mut self, name: &str) -> Vec<u8> {
+        self.read(|v| {
+            let id = v.nodes[Self::index(v, name)].id;
+            v.terminals.get(id).map(|t| t.take_sent()).unwrap_or_default()
+        })
+    }
+
+    /// What `save_layout` would write for the named terminal: each field
+    /// where the canvas differs from the documents.
+    pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
+        self.read(|v| {
+            let i = Self::index(v, name);
+            let n = &v.nodes[i];
+            let mut out = Vec::new();
+            let moved = if n.auto { n.pos != n.auto_at } else { n.saved.pos != Some(n.pos) };
+            if moved {
+                out.push("pos");
+            }
+            if let NodeKind::Terminal { session } = n.kind
+                && v.maximized.as_ref().is_none_or(|m| m.node != n.id)
+                && v.terminals.get(session).is_some_and(|t| n.saved.grid != Some(t.grid_size()))
+            {
+                out.push("grid");
+            }
+            if n.minimized != n.saved.minimized {
+                out.push("min");
+            }
+            if n.font != n.saved.font {
+                out.push("font");
+            }
+            out
+        })
+    }
+
+    /// Whether the canvas view has the window's keyboard focus.
+    pub fn has_focus(&mut self) -> bool {
+        let view = self.view.clone();
+        self.cx.update(|window, cx| view.read(cx).focus_handle(cx).is_focused(window))
+    }
+}

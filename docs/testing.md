@@ -12,9 +12,12 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 - **Strong where the product is riskiest for agents**: `bgr` end to end, the
   mail and typing rules, machines that freeze, slow down or vanish. These
   tests use real herdr-core processes in temp directories.
-- **Absent where the product is biggest**: the gpui app. No test builds a
-  `CanvasView`. `src/canvas.rs`, `sync.rs`, `fleet.rs`, `fleetviz.rs`,
-  `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
+- **Thin where the product is biggest**: the gpui app. On 2026-12-31 no test
+  built a `CanvasView`; since item 5.6 a headless harness does (below,
+  [Writing a harness test](#writing-a-harness-test)), with tests for key
+  routing, focus and navigation. `sync.rs`, `fleet.rs`, `fleetviz.rs`,
+  `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests of
+  their own yet; item 5.7 ports the screenshot scenes to the harness.
 - **Only the unit tests run automatically, and only where a Nix build runs
   them.** The flake `checks` (`just check`; Nixbot builds
   `checks.x86_64-linux`) run the unit tests but not the herdr-core tests,
@@ -35,13 +38,18 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    the real client libraries against real, isolated herdr-core processes, and
    against the in-process fake source server. Each file there is its own
    program and sees only the crate's public API.
-3. **Screenshot scenes** (`--features screenshot`) drive the real app
+3. **Headless app tests** (`src/canvas/tests/`, on `src/canvas/harness.rs`)
+   run the real `CanvasView` in gpui's test platform with no core: keys and
+   clicks in, focus, layout and what a terminal was sent out. See
+   [Writing a harness test](#writing-a-harness-test).
+4. **Screenshot scenes** (`--features screenshot`) drive the real app
    through 49 scripted scenes and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
+| App headless tests (`src/canvas/tests/`, item 5.6) | 20 | 0.4 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
@@ -171,6 +179,85 @@ flowchart LR
 The recipe lives in `crates/cli/tests/cli.rs` and
 `crates/state/tests/common/mod.rs`, and again in four other test files.
 
+## Writing a harness test
+
+The headless harness (`src/canvas/harness.rs`, plan item 5.6) opens the
+real `CanvasView` in gpui's test platform: no core, no network, no window
+server, no fonts (gpui's `NoopTextSystem`). A test describes a canvas, sends
+keys and clicks as the platform would, and asserts on what the view holds.
+The tests live in `src/canvas/tests/`, one file per feature, each listed in
+`src/canvas/tests.rs`; they run in `cargo test -p battleground` and in the
+flake's `test-app` check.
+
+```rust
+use gpui::TestAppContext;
+
+use crate::canvas::harness::{Harness, Scene, term};
+
+#[gpui::test]
+fn alt_l_moves_the_focus_to_the_right(cx: &mut TestAppContext) {
+    let scene = Scene::new().terminal(term("a").at(0., 0.)).terminal(term("b").at(900., 0.));
+    let mut h = Harness::new(cx, scene);
+    h.fit_all();
+    h.click("a");
+    h.keys("alt-l");
+    assert_eq!(h.focused().as_deref(), Some("b"));
+    assert_eq!(h.sent("a"), b"", "navigation types nothing");
+}
+```
+
+**The canvas.** `Scene` builds the documents and the terminal records:
+`.project(name)`, `.workspace(name, (x, y, w, h), project)`,
+`.terminal(term(name)…)` with `.at(x, y)`, `.grid(cols, rows)`,
+`.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`;
+`.source(Arc<StaticSource>)` (keep your own `Arc` to push updates with
+`StaticSource::apply`); `.show(project)` to open on that canvas. Terminals
+are found by name (`bg.name`) in every helper.
+
+**Input.** `h.keys("cmd-k down enter")` (gpui's keystroke names,
+space-separated), `h.type_text("ls")` (key, then text input, as the
+platform sends it), `h.click(name)`, `h.click_header(name, modifiers)`,
+`h.click_world(x, y, modifiers)`. A click must land on the canvas part of
+the window: call `h.fit_all()` first when it may not. `h.update(|v, cx| …)`
+calls the view directly, for a step no input reaches; prefer real input, it
+tests the routing too. `h.documents(|canvas| …)` changes the documents as
+another computer's write would, and the view reads them again.
+
+**Reading.** `h.focused()`, `h.canvas_name()`, `h.shown()`,
+`h.selected()`, `h.maximized()`, `h.rect(name)`, `h.status()`,
+`h.source_nodes()`, `h.has_focus()`; `h.sent(name)` is what a terminal
+would have sent its program since the last call (keys, pastes, query
+replies); `h.feed(name, bytes)` is output from its program;
+`h.unsaved(name)` is what `save_layout` would write for it. Anything else:
+`h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
+private fields can be read.
+
+**What stands in for the core, and what that leaves out.**
+
+- The documents are a fixed `Canvas` (`fixed_canvas`, read by
+  `sync_from_state` in place of a `State`'s), so the canvas is built by the
+  same `sync_canvas` a real read goes through. There is no `State`: **a
+  write the user makes is not sent** (the status says the canvas is still
+  being read). Assert on `h.unsaved` or on the view instead.
+- Terminals are `TerminalSession::offline`, attached by `attach_offline`
+  through the real attach's `show_session`. They are not in `links` (no
+  herdr-core terminal behind them), so what looks for an attached terminal
+  there does not see them: a new terminal taking the focus
+  (`try_focus_new`), offered files, `bgr`-side typing holds.
+- Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing.
+- Camera flights are timed by the wall clock: `h.land()` ends one at once
+  (`fit_all` does). gpui's timers run on the test executor's clock, which
+  only moves when a test moves it (`h.cx.executor().advance_clock(d)`).
+- Settings are the defaults in every app test (`first_read` in
+  `src/settings.rs`), never the user's `config.kdl`.
+
+**Porting a screenshot scene** (plan item 5.7): follow
+`src/canvas/tests/nav.rs`, the `nav` scene ported. What the scene made
+through the core becomes the `Scene`; each step's action becomes input
+(`keys`, `click`) where one reaches it; each `eprintln!` report becomes an
+assertion; the waits go. A new test file runs three times in a row before
+it is merged, to show it is not flaky.
+
 ## Rules for tests
 
 - **Never the real core.** Every core a test uses is one it started in its
@@ -220,7 +307,7 @@ computer.
 | A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
 | Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
-| The app | Key routing, drag and drop, the minimap, quit-after-writes, reconnect, how state becomes nodes |
+| The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
 | Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
 | Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
@@ -353,6 +440,11 @@ the contract agents parse. Rule to adopt with it: never update a golden to
 get past a failure; say in the pull request why it changed.
 
 ### 4. A headless harness for the app (three to five days; the largest gap)
+
+(Done, item 5.6: `CanvasView::for_test` builds the view with no core from a
+`Scene`, with offline terminals and `StaticSource`s; twenty tests in
+`src/canvas/tests/`; `tests/nav.rs` is the `nav` scene ported. How to write
+one: [Writing a harness test](#writing-a-harness-test). The scenes: item 5.7.)
 
 gpui 0.3.0 ships what is needed behind the `test-support` feature the
 screenshot build already turns on: `TestAppContext`, `VisualTestContext`,

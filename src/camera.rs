@@ -80,6 +80,12 @@ impl CameraFlight {
         let eased = 1.0 - (1.0 - t).powi(3); // ease-out cubic
         (Camera::lerp(self.from, self.to, eased), t >= 1.0)
     }
+
+    /// Where it ends (the headless tests land flights at once).
+    #[cfg(test)]
+    pub fn to(&self) -> Camera {
+        self.to
+    }
 }
 
 #[cfg(test)]

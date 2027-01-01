@@ -50,14 +50,29 @@ fn combine(file: &'static Loaded, changes: &[(String, Value)]) -> &'static Loade
     leak(Loaded { config, path: file.path.clone(), problems, schemes: file.schemes.clone() })
 }
 
+/// The file as read at start.
+#[cfg(not(test))]
+fn first_read() -> Store {
+    let path = battleground_config::path();
+    let stamp = stamp(&path);
+    let file = leak(battleground_config::load());
+    Store { file, effective: file, changes: Vec::new(), stamp }
+}
+
+/// Tests never read the user's file: every setting is its default and
+/// the schemes are the built-ins, whoever runs them.
+#[cfg(test)]
+fn first_read() -> Store {
+    let path = PathBuf::from("/nonexistent/battleground/config.kdl");
+    let (config, _) = battleground_config::parse("");
+    let (schemes, problems) = battleground_config::theme::catalog(&config.theme_files, &path);
+    let file = leak(Loaded { config, path, problems, schemes });
+    Store { file, effective: file, changes: Vec::new(), stamp: None }
+}
+
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     let mut guard = STORE.lock().unwrap();
-    let store = guard.get_or_insert_with(|| {
-        let path = battleground_config::path();
-        let stamp = stamp(&path);
-        let file = leak(battleground_config::load());
-        Store { file, effective: file, changes: Vec::new(), stamp }
-    });
+    let store = guard.get_or_insert_with(first_read);
     f(store)
 }
 
