@@ -461,11 +461,14 @@ impl CanvasView {
                 })
                 .when_some(item.clone(), |d, i| {
                     let place = place.clone();
-                    d.on_mouse_down(MouseButton::Right, cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        v.toggle_side_menu(i.clone(), v.side_menu_at(ev), Some(place.clone()));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    d.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            v.toggle_side_menu(i.clone(), v.side_menu_at(ev), Some(place.clone()));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                 });
             // The Inbox stays first (⌘1); the projects move.
             let row = match &p {
@@ -491,12 +494,15 @@ impl CanvasView {
             None => new_row
                 .cursor_pointer()
                 .hover(|d| d.bg(rgb(theme::t().surface_hi)).text_color(soft))
-                .on_mouse_down(MouseButton::Left, cx.listener(|v, _: &MouseDownEvent, _, cx| {
-                    v.naming_project = Some(String::new());
-                    v.palette = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _: &MouseDownEvent, _, cx| {
+                        v.naming_project = Some(String::new());
+                        v.palette = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(super::panels::side_glyph("+"))
                 .child("New project")
                 .into_any_element(),

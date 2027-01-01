@@ -338,12 +338,15 @@ impl CanvasView {
                     .when(k == p.cursor, |d| d.bg(rgb(t.surface_hi)))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.surface_hi)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.palette = None;
-                        v.set_scheme(&pick, true, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.palette = None;
+                            v.set_scheme(&pick, true, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child(div().w(px(18.)).flex_none().text_color(accent).child(p.digit(k).map(|d| d.to_string()).unwrap_or_default()))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
                     .when(name == saved, |d| d.child(div().flex_none().text_size(px(11.)).text_color(dim).child("current")))
@@ -468,11 +471,7 @@ impl CanvasView {
         let dim = theme::c(theme::t().text_faint);
         let input = match p.asking {
             _ if p.schemes.is_some() => div().flex().gap_2().child(div().text_color(accent).child("Color scheme:")).child(format!("{}▏", p.query)),
-            Some((_, prompt)) => div()
-                .flex()
-                .gap_2()
-                .child(div().text_color(accent).child(format!("{prompt}:")))
-                .child(format!("{}▏", p.text)),
+            Some((_, prompt)) => div().flex().gap_2().child(div().text_color(accent).child(format!("{prompt}:"))).child(format!("{}▏", p.text)),
             None if p.query.is_empty() => div().text_color(dim).child("Type a command, or press 1–9▏"),
             None => div().child(format!("{}▏", p.query)),
         };
@@ -500,18 +499,15 @@ impl CanvasView {
                             .when(selected, |d| d.bg(rgb(theme::t().surface_hi)))
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(theme::t().surface_hi)))
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                v.choose(entry, cx);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(18.))
-                                    .flex_none()
-                                    .text_color(accent)
-                                    .child(p.digit(k).map(|d| d.to_string()).unwrap_or_default()),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.choose(entry, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
                             )
+                            .child(div().w(px(18.)).flex_none().text_color(accent).child(p.digit(k).map(|d| d.to_string()).unwrap_or_default()))
                             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(entry.title))
                             .child(div().flex_none().flex().gap_1().children(entry.keys.split_whitespace().map(super::windows::key_chip)))
                             .into_any_element()

@@ -121,11 +121,7 @@ pub fn reload_if_changed() -> Option<Reloaded> {
         });
         s.file = file;
         s.effective = combine(file, &s.changes);
-        Some(Reloaded {
-            problems: s.effective.problems.clone(),
-            needs_restart: old.config.hosts != file.config.hosts || old.config.sources != file.config.sources,
-            caught_up,
-        })
+        Some(Reloaded { problems: s.effective.problems.clone(), needs_restart: old.config.hosts != file.config.hosts || old.config.sources != file.config.sources, caught_up })
     })
 }
 

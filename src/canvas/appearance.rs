@@ -100,11 +100,14 @@ impl CanvasView {
                     .cursor_pointer()
                     .when(on, |d| d.bg(theme::c(t.surface_hi)))
                     .hover(|d| d.bg(theme::c(t.surface_hi)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.set_scheme(&pick, true, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.set_scheme(&pick, true, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .child(div().w(px(12.)).flex_none().text_color(theme::c(t.accent)).child(if on { "✓" } else { "" }))
                     .child(div().flex_1().min_w_0().truncate().text_color(theme::c(t.text)).child(name.clone()))
                     .when(user, |d| d.child(div().flex_none().text_size(px(10.5)).text_color(theme::c(t.text_faint)).child("yours")))

@@ -431,7 +431,8 @@ async fn cleanup_terminal(inner: &Inner, addr: &Addr) {
     let id = addr.id.clone();
     let _ = inner.update(m, &keys::mailbox_doc(&id), |c| Ok(ops::mailbox_clear(c))).await;
     let _ = inner.update(m, keys::RESTORE, |c| Ok(ops::restore_unclaim(c, &id))).await;
-    let pinned: Vec<u64> = inner.cached(m, keys::CARDS).map(|c| doc::cards(&c.value).into_iter().filter(|c| c.pin.as_ref().is_some_and(|p| p.t == id)).map(|c| c.n).collect()).unwrap_or_default();
+    let pinned: Vec<u64> =
+        inner.cached(m, keys::CARDS).map(|c| doc::cards(&c.value).into_iter().filter(|c| c.pin.as_ref().is_some_and(|p| p.t == id)).map(|c| c.n).collect()).unwrap_or_default();
     for n in pinned {
         let _ = inner.update(m, keys::CARDS, |c| Ok(ops::card_remove(c, n))).await;
     }
@@ -508,7 +509,10 @@ async fn look(inner: &Inner, gone_too: bool) {
             let st = inner.lock();
             let Some(m) = st.cores.machine_of(core) else { continue };
             let missing = st.cores.reach(&m) == Reach::Usable
-                && st.docs.get(&(m.clone(), keys::CARDS.to_string())).is_some_and(|c| doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok && !doc::cards(&c.value).iter().any(|c| c.n == *num));
+                && st
+                    .docs
+                    .get(&(m.clone(), keys::CARDS.to_string()))
+                    .is_some_and(|c| doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok && !doc::cards(&c.value).iter().any(|c| c.n == *num));
             if missing {
                 let num = *num;
                 drop(st);
@@ -565,7 +569,8 @@ async fn repair(inner: &Inner) {
             if env == doc::Envelope::Unreadable {
                 continue;
             }
-            let listed = name == "bg-r-home" || st.docs.get(&(m.clone(), keys::INDEX.to_string())).is_some_and(|ix| doc::index_entries(&ix.value).iter().any(|(id, _)| keys::region_doc(id) == *name));
+            let listed = name == "bg-r-home"
+                || st.docs.get(&(m.clone(), keys::INDEX.to_string())).is_some_and(|ix| doc::index_entries(&ix.value).iter().any(|(id, _)| keys::region_doc(id) == *name));
             if !listed {
                 continue;
             }

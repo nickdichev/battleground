@@ -111,16 +111,8 @@ impl CanvasView {
         if all.is_empty() {
             return Vec::new();
         }
-        let button = |label: &'static str, tip: Hsla| {
-            div()
-                .flex_none()
-                .px_1()
-                .rounded(px(3.))
-                .text_color(tip)
-                .cursor_pointer()
-                .hover(|d| d.bg(rgb(theme::t().border)))
-                .child(label)
-        };
+        let button =
+            |label: &'static str, tip: Hsla| div().flex_none().px_1().rounded(px(3.)).text_color(tip).cursor_pointer().hover(|d| d.bg(rgb(theme::t().border))).child(label);
         // Under the ARCHIVED CARDS section's header (`render_sidebar`).
         let mut out = Vec::new();
         for (card, color, text) in all {
@@ -197,11 +189,14 @@ impl CanvasView {
                     .when(done, |d| d.child("✓"))
                     .cursor_pointer()
                     .hover(|d| d.border_color(accent))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.set_todo_item(node_id, k, !done, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }));
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.set_todo_item(node_id, k, !done, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
                 let group: gpui::SharedString = format!("todo-{node_id}-{k}").into();
                 let words = match self.edit_field(node_id, Editing::Item(k), "Empty takes it out · Enter saves") {
                     Some(field) => field,
@@ -210,11 +205,14 @@ impl CanvasView {
                         .cursor_text()
                         .when(done, |d| d.line_through().text_color(rgb(theme::t().text_faint)))
                         .child(text.to_string())
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            v.edit_card(node_id, Editing::Item(k), cx);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                v.edit_card(node_id, Editing::Item(k), cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
                         .into_any_element(),
                 };
                 let remove = div()
@@ -227,11 +225,14 @@ impl CanvasView {
                     .cursor_pointer()
                     .hover(|d| d.text_color(rgb(theme::t().err)).bg(rgb(theme::t().surface_hi)))
                     .child("×")
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        v.remove_todo_item(node_id, k, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }));
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            v.remove_todo_item(node_id, k, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    );
                 div().group(group).flex().gap(px(6. * z)).child(check).child(words).child(remove).into_any_element()
             })
             .collect();

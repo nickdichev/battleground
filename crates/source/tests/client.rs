@@ -326,7 +326,14 @@ fn the_fleet_roster_has_a_week_and_plays_live_runs() {
     assert_eq!(v.clusters[0].label, "pr-review-*");
     // A live run streams events, then ends.
     let st = f.state.clone();
-    let h = std::thread::spawn(move || battleground_source::fake::play_live_run(&st, "o11y-triage", battleground_source::fake::Play { outcome: "failed", reason: Some("error_max_turns"), secs: 2.5, deadline: 30.0, subject: json!("x") }, 3));
+    let h = std::thread::spawn(move || {
+        battleground_source::fake::play_live_run(
+            &st,
+            "o11y-triage",
+            battleground_source::fake::Play { outcome: "failed", reason: Some("error_max_turns"), secs: 2.5, deadline: 30.0, subject: json!("x") },
+            3,
+        )
+    });
     next(&rx, |u| matches!(u, Update::Event { .. }));
     let id = h.join().unwrap();
     next(&rx, |u| matches!(u, Update::Run(r) if r.run_id == id && !r.is_running()));

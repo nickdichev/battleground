@@ -569,7 +569,8 @@ impl CanvasView {
                 }
                 Change::WriteFailed { what, error } => {
                     // "layout of <node key>": named as the canvas names it.
-                    let what = match what.strip_prefix("layout of ").map(|k| Key::Node(st::NodeRef::parse(k))).and_then(|k| self.node_by_key(&k)).and_then(|id| self.node_index(id)) {
+                    let what = match what.strip_prefix("layout of ").map(|k| Key::Node(st::NodeRef::parse(k))).and_then(|k| self.node_by_key(&k)).and_then(|id| self.node_index(id))
+                    {
                         Some(i) => format!("the layout of {}", self.nodes[i].addr.as_ref().map(|a| self.addr_name(a)).unwrap_or_else(|| self.nodes[i].title.clone())),
                         None => remote::clean(&what),
                     };
@@ -937,10 +938,7 @@ impl CanvasView {
     }
 
     pub(super) fn tags_of(&self, n: &super::Node) -> Vec<String> {
-        self.record_of(n)
-            .and_then(|t| t.labels.get("bg.tags"))
-            .map(|t| t.split(',').filter(|s| !s.is_empty()).map(remote::clean).collect())
-            .unwrap_or_default()
+        self.record_of(n).and_then(|t| t.labels.get("bg.tags")).map(|t| t.split(',').filter(|s| !s.is_empty()).map(remote::clean).collect()).unwrap_or_default()
     }
 
     /// The terminal that started this one (hc's `parent`, as this machine reads it).
@@ -1150,11 +1148,14 @@ impl CanvasView {
         let m = if dir.is_some() { Machine::Local } else { self.current_machine() };
         let focused = self.focused_node.and_then(|id| self.node_index(id)).map(|ni| &self.nodes[ni]);
         let focused_rec = focused.filter(|n| n.addr.as_ref().is_some_and(|a| a.machine == m)).and_then(|n| self.record_of(n)).cloned();
-        let parent = focused_rec
-            .as_ref()
-            .filter(|t| dir.is_none() && !orchestrator && t.labels.get("bg.role").map(String::as_str) == Some("orchestrator"))
-            .map(|t| t.addr.clone());
-        let role = if orchestrator { "orchestrator" } else if parent.is_some() { "worker" } else { "agent" };
+        let parent = focused_rec.as_ref().filter(|t| dir.is_none() && !orchestrator && t.labels.get("bg.role").map(String::as_str) == Some("orchestrator")).map(|t| t.addr.clone());
+        let role = if orchestrator {
+            "orchestrator"
+        } else if parent.is_some() {
+            "worker"
+        } else {
+            "agent"
+        };
         let count = self.records.values().filter(|t| t.addr.machine == m && t.labels.get("bg.role").map(String::as_str) == Some(role)).count();
         let short = match role {
             "orchestrator" => "orch",
@@ -1163,7 +1164,8 @@ impl CanvasView {
         // The inner script runs in the user's login shell (their PATH). It adds
         // Battleground's hooks for Claude when `bgr` is on PATH.
         const OUTER: &str = r#"s=$1; shift; exec "${SHELL:-/bin/sh}" -lc "$s" bg-agent "$@""#;
-        const INNER: &str = r#"c=$1; shift; if [ "${c##*/}" = claude ] && s=$(bgr hook claude --print-settings 2>/dev/null); then exec "$c" --settings "$s" "$@"; else exec "$c" "$@"; fi"#;
+        const INNER: &str =
+            r#"c=$1; shift; if [ "${c##*/}" = claude ] && s=$(bgr hook claude --print-settings 2>/dev/null); then exec "$c" --settings "$s" "$@"; else exec "$c" "$@"; fi"#;
         let agent = &crate::settings::get().agent;
         let mut argv = vec!["/bin/sh".to_string(), "-c".into(), OUTER.into(), "sh".into(), INNER.into()];
         argv.extend(agent.iter().cloned());
@@ -1180,15 +1182,7 @@ impl CanvasView {
         labels.insert("bg.role".to_string(), role.to_string());
         // Work where it was asked to, else where the focused agent works.
         let cwd = dir.or_else(|| focused_rec.and_then(|t| t.foreground.map(|f| f.cwd).filter(|p| !p.is_empty()).or(Some(t.cwd)).filter(|p| !p.is_empty())));
-        let spec = Spec {
-            machine: m,
-            argv,
-            env,
-            labels,
-            cwd,
-            parent: parent.clone().map(Parent::Of).unwrap_or_default(),
-            ..Default::default()
-        };
+        let spec = Spec { machine: m, argv, env, labels, cwd, parent: parent.clone().map(Parent::Of).unwrap_or_default(), ..Default::default() };
         let pos = if parent.is_some() {
             None
         } else {
@@ -1217,19 +1211,17 @@ impl CanvasView {
         let remote = self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].addr.clone()).and_then(|a| a.machine.on().map(String::from));
         // The ssh destination: from the config, else the one hc dials.
         let dest = remote.and_then(|m| {
-            self.machines.get(&m).and_then(|r| r.ssh.clone()).or_else(|| self.hc.as_ref().and_then(|c| c.machine(&m)).filter(|i| !i.via && !i.target.is_empty()).map(|i| (i.target, None)))
+            self.machines
+                .get(&m)
+                .and_then(|r| r.ssh.clone())
+                .or_else(|| self.hc.as_ref().and_then(|c| c.machine(&m)).filter(|i| !i.via && !i.target.is_empty()).map(|i| (i.target, None)))
         });
         let (via, port) = match dest {
             Some((d, p)) => (Some(d), p),
             None => (None, None),
         };
-        let mut argv = vec![
-            "/bin/sh".to_string(),
-            "-c".into(),
-            r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.into(),
-            "sh".into(),
-            url.clone(),
-        ];
+        let mut argv =
+            vec!["/bin/sh".to_string(), "-c".into(), r#"exec "${SHELL:-/bin/sh}" -lc 'exec terminal-browser open "$@"' terminal-browser "$@""#.into(), "sh".into(), url.clone()];
         if let Some(target) = &via {
             argv.extend(["--ssh".to_string(), target.clone()]);
         }
@@ -1243,7 +1235,9 @@ impl CanvasView {
         let c = self.camera.screen_to_world(point(w / 2., h / 2.));
         self.status = match (via, port) {
             // terminal-browser's --ssh takes user@host only.
-            (Some(t), Some(p)) => format!("Opening {url} (through {}; its port {} isn't passed: terminal-browser takes no port, so set it in ~/.ssh/config)…", remote::clean(&t), remote::clean(&p)),
+            (Some(t), Some(p)) => {
+                format!("Opening {url} (through {}; its port {} isn't passed: terminal-browser takes no port, so set it in ~/.ssh/config)…", remote::clean(&t), remote::clean(&p))
+            }
             (Some(t), None) => format!("Opening {url} (through {})…", remote::clean(&t)),
             (None, _) => format!("Opening {url}…"),
         };
@@ -1268,7 +1262,8 @@ impl CanvasView {
             Some(a) => {
                 // New pins fan out above the node's top-right corner.
                 let anchor = self.terminal_node(a).and_then(|id| self.node_index(id));
-                let (aw, k) = anchor.map(|ai| (self.nodes[ai].size.width, self.nodes.iter().filter(|n| n.pin.is_some_and(|p| p.anchor == self.nodes[ai].id)).count())).unwrap_or((600., 0));
+                let (aw, k) =
+                    anchor.map(|ai| (self.nodes[ai].size.width, self.nodes.iter().filter(|n| n.pin.is_some_and(|p| p.anchor == self.nodes[ai].id)).count())).unwrap_or((600., 0));
                 let dx = aw - CARD_SIZE.0 - 12. - k as f32 * (CARD_SIZE.0 + 10.);
                 new.pin = Some((a.id.clone(), dx as f64, (-CARD_SIZE.1 + 8.) as f64));
                 a.machine.clone()
@@ -1606,11 +1601,8 @@ impl CanvasView {
 /// `shown` starts as the ones shown already.
 pub(super) fn shown_terminals<'a>(all: impl Iterator<Item = &'a TerminalInfo> + Clone, mut shown: std::collections::HashSet<Addr>) -> std::collections::HashSet<Addr> {
     loop {
-        let more: Vec<Addr> = all
-            .clone()
-            .filter(|t| !shown.contains(&t.addr) && t.parent.as_deref().and_then(Addr::parse).is_some_and(|p| shown.contains(&p)))
-            .map(|t| t.addr.clone())
-            .collect();
+        let more: Vec<Addr> =
+            all.clone().filter(|t| !shown.contains(&t.addr) && t.parent.as_deref().and_then(Addr::parse).is_some_and(|p| shown.contains(&p))).map(|t| t.addr.clone()).collect();
         if more.is_empty() {
             return shown;
         }
@@ -1633,7 +1625,10 @@ fn unsaved_list(view: &Value) -> Vec<String> {
 fn unsaved_note(view: &Value) -> Option<String> {
     let what = unsaved_list(view);
     if what.is_empty() {
-        return view.get(UNSAVED_KEY).filter(|v| !v.is_null()).map(|_| "Battleground was closed while it was still saving. Check your last changes; they may not have been saved.".into());
+        return view
+            .get(UNSAVED_KEY)
+            .filter(|v| !v.is_null())
+            .map(|_| "Battleground was closed while it was still saving. Check your last changes; they may not have been saved.".into());
     }
     Some(format!("Battleground was closed while it was still saving: {}. Check them; they may not have been saved.", what.join(", ")))
 }

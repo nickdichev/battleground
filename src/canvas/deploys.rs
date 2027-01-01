@@ -26,12 +26,12 @@ use std::time::Instant;
 
 use battleground_source::deploys::short;
 use battleground_source::{DeployRecord, Deployment, NodeAddr, Promotion, Request, Step, Target, text};
-use serde_json::json;
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, div, prelude::*, px, rgb};
+use serde_json::json;
 
 use super::fleetviz::pal;
-use crate::terminal::Mono as _;
 use super::{CanvasView, Node};
+use crate::terminal::Mono as _;
 use crate::theme::Tone;
 
 /// A target card and a deployment node, in world units.
@@ -208,14 +208,7 @@ impl CanvasView {
         };
         self.status = crate::remote::clean(&format!("{src}: {head} · {}", a.text));
         self.fleet.toasts.retain(|t| t.run != addr);
-        self.fleet.toasts.push(super::fleet::Toast {
-            run: addr,
-            agent: target,
-            class: battleground_source::viz::Class::Fail,
-            line: a.text,
-            at: Instant::now(),
-            head: Some(head),
-        });
+        self.fleet.toasts.push(super::fleet::Toast { run: addr, agent: target, class: battleground_source::viz::Class::Fail, line: a.text, at: Instant::now(), head: Some(head) });
     }
 
     /// A deploy node's body: a target's status card or a deployment's steps.
@@ -238,8 +231,11 @@ impl CanvasView {
         let mono = move |fs: f32, col: u32| div().mono().text_size(px(fs * z)).text_color(c(col));
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
-        let chip = move |t: String, col: Hsla| div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).mono().border_1().border_color(col.opacity(0.6)).text_color(col).child(t);
-        let row = move |k: &str, v: String, col: u32| div().flex().gap(u(8.)).child(mono(11.5, pal::faint()).flex_none().w(u(78.)).child(k.to_string())).child(mono(11.5, col).flex_1().min_w_0().truncate().child(v));
+        let chip =
+            move |t: String, col: Hsla| div().flex_none().px(u(6.)).rounded(u(4.)).text_size(px(11. * z)).mono().border_1().border_color(col.opacity(0.6)).text_color(col).child(t);
+        let row = move |k: &str, v: String, col: u32| {
+            div().flex().gap(u(8.)).child(mono(11.5, pal::faint()).flex_none().w(u(78.)).child(k.to_string())).child(mono(11.5, col).flex_1().min_w_0().truncate().child(v))
+        };
 
         // Chips: environment, freshness, a legacy owner, the fence.
         let fresh = t.freshness(now);
@@ -253,13 +249,31 @@ impl CanvasView {
         }
 
         let observed = match &t.observed {
-            Some(o) => format!("{} {}{}", o.release.as_deref().map(short).unwrap_or("—"), o.state, t.observed_age(now).map(|a| format!(" · {} ago", text::duration(a))).unwrap_or_default()),
+            Some(o) => format!(
+                "{} {}{}",
+                o.release.as_deref().map(short).unwrap_or("—"),
+                o.state,
+                t.observed_age(now).map(|a| format!(" · {} ago", text::duration(a))).unwrap_or_default()
+            ),
             None => "nothing recorded".into(),
         };
         let observed_col = if t.observed.as_ref().is_some_and(|o| o.state == "coherent") && fresh == "fresh" { pal::text() } else { pal::timeout() };
         let mut rows: Vec<AnyElement> = vec![row("observed", clean(&observed), observed_col).into_any_element()];
         if let Some(d) = &t.last_deployment {
-            rows.push(row("last", clean(&format!("{} {} {}{}", d.kind, d.state, d.commit.as_deref().map(short).unwrap_or(""), d.requested_by.as_ref().map(|b| format!(" · {b}")).unwrap_or_default())), pal::dim()).into_any_element());
+            rows.push(
+                row(
+                    "last",
+                    clean(&format!(
+                        "{} {} {}{}",
+                        d.kind,
+                        d.state,
+                        d.commit.as_deref().map(short).unwrap_or(""),
+                        d.requested_by.as_ref().map(|b| format!(" · {b}")).unwrap_or_default()
+                    )),
+                    pal::dim(),
+                )
+                .into_any_element(),
+            );
         }
         for d in m.deployments_of(&t.name).into_iter().filter(|d| !d.is_final()) {
             rows.push(row("deploying", clean(&text::deployment_status(d)), pal::run()).into_any_element());
@@ -276,7 +290,14 @@ impl CanvasView {
         }
         if t.actions.iter().any(|a| a == "release_start") {
             let open = self.release_terminal(addr).is_some();
-            buttons.push(self.deploy_button(addr, "release_start", json!({}), format!("start a release of {}", t.name), if open { "Release terminal" } else { "Start release" }, cx));
+            buttons.push(self.deploy_button(
+                addr,
+                "release_start",
+                json!({}),
+                format!("start a release of {}", t.name),
+                if open { "Release terminal" } else { "Start release" },
+                cx,
+            ));
         }
         let note = self.deploy_note(addr);
 
@@ -354,7 +375,16 @@ impl CanvasView {
         let prepare = candidate
             .filter(|r| r.state == "prepared" && promotion.is_none() && t.actions.iter().any(|a| a == "promotion_prepare"))
             .and_then(|r| r.candidate_id.clone())
-            .map(|cand| self.deploy_button(addr, "promotion_prepare", json!({"candidate_id": cand, "action": "promote"}), format!("prepare a promotion of {}", short(&cand)), "Prepare promotion", cx));
+            .map(|cand| {
+                self.deploy_button(
+                    addr,
+                    "promotion_prepare",
+                    json!({"candidate_id": cand, "action": "promote"}),
+                    format!("prepare a promotion of {}", short(&cand)),
+                    "Prepare promotion",
+                    cx,
+                )
+            });
         // Ship an approved promotion.
         let ship = promotion.filter(|p| p.actions.iter().any(|a| a == "ship")).map(|p| {
             let node = NodeAddr::new(&addr.source, &p.id);
@@ -371,32 +401,27 @@ impl CanvasView {
             .when_some(ship_note, |d, n| d.child(mono(11., pal::dim()).truncate().child(n)))
             .when_some(review, |d, url| {
                 d.child(
-                    div()
-                        .mt(u(4.))
-                        .flex_none()
-                        .w_full()
-                        .flex()
-                        .child(
-                            div()
-                                .px(u(9.))
-                                .py(u(4.))
-                                .rounded(u(6.))
-                                .bg(c(pal::run()))
-                                .text_size(px(11.5 * z))
-                                .text_color(c(crate::theme::t().on_color))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .child("Review and approve ↗")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                                        cx.open_url(&url);
-                                        v.status = format!("opened {} (the passkey ceremony is there)", crate::remote::clean(&url));
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }),
-                                ),
-                        ),
+                    div().mt(u(4.)).flex_none().w_full().flex().child(
+                        div()
+                            .px(u(9.))
+                            .py(u(4.))
+                            .rounded(u(6.))
+                            .bg(c(pal::run()))
+                            .text_size(px(11.5 * z))
+                            .text_color(c(crate::theme::t().on_color))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .child("Review and approve ↗")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    cx.open_url(&url);
+                                    v.status = format!("opened {} (the passkey ceremony is there)", crate::remote::clean(&url));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
                 )
             })
             .into_any_element()
@@ -445,8 +470,23 @@ impl CanvasView {
             .flex()
             .gap(u(8.))
             .items_center()
-            .child(div().flex_none().px(u(6.)).rounded(u(4.)).border_1().border_color(state_col.opacity(0.7)).text_color(state_col).mono().text_size(px(11. * z)).child(d.state.clone()))
-            .child(mono(11.5, pal::dim()).flex_1().min_w_0().truncate().child(clean(&format!("{} · asked by {}", d.commit.as_deref().map(short).unwrap_or("—"), d.requested_by_id.as_deref().unwrap_or("?")))));
+            .child(
+                div()
+                    .flex_none()
+                    .px(u(6.))
+                    .rounded(u(4.))
+                    .border_1()
+                    .border_color(state_col.opacity(0.7))
+                    .text_color(state_col)
+                    .mono()
+                    .text_size(px(11. * z))
+                    .child(d.state.clone()),
+            )
+            .child(mono(11.5, pal::dim()).flex_1().min_w_0().truncate().child(clean(&format!(
+                "{} · asked by {}",
+                d.commit.as_deref().map(short).unwrap_or("—"),
+                d.requested_by_id.as_deref().unwrap_or("?")
+            ))));
         let steps: Vec<AnyElement> = d
             .steps
             .iter()
@@ -484,7 +524,14 @@ impl CanvasView {
             .child(mono(10.5, pal::faint()).flex_none().child("bookkeeping steps (faint) never change the outcome"))
             .when_some(self.deploy_note(addr), |el, n| el.child(mono(11., pal::dim()).flex_none().truncate().child(n)))
             .when(d.actions.iter().any(|a| a == "cancel"), |el| {
-                el.child(div().flex_none().flex().child(self.deploy_button(addr, "cancel", json!({}), format!("cancel this {} deployment", d.deployment_kind), "Cancel deployment", cx)))
+                el.child(div().flex_none().flex().child(self.deploy_button(
+                    addr,
+                    "cancel",
+                    json!({}),
+                    format!("cancel this {} deployment", d.deployment_kind),
+                    "Cancel deployment",
+                    cx,
+                )))
             })
             .into_any_element()
     }

@@ -146,7 +146,13 @@ pub fn agent_text(m: &Model, source: &str, a: &Agent) -> String {
     } else {
         s.push_str("runs\n");
         for r in runs.iter().take(10) {
-            s.push_str(&format!("  {}  {:<34} {}{}\n", run_label(r), run_status(r), num(&r.started_at).map(time).unwrap_or_default(), r.failure_reason.as_ref().map(|f| format!("  ({f})")).unwrap_or_default()));
+            s.push_str(&format!(
+                "  {}  {:<34} {}{}\n",
+                run_label(r),
+                run_status(r),
+                num(&r.started_at).map(time).unwrap_or_default(),
+                r.failure_reason.as_ref().map(|f| format!("  ({f})")).unwrap_or_default()
+            ));
         }
     }
     s
@@ -247,7 +253,12 @@ pub fn item_text(source: &str, i: &Item, now: f64) -> String {
         s.push_str(&format!("{} from {}: {}\n", msg.kind, msg.author, msg.body));
     }
     if let Some(a) = &i.answer {
-        s.push_str(&format!("answer: {}{}{}\n", a.form, a.option.as_ref().map(|o| format!(" {o:?}")).unwrap_or_default(), a.text.as_ref().map(|t| format!(": {t}")).unwrap_or_default()));
+        s.push_str(&format!(
+            "answer: {}{}{}\n",
+            a.form,
+            a.option.as_ref().map(|o| format!(" {o:?}")).unwrap_or_default(),
+            a.text.as_ref().map(|t| format!(": {t}")).unwrap_or_default()
+        ));
     }
     if !i.actions.is_empty() {
         s.push_str(&format!("actions: {}\n", i.actions.join(", ")));
@@ -319,7 +330,11 @@ pub fn target_text(m: &Model, source: &str, t: &Target, now: f64) -> String {
     let mut s = format!("{source}:{} {}{}\n", t.id, t.name, t.environment.as_ref().map(|e| format!(" ({e})")).unwrap_or_default());
     row(&mut s, "status", target_status(t, now));
     if let Some(d) = &t.last_deployment {
-        row(&mut s, "last", format!("{} {} {}{}", d.kind, d.state, d.commit.as_deref().map(short).unwrap_or(""), d.requested_by.as_ref().map(|b| format!(" by {b}")).unwrap_or_default()));
+        row(
+            &mut s,
+            "last",
+            format!("{} {} {}{}", d.kind, d.state, d.commit.as_deref().map(short).unwrap_or(""), d.requested_by.as_ref().map(|b| format!(" by {b}")).unwrap_or_default()),
+        );
     }
     for d in m.deployments_of(&t.name).iter().filter(|d| !d.is_final()) {
         row(&mut s, "deploying", format!("{source}:{} {}", d.id, deployment_status(d)));
@@ -344,7 +359,14 @@ pub fn deployment_text(source: &str, d: &Deployment) -> String {
     }
     attention_line(&mut s, &d.attention);
     for st in &d.steps {
-        s.push_str(&format!("  {:>2} {:<10} {}{}{}\n", st.position, st.state, st.family, st.subject.as_ref().map(|x| format!(" {x}")).unwrap_or_default(), st.error_code.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()));
+        s.push_str(&format!(
+            "  {:>2} {:<10} {}{}{}\n",
+            st.position,
+            st.state,
+            st.family,
+            st.subject.as_ref().map(|x| format!(" {x}")).unwrap_or_default(),
+            st.error_code.as_ref().map(|e| format!(" ({e})")).unwrap_or_default()
+        ));
     }
     s
 }

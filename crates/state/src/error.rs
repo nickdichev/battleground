@@ -12,28 +12,44 @@ pub enum Error {
     /// (`silent`: hc calls it connected but it doesn't answer; word it "not
     /// answering"), or hc refused the call before it went. The app undoes the
     /// change on screen.
-    DidNotHappen { machine: Machine, silent: bool },
+    DidNotHappen {
+        machine: Machine,
+        silent: bool,
+    },
     /// The write's outcome stayed unknown after retries (the line went
     /// while it was out and didn't come back in time). `bgr` exits 75.
-    MayNotHaveBeenSaved { what: String },
+    MayNotHaveBeenSaved {
+        what: String,
+    },
     /// The region was deleted (its document is `null`).
     RegionDeleted,
     /// A newer schema (`v`): read what can be read, write nothing.
-    ReadOnly { doc: String, v: u64 },
+    ReadOnly {
+        doc: String,
+        v: u64,
+    },
     /// Not a document of ours (another `bg`, not an object, no `v`), or on
     /// a machine whose core id isn't unique. Shown, never written.
-    Unreadable { doc: String },
-    NotFound { what: String },
+    Unreadable {
+        doc: String,
+    },
+    NotFound {
+        what: String,
+    },
     /// `create_region`/`update_region`: another region on that core has
     /// that name.
     NameTaken,
     /// More than one region on that core has that name (two racing
     /// creates can both win).
-    Ambiguous { ids: Vec<String> },
+    Ambiguous {
+        ids: Vec<String>,
+    },
     /// `card.tick`: no such line any more (edited or removed).
     ItemGone,
     /// A send would take the mailbox past 768 KiB.
-    MailboxFull { to: String },
+    MailboxFull {
+        to: String,
+    },
     /// Version conflicts for longer than the conflict budget.
     Busy,
     /// A request this client refuses: `home`'s name or rect, a body past
@@ -43,7 +59,9 @@ pub enum Error {
     /// hc's listing left this connected machine's terminals out (it
     /// answered after hc's ~3 s wait): nothing can be said about who is
     /// there, so nothing was done. Its terminals by id still work.
-    Unlisted { machine: Machine },
+    Unlisted {
+        machine: Machine,
+    },
     /// Test hook: an operation stopped where `Options::halt_after_writes`
     /// said, as if the process had died there.
     #[doc(hidden)]
@@ -54,10 +72,7 @@ impl Error {
     /// The change didn't happen (refused before anything was sent, or a
     /// document it may not write): the caller can undo it on screen.
     pub fn did_not_happen(&self) -> bool {
-        matches!(
-            self,
-            Error::DidNotHappen { .. } | Error::ReadOnly { .. } | Error::Unreadable { .. } | Error::Client(battleground_hcclient::Error::MachineTooOld { .. })
-        )
+        matches!(self, Error::DidNotHappen { .. } | Error::ReadOnly { .. } | Error::Unreadable { .. } | Error::Client(battleground_hcclient::Error::MachineTooOld { .. }))
     }
 }
 

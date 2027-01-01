@@ -4,10 +4,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla,
-    InputHandler, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size, UTF16Selection,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, Hsla, InputHandler, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size, UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, rgb,
+    size,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -23,6 +22,7 @@ use crate::theme;
 
 mod appearance;
 mod arrange;
+mod attention;
 mod cardedit;
 mod cards;
 mod deploys;
@@ -30,7 +30,6 @@ mod deploys_act;
 mod desk;
 mod fleet;
 mod fleetviz;
-mod attention;
 mod hosts;
 mod links;
 mod machines;
@@ -44,8 +43,8 @@ mod projects;
 mod settings;
 mod sidefold;
 mod sidemenu;
-mod sizes;
 mod sideorder;
+mod sizes;
 mod splits;
 mod sync;
 mod wfilter;
@@ -481,27 +480,21 @@ impl FrameStats {
 
 /// The three-dot resize grip in a bottom-right corner.
 pub(super) fn grip(z: f32) -> gpui::Div {
-    div()
-        .absolute()
-        .right_0()
-        .bottom_0()
-        .size(px(GRIP * z))
-        .cursor(CursorStyle::ResizeUpLeftDownRight)
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |b, _, window, _| {
-                    let c = theme::c(theme::t().text_faint);
-                    let s = px((2. * z).max(1.));
-                    for k in 1..=3 {
-                        let d = px(4. * k as f32 * z);
-                        window.paint_quad(fill(Bounds::new(point(b.right() - d, b.bottom() - s * 2.), size(s, s)), c));
-                        window.paint_quad(fill(Bounds::new(point(b.right() - s * 2., b.bottom() - d), size(s, s)), c));
-                    }
-                },
-            )
-            .size_full(),
+    div().absolute().right_0().bottom_0().size(px(GRIP * z)).cursor(CursorStyle::ResizeUpLeftDownRight).child(
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                let c = theme::c(theme::t().text_faint);
+                let s = px((2. * z).max(1.));
+                for k in 1..=3 {
+                    let d = px(4. * k as f32 * z);
+                    window.paint_quad(fill(Bounds::new(point(b.right() - d, b.bottom() - s * 2.), size(s, s)), c));
+                    window.paint_quad(fill(Bounds::new(point(b.right() - s * 2., b.bottom() - d), size(s, s)), c));
+                }
+            },
         )
+        .size_full(),
+    )
 }
 
 /// Where in a node a world point falls.
@@ -517,12 +510,13 @@ impl CanvasView {
         let (write_errors, refused) = async_channel::unbounded::<(Option<usize>, String)>();
         cx.spawn(async move |this, cx| {
             while let Ok((node, line)) = refused.recv().await {
-                if this.update(cx, |v, cx| {
-                    v.on_write_error(node, line);
-                    v.sync_if_dirty(cx);
-                    cx.notify();
-                })
-                .is_err()
+                if this
+                    .update(cx, |v, cx| {
+                        v.on_write_error(node, line);
+                        v.sync_if_dirty(cx);
+                        cx.notify();
+                    })
+                    .is_err()
                 {
                     break;
                 }
@@ -648,8 +642,7 @@ impl CanvasView {
         view.watch_panics(cx);
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
-        let stress: usize =
-            std::env::var("BG_STRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let stress: usize = std::env::var("BG_STRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         view.start_stress(stress, cx);
         view
     }
@@ -699,10 +692,7 @@ impl CanvasView {
 
     /// Node size that exactly fits a terminal grid.
     fn terminal_node_size(&self, cols: u16, rows: u16) -> Size<f32> {
-        size(
-            cols as f32 * self.cell.0 + 2. * terminal::padding(),
-            rows as f32 * self.cell.1 + 2. * terminal::padding() + HEADER_H,
-        )
+        size(cols as f32 * self.cell.0 + 2. * terminal::padding(), rows as f32 * self.cell.1 + 2. * terminal::padding() + HEADER_H)
     }
 
     /// A terminal's text scale: its own size over the configured one.
@@ -809,11 +799,7 @@ impl CanvasView {
         }
         self.nodes.iter().rposition(|n| {
             let s = n.shown_size();
-            self.shown(n)
-                && world.x >= n.pos.x
-                && world.x <= n.pos.x + s.width
-                && world.y >= n.pos.y
-                && world.y <= n.pos.y + s.height
+            self.shown(n) && world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height
         })
     }
 
@@ -822,11 +808,7 @@ impl CanvasView {
         let (lx, ly) = (world.x - n.pos.x, world.y - n.pos.y);
         if ly <= HEADER_H || self.is_fleet_agent(n) {
             Zone::Header
-        } else if (self.session_of(index).is_some() || matches!(n.kind, NodeKind::Card { .. }))
-            && !n.minimized
-            && lx >= n.size.width - GRIP
-            && ly >= n.size.height - GRIP
-        {
+        } else if (self.session_of(index).is_some() || matches!(n.kind, NodeKind::Card { .. })) && !n.minimized && lx >= n.size.width - GRIP && ly >= n.size.height - GRIP {
             Zone::Grip
         } else {
             Zone::Body
@@ -905,9 +887,7 @@ impl CanvasView {
                         self.toggle_selected_region(index);
                         None
                     }
-                    workspaces::RegionZone::Label if selected && self.selection_count() > 1 => {
-                        Some(Drag::Group { last: world, nodes: self.selection_movers() })
-                    }
+                    workspaces::RegionZone::Label if selected && self.selection_count() > 1 => Some(Drag::Group { last: world, nodes: self.selection_movers() }),
                     workspaces::RegionZone::Label => {
                         if !selected {
                             self.clear_selection();
@@ -1294,13 +1274,7 @@ impl CanvasView {
         self.restore_maximized();
         if ks.modifiers.control {
             self.slots[slot] = Some(self.camera);
-            self.status = format!(
-                "Saved camera F{} at ({:.0}, {:.0}) zoom {:.2}",
-                slot + 1,
-                self.camera.pos.x,
-                self.camera.pos.y,
-                self.camera.zoom
-            );
+            self.status = format!("Saved camera F{} at ({:.0}, {:.0}) zoom {:.2}", slot + 1, self.camera.pos.x, self.camera.pos.y, self.camera.zoom);
         } else if let Some(target) = self.slots[slot] {
             self.flight = Some(CameraFlight::new(self.camera, target));
             self.status = format!("Jumped to camera F{}", slot + 1);
@@ -1541,28 +1515,11 @@ impl CanvasView {
         let mut title = self.nodes[i].title.clone();
         let body = match self.nodes[i].kind {
             NodeKind::Card { ref body, todo } => {
-                let lines = if todo {
-                    self.todo_rows(self.nodes[i].id, body, cx)
-                } else {
-                    self.card_text(self.nodes[i].id, body, self.nodes[i].title == "Blocked", cx)
-                };
-                div()
-                    .flex_1()
-                    .w_full()
-                    .relative()
-                    .overflow_hidden()
-                    .child(div().p(px(10. * z)).flex().flex_col().gap(px(4. * z)).children(lines))
-                    .child(grip(z))
-                    .into_any_element()
+                let lines = if todo { self.todo_rows(self.nodes[i].id, body, cx) } else { self.card_text(self.nodes[i].id, body, self.nodes[i].title == "Blocked", cx) };
+                div().flex_1().w_full().relative().overflow_hidden().child(div().p(px(10. * z)).flex().flex_col().gap(px(4. * z)).children(lines)).child(grip(z)).into_any_element()
             }
             NodeKind::Source { .. } => self.source_body(i, cx),
-            NodeKind::Placeholder { ref text } => div()
-                .flex_1()
-                .w_full()
-                .p(px(10. * z))
-                .text_color(rgb(theme::t().text_faint))
-                .child(text.clone())
-                .into_any_element(),
+            NodeKind::Placeholder { ref text } => div().flex_1().w_full().p(px(10. * z)).text_color(rgb(theme::t().text_faint)).child(text.clone()).into_any_element(),
             NodeKind::Terminal { session } => {
                 // Its own text size: drawn at camera zoom × its scale.
                 let z = z * self.text_scale(i);
@@ -1575,27 +1532,26 @@ impl CanvasView {
                 let paint_acc = self.frame_stats.paint_acc.clone();
                 let preedit = if focused { self.marked_text.clone() } else { None };
                 // Text goes to the palette, not the terminal, while an overlay is open.
-                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && self.card_edit.is_none() && self.side_rename.is_none() && !self.show_help).then(|| (cx.entity(), self.focus.clone()));
+                let input = (focused && self.palette.is_none() && self.node_menu.is_none() && self.card_edit.is_none() && self.side_rename.is_none() && !self.show_help)
+                    .then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
                     .flex_1()
                     .w_full()
                     .relative()
-                    .cursor(if link.is_some() { CursorStyle::PointingHand } else if app_mouse { CursorStyle::Arrow } else { CursorStyle::IBeam })
+                    .cursor(if link.is_some() {
+                        CursorStyle::PointingHand
+                    } else if app_mouse {
+                        CursorStyle::Arrow
+                    } else {
+                        CursorStyle::IBeam
+                    })
                     .child(
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, cx| {
                                 let t0 = std::time::Instant::now();
-                                terminal::paint_frame(
-                                    &frame,
-                                    bounds,
-                                    z,
-                                    focused,
-                                    preedit.as_deref(),
-                                    window,
-                                    cx,
-                                );
+                                terminal::paint_frame(&frame, bounds, z, focused, preedit.as_deref(), window, cx);
                                 if let Some(l) = &link {
                                     terminal::paint_link_underline(&frame, l, bounds, z, window);
                                 }
@@ -1603,21 +1559,12 @@ impl CanvasView {
                                     // Register for text input (typing, IME, dead keys) while focused.
                                     let m = terminal::cell_metrics(z, window);
                                     let cursor_bounds = frame.cursor.map(|(cx_, cy)| {
-                                        let o = bounds.origin
-                                            + point(
-                                                px(terminal::padding() * z) + m.cell_w * cx_ as f32,
-                                                px(terminal::padding() * z) + m.line_h * cy as f32,
-                                            );
+                                        let o = bounds.origin + point(px(terminal::padding() * z) + m.cell_w * cx_ as f32, px(terminal::padding() * z) + m.line_h * cy as f32);
                                         Bounds::new(o, size(m.cell_w, m.line_h))
                                     });
-                                    window.handle_input(
-                                        &focus,
-                                        TerminalInput { view, cursor_bounds, cell_w: m.cell_w },
-                                        cx,
-                                    );
+                                    window.handle_input(&focus, TerminalInput { view, cursor_bounds, cell_w: m.cell_w }, cx);
                                 }
-                                paint_acc
-                                    .set(paint_acc.get() + t0.elapsed().as_secs_f32() * 1000.);
+                                paint_acc.set(paint_acc.get() + t0.elapsed().as_secs_f32() * 1000.);
                             },
                         )
                         .size_full(),
@@ -1791,17 +1738,10 @@ impl CanvasView {
                     )
             }))
             .children(down.filter(|_| !minimized).map(|w| {
-                div()
-                    .flex_none()
-                    .px(px(10. * z))
-                    .py(px(2. * z))
-                    .bg(theme::c(theme::t().err).opacity(0.1))
-                    .text_color(rgb(theme::t().err))
-                    .text_size(px(11. * z))
-                    .child(match w {
-                        "not answering" => "Not answering: typing is off until it answers again".to_string(),
-                        w => format!("{}: typing is off", capitalized(w)),
-                    })
+                div().flex_none().px(px(10. * z)).py(px(2. * z)).bg(theme::c(theme::t().err).opacity(0.1)).text_color(rgb(theme::t().err)).text_size(px(11. * z)).child(match w {
+                    "not answering" => "Not answering: typing is off until it answers again".to_string(),
+                    w => format!("{}: typing is off", capitalized(w)),
+                })
             }))
             .when(!minimized, |d| d.child(if down.is_some() { div().flex_1().w_full().flex().flex_col().opacity(0.4).child(body).into_any_element() } else { body }))
             .into_any_element()
@@ -1834,13 +1774,7 @@ impl InputHandler for TerminalInput {
         Some(0..len)
     }
 
-    fn text_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut App,
-    ) -> Option<String> {
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> {
         None
     }
 
@@ -1849,14 +1783,7 @@ impl InputHandler for TerminalInput {
         window.invalidate_character_coordinates();
     }
 
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        _: Option<Range<usize>>,
-        new_text: &str,
-        _: Option<Range<usize>>,
-        _: &mut Window,
-        cx: &mut App,
-    ) {
+    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, new_text: &str, _: Option<Range<usize>>, _: &mut Window, cx: &mut App) {
         self.view.update(cx, |v, cx| v.set_marked_text(Some(new_text.to_string()), cx));
     }
 
@@ -1938,11 +1865,7 @@ impl CanvasView {
                 continue;
             }
             let color = self.role_of(n).as_deref().map(hosts::role_color).unwrap_or(n.accent.hsla());
-            out.push((
-                point(p.pos.x + p.size.width, p.pos.y + HEADER_H / 2.),
-                point(n.pos.x, n.pos.y + HEADER_H / 2.),
-                color,
-            ));
+            out.push((point(p.pos.x + p.size.width, p.pos.y + HEADER_H / 2.), point(n.pos.x, n.pos.y + HEADER_H / 2.), color));
         }
         out
     }
@@ -1958,11 +1881,7 @@ fn paint_links(links: &[(Point<f32>, Point<f32>, Hsla)], cam: Camera, origin: Po
         let dx = ((sb.x - sa.x).abs() / 2.).max(40. * cam.zoom);
         let mut path = gpui::PathBuilder::stroke(px((2. * cam.zoom).max(1.)));
         path.move_to(point(px(sa.x), px(sa.y)));
-        path.cubic_bezier_to(
-            point(px(sb.x), px(sb.y)),
-            point(px(sa.x + dx), px(sa.y)),
-            point(px(sb.x - dx), px(sb.y)),
-        );
+        path.cubic_bezier_to(point(px(sb.x), px(sb.y)), point(px(sa.x + dx), px(sa.y)), point(px(sb.x - dx), px(sb.y)));
         if let Ok(path) = path.build() {
             window.paint_path(path, color.opacity(0.3));
         }
@@ -1988,10 +1907,7 @@ fn paint_grid(bounds: Bounds<Pixels>, cam: Camera, window: &mut Window) {
         let mut x = start_x;
         while (x - cam.pos.x) * cam.zoom < w {
             let s = cam.world_to_screen(point(x, y));
-            window.paint_quad(fill(
-                Bounds::new(point(o.x + px(s.x), o.y + px(s.y)), size(px(dot), px(dot))),
-                color,
-            ));
+            window.paint_quad(fill(Bounds::new(point(o.x + px(s.x), o.y + px(s.y)), size(px(dot), px(dot))), color));
             x += step;
         }
         y += step;
@@ -2087,10 +2003,7 @@ impl CanvasView {
         let waiting = self.attention_queue().len();
         let minimap = self.render_minimap(cx);
         // Pinned cards draw above everything, so they stay visible on their node.
-        let order: Vec<usize> = (0..self.nodes.len())
-            .filter(|&i| self.nodes[i].pin.is_none())
-            .chain((0..self.nodes.len()).filter(|&i| self.nodes[i].pin.is_some()))
-            .collect();
+        let order: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].pin.is_none()).chain((0..self.nodes.len()).filter(|&i| self.nodes[i].pin.is_some())).collect();
         for i in order {
             // Cull nodes that are entirely off screen.
             let n = &self.nodes[i];
@@ -2119,7 +2032,10 @@ impl CanvasView {
         let status = if active {
             format!(
                 "{}    [cam ({:.0}, {:.0}) zoom {:.2}]{}",
-                self.status, cam.pos.x, cam.pos.y, cam.zoom,
+                self.status,
+                cam.pos.x,
+                cam.pos.y,
+                cam.zoom,
                 match (&self.target_machine, &self.locked_machine) {
                     (Some(m), _) => format!(" · new terminals → {}", self.machine_label(m)),
                     (None, Some(m)) => format!(" · new terminals → {} (locked)", self.machine_label(m)),
@@ -2140,18 +2056,10 @@ impl CanvasView {
             .h(px(vh))
             .overflow_hidden()
             .bg(rgb(theme::t().bg))
-            .child(
-                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_grid(bounds, cam, window))
-                    .absolute()
-                    .size_full(),
-            )
+            .child(canvas(|_, _, _| {}, move |bounds, _, window, _| paint_grid(bounds, cam, window)).absolute().size_full())
             .children(self.regions.iter().enumerate().filter(|_| maximized.is_none()).map(|(k, r)| self.render_region(k, r)))
             .children(fleet_regions)
-            .child(
-                canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, origin, window))
-                    .absolute()
-                    .size_full(),
-            )
+            .child(canvas(|_, _, _| {}, move |_, _, window, _| paint_links(&links, cam, origin, window)).absolute().size_full())
             .children(node_elements)
             .children(if maximized.is_some() { Vec::new() } else { self.render_envelopes(window) })
             .child(
@@ -2201,11 +2109,7 @@ impl CanvasView {
 impl CanvasView {
     fn synth_key(key: &str, ch: Option<&str>, control: bool) -> KeyDownEvent {
         KeyDownEvent {
-            keystroke: gpui::Keystroke {
-                key: key.into(),
-                key_char: ch.map(Into::into),
-                modifiers: gpui::Modifiers { control, ..Default::default() },
-            },
+            keystroke: gpui::Keystroke { key: key.into(), key_char: ch.map(Into::into), modifiers: gpui::Modifiers { control, ..Default::default() } },
             is_held: false,
             prefer_character_input: false,
         }
@@ -2307,7 +2211,15 @@ impl CanvasView {
                 let run = battleground_source::Source::model(&*src).runs.values().find(|r| r.is_running())?.id.clone();
                 src.apply(battleground_source::Update::Event {
                     run: run.clone(),
-                    event: battleground_source::Event { seq: Some(99), at: None, kind: "tool".into(), turn: Some(5), tool: Some("Edit".into()), summary: "Edit".into(), ..Default::default() },
+                    event: battleground_source::Event {
+                        seq: Some(99),
+                        at: None,
+                        kind: "tool".into(),
+                        turn: Some(5),
+                        tool: Some("Edit".into()),
+                        summary: "Edit".into(),
+                        ..Default::default()
+                    },
                 });
                 self.sync_fleet();
                 let n = &self.nodes[self.nodes.iter().position(|n| matches!(&n.kind, NodeKind::Source { node } if node.path == "agent/o11y-triage"))?];
@@ -2362,7 +2274,18 @@ impl CanvasView {
                 // A run that fails live: a toast, and the HUD counts it.
                 let st = self.fleet.fake.as_ref()?.state.clone();
                 std::thread::spawn(move || {
-                    battleground_source::fake::play_live_run(&st, "pr-review-risk", battleground_source::fake::Play { outcome: "failed", reason: Some("error_max_turns"), secs: 2.5, deadline: 60.0, subject: serde_json::json!({"kind": "pr", "number": 812}) }, 99)
+                    battleground_source::fake::play_live_run(
+                        &st,
+                        "pr-review-risk",
+                        battleground_source::fake::Play {
+                            outcome: "failed",
+                            reason: Some("error_max_turns"),
+                            secs: 2.5,
+                            deadline: 60.0,
+                            subject: serde_json::json!({"kind": "pr", "number": 812}),
+                        },
+                        99,
+                    )
                 });
                 self.fleet_shot_camera(1.0, None);
                 Some(("hud-toast", 5000))
@@ -2371,7 +2294,18 @@ impl CanvasView {
                 // A live run's node, streaming (start one that runs long enough).
                 let st = self.fleet.fake.as_ref()?.state.clone();
                 std::thread::spawn(move || {
-                    battleground_source::fake::play_live_run(&st, "o11y-triage", battleground_source::fake::Play { outcome: "succeeded", reason: None, secs: 40.0, deadline: 60.0, subject: serde_json::json!({"kind": "alert", "name": "HighErrorRate cms-web"}) }, 5)
+                    battleground_source::fake::play_live_run(
+                        &st,
+                        "o11y-triage",
+                        battleground_source::fake::Play {
+                            outcome: "succeeded",
+                            reason: None,
+                            secs: 40.0,
+                            deadline: 60.0,
+                            subject: serde_json::json!({"kind": "alert", "name": "HighErrorRate cms-web"}),
+                        },
+                        5,
+                    )
                 });
                 Some(("starting", 6000))
             }
@@ -2383,7 +2317,14 @@ impl CanvasView {
             }
             ("fleetviz", 7) => {
                 // The toast's failed run: Open run (the finished trace, needs-you).
-                let run = self.fleet_model("portal")?.runs.values().filter(|r| r.agent == "pr-review-risk" && !r.is_running()).max_by(|a, b| a.started().total_cmp(&b.started()))?.id.clone();
+                let run = self
+                    .fleet_model("portal")?
+                    .runs
+                    .values()
+                    .filter(|r| r.agent == "pr-review-risk" && !r.is_running())
+                    .max_by(|a, b| a.started().total_cmp(&b.started()))?
+                    .id
+                    .clone();
                 self.open_run_and_fly(&battleground_source::NodeAddr::new("portal", run), cx);
                 Some(("run-failed", 1500))
             }
@@ -2473,7 +2414,12 @@ impl CanvasView {
                 Some(("project-deleted", 3000))
             }
             ("sidemenu", 10) => {
-                eprintln!("sidemenu after project delete: on {:?} · projects {:?} · {}", self.project_name(self.project.as_ref()), self.projects.iter().map(|p| p.1.clone()).collect::<Vec<_>>(), self.scene_report());
+                eprintln!(
+                    "sidemenu after project delete: on {:?} · projects {:?} · {}",
+                    self.project_name(self.project.as_ref()),
+                    self.projects.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+                    self.scene_report()
+                );
                 Some(("inbox", 500))
             }
             ("sidemenu", 11) => None,
@@ -2678,7 +2624,14 @@ impl CanvasView {
                 Some(("dropped", 3000))
             }
             ("sidefold", 8) => {
-                eprintln!("sidefold: on {:?} · {} · regions here {} · fold {} · order {}", self.project_name(self.project.as_ref()), self.projects_report(), self.regions.len(), self.side_fold.to_json(), self.side_order.to_json());
+                eprintln!(
+                    "sidefold: on {:?} · {} · regions here {} · fold {} · order {}",
+                    self.project_name(self.project.as_ref()),
+                    self.projects_report(),
+                    self.regions.len(),
+                    self.side_fold.to_json(),
+                    self.side_order.to_json()
+                );
                 eprintln!("sidefold: after the move · focus {:?} · selected {} · maximized {}", self.focused_node, self.selected.len(), self.maximized.is_some());
                 None
             }
@@ -2899,7 +2852,14 @@ impl CanvasView {
             ("fleetvizlive", 4) => {
                 let src = self.fleet.sources.first()?.name().to_string();
                 let m = self.fleet_model(&src)?;
-                let r = m.runs.values().filter(|r| r.is_running()).max_by(|a, b| a.started().total_cmp(&b.started())).or_else(|| m.runs.values().max_by(|a, b| a.started().total_cmp(&b.started())))?.id.clone();
+                let r = m
+                    .runs
+                    .values()
+                    .filter(|r| r.is_running())
+                    .max_by(|a, b| a.started().total_cmp(&b.started()))
+                    .or_else(|| m.runs.values().max_by(|a, b| a.started().total_cmp(&b.started())))?
+                    .id
+                    .clone();
                 self.open_run_and_fly(&battleground_source::NodeAddr::new(src, r), cx);
                 Some(("run", 5000))
             }
@@ -3076,7 +3036,19 @@ impl CanvasView {
                 self.size_fleet_nodes();
                 eprintln!(
                     "widgets2: {}",
-                    self.fleet.widgets.iter().map(|w| format!("{} [{}] {:.0}×{:.0} on {}", w.addr, w.filter, w.size.width, w.size.height, self.widget_rect(w).map(|r| self.project_name(r.2.as_ref())).unwrap_or_default())).collect::<Vec<_>>().join("; ")
+                    self.fleet
+                        .widgets
+                        .iter()
+                        .map(|w| format!(
+                            "{} [{}] {:.0}×{:.0} on {}",
+                            w.addr,
+                            w.filter,
+                            w.size.width,
+                            w.size.height,
+                            self.widget_rect(w).map(|r| self.project_name(r.2.as_ref())).unwrap_or_default()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 );
                 Some(("restarted", 1500))
             }
@@ -3212,12 +3184,7 @@ impl CanvasView {
             }
             ("tools", 5) => {
                 // Lasso around the workers.
-                let ws: Vec<(Point<f32>, Size<f32>)> = self
-                    .nodes
-                    .iter()
-                    .filter(|n| self.role_of(n).as_deref() == Some("worker"))
-                    .map(|n| (n.pos, n.shown_size()))
-                    .collect();
+                let ws: Vec<(Point<f32>, Size<f32>)> = self.nodes.iter().filter(|n| self.role_of(n).as_deref() == Some("worker")).map(|n| (n.pos, n.shown_size())).collect();
                 let (mut a, mut b) = (point(f32::MAX, f32::MAX), point(f32::MIN, f32::MIN));
                 for (p, s) in ws {
                     a = point(a.x.min(p.x), a.y.min(p.y));
@@ -3437,7 +3404,9 @@ impl CanvasView {
                 self.set_scheme(&name, true, cx);
                 self.flight = None;
                 // The 16 colors below the palette, the cards beside them.
-                let n = &self.nodes[(0..self.nodes.len()).filter(|&i| self.nodes[i].addr.is_some() && self.nodes[i].card.is_none()).min_by(|&a, &b| self.nodes[a].pos.y.total_cmp(&self.nodes[b].pos.y))?];
+                let n = &self.nodes[(0..self.nodes.len())
+                    .filter(|&i| self.nodes[i].addr.is_some() && self.nodes[i].card.is_none())
+                    .min_by(|&a, &b| self.nodes[a].pos.y.total_cmp(&self.nodes[b].pos.y))?];
                 self.camera = Camera { pos: point(n.pos.x - 290. / 0.5, n.pos.y - 320. / 0.5), zoom: 0.5 };
                 self.run_command(palette::Cmd::ColorScheme, String::new(), cx);
                 Some((Box::leak(name.into_boxed_str()), 1500))
@@ -3619,7 +3588,11 @@ impl CanvasView {
                 if let Some(NodeKind::Card { body, .. }) = todo.map(|n| &n.kind) {
                     eprintln!("todo: {body:?}");
                 }
-                eprintln!("archived: {:?} minimized: {:?}", self.archived_cards().iter().map(|c| c.data.text.clone()).collect::<Vec<_>>(), self.nodes.iter().filter(|n| n.minimized).map(|n| n.title.clone()).collect::<Vec<_>>());
+                eprintln!(
+                    "archived: {:?} minimized: {:?}",
+                    self.archived_cards().iter().map(|c| c.data.text.clone()).collect::<Vec<_>>(),
+                    self.nodes.iter().filter(|n| n.minimized).map(|n| n.title.clone()).collect::<Vec<_>>()
+                );
                 Some(("restored-fit", 500))
             }
             // Attention, ⌘J and the resume button (labels set from outside).
@@ -3631,13 +3604,7 @@ impl CanvasView {
                     .iter()
                     .filter_map(|n| {
                         let a = self.attention_of(n)?;
-                        Some(format!(
-                            "{}: {:?} needs_user={} label={:?}",
-                            n.addr.as_ref()?,
-                            a.state,
-                            a.needs_user,
-                            attention::state_label(a, |t| self.addr_name(t))
-                        ))
+                        Some(format!("{}: {:?} needs_user={} label={:?}", n.addr.as_ref()?, a.state, a.needs_user, attention::state_label(a, |t| self.addr_name(t))))
                     })
                     .collect();
                 eprintln!("attn: {att:?} queue={:?} offered={:?}", self.attention_queue().len(), self.offered);
@@ -3765,7 +3732,12 @@ impl CanvasView {
                 if self.machines.contains_key("b") {
                     return (k < 120).then_some(("wait", 500));
                 }
-                eprintln!("pickgone N-a {}: after the machine went, pick = {:?}, current = {:?}", if self.target_machine.is_none() { "PASS" } else { "FAIL" }, self.target_machine, self.current_machine());
+                eprintln!(
+                    "pickgone N-a {}: after the machine went, pick = {:?}, current = {:?}",
+                    if self.target_machine.is_none() { "PASS" } else { "FAIL" },
+                    self.target_machine,
+                    self.current_machine()
+                );
                 None
             }
             // N-b: a local nudge made while a slow machine's write is out stays where it was put.
@@ -3795,7 +3767,13 @@ impl CanvasView {
             }
             ("nudge", _) => {
                 let l = self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Terminal { .. }) && n.addr.as_ref().is_some_and(|a| a.machine.is_local()))?;
-                eprintln!("nudge N-b {}: local node x {} (nudged to {:?}), writes in flight {:?}", if Some(self.nodes[l].pos.x) == self.nudged { "PASS" } else { "FAIL" }, self.nodes[l].pos.x, self.nudged, self.writes.describe());
+                eprintln!(
+                    "nudge N-b {}: local node x {} (nudged to {:?}), writes in flight {:?}",
+                    if Some(self.nodes[l].pos.x) == self.nudged { "PASS" } else { "FAIL" },
+                    self.nodes[l].pos.x,
+                    self.nudged,
+                    self.writes.describe()
+                );
                 None
             }
             // The next start: what the note says (once).
@@ -3873,7 +3851,14 @@ impl CanvasView {
                     self.on_changes(vec![battleground_state::Change::Failed { why: "scripted failure".into() }], cx);
                 }
                 let dimmed = self.regions.iter().filter(|r| matches!(r.access, Access::Dimmed(_))).count();
-                eprintln!("failed {k}: state={} hc={} regions={} dimmed={dimmed} nodes={} status={:?}", self.state.is_some(), self.hc.is_some(), self.regions.len(), self.nodes.len(), self.status);
+                eprintln!(
+                    "failed {k}: state={} hc={} regions={} dimmed={dimmed} nodes={} status={:?}",
+                    self.state.is_some(),
+                    self.hc.is_some(),
+                    self.regions.len(),
+                    self.nodes.len(),
+                    self.status
+                );
                 if self.fix_step == 1
                     && let Some(i) = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1" && a.machine.is_local()))
                 {
@@ -4030,7 +4015,9 @@ impl CanvasView {
             ("nodemenu", 7) => {
                 eprintln!("nodemenu moved: status={:?} {}", self.status, self.scene_report());
                 if let (Some(s), Some(r)) = (self.state.clone(), self.regions.iter().find(|r| r.label == "Inbox").map(|r| r.key.clone())) {
-                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| d.value["nodes"].clone()) }, |_, r, _| eprintln!("nodemenu Inbox document nodes: {r:?}"));
+                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| d.value["nodes"].clone()) }, |_, r, _| {
+                        eprintln!("nodemenu Inbox document nodes: {r:?}")
+                    });
                 }
                 self.demo_fit_all(viewport);
                 let i = self.node_named("api-server")?;
@@ -4098,7 +4085,9 @@ impl CanvasView {
             }
             ("textsize", 3) => {
                 if let (Some(s), Some(r)) = (self.state.clone(), self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.nodes[i].region.clone())) {
-                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| d.value["nodes"].clone()) }, |_, r, _| eprintln!("textsize saved entry: {r:?}"));
+                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| d.value["nodes"].clone()) }, |_, r, _| {
+                        eprintln!("textsize saved entry: {r:?}")
+                    });
                 }
                 let id = self.focused_node?;
                 self.toggle_node_menu(id);
@@ -4256,7 +4245,8 @@ impl CanvasView {
                 let (from, to) = (point(a.pos.x - 60., a.pos.y + HEADER_H / 2. + 20.), point(b.pos.x + 120., b.pos.y + HEADER_H / 2.));
                 self.set_focused_node(None);
                 self.clear_selection();
-                let trail: Vec<Point<f32>> = (0..=24).map(|k| k as f32 / 24.).map(|t| point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t + (t * std::f32::consts::PI).sin() * 60.)).collect();
+                let trail: Vec<Point<f32>> =
+                    (0..=24).map(|k| k as f32 / 24.).map(|t| point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t + (t * std::f32::consts::PI).sin() * 60.)).collect();
                 for w in trail.windows(2) {
                     self.wand_touch(w[0], w[1]);
                 }
@@ -4293,7 +4283,9 @@ impl CanvasView {
             }
             ("wand", 7) => {
                 if let (Some(s), Some(r)) = (self.state.clone(), self.regions.iter().find(|r| r.label == "group 1").map(|r| r.key.clone())) {
-                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| (d.value["rect"].clone(), d.value["nodes"].clone())) }, |_, r, _| eprintln!("wand group 1 document: {r:?}"));
+                    self.run(cx, async move { s.client().doc_get(&r.machine, &r.doc()).await.map(|d| (d.value["rect"].clone(), d.value["nodes"].clone())) }, |_, r, _| {
+                        eprintln!("wand group 1 document: {r:?}")
+                    });
                 }
                 // A sidebar row's menu.
                 let id = self.nodes.iter().find(|n| matches!(n.kind, NodeKind::Terminal { .. }))?.id;
@@ -4396,7 +4388,8 @@ impl CanvasView {
                 eprintln!("cards2 blocked card: {blocked:?}");
                 // A lasso stroke across the middle of both cards and the terminal, never closed.
                 self.clear_selection();
-                let ys: Vec<(f32, f32, f32)> = self.nodes.iter().filter(|n| n.pin.is_none()).map(|n| (n.pos.x, n.pos.x + n.shown_size().width, n.pos.y + n.shown_size().height / 2.)).collect();
+                let ys: Vec<(f32, f32, f32)> =
+                    self.nodes.iter().filter(|n| n.pin.is_none()).map(|n| (n.pos.x, n.pos.x + n.shown_size().width, n.pos.y + n.shown_size().height / 2.)).collect();
                 let (x0, x1) = ys.iter().fold((f32::MAX, f32::MIN), |(a, b), &(l, r, _)| (a.min(l), b.max(r)));
                 let ymid = ys.iter().map(|y| y.2).sum::<f32>() / ys.len().max(1) as f32;
                 let points: Vec<Point<f32>> = (0..=30).map(|k| k as f32 / 30.).map(|t| point(x0 - 40. + (x1 - x0 + 80.) * t, ymid + (t * 9.).sin() * 120.)).collect();
@@ -4435,12 +4428,29 @@ impl CanvasView {
 
     /// What the canvas holds, in one line (for scripted runs).
     fn splits_report(&mut self) -> String {
-        let one = |v: &mut Self| format!("{} (sidebar {}, {} workspaces, cam ({:.0}, {:.0}) {:.2}{}{})", v.project_name(v.project.as_ref()), v.show_sidebar, v.regions.len(), v.camera.pos.x, v.camera.pos.y, v.camera.zoom, if v.flight.is_some() { " flying" } else { "" }, match &v.board.open { Some(m) => format!(", machine canvas {}", v.machine_label(m)), None => String::new() });
+        let one = |v: &mut Self| {
+            format!(
+                "{} (sidebar {}, {} workspaces, cam ({:.0}, {:.0}) {:.2}{}{})",
+                v.project_name(v.project.as_ref()),
+                v.show_sidebar,
+                v.regions.len(),
+                v.camera.pos.x,
+                v.camera.pos.y,
+                v.camera.zoom,
+                if v.flight.is_some() { " flying" } else { "" },
+                match &v.board.open {
+                    Some(m) => format!(", machine canvas {}", v.machine_label(m)),
+                    None => String::new(),
+                }
+            )
+        };
         let first = self.on_pane(false, one).unwrap_or_default();
         let second = self.on_pane(true, one);
         match &self.split {
             None => format!("no split · {first}"),
-            Some(s) => format!("{:?} {:.2} · first {first} · second {} · keyboard in the {}", s.dir, s.ratio, second.unwrap_or_default(), if s.second_active { "second" } else { "first" }),
+            Some(s) => {
+                format!("{:?} {:.2} · first {first} · second {} · keyboard in the {}", s.dir, s.ratio, second.unwrap_or_default(), if s.second_active { "second" } else { "first" })
+            }
         }
     }
 
@@ -4475,7 +4485,14 @@ impl CanvasView {
             .iter()
             .filter_map(|n| n.addr.as_ref())
             .map(|a| match self.records.get(a) {
-                Some(t) => format!("{}: bare_shell={} pid={:?} argv={:?} fg={:?}", self.addr_name(a), battleground_state::attention::is_bare_shell(t), t.pid, t.argv, t.foreground.as_ref().map(|f| (f.pid, &f.name, &f.argv))),
+                Some(t) => format!(
+                    "{}: bare_shell={} pid={:?} argv={:?} fg={:?}",
+                    self.addr_name(a),
+                    battleground_state::attention::is_bare_shell(t),
+                    t.pid,
+                    t.argv,
+                    t.foreground.as_ref().map(|f| (f.pid, &f.name, &f.argv))
+                ),
                 None => format!("{a}: no record"),
             })
             .collect();
@@ -4530,11 +4547,7 @@ impl CanvasView {
         let mut out = Vec::new();
         for e in &self.envelopes {
             let Some(to) = self.node_index(e.to).filter(|&i| self.shown(&self.nodes[i])).map(|i| in_port(&self.nodes[i])) else { continue };
-            let from = e
-                .from
-                .and_then(|f| self.node_index(f))
-                .map(|i| out_port(&self.nodes[i]))
-                .unwrap_or(point(to.x - 400., to.y + 300.));
+            let from = e.from.and_then(|f| self.node_index(f)).map(|i| out_port(&self.nodes[i])).unwrap_or(point(to.x - 400., to.y + 300.));
             let t = (e.start.elapsed().as_secs_f32() / ENVELOPE_FLIGHT.as_secs_f32()).min(1.);
             let t = t * t * (3. - 2. * t);
             // Same curve as the parent → child links, so mail rides along them.

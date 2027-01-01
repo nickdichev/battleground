@@ -89,38 +89,76 @@ impl Default for Options {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// A machine's index changed (regions made or deleted).
-    Regions { machine: Machine },
-    Region { key: RegionKey },
-    Cards { machine: Machine },
+    Regions {
+        machine: Machine,
+    },
+    Region {
+        key: RegionKey,
+    },
+    Cards {
+        machine: Machine,
+    },
     /// A new message (not on start or resync).
-    Mail { to: Addr, from: Option<Addr>, n: u64 },
-    Mailbox { terminal: Addr, unread: u32 },
+    Mail {
+        to: Addr,
+        from: Option<Addr>,
+        n: u64,
+    },
+    Mailbox {
+        terminal: Addr,
+        unread: u32,
+    },
     /// Only when the computed value changes.
-    Attention { terminal: Addr, attention: Attention },
-    ResumeOffered { terminal: Addr },
+    Attention {
+        terminal: Addr,
+        attention: Attention,
+    },
+    ResumeOffered {
+        terminal: Addr,
+    },
     /// An offer went: claimed (here or by another client), or the terminal
     /// isn't a bare shell any more, or is gone. The button goes.
-    ResumeWithdrawn { terminal: Addr },
-    Restored { terminal: Addr, result: Result<(), Error> },
-    Terminal { addr: Addr, change: hc::Change },
+    ResumeWithdrawn {
+        terminal: Addr,
+    },
+    Restored {
+        terminal: Addr,
+        result: Result<(), Error>,
+    },
+    Terminal {
+        addr: Addr,
+        change: hc::Change,
+    },
     /// `None`: removed.
-    Machine { name: String, link: Option<Link> },
+    Machine {
+        name: String,
+        link: Option<Link>,
+    },
     /// A queued write (layout, cleanup) refused, out of budget, or expired.
-    WriteFailed { what: String, error: Error },
+    WriteFailed {
+        what: String,
+        error: Error,
+    },
     /// Everything was read again: redraw from [`State::canvas`].
     Resynced,
     /// The client gave up (see `hcclient::Event::Failed`); nothing follows.
-    Failed { why: String },
+    Failed {
+        why: String,
+    },
     /// The watch thread (`bg-state-watch`) ended by itself: it panicked
     /// (`why` starts "panicked: "), or hc's event stream closed without a
     /// `Failed`. Nothing follows, and nothing keeps this `State` current
     /// any more, but it still works: its lock recovers from a panic, and
     /// writes go straight to hc (they fail, as usual, if hc is gone). Not
     /// sent when the last handle was dropped, nor after [`Change::Failed`].
-    Ended { why: String },
+    Ended {
+        why: String,
+    },
     /// This computer's `bg-view` changed (its value): `bgr open` asks the
     /// app to show a node there (`"open": {"node", "ms"}`).
-    View { value: serde_json::Value },
+    View {
+        value: serde_json::Value,
+    },
 }
 
 /// A `watch` client's changes.
@@ -141,15 +179,24 @@ impl Events {
 /// A queued layout change; positions absolute.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutChange {
-    Pos { x: f64, y: f64 },
-    Size { cols: u16, rows: u16 },
+    Pos {
+        x: f64,
+        y: f64,
+    },
+    Size {
+        cols: u16,
+        rows: u16,
+    },
     Min(bool),
     MinWorkers(bool),
     LockWorkers(bool),
     /// Text size in points; `None` takes it out (the viewer's own size).
     Font(Option<f64>),
     /// A source widget's frame, in world units.
-    Extent { w: f64, h: f64 },
+    Extent {
+        w: f64,
+        h: f64,
+    },
     /// A source widget's filter; `None` (or empty) takes it out.
     Filter(Option<String>),
 }
@@ -1133,14 +1180,8 @@ impl State {
             }
         }
         let claims = doc::claims(&self.inner.read(on, keys::RESTORE).await?.value);
-        let offered: Vec<Addr> = self
-            .inner
-            .lock()
-            .terminals
-            .values()
-            .filter(|t| &t.addr.machine == on && resume::offered(t, claims.get(&t.addr.id)).is_some())
-            .map(|t| t.addr.clone())
-            .collect();
+        let offered: Vec<Addr> =
+            self.inner.lock().terminals.values().filter(|t| &t.addr.machine == on && resume::offered(t, claims.get(&t.addr.id)).is_some()).map(|t| t.addr.clone()).collect();
         let mut out = Vec::new();
         for t in offered {
             let r = self.resume(&t, true).await;
@@ -1343,8 +1384,7 @@ impl Inner {
     pub(crate) async fn flush_layout(&self, force: bool) -> Result<(), Error> {
         let due: Vec<(NodeRef, Vec<LayoutChange>)> = {
             let mut st = self.lock();
-            let keys: Vec<NodeRef> =
-                st.layout.iter().filter(|(_, q)| force || q.since.is_some_and(|s| s.elapsed() >= self.o.debounce)).map(|(k, _)| k.clone()).collect();
+            let keys: Vec<NodeRef> = st.layout.iter().filter(|(_, q)| force || q.since.is_some_and(|s| s.elapsed() >= self.o.debounce)).map(|(k, _)| k.clone()).collect();
             keys.into_iter().filter_map(|k| st.layout.remove(&k).map(|q| (k, q.changes))).collect()
         };
         let mut first = Ok(());

@@ -85,11 +85,7 @@ impl CanvasView {
             Editing::Item(k) => {
                 let Some((was, nth)) = ops::item_ref(body, k) else { return };
                 let words = text.trim();
-                if words == was {
-                    None
-                } else {
-                    Some(CardChange::EditItem { text: was, k: nth, new: (!words.is_empty()).then(|| words.to_string()) })
-                }
+                if words == was { None } else { Some(CardChange::EditItem { text: was, k: nth, new: (!words.is_empty()).then(|| words.to_string()) }) }
             }
             Editing::NewItem if text.trim().is_empty() => None,
             Editing::NewItem => Some(CardChange::AddItem { text: text.trim().to_string(), token: keys::new_token() }),
@@ -185,11 +181,14 @@ impl CanvasView {
                 .hover(|d| d.text_color(rgb(theme::t().text_dim)))
                 .child(div().w(px(14. * z)).flex().justify_center().child("+"))
                 .child("Add item")
-                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                    v.edit_card(node_id, Editing::NewItem, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                        v.edit_card(node_id, Editing::NewItem, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .into_any_element(),
         }
     }
@@ -200,16 +199,14 @@ impl CanvasView {
         if let Some(field) = self.edit_field(node_id, Editing::Body, hint) {
             return vec![field];
         }
-        let text = div()
-            .flex()
-            .flex_col()
-            .cursor_text()
-            .children(body.lines().map(|l| div().min_h(px(4.)).child(l.to_string())))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+        let text = div().flex().flex_col().cursor_text().children(body.lines().map(|l| div().min_h(px(4.)).child(l.to_string()))).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                 v.edit_card(node_id, Editing::Body, cx);
                 cx.stop_propagation();
                 cx.notify();
-            }));
+            }),
+        );
         vec![text.into_any_element()]
     }
 }
@@ -249,7 +246,13 @@ impl CanvasView {
                 text_height(&refs, w - 64.) + rows.len() as f32 * 6.
             } else {
                 let text = match editing {
-                    Some(e) if e.what == Editing::Body => if e.text.is_empty() { "Why is it blocked? · Enter saves · ⇧Enter new line".to_string() } else { e.text.clone() },
+                    Some(e) if e.what == Editing::Body => {
+                        if e.text.is_empty() {
+                            "Why is it blocked? · Enter saves · ⇧Enter new line".to_string()
+                        } else {
+                            e.text.clone()
+                        }
+                    }
                     _ => body.clone(),
                 };
                 let lines: Vec<&str> = text.split('\n').collect();

@@ -187,8 +187,7 @@ impl Facts {
         if d.pid.is_none() || d.pid != self.pid {
             return None;
         }
-        let turned = self.turn_began.is_some_and(|t| t > d.ms)
-            || (self.reported && (self.hc_turn > d.turn || self.program_working_since.is_some_and(|s| s > d.ms)));
+        let turned = self.turn_began.is_some_and(|t| t > d.ms) || (self.reported && (self.hc_turn > d.turn || self.program_working_since.is_some_and(|s| s > d.ms)));
         if turned {
             return None;
         }
@@ -306,7 +305,8 @@ fn of(w: &World, t: &Facts, now: u64, depth: usize) -> Attention {
                 continue;
             }
             let ca_att = of(w, c, now, depth + 1);
-            let holds = if matches!(ca_att.state, Shown::Working | Shown::Waiting | Shown::Blocked) && !(ca_att.state == Shown::Blocked && ca_att.kind.as_deref() == Some("error")) {
+            let holds = if matches!(ca_att.state, Shown::Working | Shown::Waiting | Shown::Blocked) && !(ca_att.state == Shown::Blocked && ca_att.kind.as_deref() == Some("error"))
+            {
                 if let Some(r) = ca_att.recheck_ms {
                     at(r);
                 }

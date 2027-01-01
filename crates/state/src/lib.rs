@@ -130,4 +130,4 @@ pub use error::Error;
 pub use keys::{CardRef, NodeRef, RegionKey};
 pub use labels::Declaration;
 pub use ops::{CardChange, RegionChange};
-pub use state::{Address, Change, clean, invisible, Delivery, Events, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State, typing_if};
+pub use state::{Address, Change, Delivery, Events, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State, clean, invisible, typing_if};

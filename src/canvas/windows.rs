@@ -78,10 +78,7 @@ pub const KEYS: &[&[(&str, &[KeyRow])]] = &[
     )],
     &[
         ("Agents", &[(&["⌘J"], "Next that needs you"), (&["⌘⇧F"], "Fleet strip"), (&["⌘\\"], "Agents panel")]),
-        (
-            "Splits",
-            &[(&["⌘D"], "Split side by side"), (&["⌘⇧D"], "Split stacked"), (&["⌘[", "⌘]"], "First · second split"), (&["⌘⇧W"], "Close this split")],
-        ),
+        ("Splits", &[(&["⌘D"], "Split side by side"), (&["⌘⇧D"], "Split stacked"), (&["⌘[", "⌘]"], "First · second split"), (&["⌘⇧W"], "Close this split")]),
         ("Terminal", &[(&["⌘C"], "Copy"), (&["⌘V"], "Paste"), (&["⌘A"], "Select all"), (&["⌘-click"], "Open a link"), (&["⌘⇧-click"], "Open a link in the other browser")]),
         ("App", &[(&["⌘K"], "Commands"), (&["⌘/", "?"], "This help"), (&["⌘Q"], "Quit")]),
     ],
@@ -211,11 +208,7 @@ impl CanvasView {
             self.nodes[k].minimized = on;
             self.save_layout(k);
         }
-        self.status = format!(
-            "{} workers{}",
-            if on { "Minimizing" } else { "Showing" },
-            if on { ", including new ones" } else { "" }
-        );
+        self.status = format!("{} workers{}", if on { "Minimizing" } else { "Showing" }, if on { ", including new ones" } else { "" });
     }
 
     /// Header buttons: the workers toggle (on nodes that have or may spawn
@@ -234,11 +227,14 @@ impl CanvasView {
         let mut add = |label: String, active: bool, action: fn(&mut CanvasView, usize, &mut Context<CanvasView>)| {
             out.push(
                 button(label, active)
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                        action(v, id, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                            action(v, id, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .into_any_element(),
             );
         };
@@ -292,24 +288,18 @@ impl CanvasView {
         out
     }
 
-
     pub(super) fn render_help(&self) -> AnyElement {
         let dim = theme::c(theme::t().text_faint);
         let (_, win_h) = self.last_viewport;
         let section = |name: &str, rows: &'static [(&'static [&'static str], &'static str)]| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(div().text_size(px(11.)).text_color(dim).child(name.to_string()))
-                .children(rows.iter().map(|(keys, what)| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w(px(78.)).flex_none().flex().gap_1().children(keys.iter().map(|k| key_chip(k))))
-                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(*what))
-                }))
+            div().flex().flex_col().gap(px(6.)).child(div().text_size(px(11.)).text_color(dim).child(name.to_string())).children(rows.iter().map(|(keys, what)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(78.)).flex_none().flex().gap_1().children(keys.iter().map(|k| key_chip(k))))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(*what))
+            }))
         };
         div()
             .absolute()
@@ -347,14 +337,13 @@ impl CanvasView {
                             .child(div().text_size(px(14.)).text_color(rgb(theme::t().text)).child("Keys"))
                             .child(div().text_size(px(11.5)).text_color(dim).child("⌘K for every command · Esc to close")),
                     )
-                    .child(div().flex().flex_wrap().gap_6().children(KEYS.iter().map(|column| {
+                    .child(
                         div()
-                            .w(px(216.))
                             .flex()
-                            .flex_col()
-                            .gap_4()
-                            .children(column.iter().map(|(name, rows)| section(name, rows)))
-                    }))),
+                            .flex_wrap()
+                            .gap_6()
+                            .children(KEYS.iter().map(|column| div().w(px(216.)).flex().flex_col().gap_4().children(column.iter().map(|(name, rows)| section(name, rows))))),
+                    ),
             )
             .into_any_element()
     }
@@ -365,11 +354,7 @@ const TEXT_SIZES: &[f32] = &[8., 9., 10., 11., 12., 13., 14., 15., 16., 18., 20.
 
 /// The next size up (`up`) or down from `now`; `now` at the ends.
 fn text_step(now: f32, up: bool) -> f32 {
-    if up {
-        TEXT_SIZES.iter().copied().find(|&f| f > now + 0.01).unwrap_or(now)
-    } else {
-        TEXT_SIZES.iter().rev().copied().find(|&f| f < now - 0.01).unwrap_or(now)
-    }
+    if up { TEXT_SIZES.iter().copied().find(|&f| f > now + 0.01).unwrap_or(now) } else { TEXT_SIZES.iter().rev().copied().find(|&f| f < now - 0.01).unwrap_or(now) }
 }
 
 /// How a terminal's text size changes.
