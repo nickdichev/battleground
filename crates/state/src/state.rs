@@ -1102,6 +1102,21 @@ impl State {
         self.write_labels(t, set).await
     }
 
+    /// `bgr offer`: the files `t`'s program offers the user, with the
+    /// terminal's current pid (`None` or no files: take the offer back, or
+    /// the app clearing it once fetched or dismissed). Only data: nothing
+    /// is read from the files until the user asks for them.
+    pub async fn offer(&self, t: &Addr, files: Option<Vec<labels::OfferedFile>>) -> Result<(), Error> {
+        let value = match files.filter(|f| !f.is_empty()) {
+            None => String::new(),
+            Some(files) => {
+                let info = self.inner.term(t, self.inner.client.get(t)).await?;
+                labels::Offer { files, ms: now_ms(), pid: info.pid }.to_label()
+            }
+        };
+        self.write_labels(t, BTreeMap::from([(labels::OFFER.to_string(), value)])).await
+    }
+
     /// The user saw `t`: when it is a counted `done`, write `bg.seen`.
     pub async fn mark_seen(&self, t: &Addr) -> Result<(), Error> {
         if !self.inner.watch {

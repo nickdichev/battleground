@@ -69,22 +69,16 @@ impl std::error::Error for RunRemoved {}
 
 fn connect(e: &SourceEntry) -> Result<Client> {
     let c = source::start(e);
-    c.wait_connected(CONNECT).map_err(|err| anyhow!("source {} ({}): {}", e.name, c.describe(), err_text(&err, e)))?;
+    c.wait_connected(CONNECT).map_err(|err| anyhow!("source {} ({}): {}", e.name, c.describe(), err_text(&err)))?;
     Ok(c)
 }
 
-fn err_text(err: &source::Error, e: &SourceEntry) -> String {
-    let mut s = match err {
+/// The hint for a refused token is already in a down reason (`source::client::TokenHint`).
+fn err_text(err: &source::Error) -> String {
+    match err {
         source::Error::Timeout => "no snapshot in time".to_string(),
-        other => other.to_string(),
-    };
-    if let Some(v) = &e.token_env
-        && std::env::var(v).map_or(true, |t| t.is_empty())
-        && s.contains("403")
-    {
-        s.push_str(&format!(" (${v} is not set)"));
+        other => battleground_state::clean(&other.to_string()),
     }
-    s
 }
 
 fn kind_of(e: &SourceEntry) -> &'static str {
@@ -139,7 +133,7 @@ pub fn list(json: bool) -> Result<()> {
                 row["live_runs"] = json!(m.runs.values().filter(|r| r.is_running()).count());
                 row["attention"] = json!(m.needing_attention().iter().map(|r| format!("{}:{}", e.name, r.id)).collect::<Vec<_>>());
             }
-            Err(err) => row["reason"] = json!(err_text(&err, e)),
+            Err(err) => row["reason"] = json!(err_text(&err)),
         }
         // Records the source sent that didn't parse (every kind of source).
         if connected {

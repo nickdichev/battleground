@@ -39,6 +39,16 @@ Say what you are waiting on
     bgr need-user "pick a schema"           (counts at once, even while you work)
   Either ends when your next turn begins; --clear takes it back.
 
+Give the user a file
+  A file on your machine the user should have on theirs (a build, a log,
+  a report, a screenshot):
+    bgr offer out/report.pdf                 prints "offered <path> (<n> bytes)"
+  It shows on your terminal in the app; their click saves it to their
+  Downloads. Nothing is sent before that click, so say in your answer
+  that it is there. At most 8 files of 1 GB each; a folder has to be
+  archived first. A new offer replaces the last; --clear takes it back.
+  It goes away once fetched, or when your program ends.
+
 Mail
   bgr mail send w1 "rebase on main"         also role:worker, tag:x, all
   bgr mail read                              your unread mail
@@ -61,6 +71,7 @@ Canvas
 Declared agents and other sources
   Nodes a source owns are <source>:<kind>/<id>; the same verbs work on them.
   bgr source list                            which sources, connected or why not, and how many
+                                             (a refused token, HTTP 401 or 403, says so and names its token-env variable)
                                              records did not parse (--json: parse_failures, last_parse_error)
   bgr read portal:agent/o11y-triage          its settings and last runs (--json: the record)
   bgr read portal:run/<id>                   a run's fields and timeline

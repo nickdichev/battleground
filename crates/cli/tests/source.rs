@@ -9,6 +9,17 @@ use battleground_source::Agent;
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, finished_run};
 use serde_json::{Value, json};
 
+/// Points a `bgr` command at the config in `dir` and away from the user's herdr-core: a private (absent) one that can't start.
+fn isolated(mut c: Command, dir: &std::path::Path) -> Command {
+    c.env("BG_CONFIG", dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
+    c.env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("HC_SESSION", "bgsrc")
+        .env("HC_SOCKET", dir.join("hc.sock"))
+        .env("BG_HC", "/nonexistent/hc");
+    c
+}
+
 struct Env {
     fake: FakeFleet,
     dir: PathBuf,
@@ -30,14 +41,8 @@ impl Env {
 
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
-        c.args(args).env("BG_CONFIG", self.dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
-        // Never the user's herdr-core: a private (absent) one that can't start.
-        c.env("XDG_STATE_HOME", self.dir.join("state"))
-            .env("XDG_CONFIG_HOME", self.dir.join("xdg"))
-            .env("HC_SESSION", "bgsrc")
-            .env("HC_SOCKET", self.dir.join("hc.sock"))
-            .env("BG_HC", "/nonexistent/hc");
-        c
+        c.args(args);
+        isolated(c, &self.dir)
     }
 
     fn bgr(&self, args: &[&str]) -> Output {
@@ -82,9 +87,21 @@ fn source_list() {
     // Without the token: unreachable, and why.
     let v = json_of(&e.bgr(&["source", "list", "--json"]));
     assert_eq!(v[0]["status"], "unreachable");
-    assert!(v[0]["reason"].as_str().unwrap().contains("403"), "{v}");
+    let reason = v[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("403") && reason.contains("$BG_TEST_PORTAL_TOKEN is not set or is empty"), "{v}");
+    // A wrong token: rejected, the variable named, the token not printed.
+    let v = json_of(&e.with_token("wr0ng-tok", &["source", "list", "--json"]));
+    let reason = v[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("403") && reason.contains("bad token") && reason.contains("the token was rejected") && reason.contains("$BG_TEST_PORTAL_TOKEN"), "{v}");
+    assert!(!v.to_string().contains("wr0ng-tok"), "{v}");
+    let shown = ok(&e.with_token("wr0ng-tok", &["source", "list"]));
+    assert!(shown.contains("the token was rejected: check $BG_TEST_PORTAL_TOKEN") && !shown.contains("wr0ng-tok"), "{shown}");
     let text = ok(&e.with_token("tok", &["source", "list"]));
     assert!(text.starts_with("portal") && text.contains("3 agents"), "{text}");
+    // No token-env in the config: say the source wants one.
+    std::fs::write(e.dir.join("config.kdl"), format!("source \"portal\" url=\"{}\"\n", e.fake.url())).unwrap();
+    let shown = ok(&e.bgr(&["source", "list"]));
+    assert!(shown.contains("none is configured"), "{shown}");
 }
 
 #[test]
@@ -181,18 +198,43 @@ fn step_in_returns_a_spawn_spec() {
     assert!(msg.contains("isn't a source node"), "{msg}");
 }
 
+/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
+fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Says why a test can't run. When `required`, that is a failure, not a skip.
+fn skip(required: bool, why: &str) {
+    assert!(!required, "BG_REQUIRE_HC is set, but: {why}");
+    eprintln!("skipped: {why}");
+}
+
+#[test]
+#[should_panic(expected = "BG_REQUIRE_HC")]
+fn a_skip_under_require_is_a_failure() {
+    skip(hc_required(Some("1".as_ref())), "bg-fake-fleet isn't built");
+}
+
+#[test]
+fn require_hc_is_off_when_empty_or_zero() {
+    assert!(!hc_required(None) && !hc_required(Some("".as_ref())) && !hc_required(Some("0".as_ref())));
+    assert!(hc_required(Some("1".as_ref())));
+}
+
 #[test]
 fn a_command_source() {
     // bg-fake-fleet sits beside bgr once the workspace is built.
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-fleet");
     if !fake.is_file() {
-        eprintln!("skipped: {} isn't built", fake.display());
+        skip(hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), &format!("{} isn't built", fake.display()));
         return;
     }
     let dir = std::env::temp_dir().join(format!("bgr-source-cmd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.kdl"), format!("source \"fake\" command=\"{} --stdio\"\n", fake.display())).unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_bgr")).args(["read", "fake:agent/o11y-triage", "--json"]).env("BG_CONFIG", dir.join("config.kdl")).output().unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    c.args(["read", "fake:agent/o11y-triage", "--json"]);
+    let o = isolated(c, &dir).output().unwrap();
     let v = json_of(&o);
     assert_eq!(v["node"], "fake:agent/o11y-triage");
     let _ = std::fs::remove_dir_all(&dir);

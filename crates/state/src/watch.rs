@@ -50,6 +50,11 @@ pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
     Ok(())
 }
 
+/// The region id in a `bg-r-<id>` document name.
+fn region_id(name: &str) -> &str {
+    name.strip_prefix("bg-r-").unwrap_or(name)
+}
+
 /// Run the watch loop; why it ended by itself, if it did without telling
 /// ([`Change::Ended`]). A panic is caught here (the panic hook, where one
 /// is installed, has logged it already). `AssertUnwindSafe`: the `State`
@@ -283,7 +288,7 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             look_soon(inner);
         }
         Some(Kind::Region) => {
-            let id = name.trim_start_matches("bg-r-");
+            let id = region_id(name);
             inner.emit(Change::Region { key: RegionKey::new(m.clone(), id) });
             look_soon(inner);
         }
@@ -302,7 +307,7 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             }
         }
         Some(Kind::Mail) => {
-            let id = name.trim_start_matches("bg-mail-").to_string();
+            let id = name.strip_prefix("bg-mail-").unwrap_or(name).to_string();
             mailbox(inner, m, &id, true, false).await;
         }
         Some(Kind::View) if m.is_local() => {
@@ -653,7 +658,13 @@ fn recompute(inner: &Inner, tell: bool) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::ended;
+    use super::{ended, region_id};
+
+    #[test]
+    fn a_region_id_loses_the_prefix_once() {
+        assert_eq!(region_id("bg-r-k3f9"), "k3f9");
+        assert_eq!(region_id("bg-r-bg-r-k3f9"), "bg-r-k3f9");
+    }
 
     #[test]
     fn the_loops_end_is_told_unless_asked_or_told_already() {

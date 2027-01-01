@@ -22,6 +22,7 @@ mod source;
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -277,6 +278,18 @@ enum Cmd {
         duration: Option<String>,
         /// Take it back.
         #[arg(long, conflicts_with = "what")]
+        clear: bool,
+    },
+    /// Offer the user files from this machine (a build, a log, a report):
+    /// they show on my terminal in the app, and a click there saves them to
+    /// the user's Downloads. Nothing is sent until that click. A new offer
+    /// replaces the last one.
+    Offer {
+        /// The files: at most 8, each a regular file of at most 1 GB.
+        #[arg(required_unless_present = "clear")]
+        files: Vec<PathBuf>,
+        /// Take it back.
+        #[arg(long, conflicts_with = "files")]
         clear: bool,
     },
     /// The command a lost terminal can be resumed with (on a click in the
@@ -587,6 +600,35 @@ fn key_value(s: &str) -> Result<(String, String)> {
     s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).filter(|(k, _)| !k.is_empty()).with_context(|| format!("{s:?} isn't KEY=VALUE"))
 }
 
+/// The most one offered file may hold (the app fetches no more).
+const MAX_OFFER_BYTES: u64 = 1 << 30;
+
+/// `bgr offer`'s files, checked here where they are: each a regular file
+/// that can be read now, by its real absolute path, with its size.
+fn offered_files(files: &[PathBuf]) -> Result<Vec<state::labels::OfferedFile>> {
+    if files.len() > state::labels::MAX_OFFER_FILES {
+        bail!("{} files: at most {} can be offered at once (archive them first)", files.len(), state::labels::MAX_OFFER_FILES);
+    }
+    let mut out = Vec::new();
+    for f in files {
+        let shown = f.display();
+        let real = std::fs::canonicalize(f).map_err(|e| anyhow!("{shown}: {e}"))?;
+        let meta = std::fs::metadata(&real).map_err(|e| anyhow!("{shown}: {e}"))?;
+        if !meta.is_file() {
+            bail!("{shown} is not a file (archive a folder first)");
+        }
+        if meta.len() > MAX_OFFER_BYTES {
+            bail!("{shown} is {} bytes: at most {MAX_OFFER_BYTES} (1 GB) can be offered", meta.len());
+        }
+        std::fs::File::open(&real).map_err(|e| anyhow!("{shown}: {e}"))?;
+        let Some(path) = real.to_str().filter(|p| !p.chars().any(char::is_control)) else {
+            bail!("{shown}: its path isn't plain text, so it can't be offered (rename it)");
+        };
+        out.push(state::labels::OfferedFile { path: path.into(), bytes: meta.len() });
+    }
+    Ok(out)
+}
+
 /// `90s`, `20m`, `2h`, `1h30m`, or plain seconds.
 fn duration_of(s: &str) -> Result<Duration> {
     let s = s.trim();
@@ -754,6 +796,7 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Status { .. }
         | Cmd::NeedUser { .. }
         | Cmd::Waiting { .. }
+        | Cmd::Offer { .. }
         | Cmd::OnRestart { .. }
         | Cmd::Mail(MailCmd::Read { .. })
         | Cmd::Type { .. }
@@ -978,6 +1021,18 @@ fn run(cli: Cli) -> Result<()> {
                 Some(Declaration::Waiting { what: what.unwrap_or_default(), until_ms: now_ms().saturating_add(dur.as_millis() as u64) })
             };
             Ok(block(c.state.declare(&me, d))?)
+        }
+        Cmd::Offer { files, clear } => {
+            let me = need_me()?;
+            if clear {
+                return Ok(block(c.state.offer(&me, None))?);
+            }
+            let offered = offered_files(&files)?;
+            block(c.state.offer(&me, Some(offered.clone())))?;
+            for f in &offered {
+                println!("offered {} ({} bytes)", f.path, f.bytes);
+            }
+            Ok(())
         }
         Cmd::OnRestart { cwd, on, argv } => {
             let a = c.resolve(&on)?;

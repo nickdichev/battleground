@@ -18,12 +18,12 @@ use battleground_config::ShellCwd;
 use battleground_hcclient::{self as hc, Addr, Client, Machine, MachineInfo, Output, Parent, Spec, TerminalInfo};
 use battleground_state::{self as st, Address, Attention, Change, Delivery, NewCard, Shown, State};
 use battleground_transport::Transports;
-use gpui::{Context, Hsla, Keystroke, Point, point, rgb};
+use gpui::{ClipboardItem, Context, Hsla, Keystroke, Point, point, rgb};
 use serde_json::{Value, json};
 
 use super::{CanvasView, Key, NodeKind, writes};
 use crate::remote::{self, HcPty, HostPlan};
-use crate::terminal::TerminalSession;
+use crate::terminal::{CopyRequest, TerminalSession};
 use crate::theme;
 
 pub const DEFAULT_GRID: (u16, u16) = (90, 26);
@@ -300,7 +300,7 @@ impl CanvasView {
             && z > 0.
         {
             self.camera.pos = point(x as f32, y as f32);
-            self.camera.zoom = (z as f32).clamp(0.05, 8.0);
+            self.camera.zoom = (z as f32).clamp(crate::camera::MIN_ZOOM, crate::camera::MAX_ZOOM);
             self.view_saved = (self.camera, Instant::now());
         }
         self.apply_project_view(view);
@@ -895,7 +895,9 @@ impl CanvasView {
                 Output::Restored => {
                     let (cols, rows) = self.terminals[s].grid_size();
                     let (cw, ch) = self.cell_of(ni);
-                    if let Ok(t) = TerminalSession::new(pty.clone(), cols, rows, cw, ch, false) {
+                    if let Ok(mut t) = TerminalSession::new(pty.clone(), cols, rows, cw, ch, false) {
+                        // Still the focused one: its program may go on copying.
+                        t.set_focus(self.focused_terminal() == Some(s));
                         self.terminals[s] = t;
                     }
                 }
@@ -933,6 +935,14 @@ impl CanvasView {
         }
         if !data.is_empty() {
             self.terminals[s].feed(&data);
+        }
+        match self.terminals[s].take_copy() {
+            Some(CopyRequest::Text(text)) => {
+                self.status = format!("Copied {} chars from {addr}", text.chars().count());
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            Some(CopyRequest::Refused) => self.status = format!("{addr} tried to copy: only the focused terminal can"),
+            None => {}
         }
         cx.notify();
     }

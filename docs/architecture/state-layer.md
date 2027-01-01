@@ -102,7 +102,7 @@ The `local` launch decides three things:
 
 | File | Job |
 |---|---|
-| `client.rs` | The public `Client` and `Options`: `connect`, `list`, `create`, `kill`, `label`, `read`, `send_text`, `attach`, `doc_get`, `doc_set`, `subscribe`, `machines`, `exec` |
+| `client.rs` | The public `Client` and `Options`: `connect`, `list`, `create`, `kill`, `label`, `read`, `send_text`, `attach`, `put`, `doc_get`, `doc_set`, `subscribe`, `machines`, `exec` |
 | `conn.rs` | The connection: shared state behind one `Mutex`, the conn thread, the supervisor, probes |
 | `frame.rs` | Framed mode: a 9-byte header `channel u32 LE, kind u8, len u32 LE`; kinds DATA, CREDIT, CLOSE, RESIZE, FACTS |
 | `addr.rs` | `Machine` (`Local` or `Named`) and `Addr` (`t7`, `box/t7`) |
@@ -174,7 +174,8 @@ A project is a region with `meta.kind = "project"`; a workspace joins it with
 
 Labels on terminals: `bg` (`1` = Battleground made it), `bg.name`, `bg.role`,
 `bg.tags`, `bg.hook` (the hook's status report), `bg.turn`, `bg.seen`,
-`bg.decl` (`need-user` / `waiting`), `bg.restore`.
+`bg.decl` (`need-user` / `waiting`), `bg.restore`, `bg.offer` (files the
+program offers the user: `bgr offer`).
 
 ### Three kinds of client
 
@@ -277,7 +278,7 @@ signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
 
 12. **Labels have no compare-and-swap.** Anything that must happen exactly
     once goes through a version-checked document claim first.
-13. **`pid` in `bg.hook`, `bg.decl`, `bg.restore` is the terminal's pid as hc
+13. **`pid` in `bg.hook`, `bg.decl`, `bg.restore`, `bg.offer` is the terminal's pid as hc
     reports it**, never `getppid()`. A label counts only while its pid is the
     terminal's current pid.
 14. **Any new path that types must go through `State::typing_held`** and the

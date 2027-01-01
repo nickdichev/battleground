@@ -416,6 +416,18 @@ mod tests {
     }
 }
 
+/// The most bytes [`crate::Client::put`] sends (hc's own limit).
+pub const PUT_MAX: usize = 8 << 20;
+
+/// Where [`crate::Client::put`]'s file landed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Put {
+    /// Its path as the terminal's machine sees it. From that machine:
+    /// clean it before showing or typing it.
+    pub path: String,
+    pub bytes: u64,
+}
+
 /// What `machine.exec` reports ([`crate::Client::exec`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExecOutput {

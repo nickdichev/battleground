@@ -1204,3 +1204,65 @@ fn parents_turns_and_reports() {
     assert_eq!(within(T, client.get(&a2.addr)).unwrap().parent.as_deref(), Some(parent.addr.id.as_str()));
     drop(p);
 }
+
+#[test]
+fn a_file_put_beside_a_terminal() {
+    let hc = need_hc!();
+    let p = pair("put", &hc, None, |_| {});
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    for machine in [Machine::Local, Machine::Named("b".into())] {
+        let addr = within(T, p.client.create(&cat_on(machine.clone(), (80, 24)))).unwrap().addr;
+        let put = within(T, p.client.put(&addr, "shot.png", &bytes)).unwrap();
+        // Both cores are on this computer, so the path can be read here.
+        assert_eq!(put.bytes, bytes.len() as u64, "{machine:?}");
+        assert!(put.path.ends_with(".png"), "{}", put.path);
+        assert_eq!(std::fs::read(&put.path).unwrap(), bytes, "{machine:?}");
+        // The same name again never replaces the first.
+        let again = within(T, p.client.put(&addr, "shot.png", b"second")).unwrap();
+        assert_ne!(again.path, put.path);
+        assert_eq!(std::fs::read(&put.path).unwrap(), bytes);
+        // Too big: refused here, nothing sent.
+        let big = vec![0u8; PUT_MAX + 1];
+        assert!(matches!(within(T, p.client.put(&addr, "big.bin", &big)), Err(Error::Rpc(e)) if e.kind == "invalid_params"));
+        // The files go when the finished terminal is removed.
+        within(T, p.client.kill(&addr)).unwrap();
+        until(T, "removed", || within(T, p.client.remove(&addr)).is_ok());
+        until(T, "the folder goes", || !Path::new(&put.path).exists());
+    }
+    // A terminal that isn't there.
+    let gone = Addr::parse("t999").unwrap();
+    assert!(matches!(within(T, p.client.put(&gone, "x.png", b"x")), Err(Error::NotFound { .. })));
+    let _ = (&p.sub, &p.a, &p.b);
+}
+
+#[test]
+fn a_file_read_from_a_machine_in_pieces() {
+    let hc = need_hc!();
+    let p = pair("fetch", &hc, None, |_| {});
+    // Two whole pieces and a bit, with a name a shell would trip on.
+    let bytes: Vec<u8> = (0..(2 * PIECE + 12345) as u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let path = p._root.0.join("-out $(x) 'q'.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let path = path.to_str().unwrap();
+    for machine in [Machine::Local, Machine::Named("b".into())] {
+        let (mut got, mut sum) = (Vec::new(), Cksum::default());
+        for n in 0.. {
+            let piece = within(T, p.client.file_piece(&machine, path, n)).unwrap();
+            sum.update(&piece);
+            got.extend_from_slice(&piece);
+            if piece.len() < PIECE {
+                assert_eq!(n, 2, "{machine:?}");
+                break;
+            }
+        }
+        assert!(got == bytes, "{machine:?}: {} bytes", got.len());
+        // The machine's own cksum agrees with ours.
+        assert_eq!(within(T, p.client.file_cksum(&machine, path)).unwrap(), sum.finish(), "{machine:?}");
+        assert_eq!(sum.finish().1, bytes.len() as u64);
+        // Past the end: nothing. A missing file: said so.
+        assert!(within(T, p.client.file_piece(&machine, path, 9)).unwrap().is_empty());
+        assert!(matches!(within(T, p.client.file_piece(&machine, "/no/such/file", 0)), Err(Error::NotFound { .. })));
+        assert!(matches!(within(T, p.client.file_cksum(&machine, "/no/such/file")), Err(Error::NotFound { .. })));
+    }
+    let _ = (&p.sub, &p.a, &p.b);
+}

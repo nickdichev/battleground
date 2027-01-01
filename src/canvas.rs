@@ -52,6 +52,7 @@ mod sideorder;
 mod sizes;
 mod splits;
 mod sync;
+mod transfer;
 mod wfilter;
 mod widgets;
 mod windows;
@@ -318,6 +319,10 @@ pub struct CanvasView {
     /// Typed bytes that may not have arrived (`LinkLost { maybe_lost }`).
     /// Typed bytes that may not have arrived, and when the line came back.
     lost_keys: HashMap<Addr, (usize, Option<Instant>)>,
+    /// Terminals whose offered files are being fetched now.
+    fetching: HashSet<Addr>,
+    /// Where fetched files are saved: `~/Downloads`.
+    downloads: std::path::PathBuf,
     /// The status bar says keys were refused.
     refused_shown: bool,
     /// Terminals closed here: not shown again while cleanup runs.
@@ -408,6 +413,14 @@ pub struct CanvasView {
     /// runner to make with mouse events.
     #[cfg(feature = "screenshot")]
     pub scene_drag: Option<(Point<f32>, Point<f32>)>,
+    /// Screenshot scenes: files for the runner to drop at a window point,
+    /// with the events a drag from Finder makes.
+    #[cfg(feature = "screenshot")]
+    pub scene_drop: Option<(Point<f32>, Vec<std::path::PathBuf>)>,
+    /// The `clipboard` scene: the clipboard as it was (put back at the
+    /// end), and what went wrong.
+    #[cfg(feature = "screenshot")]
+    scene_clip: (Option<ClipboardItem>, Vec<String>),
     show_minimap: bool,
     /// Where the minimap was drawn last frame (for clicks on it).
     minimap_xf: Option<panels::MinimapXf>,
@@ -572,6 +585,8 @@ impl CanvasView {
             attach_failed: HashMap::new(),
             down_terms: HashSet::new(),
             lost_keys: HashMap::new(),
+            fetching: HashSet::new(),
+            downloads: std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join("Downloads"),
             refused_shown: false,
             killed: HashSet::new(),
             pending_pos: HashMap::new(),
@@ -615,6 +630,10 @@ impl CanvasView {
             side_fold: Default::default(),
             #[cfg(feature = "screenshot")]
             scene_drag: None,
+            #[cfg(feature = "screenshot")]
+            scene_drop: None,
+            #[cfg(feature = "screenshot")]
+            scene_clip: (None, Vec::new()),
             show_minimap: true,
             minimap_xf: None,
             frame_stats: FrameStats::default(),
@@ -1316,11 +1335,7 @@ impl CanvasView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
             }
-            "v" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.terminals[s].paste(&text);
-                }
-            }
+            "v" => self.paste_clipboard(s, cx),
             "a" => self.terminals[s].select_all(),
             _ => return false,
         }
@@ -1645,6 +1660,7 @@ impl CanvasView {
         // An agent's `bgr need-user`: the user can dismiss it.
         let dismiss = attn.as_ref().is_some_and(|a| a.needs_user && a.kind.as_deref() == Some("user")).then(|| n.addr.clone()).flatten();
         let resume = n.addr.clone().filter(|a| self.offered.contains(a));
+        let file_offer = n.addr.as_ref().and_then(|a| Some((a.clone(), self.file_offer(a)?, self.fetching.contains(a))));
         let lost = n.addr.as_ref().and_then(|a| self.lost_keys.get(a)).map(|l| l.0).filter(|&b| b > 0);
         let bg: Hsla = if n.card.is_some() {
             // Cards read as sticky notes: tinted by their color.
@@ -1728,6 +1744,32 @@ impl CanvasView {
                                 MouseButton::Left,
                                 cx.listener(move |v, _: &MouseDownEvent, _, cx| {
                                     v.resume(&b, false, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                    }))
+                    .children(file_offer.map(|(a, offer, fetching)| {
+                        // Files its program offers (`bgr offer`): a click saves them to Downloads.
+                        let b = a.clone();
+                        let words = if fetching { "fetching…".to_string() } else { transfer::offer_words(&offer) };
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(4. * z))
+                            .child(Chip::new(format!("↓ {words}"), theme::c(theme::t().ok), Look::Wash).zoom(z).build().cursor_pointer().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.fetch_offer(&a, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(IconButton::new("×").scale(z).build().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                    v.clear_offer(&b, cx);
+                                    v.status = "Offer dismissed".into();
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
@@ -1986,6 +2028,7 @@ impl Render for CanvasView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_drop(cx.listener(Self::on_file_drop))
             .on_pinch(cx.listener(Self::on_pinch))
             .children(other)
             .child(mine)
@@ -2214,6 +2257,29 @@ impl CanvasView {
     /// The node (index) of the terminal named `name`.
     fn node_named(&self, name: &str) -> Option<usize> {
         self.nodes.iter().position(|n| self.term_name(n).as_deref() == Some(name))
+    }
+
+    /// The `clipboard` scene's shell: its node and session.
+    fn scene_shell(&self) -> Option<(usize, usize)> {
+        let i = self.nodes.iter().rposition(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
+        Some((i, self.session_of(i)?))
+    }
+
+    /// Type into the `clipboard` scene's shell, focused or not.
+    fn scene_type(&mut self, text: &str) {
+        use crate::pty::PtyBackend as _;
+        let pty = self.scene_shell().and_then(|(i, _)| self.nodes[i].addr.clone()).and_then(|a| self.links.get(&a).map(|l| l.pty.clone()));
+        match pty {
+            Some(pty) => pty.write(text.as_bytes()),
+            None => self.scene_clip.1.push(format!("the shell isn't attached: {text:?} not typed")),
+        }
+    }
+
+    fn scene_check(&mut self, ok: bool, what: String) {
+        eprintln!("scene check: {} {what}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            self.scene_clip.1.push(what);
+        }
     }
 
     /// Steps for `BG_SHOT_SCENE`. Returns (shot name, ms to wait before the shot).
@@ -2550,6 +2616,152 @@ impl CanvasView {
             }
             // BG_SHOT_SCENE=machine: terminals on two canvases, then this
             // machine's canvas with what runs there and its resource use.
+            // The clipboard and files, for real: a program's copy (OSC 52),
+            // the focus rule, ⌘V of an image, and files dropped on a
+            // terminal. It uses this Mac's clipboard and puts it back.
+            // Prints `clipboard scene: PASS` or what failed.
+            ("clipboard", 0) => {
+                self.show_minimap = false;
+                self.scene_clip = (cx.read_from_clipboard(), Vec::new());
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create(Some(point(c.x - 300., c.y - 200.)), battleground_hcclient::Spec { argv: vec!["sh".into()], ..Default::default() }, cx);
+                Some(("start", 5000))
+            }
+            ("clipboard", 1) => {
+                // The focused terminal's program copies.
+                let (i, _) = self.scene_shell()?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.demo_fit_all(viewport);
+                self.scene_type("printf '\\033]52;c;YmctY29weS1vaw==\\a'\r");
+                Some(("copied", 1500))
+            }
+            ("clipboard", 2) => {
+                let got = cx.read_from_clipboard().and_then(|c| c.text());
+                self.scene_check(got.as_deref() == Some("bg-copy-ok"), format!("focused copy: clipboard is {got:?}, status {:?}", self.status));
+                // Without the keyboard, its copy is refused.
+                self.set_focused_node(None);
+                self.scene_type("printf '\\033]52;c;aGlqYWNr\\a'\r");
+                Some(("refused", 1500))
+            }
+            ("clipboard", 3) => {
+                let got = cx.read_from_clipboard().and_then(|c| c.text());
+                self.scene_check(
+                    got.as_deref() == Some("bg-copy-ok") && self.status.contains("tried to copy"),
+                    format!("unfocused copy: clipboard is {got:?}, status {:?}", self.status),
+                );
+                // ⌘V of an image: it lands beside the terminal and its path is pasted.
+                let (i, s) = self.scene_shell()?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.scene_type("clear\r");
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(gpui::ImageFormat::Png, SCENE_PNG.to_vec())));
+                self.paste_clipboard(s, cx);
+                Some(("image-pasted", 2500))
+            }
+            ("clipboard", 4) => {
+                let (i, s) = self.scene_shell()?;
+                let screen: String = self.terminals[s].frame().lines.iter().map(|l| l.text()).collect();
+                let path = screen.split_whitespace().find(|w| w.ends_with("pasted.png")).map(String::from);
+                let landed = path.as_ref().and_then(|p| std::fs::read(p).ok());
+                self.scene_check(landed.as_deref() == Some(SCENE_PNG), format!("image paste: path {path:?}, status {:?}", self.status));
+                eprintln!("clipboard scene: image at {path:?}");
+                // Two files dropped on the terminal, one with a space in its name.
+                self.scene_type("\x15clear\r");
+                let dir = std::env::temp_dir().join(format!("bg-scene-drop-{}", std::process::id()));
+                let files = vec![dir.join("a.txt"), dir.join("two words.txt")];
+                let _ = std::fs::create_dir_all(&dir);
+                for f in &files {
+                    let _ = std::fs::write(f, b"dropped");
+                }
+                self.set_focused_node(None);
+                let n = &self.nodes[i];
+                let at = self.camera.world_to_screen(point(n.pos.x + n.size.width / 2., n.pos.y + n.size.height / 2.));
+                self.scene_drop = Some((point(at.x + self.pane_origin.x, at.y + self.pane_origin.y), files));
+                Some(("dropped", 2000))
+            }
+            ("clipboard", 5) => {
+                let (i, s) = self.scene_shell()?;
+                let screen: String = self.terminals[s].frame().lines.iter().map(|l| l.text()).collect();
+                let focused = self.focused_node == Some(self.nodes[i].id);
+                self.scene_check(
+                    focused && screen.contains("/a.txt") && screen.contains("/two words.txt'"),
+                    format!("drop: focused {focused}, status {:?}, screen {:?}", self.status, screen.trim()),
+                );
+                if let Some(was) = self.scene_clip.0.take() {
+                    cx.write_to_clipboard(was);
+                }
+                let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("bg-scene-drop-{}", std::process::id())));
+                match self.scene_clip.1.as_slice() {
+                    [] => eprintln!("clipboard scene: PASS"),
+                    failed => eprintln!("clipboard scene: FAIL\n  {}", failed.join("\n  ")),
+                }
+                Some(("done", 300))
+            }
+            ("clipboard", 6) => None,
+            // A file offered with `bgr offer` and fetched, for real: the
+            // chip, the click's fetch into a folder of the scene's own (not
+            // your Downloads), the checksum, and the offer going away.
+            // Needs `bgr` built beside the app. Prints `offer scene: PASS`
+            // or what failed.
+            ("offer", 0) => {
+                self.show_minimap = false;
+                self.scene_clip = (None, Vec::new());
+                self.downloads = std::env::temp_dir().join(format!("bg-scene-offer-{}", std::process::id())).join("Downloads");
+                let (w, h) = self.last_viewport;
+                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
+                self.create(Some(point(c.x - 300., c.y - 200.)), battleground_hcclient::Spec { argv: vec!["sh".into()], ..Default::default() }, cx);
+                Some(("start", 5000))
+            }
+            ("offer", 1) => {
+                let (i, _) = self.scene_shell()?;
+                let id = self.nodes[i].id;
+                self.set_focused_node(Some(id));
+                self.demo_fit_all(viewport);
+                // Over one piece, so the fetch joins two; a name with a space in it.
+                let from = self.downloads.parent()?.join("the build.bin");
+                let _ = std::fs::create_dir_all(self.downloads.parent()?);
+                let _ = std::fs::write(&from, scene_offer_bytes());
+                let bgr = std::env::current_exe().ok()?.with_file_name("bgr");
+                self.scene_check(bgr.is_file(), format!("bgr is built at {}", bgr.display()));
+                self.scene_type(&format!("'{}' offer '{}'\r", bgr.display(), from.display()));
+                Some(("offered", 3000))
+            }
+            ("offer", 2) => {
+                let (i, _) = self.scene_shell()?;
+                let addr = self.nodes[i].addr.clone()?;
+                let offer = self.file_offer(&addr);
+                let want = scene_offer_bytes().len() as u64;
+                self.scene_check(
+                    offer.as_ref().is_some_and(|o| o.files.len() == 1 && o.total_bytes() == want),
+                    format!("the offer shows: {:?}", offer.as_ref().map(transfer::offer_words)),
+                );
+                // The chip's click.
+                self.fetch_offer(&addr, cx);
+                Some(("fetching", 5000))
+            }
+            ("offer", 3) => {
+                let (i, _) = self.scene_shell()?;
+                let addr = self.nodes[i].addr.clone()?;
+                let saved = std::fs::read(self.downloads.join("the_build.bin")).ok();
+                self.scene_check(
+                    saved.as_deref() == Some(scene_offer_bytes().as_slice()),
+                    format!("fetched whole: {:?} bytes, status {:?}", saved.as_ref().map(Vec::len), self.status),
+                );
+                let left: Vec<String> = std::fs::read_dir(&self.downloads).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                self.scene_check(left == ["the_build.bin"], format!("nothing else is left in the folder: {left:?}"));
+                self.scene_check(self.file_offer(&addr).is_none() && !self.fetching.contains(&addr), "the offer is gone once fetched".into());
+                if let Some(dir) = self.downloads.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                match self.scene_clip.1.as_slice() {
+                    [] => eprintln!("offer scene: PASS"),
+                    failed => eprintln!("offer scene: FAIL\n  {}", failed.join("\n  ")),
+                }
+                Some(("fetched", 300))
+            }
+            ("offer", 4) => None,
             ("links", 0) => {
                 self.show_minimap = false;
                 let (w, h) = self.last_viewport;
@@ -4819,6 +5031,14 @@ impl CanvasView {
     }
 }
 
+/// A 1x1 PNG, for the `clipboard` scene.
+#[cfg(feature = "screenshot")]
+const SCENE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00,
+    0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x56, 0xc7, 0x2f, 0x0d,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
 /// The `ask` scene's answer: well over what the answer box shows (about
 /// three thousand characters in paragraphs), so the shot shows the box saying
 /// there is more to scroll to.
@@ -4840,4 +5060,10 @@ fn ask_scene_answer() -> String {
     }
     s.push_str("Suggested next step: roll the pool setting back, then check why the roll changed it.\n\nLast line: this is the end of the answer.");
     s
+}
+
+/// The `offer` scene's file: a little over one fetched piece.
+#[cfg(feature = "screenshot")]
+fn scene_offer_bytes() -> Vec<u8> {
+    (0..(battleground_hcclient::PIECE + 4321) as u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect()
 }

@@ -1548,3 +1548,44 @@ fn a_terminal_knows_its_project_from_its_label() {
         assert_eq!(project(&t), None, "{args:?}");
     }
 }
+
+#[test]
+fn offer_sets_and_clears_the_label() {
+    let hc = need_hc!();
+    let c = Core::new("offer", hc);
+    let id = c.spawn(&["--name", "builder", "--", "/bin/cat"]);
+    let file = c.script("build one.log", "the build log\n");
+    let label = |c: &Core| -> Option<Value> {
+        let out = c.hc(&["get", &id, "--json"]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["labels"]["bg.offer"].as_str().map(|s| serde_json::from_str(s).unwrap())
+    };
+
+    // Offered by its real absolute path, with its size and the terminal's pid.
+    let real = std::fs::canonicalize(&file).unwrap();
+    let size = std::fs::metadata(&real).unwrap().len();
+    let said = c.bgr_as(&id, &["offer", file.to_str().unwrap()]);
+    assert_eq!(said.trim(), format!("offered {} ({size} bytes)", real.display()));
+    let l = label(&c).expect("the label");
+    assert_eq!(l["files"]["0"], json!({"path": real.to_str().unwrap(), "bytes": size}), "{l:#}");
+    assert!(l["pid"].as_u64().is_some() && l["ms"].as_u64().is_some(), "{l:#}");
+
+    // Refused, and the offer stays: a missing file, a folder, too many, and outside a terminal.
+    for (args, why) in [
+        (vec!["offer".to_string(), "/no/such/file".into()], "/no/such/file"),
+        (vec!["offer".to_string(), real.parent().unwrap().display().to_string()], "is not a file"),
+        (std::iter::once("offer".to_string()).chain((0..9).map(|_| real.display().to_string())).collect(), "at most 8"),
+    ] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = c.run_as(&id, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(err(&out).contains(why), "{}", err(&out));
+    }
+    assert_ne!(c.run(&["offer", real.to_str().unwrap()]).status.code(), Some(0), "not in a terminal");
+    assert_eq!(c.run_as(&id, &["offer"]).status.code(), Some(2), "no file is a usage error");
+    assert_eq!(label(&c), Some(l));
+
+    // --clear takes it back.
+    c.bgr_as(&id, &["offer", "--clear"]);
+    assert_eq!(label(&c), None);
+}

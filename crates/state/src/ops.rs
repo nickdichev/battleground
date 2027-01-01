@@ -409,8 +409,12 @@ pub fn card_set(cur: Cur, n: u64, ch: &CardChange, now: u64) -> Result<Edit<()>,
             c.insert("color".into(), col.clone().into());
         }
         CardChange::Size { w, h } => {
-            c.insert("w".into(), w.clamp(40.0, 4000.0).into());
-            c.insert("h".into(), h.clamp(40.0, 4000.0).into());
+            // A non-finite side is ignored and the old value kept (unlike a font, which is cleared), never stored: NaN would become null.
+            for (k, v) in [("w", w), ("h", h)] {
+                if v.is_finite() {
+                    c.insert(k.into(), v.clamp(40.0, 4000.0).into());
+                }
+            }
         }
         CardChange::Min(b) => {
             c.insert("min".into(), (*b).into());
@@ -873,6 +877,16 @@ mod tests {
         let v = val(card_remove(Cur::new(2, &cards), 3));
         assert!(v["cards"].get("3").is_none());
         again(&v, |c| card_remove(c, 3));
+    }
+
+    #[test]
+    fn a_non_finite_card_size_side_is_ignored_and_the_old_value_kept() {
+        let cards = json!({"bg": "cards", "v": 1, "next": 4, "cards": {"3": {"text": "t", "w": 100.0, "h": 200.0}}});
+        let set = |w: f64, h: f64| val(card_set(Cur::new(2, &cards), 3, &CardChange::Size { w, h }, 1).unwrap())["cards"]["3"].clone();
+        let v = set(f64::NAN, f64::INFINITY);
+        assert_eq!((v["w"].clone(), v["h"].clone()), (json!(100.0), json!(200.0)));
+        let v = set(f64::NAN, 300.0);
+        assert_eq!((v["w"].clone(), v["h"].clone()), (json!(100.0), json!(300.0)));
     }
 
     #[test]
