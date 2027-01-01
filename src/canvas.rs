@@ -705,6 +705,7 @@ impl CanvasView {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let clock = format!("{:02}:{:02}:{:02}", now / 3600 % 24, now / 60 % 60, now % 60);
                 let ok = this.update(cx, |view, cx| {
+                    let mut drawn = false;
                     for &s in &sessions {
                         let mut chunk = String::new();
                         for _ in 0..40 {
@@ -715,8 +716,12 @@ impl CanvasView {
                         if let Some(t) = view.terminals.get_mut(s) {
                             t.feed(chunk.as_bytes());
                         }
+                        drawn |= view.node_index(s).is_some_and(|ni| view.body_seen_anywhere(ni));
                     }
-                    cx.notify();
+                    // As real output does: no frame for terminals nobody sees.
+                    if drawn {
+                        cx.notify();
+                    }
                 });
                 if ok.is_err() {
                     break;
@@ -2077,10 +2082,7 @@ impl CanvasView {
             if maximized.is_some_and(|m| m != n.id) || !self.shown(n) {
                 continue;
             }
-            let p = cam.world_to_screen(n.pos);
-            let s = n.shown_size();
-            let (w, h) = (s.width * cam.zoom, s.height * cam.zoom);
-            if p.x > vw || p.y > vh || p.x + w < 0. || p.y + h < 0. {
+            if !hosts::on_screen(&cam, n.pos, n.shown_size(), (vw, vh)) {
                 continue;
             }
             if self.is_fleet_agent(n) {

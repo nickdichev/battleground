@@ -94,7 +94,12 @@ flowchart LR
    answers VT queries; answering here too would double the replies).
 4. A foreground task loops on `term.recv()`, batches up to 256 outputs and
    calls `on_output`, which feeds libghostty and handles `Restored`,
-   `LinkLost`/`LinkBack`, `Resize` and `Ended`, then asks for a redraw.
+   `LinkLost`/`LinkBack`, `Resize` and `Ended`, then asks for a redraw. It asks
+   for none when the batch was only data, the terminal's title did not change
+   and its body is drawn in neither split (off screen, minimized, behind a
+   maximized node, under a machine canvas, or on another project:
+   `output_needs_frame`). A terminal that comes back into view is drawn from
+   its current state: its `dirty` flag stays set until `frame()` runs.
 5. On the next frame `render_node` calls `frame()`. If the session is dirty,
    `build_frame` walks libghostty's render state into a `TermFrame`: text
    segments, color runs, background spans, cursor, images, and no libghostty
@@ -313,7 +318,7 @@ a pop-up and one of two runners starts:
   the runner forces a draw, calls `window.render_to_image()` and saves
   `<dir>/<scene>-<step>-<name>.png`. A scene can ask for a real synthesized
   mouse drag.
-- `BG_STRESS=N`: N offline terminals fed colored lines every 16 ms, with frame timing.
+- `BG_STRESS=N`: N offline terminals fed colored lines every 16 ms, with frame timing at four camera positions (the last, `stress-away`, has every terminal off screen). The feed asks for a frame by the same rule as real output.
 
 With `BG_SHOT_DIR` set but neither `BG_SHOT_SCENE` nor `BG_STRESS`, the app
 prints an error and exits with code 2 before it opens the window.

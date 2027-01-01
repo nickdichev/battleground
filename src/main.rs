@@ -195,6 +195,8 @@ mod screenshot {
                 ("stress-fit-all", true, gpui::point(0., 0.), 1.0),
                 ("stress-zoom-1x", false, gpui::point(1150., -20.), 1.0),
                 ("stress-zoom-0.5x", false, gpui::point(1150., -20.), 0.5),
+                // Every busy terminal off screen: what hidden output costs.
+                ("stress-away", false, gpui::point(-6000., -6000.), 1.0),
             ] {
                 window
                     .update(cx, |view, window, cx| {
