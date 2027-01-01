@@ -54,7 +54,7 @@ cargo build -p battleground-cli'
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli`, and `-p battleground` for the app) |
 | Test everything | `just test` (`BG_REQUIRE_HC=1 cargo test --workspace`, about 4 minutes) |
-| The flake checks | `just check` (`nix flake check -L`: this computer's checks in Nix builds, the app's too on a Mac; TIMING_WARM when built, TIMING_COLD from scratch). Unit tests only: the herdr-core tests cannot run in a Nix build |
+| The flake checks | `just check` (`nix flake check -L`: this computer's checks in Nix builds, the app's too on a Mac; about 2 minutes after a code change, 16 from cold). Unit tests only: the herdr-core tests cannot run in a Nix build |
 | Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are the arms of `scene_step` in `src/canvas.rs` |
 
 There is no CI yet. Nixbot will build `checks.x86_64-linux` (`bgr`, clippy,

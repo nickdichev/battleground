@@ -206,11 +206,11 @@ they need neither gpui nor Zig.
   test that runs `/bin/ps`: they cannot run in a Nix build.
   [testing.md](testing.md#the-flake-checks) says why. They stay in
   `just test`.
-- How long: on the owner's Mac (aarch64-darwin), `just check` takes
-  TIMING_WARM with every check already built (evaluation only), and
-  TIMING_COLD when every check and its dependency build is built afresh
-  (the vendored crates, Zig's packages and the toolchain already in the
-  store).
+- How long, measured on the owner's Mac (aarch64-darwin) on 2026-12-31:
+  about **2 minutes** after a change to our code (the dependency builds
+  cached); about **16 minutes** from cold (everything built or fetched
+  afresh, the vendored crates and the dependency builds included); under a
+  second when nothing changed (Nix caches the evaluation).
 - **Nixbot**, the owner's CI for Nix flakes, builds `checks.x86_64-linux`
   (the first five above), each as its own GitHub check, in the Linux sandbox,
   once it is turned on for this repository. Nobody has built them yet: on the

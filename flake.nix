@@ -60,7 +60,7 @@
             # No commit in it: only a change to the code rebuilds the app.
             version = "0.0.1";
             strictDeps = true;
-            # The tests start herdr-core; run them with cargo in the dev shell.
+            # No tests in the packages: the checks below run them.
             doCheck = false;
           };
           # The dependencies alone (crane swaps our crates for stubs), cached
