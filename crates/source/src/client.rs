@@ -366,7 +366,7 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
             let before = now_secs() - HISTORY_SPAN;
             let stale = {
                 let m = shared.model.lock().unwrap();
-                m.history.values().any(|h| !h.is_running() && h.started() < before) || m.runs.values().any(|r| !r.is_running() && r.started() < before)
+                m.history.values().any(|h| !h.is_running() && h.started() < before) || !m.prunable_runs(before).is_empty()
             };
             if stale {
                 shared.edit(|m| m.prune_history(before));
