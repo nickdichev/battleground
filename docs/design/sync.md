@@ -15,18 +15,28 @@ too). The previous releases tested: yrs 0.28.1 and 0.27.4, loro 1.21.3 and
 
 ## Summary
 
-**Recommendation for decision 6: Loro.** The plan's default was Yrs "unless
-S0 finds panics on bad input or a format break between releases". S0 found
-no format break in either library, but it found worse than a panic in Yrs:
-a hostile update that nests a value deeply **aborts the process** (a stack
-overflow cannot be caught), and some corrupted updates are accepted without
-an error and then make the next save panic or lose a key. And the reason
-for preferring Yrs, "it drops overwritten values by itself", holds only for
-the values: every overwrite
-and every terminal that came and went leaves metadata that Yrs can never
-drop, so a Yrs document passes herdr-core's 1 MiB limit and cannot come
-back. Loro can trim, refuses an id collision itself, and took every hostile
-input. It costs 5.3 MB more in `bgr` and about 70 more crates.
+**Recommendation for decision 6: Loro**, on condition that the owner picks
+trim option (b) or (c) below. The plan's default was Yrs "unless S0 finds
+panics on bad input or a format break between releases". S0 found no format
+break in either library. It found two hostile-input faults in Yrs: a
+deeply nested value **aborts the process** (a stack overflow cannot be
+caught), and a few corrupted updates are accepted without an error and then
+make the next save panic or lose a key. Both are a cost of Yrs, not the
+deciding reason: each has a cheap guard (a big-stack decode thread with a
+depth check; refusing pending data), and the "hostile peer" here is one of
+the owner's own cores, so corruption is likelier than malice. What decides
+it is size, trim and id collisions. The reason for preferring Yrs, "it
+drops overwritten values by itself", holds only for the values: every
+overwrite and every terminal that came and went leaves metadata that Yrs
+can never drop, so a Yrs document passes herdr-core's 1 MiB limit and
+cannot come back without our own epoch scheme, whose failure mode is
+silent. Loro can trim, and refuses an id collision itself (Yrs merges it
+silently). Limits of that: trimming bounds history, not keys (a trimmed
+Loro still keeps about 35 B per forgotten terminal for ever, so it too
+needs an epoch or rebuild one day, about 6× later than Yrs); without
+trimming Loro grows faster than Yrs; and Loro's advantage needs option (b)
+or (c): under (a), "never trim past a known machine", Yrs is smaller. Loro
+costs 5.3 MB more in `bgr` and about 70 more crates.
 
 Neither library meets point 2 as written: with a copy offline throughout
 100,000 edits, no document stays under 512 KiB, because the only version
@@ -38,8 +48,8 @@ below).
 | Point | Yrs 0.28.2 | Loro 1.21.4 |
 |---|---|---|
 | 1. Three copies, random interleavings, duplicated and reordered delivery | converge (5,000 random cases each, v1 and v2) | converge (5,000 random cases) |
-| 2. 100,000 edits, one copy offline throughout | **1.6 MiB** of base64 (v2), over the 1 MiB hard limit; passes 512 KiB after about 21,000 edits; cannot be trimmed; every terminal that ever existed costs 202 B for ever | **5.5 MiB** untrimmed through the real write loop (passes 512 KiB after 7,450 edits); **348 KiB** trimmed, but only by leaving the offline copy behind, which then fails to merge with an error both ways |
-| 3. Truncated, corrupted, hostile bytes | **a deeply nested value aborts the process** (uncatchable stack overflow, about 40 to 100 KB of input), guardable by decoding on a big-stack thread with a depth check; and a few corrupted blobs are **accepted, then the next save panics or silently loses a key** (3 in 26,000 for v1; v2 1 panic and 2 lost keys in 110,207 at 30,000 cases), guardable by refusing pending data | no panic and no bad round trip in about 53,000 blobs (with and without a valid checksum); the deep value is accepted and round-trips. One known open panic (#1487) needs a subscription, which the design does not use; it is catchable |
+| 2. 100,000 edits, one copy offline throughout | **1.6 MiB** of base64 (v2), over the 1 MiB hard limit; passes 512 KiB after about 21,000 edits; cannot be trimmed; every terminal that ever existed costs 202 B for ever | **5.5 MiB** untrimmed through the real write loop (passes 512 KiB after 7,450 edits); **348 KiB** trimmed, but only by leaving the offline copy behind, which then fails to merge with an error both ways; under trim option (a) (never trim past a known machine) it is bigger than Yrs; keeps about 35 B per dead terminal even trimmed |
+| 3. Truncated, corrupted, hostile bytes | **a deeply nested value aborts the process** (uncatchable stack overflow, about 40 to 100 KB of input), guardable by decoding on a big-stack thread with a depth check; and a few corrupted blobs are **accepted, then the next save panics or silently loses a key** (3 in 26,000 for v1; v2 1 panic and 2 lost keys in 110,207 at 30,000 cases), guardable by refusing pending data | no panic and no bad round trip in about 53,000 blobs (with and without a valid checksum, but snapshot mutants mostly stop at Loro's inner block checksums, so its snapshot decoder was barely reached; deltas were fuzzed for real); the deep value is accepted and round-trips. One known open panic (#1487) needs a subscription, which the design does not use; it is catchable |
 | 4. Previous release's bytes load, and the reverse | yes, 0.28.1 and 0.27.4, both encodings, both directions, including merges | yes, 1.21.3 and 1.20.0, both directions, including merges |
 | 5. Fixed peer id under compare-and-swap | a lost writer leaves nothing; **a real collision merges silently and diverges** (caught only by our own two-way check) | a lost writer leaves nothing; **a real collision is an import error** (`UsedOpID`), both ways |
 | 6. Builds, tokio, size | Nix sandbox build and tests pass (x86_64-linux); compiles for aarch64-darwin; no tokio; **+0.54 MB** stripped `bgr`, 34 crates | same; no tokio; **+5.31 MB** stripped `bgr`, 103 crates |
@@ -129,14 +139,18 @@ What stays behind, measured separately:
   edits (`loro_100k_through_the_write_loop`, ignored by default, 24
   minutes): 5,548 KiB after 100,000 edits, 5,682 KiB merged with C,
   **348 KiB trimmed**, and it passed 512 KiB after only **7,450 edits**.
-  Trimming makes this irrelevant; without trimming Loro fails far sooner
-  than Yrs.
+  Trimming makes this irrelevant only if the owner allows trimming past a
+  copy that has not caught up (option (b) or (c) below); without trimming
+  Loro fails far sooner than Yrs, so under option (a) Yrs is the smaller.
 - **A terminal that came and went** (`dead_terminals`: 10,000 terminals each
   placed, given two layout fields, then forgotten): Yrs keeps **202 bytes
   per terminal** (its key strings stay in the deleted items), 1,975 KiB for
   10,000, with nothing left on the canvas. Loro keeps 35 bytes per terminal
   after a trim (347 KiB for 10,000). Every agent spawn is a new terminal, so
-  with Yrs this alone reaches the 1 MiB limit after about 5,000 terminals.
+  with Yrs this alone reaches the 1 MiB limit after about 5,000 terminals;
+  trimmed Loro gets there after about 25,000. A trim bounds history, not
+  keys: those 35 B stay for ever, so Loro needs an epoch or rebuild
+  eventually too, about 6× later.
 - **The live values alone** take much of the budget. In Loro, 1,000
   terminals with all seven layout fields are 116 KB of state
   (`examples/nested.rs`); Yrs's document rebuilt from A's live values after
@@ -197,6 +211,18 @@ there; a hostile peer recomputes it, so the "checksum fixed" row, where
 every mutated blob carries a valid checksum, is the one that matters. Yrs
 has no checksum: every byte reaches its decoder.
 
+**But the Loro snapshot fuzz barely reaches Loro's decoder.** "Checksum
+fixed" repairs only the outer checksum. A Loro snapshot also carries a
+checksum on every inner block (`loro-kv-store`, `sstable.rs`/`block.rs`).
+In a review probe of 3,000 snapshot mutants with the outer checksum fixed,
+2,793 stopped at an inner checksum, 200 were Ok and only about 7 reached the
+decoder. Deltas have no inner checksum and were fuzzed for real (2,333
+rejected by the value decoder). The relay imports snapshots, and a hostile
+peer recomputes every checksum, so Loro's snapshot decoder is essentially
+unfuzzed here. The hand-made cases below also have no Loro counterparts.
+No panic was found, but weigh that against Loro's panic-fix history, and
+keep the guards (`catch_unwind`, a fresh load per write, depth caps).
+
 **Accepted, then broken (Yrs v1).** In every full run about 3 of the
 26,000 Yrs v1 blobs were accepted with no error, leaving data that Yrs
 keeps as "pending" (waiting for something missing). Then either the next
@@ -244,7 +270,18 @@ aborts the process; `catch_unwind` cannot contain it. Containing it means
 decoding, reading and dropping every Yrs value on a thread with a stack
 large enough for the largest possible input (8 MiB over 20,000 to 50,000
 levels is roughly 170 to 420 bytes per level, so hundreds of MB reserved
-for a 1 MiB document). Yrs's own `Any::to_json` and
+for a 1 MiB document). That is address space, not memory: a thread stack
+is used only as deep as the input goes. Review measured it: 400,000 levels
+(800 KB, more than a 1 MiB base64 document holds) decode, apply, re-encode
+and drop on a 128 MiB stack (it overflows at 64 MiB, about 320 bytes per
+level), so a 256 MiB stack covers the largest input. Yrs has no depth
+option in `Any::decode` (`any.rs:39`), so the guard is a decode thread with
+that stack plus an iterative depth check (the model never nests past 2) that
+refuses anything deeper on the same thread: about 30 to 50 lines. Its cost
+is an invariant: every future path that decodes foreign bytes must go
+through it, or the app aborts. Note too that a spawned `std::thread` gets
+2 MiB by default, so on an ordinary worker thread the limit is about 4×
+lower (roughly 10,000 to 25,000 levels). Yrs's own `Any::to_json` and
 the drop of a nested `Any` are recursive too, so it is not only the
 decoder. (The spike's own JSON conversion is depth-capped for the same
 reason; S1 must do that for every untrusted value in either library.)
@@ -275,7 +312,12 @@ own copy). It compares canonical JSON.
 | loro 1.20.0 | 1.21.4 | all seven checks pass |
 
 The old releases' snapshots are kept in `fixtures/`; `tests/compat.rs`
-loads them without building anything.
+loads them without building anything. `compat/run.sh` no longer rewrites
+them (their bytes differ on every run) unless `REFRESH_FIXTURES=1`.
+
+Limits of this evidence: the 1.20.0 build resolves `loro-delta 1.21.0`
+(not pinned); the fixture holds only map values, which is all the model
+uses; and only two earlier releases of each library were tested.
 
 Found on the way:
 
@@ -323,6 +365,7 @@ Found on the way:
   the stored content is the other writer's (`unknown_outcome_*`). S2 must
   decide by content instead: re-read, and re-apply the edit if the keys do
   not hold its values (applying a set twice is harmless).
+- The peer tests cover Yrs v2 only, not v1.
 - Yrs takes only 53-bit client ids and silently masks larger ones; derive
   the peer id from the core id with that in mind. Loro takes 64 bits.
 
@@ -437,17 +480,21 @@ Pin `loro = "=1.21.4"` with `loro-internal = "=1.21.4"`, `loro-common =
 
 Why, against the plan's default of Yrs:
 
-- **The plan's condition for leaving Yrs is met.** On bad input Yrs aborts
-  the process (a deeply nested value), and it accepts some corrupted
-  updates that then make the next save panic or lose a key. Loro did
-  neither in the same tests, with or without a valid checksum.
-- **Yrs's size advantage does not survive real use.** It cannot drop what
-  overwrites and ended terminals leave behind: 10,000 terminals that came
-  and went already pass herdr-core's 1 MiB. Its only way back is a
-  compaction we would build ourselves, whose failure mode is silent (a copy
-  left behind brought back 2,488 forgotten keys). Loro's trim is built in,
-  keeps ids, and fails loudly for a copy left behind.
+- **Yrs's size advantage does not survive real use, given trim option (b)
+  or (c).** It cannot drop what overwrites and ended terminals leave
+  behind: 10,000 terminals that came and went already pass herdr-core's
+  1 MiB. Its only way back is a compaction we would build ourselves, whose
+  failure mode is silent (a copy left behind brought back 2,488 forgotten
+  keys). Loro's trim is built in, keeps ids, and fails loudly for a copy
+  left behind. Under (a) this reverses: untrimmed Loro grows faster than
+  Yrs (512 KiB after 7,450 edits through the write loop, against 21,000),
+  and Yrs is smaller.
 - **Loro refuses an id collision itself**; Yrs merges it silently.
+- **Hostile input is a cost of Yrs, not the deciding reason.** Yrs aborts
+  on a deeply nested value and accepts some corrupted updates that then
+  make the next save panic or lose a key (v1 and, rarer, v2). Both have
+  cheap guards (see point 3). Loro showed neither, but its snapshot fuzz
+  barely reached the decoder (point 3), so keep the guards for Loro too.
 - Both converge, both read the previous releases' bytes and the reverse,
   neither brings tokio.
 
@@ -457,6 +504,10 @@ What Loro costs:
   34.
 - Trimming becomes part of the relay (S3), and the owner decides what
   happens to a copy left behind (the question above).
+- A trim bounds history, not keys: every forgotten terminal still costs
+  about 35 B for ever (roughly 25,000 terminal lifetimes to reach 1 MiB,
+  against 202 B and about 5,000 for Yrs). Loro will also need a
+  live-values rebuild (an epoch) eventually, just about 6× later.
 - One main developer and a steady stream of panic fixes. Keep the write
   loop's fresh load for every write, `catch_unwind` around every import and
   export, throw away a copy that panicked, cap the depth of every value read
@@ -465,9 +516,11 @@ What Loro costs:
   first, after `spikes/sync-engine/compat/run.sh` passes against the new
   release.
 
-If the owner prefers Yrs anyway, S2 must first add: decoding, reading and
-dropping every Yrs value on a thread with a very large stack; refusing any
-import that leaves pending data; the two-way collision check on every
+If the owner prefers Yrs anyway (or picks option (a), where Yrs is
+smaller), S2 must first add: decoding, reading and dropping every Yrs value
+on a thread with a very large stack (256 MiB) plus a depth check; refusing
+any import that leaves pending data, or save, reload and compare under
+`catch_unwind`; the two-way collision check on every
 relay; and, before the document nears 1 MiB, our own compaction with an
 epoch in the envelope, refusal across epochs and a replay of a left-behind
 copy's edits.
