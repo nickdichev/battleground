@@ -8,8 +8,8 @@
 use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, State};
 use battleground_source::{NodeAddr, text};
 use gpui::{
-    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, Styled, canvas, div, fill, point, prelude::*,
-    px, quad, rgb, size,
+    AnyElement, BorderStyle, Bounds, Context, CursorStyle, FontWeight, Hsla, IntoElement, MouseButton, MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, Styled, canvas,
+    div, fill, point, prelude::*, px, quad, rgb, size,
 };
 
 use super::fleet::{self, FAR, Level, NEAR, level};
@@ -588,7 +588,7 @@ impl CanvasView {
         );
         let row_h = 18.;
         // An ask's answer sits under the trace; the trace gives it the room.
-        let answer: Option<std::sync::Arc<Vec<String>>> = r.answer.as_deref().map(|a| super::ask::answer_rows(a, ANSWER_COLS)).filter(|l| !l.is_empty()).map(std::sync::Arc::new);
+        let answer: Option<std::sync::Arc<Vec<String>>> = r.answer.as_deref().map(|a| self.fleet.answers.rows(&addr, a, ANSWER_COLS)).filter(|l| !l.is_empty());
         let answer_h = if answer.is_some() { ANSWER_H + 10. } else { 0. };
         let trace_h = fleet::RUN_H - 28. - 24. - 22. - 20. - 18. - if r.attention.is_some() { 18. } else { 0. } - answer_h;
         let rows = ((trace_h / row_h) as usize).max(3);
@@ -657,9 +657,15 @@ impl CanvasView {
             )
             .children(answer.map(|lines| {
                 let note = if r.answer_truncated == Some(true) { " · cut short by the source" } else { "" };
-                // More rows than the box shows: say so, and the wheel scrolls it.
-                let more = if lines.len() > ANSWER_ROWS { format!(" · {} lines · scroll for the rest", lines.len()) } else { String::new() };
                 let n = lines.len();
+                // More rows than the box shows: the wheel scrolls them once the node is selected.
+                let more = if n > ANSWER_ROWS {
+                    let hint = if self.focused_node == Some(id) { "scroll for the rest" } else { "select the node, then scroll for the rest" };
+                    format!(" · {n} lines · {hint}")
+                } else {
+                    String::new()
+                };
+                let top = self.answer_top(&addr, n);
                 let row_h = u(ANSWER_ROW);
                 div()
                     .mt(u(10.))
@@ -674,15 +680,7 @@ impl CanvasView {
                     .overflow_hidden()
                     .child(mono(TextSize::Caption, pal::dim()).h(u(ANSWER_HEAD)).flex_none().child(format!("answer{note}{more}")))
                     // Only the rows in view are built, so a 64 KiB answer costs what a short one does.
-                    .child(
-                        gpui::uniform_list(("answer", id), n, move |range, _, _| {
-                            range.filter_map(|k| lines.get(k).cloned()).map(|l| mono(TextSize::Body, pal::text()).h(row_h).flex_none().child(l)).collect::<Vec<_>>()
-                        })
-                        .h(u(ANSWER_H - 14. - ANSWER_HEAD))
-                        .flex_none()
-                        // Scrolls in place: the wheel over it does not pan the canvas.
-                        .on_scroll(|_, _, cx| cx.stop_propagation()),
-                    )
+                    .children(lines.iter().skip(top).take(ANSWER_ROWS).map(|l| mono(TextSize::Body, pal::text()).h(row_h).flex_none().child(l.clone())))
             }));
 
         // Right: meters, actions, the command, the note.
@@ -1183,6 +1181,45 @@ fn kpi_row(k: &viz::Kpis, z: f32) -> gpui::Div {
             .child(div().mono().text_scaled(TextSize::Small, z).text_color(c(pal::dim())).whitespace_nowrap().child(label))
             .child(div().mono().font_weight(FontWeight::SEMIBOLD).text_size(px(22. * z)).line_height(px(26. * z)).text_color(c(col)).whitespace_nowrap().child(value))
     }))
+}
+
+impl CanvasView {
+    /// The first row of the answer in view: the scroll kept for the run,
+    /// held between the first row and the last page.
+    fn answer_top(&self, run: &NodeAddr, rows: usize) -> usize {
+        let max = rows.saturating_sub(ANSWER_ROWS);
+        (self.fleet.answer_top.get(run).copied().unwrap_or(0.).max(0.) as usize).min(max)
+    }
+
+    /// The wheel over a selected run node with an answer longer than its
+    /// box scrolls the answer, as it scrolls a selected terminal. True when
+    /// it did; otherwise the canvas gets the wheel (pan, zoom).
+    pub(super) fn scroll_answer(&mut self, ev: &ScrollEvent) -> bool {
+        if ev.modifiers.platform || ev.modifiers.control {
+            return false;
+        }
+        let world = self.camera.screen_to_world(self.local(ev.position));
+        let Some(id) = self.focused_node else { return false };
+        let Some(i) = self.node_index(id) else { return false };
+        // The node on top under the pointer, not one hidden behind another.
+        if self.node_at(world) != Some(i) {
+            return false;
+        }
+        let Some(run) = self.source_node_of(&self.nodes[i]).filter(|a| a.kind() == "run").cloned() else { return false };
+        let Some(rows) = self.fleet.answers.get(&run) else { return false };
+        let max = rows.len().saturating_sub(ANSWER_ROWS) as f32;
+        if max <= 0. {
+            return false;
+        }
+        let line_h = ANSWER_ROW * self.camera.zoom;
+        let moved = match ev.delta {
+            ScrollDelta::Pixels(d) => f32::from(d.y) / line_h,
+            ScrollDelta::Lines(d) => d.y * 3.,
+        };
+        let top = self.fleet.answer_top.entry(run).or_insert(0.);
+        *top = (*top - moved).clamp(0., max);
+        true
+    }
 }
 
 /// The answer box under a run's trace, in world units: its height, the

@@ -5,12 +5,19 @@
 //! Its answer shows in the run node (`fleetviz.rs`).
 //!
 //! Commands are never queued: a source that is down refuses here, and the
-//! typed text stays. A pending ask lives in the view (`Fleet::asks`), not in
+//! typed text stays. A refusal that arrives after the palette closed never
+//! opens it again (that would take the keyboard from whatever the user is
+//! typing in): the text is kept as a [`Draft`], and ⌘K → "Ask agent…" fills
+//! it in. A pending ask lives in the view (`Fleet::asks`), not in
 //! a pane, and is forgotten after [`TTL`] or when the reply refused.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use battleground_source::{Model, NodeAddr, Status};
+use battleground_source::{Error, Model, NodeAddr, Status};
 use serde_json::json;
 
 use super::CanvasView;
@@ -66,11 +73,46 @@ pub fn rows(models: &[(&str, &Model)]) -> Vec<AskRow> {
 /// far under it); past it the last row says how many lines were left out.
 const ROWS: usize = 8000;
 
-/// An answer as rows to draw, each at most `cols` characters: every line
-/// cleaned (the source's text is untrusted, and `clean` would drop the line
-/// breaks), wrapped at a space where there is one, and a run of blank lines
-/// kept as one blank row so paragraphs stay apart. Counts characters, never
-/// bytes, and reads no more than 70 000 of them (the contract's 64 KiB).
+/// How many terminal cells `c` takes: 2 for East Asian wide characters and
+/// emoji, 0 for combining marks, joiners and variation selectors, else 1.
+/// The app has no width table of its own (the terminal gets widths from
+/// libghostty cell by cell), so this is a small one for the common ranges;
+/// it is only used to keep a wrapped row inside its box.
+fn cells(c: char) -> usize {
+    match c as u32 {
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x200B..=0x200F | 0x2060..=0x2064 | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF => 0,
+        0x1100..=0x115F
+        | 0x231A..=0x231B
+        | 0x23E9..=0x23EC
+        | 0x2614..=0x2615
+        | 0x2705
+        | 0x274C
+        | 0x2B50
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F680..=0x1F6FF
+        | 0x1F900..=0x1F9FF
+        | 0x1FA70..=0x1FAFF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// An answer as rows to draw, each at most `cols` terminal cells wide (a
+/// CJK character or an emoji takes two): every line cleaned (the source's
+/// text is untrusted, and `clean` would drop the line breaks), wrapped at a
+/// space where there is one, and a run of blank lines kept as one blank row
+/// so paragraphs stay apart. Counts characters, never bytes, and reads no
+/// more than 70 000 of them (the contract's 64 KiB).
 pub fn answer_rows(answer: &str, cols: usize) -> Vec<String> {
     let cols = cols.max(8);
     let mut out: Vec<String> = Vec::new();
@@ -91,7 +133,17 @@ pub fn answer_rows(answer: &str, cols: usize) -> Vec<String> {
         }
         let mut start = 0;
         while start < chars.len() {
-            let mut end = (start + cols).min(chars.len());
+            // As many characters as fit in `cols` cells (at least one).
+            let mut end = start;
+            let mut used = 0;
+            while let Some(c) = chars.get(end) {
+                let w = cells(*c);
+                if used + w > cols && end > start {
+                    break;
+                }
+                used += w;
+                end += 1;
+            }
             if end < chars.len() {
                 let window = chars.get(start..end).unwrap_or_default();
                 if let Some(p) = window.iter().rposition(|c| *c == ' ').filter(|p| *p > 0) {
@@ -113,6 +165,114 @@ pub fn answer_rows(answer: &str, cols: usize) -> Vec<String> {
         out.push(format!("… {left} more lines not shown"));
     }
     out
+}
+
+/// The wrapped rows of each open run's answer, so a frame does not wrap 64
+/// KiB again. Keyed by the run's node; a row set is reused while the answer
+/// text and the width are the same.
+#[derive(Default)]
+pub struct AnswerCache(RefCell<HashMap<NodeAddr, Wrapped>>);
+
+/// The rows of one answer, and the hash of the text and width they are for.
+type Wrapped = (u64, Arc<Vec<String>>);
+
+impl AnswerCache {
+    /// At most this many runs are cached; past it the cache starts over.
+    const MAX: usize = 32;
+
+    pub fn rows(&self, run: &NodeAddr, answer: &str, cols: usize) -> Arc<Vec<String>> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (answer, cols).hash(&mut h);
+        let key = h.finish();
+        let mut map = self.0.borrow_mut();
+        if let Some((_, rows)) = map.get(run).filter(|(k, _)| *k == key) {
+            return rows.clone();
+        }
+        if map.len() >= Self::MAX {
+            map.clear();
+        }
+        let rows = Arc::new(answer_rows(answer, cols));
+        map.insert(run.clone(), (key, rows.clone()));
+        rows
+    }
+
+    /// Forget the runs of a source that went away.
+    pub fn forget_source(&self, source: &str) {
+        self.0.borrow_mut().retain(|k, _| k.source != source);
+    }
+
+    /// The rows last drawn for `run`, if it has any.
+    pub fn get(&self, run: &NodeAddr) -> Option<Arc<Vec<String>>> {
+        self.0.borrow().get(run).map(|(_, r)| r.clone())
+    }
+}
+
+/// The start of the client's error for an `ok` reply it could not read.
+const BAD_REPLY: &str = "bad action reply";
+/// Said after a question that was not sent.
+const KEPT: &str = "not sent; ⌘K → Ask agent… still has your text";
+
+/// What an error from an ask says: the status line, and whether the text
+/// was certainly not sent (so it is kept as a draft). Only `Down` and the
+/// source's own refusal are "not sent". A timeout, a line that went after
+/// the command, and a reply that could not be read (`bad action reply`: the
+/// source answered `ok`, so the job may be queued) "may have happened": the
+/// text is not offered again, so it cannot be sent twice.
+pub fn failure(what: &str, e: &Error) -> (String, bool) {
+    let said = clean(&e.to_string());
+    match e {
+        Error::Down(_) => (format!("{what}: {said} ({KEPT})"), true),
+        Error::Reply(r) if !r.starts_with(BAD_REPLY) => (format!("{what}: {said} ({KEPT})"), true),
+        Error::Reply(_) => (format!("{what}: {said}; the source said ok, so it may have happened: nothing was kept or resent, watch the agent for its run"), false),
+        Error::Timeout => (format!("{what}: no reply in {} s; it may have happened, so nothing was kept or resent: watch the agent for its run", REPLY.as_secs()), false),
+        Error::MayHaveHappened(_) => (format!("{what}: {said}; nothing was kept or resent: watch the agent for its run"), false),
+    }
+}
+
+/// A question that was not sent, kept for the next time "Ask agent…" opens.
+/// One at most. It is dropped when that question is sent, when the user
+/// clears it, when its source goes, or when its agent is not askable any more.
+#[derive(Default, Debug)]
+pub struct Draft(Option<(AskRow, String)>);
+
+impl Draft {
+    pub fn keep(&mut self, row: AskRow, text: &str) {
+        self.0 = Some((row, text.to_string()));
+    }
+
+    /// The draft, if its agent is still among `rows` (else it is dropped).
+    pub fn for_rows(&mut self, rows: &[AskRow]) -> Option<(AskRow, String)> {
+        let (row, text) = self.0.as_ref()?;
+        match rows.iter().find(|r| r.source == row.source && r.path == row.path) {
+            Some(r) => Some((r.clone(), text.clone())),
+            None => {
+                self.0 = None;
+                None
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Sent: the draft for this agent is done.
+    pub fn sent(&mut self, row: &AskRow) {
+        if self.0.as_ref().is_some_and(|(r, _)| r.source == row.source && r.path == row.path) {
+            self.0 = None;
+        }
+    }
+
+    pub fn drop_source(&mut self, source: &str) {
+        if self.0.as_ref().is_some_and(|(r, _)| r.source == source) {
+            self.0 = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn text(&self) -> Option<&str> {
+        self.0.as_ref().map(|(_, t)| t.as_str())
+    }
 }
 
 /// An ask sent, waiting for its run.
@@ -222,6 +382,11 @@ impl CanvasView {
             self.status = if self.fleet.sources.is_empty() { "No fleet source is connected: nothing to ask".into() } else { "No agent on a connected source can be asked".into() };
             return;
         }
+        // A question that was not sent comes back first, with its text.
+        if let Some((row, text)) = self.fleet.ask_draft.for_rows(&rows) {
+            self.palette = Some(super::palette::Palette::asking_agent(row, None).with_text(&text));
+            return;
+        }
         self.palette = Some(match (self.focused_ask_row(&rows), rows.len()) {
             (Some(row), _) => super::palette::Palette::asking_agent(row, None),
             (None, 1) => super::palette::Palette::asking_agent(rows[0].clone(), None),
@@ -250,6 +415,7 @@ impl CanvasView {
                 return false;
             }
         }
+        self.fleet.ask_draft.sent(row);
         let id = self.fleet.asks.start(&row.source, &row.agent, Instant::now());
         self.status = format!("Asking {} on {}…", row.agent, row.machine);
         let pending = src.action(&row.path, ACTION, json!({"message": text}));
@@ -274,39 +440,24 @@ impl CanvasView {
                         }
                     }
                 }
-                // The source refused: nothing was queued, so the text comes back.
+                // The source refused: nothing was queued. The text is kept as a
+                // draft; the palette is never opened from here.
                 Ok(reply) => {
                     v.fleet.asks.forget(id);
-                    v.status = format!("{what} {}: {} (not sent, your text is kept)", clean(&reply.status), clean(&reply.message));
-                    v.reopen_ask(&row, &typed);
+                    v.status = format!("{what} {}: {} ({KEPT})", clean(&reply.status), clean(&reply.message));
+                    v.fleet.ask_draft.keep(row, &typed);
                 }
-                // It may have been queued: the text is not offered again, so
-                // it cannot be sent twice. The run will not open by itself.
-                Err(battleground_source::Error::Timeout) => {
-                    v.fleet.asks.forget(id);
-                    v.status = format!("{what}: no reply in {} s; it may have happened, so nothing was kept or resent: watch the agent for its run", REPLY.as_secs());
-                }
-                Err(e @ battleground_source::Error::MayHaveHappened(_)) => {
-                    v.fleet.asks.forget(id);
-                    v.status = format!("{what}: {}; nothing was kept or resent: watch the agent for its run", clean(&e.to_string()));
-                }
-                // Nothing was sent (down, or the source answered with an error).
                 Err(e) => {
                     v.fleet.asks.forget(id);
-                    v.status = format!("{what}: {} (not sent, your text is kept)", clean(&e.to_string()));
-                    v.reopen_ask(&row, &typed);
+                    let (status, unsent) = failure(&what, &e);
+                    v.status = status;
+                    if unsent {
+                        v.fleet.ask_draft.keep(row, &typed);
+                    }
                 }
             }
         });
         true
-    }
-
-    /// Put the ask line back with its text, after a reply that says nothing
-    /// was sent. Leaves whatever the user has open meanwhile alone.
-    fn reopen_ask(&mut self, row: &AskRow, text: &str) {
-        if self.palette.is_none() {
-            self.palette = Some(super::palette::Palette::asking_agent(row.clone(), None).with_text(text));
-        }
     }
 
     /// Open the runs that carry a pending ask's job id, pinned, and fly to
@@ -480,6 +631,78 @@ mod tests {
         let rows = answer_rows(&"x\n".repeat(30000), 58);
         assert_eq!(rows.len(), ROWS + 1);
         assert!(rows.last().unwrap().contains("more lines not shown"));
+    }
+
+    #[test]
+    fn wide_characters_are_wrapped_by_cells() {
+        let cjk = "漢字".repeat(60);
+        let rows = answer_rows(&cjk, 58);
+        assert!(rows.len() > 1);
+        assert!(rows.iter().all(|r| r.chars().map(cells).sum::<usize>() <= 58), "{rows:?}");
+        assert_eq!(rows.concat(), cjk);
+        let emoji = "🎉".repeat(100);
+        let rows = answer_rows(&emoji, 58);
+        assert!(rows.iter().all(|r| r.chars().map(cells).sum::<usize>() <= 58));
+        assert_eq!(rows.concat(), emoji);
+        // Combining marks and joiners take no cell; ASCII is as before.
+        assert_eq!(cells('e') + cells('\u{301}'), 1);
+        assert_eq!(answer_rows(&"a".repeat(120), 58).iter().map(|r| r.len()).collect::<Vec<_>>(), [58, 58, 4]);
+    }
+
+    #[test]
+    fn the_rows_are_cached_until_the_answer_changes() {
+        let cache = AnswerCache::default();
+        let run = NodeAddr::new("portal", "run/a");
+        let a = cache.rows(&run, "one two three", 58);
+        assert!(Arc::ptr_eq(&a, &cache.rows(&run, "one two three", 58)));
+        assert!(Arc::ptr_eq(&a, &cache.get(&run).unwrap()));
+        let b = cache.rows(&run, "one two three four", 58);
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(*b, ["one two three four"]);
+        cache.forget_source("portal");
+        assert!(cache.get(&run).is_none());
+    }
+
+    fn row(path: &str) -> AskRow {
+        AskRow { source: "portal".into(), path: path.into(), agent: "a".into(), machine: "m".into(), title: "a · m".into() }
+    }
+
+    #[test]
+    fn only_a_refusal_or_a_dead_line_keeps_the_text() {
+        let keeps = |e: Error| failure("a on m", &e);
+        let (s, unsent) = keeps(Error::Down("gone".into()));
+        assert!(unsent && s.contains("not sent") && s.contains("⌘K → Ask agent…"), "{s}");
+        assert!(keeps(Error::Reply("not allowed".into())).1);
+        // The source said ok and its reply could not be read: it may be queued.
+        let (s, unsent) = keeps(Error::Reply("bad action reply: invalid type: integer `7`, expected a string".into()));
+        assert!(!unsent && s.contains("may have happened") && !s.contains("your text"), "{s}");
+        assert!(!keeps(Error::Timeout).1);
+        assert!(!keeps(Error::MayHaveHappened("eof".into())).1);
+    }
+
+    #[test]
+    fn a_draft_comes_back_for_its_agent_and_goes_when_sent_cleared_or_dropped() {
+        let mut d = Draft::default();
+        d.keep(row("agent/x"), "why?");
+        assert!(d.for_rows(&[row("agent/y")]).is_none(), "an agent that is gone drops it");
+        assert!(d.text().is_none());
+        d.keep(row("agent/x"), "why?");
+        let (r, t) = d.for_rows(&[row("agent/y"), row("agent/x")]).unwrap();
+        assert_eq!((r.path.as_str(), t.as_str()), ("agent/x", "why?"));
+        // Reading does not spend it: it stays until sent or cleared.
+        assert_eq!(d.text(), Some("why?"));
+        d.sent(&row("agent/y"));
+        assert!(d.text().is_some());
+        d.sent(&row("agent/x"));
+        assert!(d.text().is_none());
+        d.keep(row("agent/x"), "again");
+        d.clear();
+        assert!(d.text().is_none());
+        d.keep(row("agent/x"), "again");
+        d.drop_source("staging");
+        assert!(d.text().is_some());
+        d.drop_source("portal");
+        assert!(d.text().is_none());
     }
 
     #[test]

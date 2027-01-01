@@ -1228,7 +1228,7 @@ impl CanvasView {
         if self.over_board(self.local(ev.position).x) {
             return;
         }
-        if self.scroll_terminal(ev) {
+        if self.scroll_terminal(ev) || self.scroll_answer(ev) {
             cx.notify();
             return;
         }

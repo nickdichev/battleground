@@ -242,6 +242,10 @@ impl CanvasView {
         match ks.key.as_str() {
             // From an agent's ask line: back to the list, if there was one.
             "escape" if p.asking.is_some() => {
+                // The user cleared an agent's question: a kept draft goes with it.
+                if p.target.is_some() {
+                    self.fleet.ask_draft.clear();
+                }
                 p.asking = None;
                 p.target = None;
                 p.text.clear();
@@ -263,6 +267,8 @@ impl CanvasView {
                 }
                 if !asking {
                     p.move_to(0);
+                } else if p.target.is_some() && p.text.is_empty() {
+                    self.fleet.ask_draft.clear();
                 }
             }
             "v" if m.platform => {

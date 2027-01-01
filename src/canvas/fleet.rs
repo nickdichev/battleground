@@ -197,6 +197,11 @@ pub struct Fleet {
     pub open_runs: Vec<OpenRun>,
     /// Asks sent that wait for their run (`ask.rs`); the view's, not a pane's.
     pub asks: super::ask::Asks,
+    /// A question that was not sent, for ⌘K → Ask agent… to fill in again.
+    pub ask_draft: super::ask::Draft,
+    /// The wrapped rows of each open run's answer, and how far each is scrolled.
+    pub answers: super::ask::AnswerCache,
+    pub answer_top: HashMap<NodeAddr, f32>,
     /// Runs seen running: one of them ending failed raises a toast.
     live: HashSet<NodeAddr>,
     pub toasts: Vec<Toast>,
@@ -221,6 +226,11 @@ pub struct Fleet {
     /// The `fleetviz` scene's fake console, served in-process.
     #[cfg(feature = "screenshot")]
     pub fake: Option<battleground_source::fake::FakeFleet>,
+}
+
+/// The configured sources that are turned on, in order.
+pub fn enabled<'a>(names: impl Iterator<Item = &'a str>, disabled: &HashSet<String>) -> Vec<String> {
+    names.filter(|n| !disabled.contains(*n)).map(String::from).collect()
 }
 
 /// A run's colour: its outcome, a timeout amber.
@@ -390,7 +400,7 @@ impl CanvasView {
     }
 
     fn start_enabled_sources(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<String> = self.fleet.makers.iter().map(|(n, _)| n.clone()).filter(|n| !self.fleet.disabled.contains(n)).collect();
+        let names = enabled(self.fleet.makers.iter().map(|(n, _)| n.as_str()), &self.fleet.disabled);
         for n in names {
             self.start_source(&n, cx);
         }
@@ -475,6 +485,8 @@ impl CanvasView {
         self.fleet.backlog.retain(|a| a.source != name);
         self.fleet.open_runs.retain(|o| o.addr.source != name);
         self.fleet.asks.drop_source(name);
+        self.fleet.ask_draft.drop_source(name);
+        self.fleet.answers.forget_source(name);
         if self.fleet.pending_spawn.as_ref().is_some_and(|(_, a, _)| a.source == name) {
             self.fleet.pending_spawn = None;
         }
@@ -1425,6 +1437,22 @@ mod tests {
 
     fn spec(host: &str, argv: &[&str], cwd: Option<&str>) -> Spawn {
         Spawn { host: host.into(), argv: argv.iter().map(|a| a.to_string()).collect(), cwd: cwd.map(Into::into), ..Spawn::default() }
+    }
+
+    #[test]
+    fn a_source_switched_off_is_not_started_and_offers_no_ask_rows() {
+        use battleground_source::{Agent, Model};
+        let names = ["portal".to_string(), "staging".to_string()];
+        let off: HashSet<String> = ["staging".to_string()].into();
+        let on = enabled(names.iter().map(String::as_str), &off);
+        assert_eq!(on, ["portal"]);
+        // Only the sources that are on have models, so only their agents can be asked.
+        let mut m = Model::default();
+        m.upsert_agent(Agent { id: "agent/x".into(), name: "x".into(), actions: vec![super::super::ask::ACTION.into()], ..Agent::default() });
+        let models: Vec<(&str, &Model)> = on.iter().map(|n| (n.as_str(), &m)).collect();
+        let rows = super::super::ask::rows(&models);
+        assert!(rows.iter().all(|r| r.source == "portal") && rows.len() == 1);
+        assert!(enabled(names.iter().map(String::as_str), &names.iter().cloned().collect()).is_empty());
     }
 
     #[test]
