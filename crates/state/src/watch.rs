@@ -52,7 +52,7 @@ pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
 
 /// The region id in a `bg-r-<id>` document name.
 fn region_id(name: &str) -> &str {
-    name.trim_start_matches("bg-r-")
+    name.strip_prefix("bg-r-").unwrap_or(name)
 }
 
 /// Run the watch loop; why it ended by itself, if it did without telling
@@ -307,7 +307,7 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             }
         }
         Some(Kind::Mail) => {
-            let id = name.trim_start_matches("bg-mail-").to_string();
+            let id = name.strip_prefix("bg-mail-").unwrap_or(name).to_string();
             mailbox(inner, m, &id, true, false).await;
         }
         Some(Kind::View) if m.is_local() => {
