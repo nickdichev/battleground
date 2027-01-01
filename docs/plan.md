@@ -39,10 +39,10 @@ Checks for this phase: `cargo clippy --workspace --all-targets`,
 
 ### Found during phase 1
 
-Not fixed in phase 1; each fits a later phase.
+Not fixed in phase 1; each fits a later phase, except the archive note, which records a move already made.
 
 - **Phase 2 (clippy, 2.1):** the `scene_drag` field (`src/canvas.rs`) is never
-  read outside the `screenshot` feature, which is one of the 7 known warnings;
+  read outside the `screenshot` feature, which is one of the known clippy warnings (2.1);
   gate it with the scenes.
 - **Phase 2 (conventions):** after 1.1, `cargo tree --workspace --target all`
   still finds one tokio, through gpui's wasm-only `wasm-bindgen-futures`. It is
@@ -64,7 +64,7 @@ Not fixed in phase 1; each fits a later phase.
 
 | # | Item | Notes |
 |---|---|---|
-| 2.1 | Clippy clean | Fix the 7 warnings (gate three screenshot-only items, one type alias, two item orders, one test lint). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs` |
+| 2.1 | Clippy clean | Fix the 6 warnings on `main` (they were 7 until 1.1 deleted a legacy crate; they include screenshot-only items to gate, a type alias, item orders and a test lint: list them with `cargo clippy --workspace --all-targets`). Add `[workspace.lints]`, `[workspace.package]` and `[workspace.dependencies]` as proposed in [rust-conventions.md](rust-conventions.md); each crate opts in. Add the missing `// SAFETY:` comment in `src/theme.rs` |
 | 2.2 | Format once | `rustfmt.toml` (`edition = "2024"`, `max_width = 180`, `use_small_heuristics = "Max"`), one commit that is only `cargo fmt --all`, its hash in `.git-blame-ignore-revs`. **Nothing else may be open when this lands.** Then remove "do not run `cargo fmt`" from `AGENTS.md` |
 | 2.3 | Pin herdr-core | Package it the way the owner's Nix config does (`dotfiles/pkgs/herdr-core`: the release tarball from `releases.herdr.dev/core/<version>/`, installing `herdr-core` with an `hc` link), as `nix/herdr-core.nix` here at the same version, used by `devenv.nix` and the flake's checks. `BG_REQUIRE_HC=1` in the dev shell turns `need_hc!` into a failure; the same for missing `python3` and `script`. `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast` in the dev shell |
 | 2.4 | Flake `checks` and `just check` | Below. After 2.1–2.3 |
@@ -120,7 +120,6 @@ Each with a regression test that fails before the fix.
 | 3.7 | Source records vanish silently | Count snapshot and push parse failures, keep the last error, show both in `bgr source list` (and `--json`) and the app's settings row |
 | 3.8 | `Model::runs` grows for ever | Prune finished runs with the history |
 | 3.9 | Small ones, one pull request | Zoom clamp from `MIN_ZOOM`/`MAX_ZOOM`; `strip_prefix` in `watch.rs`; the CLI source test that skips itself and misses the isolation; the `401` token hint; `card_set` size check |
-| 3.10 | Ids that `bgr kill` and `bgr read` refuse | `bgr kill <id>` and `bgr read <id>` answer "no terminal on this machine" for some terminal ids that `bgr list` shows as alive on this machine (seen 2026-12-31 with t2b, t2c, t2d, t2j; t26 and t29 worked; the same terminals resolve by name). Not investigated. Investigate first; may be the same cause as 3.1 |
 
 ## Phase 4: decided behavior
 

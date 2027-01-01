@@ -55,10 +55,11 @@ deploys (topic `deploys`, target cards and deployment nodes), is `deploys.md`.
 9. **Attention: a failed or interrupted run counts once, until seen or
    superseded.** It joins the ⌘J queue like a blocked terminal; a later run of
    the same agent that is not failed takes it away.
-10. **Layout (proposal):** agents get entries in region documents under a new
-    key kind `s/<source>/<path>`; runs are never stored, they are drawn with
-    their agent. The spike draws a computed "Fleet" region and stores
-    nothing.
+10. **Layout (built):** agents get entries in region documents under the key
+    kind `s/<source>/<path>` (`NodeRef::Source`, `crates/state/src/keys.rs`);
+    runs are never stored, they are drawn with their agent. An agent with no
+    entry is drawn in its source's fleet block (`s/<source>/fleet`). See
+    Layout below.
 
 ## What a source is
 
