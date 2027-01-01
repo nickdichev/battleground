@@ -450,7 +450,7 @@ impl CanvasView {
                 if n.addr.is_some() && n.card.is_none() {
                     out.push(row(Item::Rename, "Rename…", ""));
                 }
-                if self.session_of(ni).is_some() {
+                if self.session_of(ni).is_some() || n.card.is_some() {
                     let pt = n.font.unwrap_or(crate::terminal::base_font_size());
                     out.push(row(Item::TextSize, "Text size", &format!("{pt:.0} pt ▸")));
                 }

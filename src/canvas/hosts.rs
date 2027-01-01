@@ -767,6 +767,7 @@ impl CanvasView {
         self.run(cx, async move { s.cards(&m2, true).await }, move |v, r, _| {
             if let Ok(cards) = r {
                 v.card_data.insert(m, cards);
+                v.sync_archived_confirm();
                 v.canvas_dirty = true;
             }
         });
@@ -1506,7 +1507,7 @@ impl CanvasView {
     /// ⌘B: drop a red "blocked" card on the focused terminal.
     /// ⌘J: jump to the next node that needs you.
     /// ⌘M / ⌘↩ / ⌘⇧M: minimize, maximize, minimize the focused node's workers.
-    /// ⌘= / ⌘− / ⌘0: the focused terminal's text size.
+    /// ⌘= / ⌘− / ⌘0: the focused terminal's or card's text size.
     /// ⌘D / ⌘⇧D / ⌘⇧W / ⌘[ ⌘]: split side by side, stacked, close a split,
     /// move between them.
     /// ⌘/: keybindings.
@@ -1562,9 +1563,9 @@ impl CanvasView {
                     "0" => super::windows::TextStep::Reset,
                     _ => super::windows::TextStep::Bigger,
                 };
-                match fid.filter(|&id| self.node_index(id).is_some_and(|i| self.session_of(i).is_some())) {
+                match fid.filter(|&id| self.node_index(id).is_some_and(|i| self.session_of(i).is_some() || self.nodes[i].card.is_some())) {
                     Some(id) => self.step_text_size(id, step),
-                    None => self.status = "Focus a terminal to change its text size".into(),
+                    None => self.status = "Focus a terminal or card to change its text size".into(),
                 }
             }
             // Asking keeps a maximized node as it is: only closing it leaves

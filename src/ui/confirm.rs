@@ -131,6 +131,16 @@ impl<T: PartialEq> Confirm<T> {
         }
         false
     }
+
+    /// Disarm unless every armed target still passes `here` (one of them
+    /// left the list it was armed in). True if it disarmed.
+    pub fn keep_while(&mut self, here: impl Fn(&T) -> bool) -> bool {
+        if self.armed.as_ref().is_some_and(|a| !a.targets.iter().all(&here)) {
+            self.armed = None;
+            return true;
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -273,5 +283,18 @@ mod tests {
         assert!(c.keep_if(&[1]), "one went away");
         assert!(!c.is_armed());
         assert!(!c.keep_if(&[1]), "nothing armed: nothing to do");
+    }
+
+    #[test]
+    fn a_target_leaving_disarms() {
+        let mut c = Confirm::default();
+        c.press(Act::Delete, vec![3], false);
+        assert!(!c.keep_while(|t| [3, 4].contains(t)));
+        assert!(c.is_armed());
+        assert!(c.keep_while(|t| [4].contains(t)), "3 left the list");
+        assert!(!c.is_armed());
+        // Back in the list it is not armed again: one click only arms.
+        assert!(!c.keep_while(|t| [3, 4].contains(t)));
+        assert_eq!(c.press(Act::Delete, vec![3], false), Press::Armed);
     }
 }

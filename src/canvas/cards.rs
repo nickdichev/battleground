@@ -104,6 +104,15 @@ impl CanvasView {
         self.status = "Card deleted".into();
     }
 
+    /// Disarm the archived list's Delete if its card left the list (another
+    /// client restored or deleted it), so it can't come back armed.
+    pub(super) fn sync_archived_confirm(&mut self) {
+        let archived: Vec<CardRef> = self.archived_cards().into_iter().map(|c| c.card.clone()).collect();
+        if self.archived_confirm.keep_while(|c| archived.contains(c)) && self.status.starts_with("Deleting this card") {
+            self.status.clear();
+        }
+    }
+
     /// The agents panel's ARCHIVED section: each card with restore and delete.
     pub(super) fn render_archived(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let dim = theme::c(theme::t().text_faint);
@@ -166,7 +175,8 @@ impl CanvasView {
     /// struck through; click an item's words to change them, its × (under
     /// the pointer) to take it out; "+ Add item" under them.
     pub(super) fn todo_rows(&self, node_id: usize, body: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let z = self.camera.zoom;
+        // At the card's text size (the header stays as it is).
+        let z = self.camera.zoom * self.card_scale(node_id);
         let items = ops::items(body);
         let accent = theme::c(theme::t().accent);
         let mut out: Vec<AnyElement> = items
@@ -202,6 +212,8 @@ impl CanvasView {
                     Some(field) => field,
                     None => div()
                         .flex_1()
+                        // Long items wrap rather than run out of the card.
+                        .min_w(px(0.))
                         .cursor_text()
                         .when(done, |d| d.line_through().text_color(rgb(theme::t().text_faint)))
                         .child(text.to_string())

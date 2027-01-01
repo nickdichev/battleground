@@ -367,6 +367,9 @@ pub enum CardChange {
         dx: f64,
         dy: f64,
     },
+    /// Its text size, clamped to 4 to 72; `None` takes it out (the
+    /// configured font size again).
+    Font(Option<f64>),
     /// Check or uncheck the `k`-th line (0-based) whose item text is `text`.
     Tick {
         text: String,
@@ -415,6 +418,14 @@ pub fn card_set(cur: Cur, n: u64, ch: &CardChange, now: u64) -> Result<Edit<()>,
         CardChange::Archived(b) => {
             c.insert("archived".into(), (*b).into());
         }
+        CardChange::Font(f) => match f.filter(|f| f.is_finite()) {
+            Some(f) => {
+                c.insert("font".into(), f.clamp(4.0, 72.0).into());
+            }
+            None => {
+                c.remove("font");
+            }
+        },
         CardChange::PinOffset { dx, dy } => {
             let pin = c.get_mut("pin").and_then(Value::as_object_mut).ok_or(Error::NotFound { what: format!("card {n}'s pin") })?;
             pin.insert("dx".into(), doc::clamp_pos(*dx).into());
@@ -790,6 +801,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cards_text_size() {
+        let cards = json!({"bg": "cards", "v": 1, "next": 3, "cards": {"1": {"text": "a", "glow": 1}, "2": {"text": "b", "font": 20}}});
+        let set = |v: &Value, n: u64, f: Option<f64>| val(card_set(Cur::new(2, v), n, &CardChange::Font(f), 1).unwrap());
+        // Set, on a card without the field; other fields and cards stay.
+        let v = set(&cards, 1, Some(16.0));
+        assert_eq!(v["cards"]["1"], json!({"text": "a", "glow": 1, "font": 16.0}));
+        assert_eq!(v["cards"]["2"], cards["cards"]["2"]);
+        again(&v, |cur| card_set(cur, 1, &CardChange::Font(Some(16.0)), 1).unwrap());
+        // Clamped to 4–72, as a terminal's `font` is.
+        assert_eq!(set(&cards, 1, Some(500.0))["cards"]["1"]["font"], json!(72.0));
+        assert_eq!(set(&cards, 1, Some(0.5))["cards"]["1"]["font"], json!(4.0));
+        // Cleared: the field goes (not a null left behind).
+        let v = set(&cards, 2, None);
+        assert_eq!(v["cards"]["2"], json!({"text": "b"}));
+        again(&v, |cur| card_set(cur, 2, &CardChange::Font(None), 1).unwrap());
+        // Clearing a card that has none changes nothing; not a number clears.
+        assert_eq!(set(&cards, 1, None)["cards"]["1"], cards["cards"]["1"]);
+        assert_eq!(set(&cards, 2, Some(f64::NAN))["cards"]["2"], json!({"text": "b"}));
+        // Read back.
+        let read = doc::cards(&set(&cards, 1, Some(16.0)));
+        assert_eq!(read.iter().map(|c| (c.n, c.font)).collect::<Vec<_>>(), vec![(1, Some(16.0)), (2, Some(20.0))]);
+    }
+
+    #[test]
     fn cards() {
         let cards = json!({"bg": "cards", "v": 1, "next": 4, "x": 2, "cards": {"3": {"text": "[ ] a\n[ ] b\n[ ] a", "pin": {"t": "t7", "dx": 1, "dy": 2, "z": 1}, "glow": 1}, "bad": {"text": 7}}});
         let add = card_add(Cur::new(1, &cards), "tok", &map(json!({"text": "new"})), 9);
@@ -808,6 +843,8 @@ mod tests {
             CardChange::Size { w: 1.0, h: 9999.0 },
             CardChange::Min(true),
             CardChange::Archived(true),
+            CardChange::Font(Some(15.0)),
+            CardChange::Font(None),
             CardChange::PinOffset { dx: 5.0, dy: 6.0 },
             CardChange::AddItem { text: "c".into(), token: "i1".into() },
         ];

@@ -298,6 +298,8 @@ pub struct CardData {
     pub min: bool,
     pub archived: bool,
     pub pin: Option<Pin>,
+    /// Its text size, 4 to 72 (`None`: the configured font size).
+    pub font: Option<f64>,
     pub op: Option<String>,
     pub ms: u64,
 }
@@ -323,6 +325,7 @@ impl CardData {
             min: field(o, "min", Value::as_bool)?.unwrap_or(false),
             archived: field(o, "archived", Value::as_bool)?.unwrap_or(false),
             pin,
+            font: field(o, "font", |v| num(v).map(|f| f.clamp(4.0, 72.0)))?,
             op: field(o, "op", |v| v.as_str().map(String::from))?,
             ms: field(o, "ms", Value::as_u64)?.unwrap_or(0),
         })
@@ -420,6 +423,19 @@ mod tests {
         assert_eq!(Kind::of_name("bg-r-home"), Some(Kind::Region));
         assert_eq!(Kind::of_name("bg-mail-t7"), Some(Kind::Mail));
         assert_eq!(Kind::of_name("other"), None);
+    }
+
+    #[test]
+    fn a_cards_text_size() {
+        // Clamped to 4–72; a card without one has none (the configured
+        // size); not a number makes the card unusable, as `w` and `h` do.
+        let card = |v: Value| CardData::parse(1, &v);
+        assert_eq!(card(json!({"text": "a", "font": 100})).unwrap().font, Some(72.0));
+        assert_eq!(card(json!({"text": "a", "font": 1})).unwrap().font, Some(4.0));
+        assert_eq!(card(json!({"text": "a", "font": 15.5})).unwrap().font, Some(15.5));
+        assert_eq!(card(json!({"text": "a"})).unwrap().font, None);
+        assert_eq!(card(json!({"text": "a", "font": null})).unwrap().font, None);
+        assert_eq!(card(json!({"text": "a", "font": "big"})), None);
     }
 
     #[test]
