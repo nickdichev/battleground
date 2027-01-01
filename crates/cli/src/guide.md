@@ -76,8 +76,8 @@ Canvas
 Declared agents and other sources
   Nodes a source owns are <source>:<kind>/<id>; the same verbs work on them.
   bgr source list                            which sources, connected or why not, and how many
-                                             (a refused token, HTTP 401 or 403, says so and names its token-env variable)
                                              records did not parse (--json: parse_failures, last_parse_error)
+                                             (a refused token, HTTP 401 or 403, says so and names its token-env variable)
   bgr read portal:agent/o11y-triage          its settings and last runs (--json: the record)
   bgr read portal:run/<id>                   a run's fields and timeline
   bgr open portal:run/<id>                   show it to the user: the app opens its run node
