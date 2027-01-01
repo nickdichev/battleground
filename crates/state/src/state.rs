@@ -256,7 +256,7 @@ impl std::str::FromStr for Address {
             "all" | "*" => Address::All,
             s if s.starts_with("role:") => Address::Role(s[5..].into()),
             s if s.starts_with("tag:") => Address::Tag(s[4..].into()),
-            s if s.len() > 1 && s.starts_with('t') && s[1..].bytes().all(|b| b.is_ascii_digit()) => Address::Terminal(s.into()),
+            s if hc::id_shaped(s) => Address::Terminal(s.into()),
             s => Address::Name(s.into()),
         })
     }

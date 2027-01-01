@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, LaunchRequest, State as HState, Status as HStatus};
-use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
+use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec, id_shaped};
 use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -62,7 +62,8 @@ enum Cmd {
         /// Role tag, e.g. orchestrator or worker.
         #[arg(long)]
         role: Option<String>,
-        /// Name, e.g. worker-3. Must be unique to be used as an address.
+        /// Name, e.g. worker-3. Must be unique, and not shaped like an id (t7,
+        /// t2q), to be used as an address.
         #[arg(long)]
         name: Option<String>,
         /// Extra tags (repeatable).
@@ -136,7 +137,7 @@ enum Cmd {
     /// Print a terminal's screen as plain text, or a source node's text view
     /// (`portal:agent/o11y-triage`, `portal:run/<id>`, `desk:item/<id>`).
     Read {
-        /// Terminal: id (t7, box/t7), name, or "self"; or a source node.
+        /// Terminal: id (t7, t2q, box/t7), name, or "self"; or a source node.
         target: String,
         /// Include scrollback history.
         #[arg(long, short = 's')]
@@ -436,7 +437,7 @@ enum CardCmd {
 
 #[derive(Subcommand)]
 enum MailCmd {
-    /// Send a message. TO: an id (t7, or box/t7 on machine box), a name, role:ROLE, tag:TAG, or all.
+    /// Send a message. TO: an id (t7, t2q, or box/t7 on machine box), a name, role:ROLE, tag:TAG, or all.
     /// Prints who got it as JSON.
     Send {
         to: String,
@@ -643,11 +644,21 @@ fn address_of(s: &str) -> Result<Address> {
     s.parse::<Address>().map_err(|e| anyhow!(e))
 }
 
+/// As [`Ctx::resolve`] reads an id: if no terminal on `on` has it, a name
+/// shaped like one (a `bg.name` may be `t2q`). Only an id written as is:
+/// `7` and `box/t7` stay addresses.
+fn by_name_unless_id(written: &str, on: &Machine, to: Address, has_id: impl FnOnce(&Addr) -> bool) -> Address {
+    match to {
+        Address::Terminal(id) if id == written && !has_id(&Addr::on(on.clone(), id.clone())) => Address::Name(id),
+        to => to,
+    }
+}
+
 /// Where a mail goes: `machine/tN` names its machine (as `read` takes
 /// it), anything else is on the `--host` machine.
 fn mail_target(s: &str, host: &Machine) -> Result<(Machine, Address)> {
     if s.contains('/')
-        && let Some(a) = Addr::parse(s).filter(|a| ctx::is_terminal_id(&a.id))
+        && let Some(a) = Addr::parse(s).filter(|a| id_shaped(&a.id))
     {
         return Ok((a.machine, Address::Terminal(a.id)));
     }
@@ -804,7 +815,8 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(r) = role {
                 list.retain(|t| t.labels.get("bg.role") == Some(&r));
             }
-            list.sort_by_key(|t| (t.addr.id.trim_start_matches('t').parse::<u64>().unwrap_or(u64::MAX), t.addr.id.clone()));
+            // Oldest first: ids aren't numbers (`t19`, then `t1b`).
+            list.sort_by_key(|t| (t.created_ms, t.addr.clone()));
             c.warn_unlisted();
             if human {
                 for t in &list {
@@ -873,7 +885,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Region(cmd) => region_cmd(&c, cmd),
         Cmd::Card(cmd) => card_cmd(&c, cmd),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
-            let (on, to) = mail_target(&to, &c.machine)?;
+            let (on, addr) = mail_target(&to, &c.machine)?;
+            let to = by_name_unless_id(&to, &on, addr, |a| c.has_id(a));
             let body = read_body(body)?;
             let me = ctx::me();
             let sent = block(c.state.send_mail(&on, me.as_ref(), &to, &body, delivery_of(&via)?))?;
@@ -1510,10 +1523,25 @@ mod tests {
         assert_eq!(address_of("t7").unwrap(), Address::Terminal("t7".into()));
         assert_eq!(address_of("role:worker").unwrap(), Address::Role("worker".into()));
         assert_eq!(address_of("w1").unwrap(), Address::Name("w1".into()));
+        // hc's ids have letters after the first digit (`t1q`); names hc allows don't.
+        assert_eq!(address_of("t2q").unwrap(), Address::Terminal("t2q".into()));
+        for name in ["todo", "test", "t1l", "t01"] {
+            assert_eq!(address_of(name).unwrap(), Address::Name(name.into()), "{name}");
+        }
         // `machine/tN` is that machine's terminal, whatever --host says.
         assert_eq!(mail_target("b/t1", &Machine::Local).unwrap(), (Machine::named("b"), Address::Terminal("t1".into())));
+        assert_eq!(mail_target("b/t2q", &Machine::Local).unwrap(), (Machine::named("b"), Address::Terminal("t2q".into())));
         assert_eq!(mail_target("t1", &Machine::named("c")).unwrap(), (Machine::named("c"), Address::Terminal("t1".into())));
         assert_eq!(mail_target("role:worker", &Machine::Local).unwrap(), (Machine::Local, Address::Role("worker".into())));
+        // An id no terminal has is a name shaped like one; one it has stays the id.
+        let t = |s: &str| Address::Terminal(s.into());
+        let c = Machine::named("c");
+        assert_eq!(by_name_unless_id("t2q", &c, t("t2q"), |a| *a == Addr::on(Machine::named("c"), "t2q")), t("t2q"));
+        assert_eq!(by_name_unless_id("t2q", &c, t("t2q"), |_| false), Address::Name("t2q".into()));
+        let not_asked = |a: &Addr| panic!("{a}: written as a number or with its machine, not asked");
+        assert_eq!(by_name_unless_id("7", &c, t("t7"), not_asked), t("t7"));
+        assert_eq!(by_name_unless_id("b/t2q", &Machine::named("b"), t("t2q"), not_asked), t("t2q"));
+        assert_eq!(by_name_unless_id("w1", &c, Address::Name("w1".into()), not_asked), Address::Name("w1".into()));
         assert_eq!(color_of("todo").unwrap(), "blue");
         assert!(color_of("pink").is_err());
         assert_eq!(shown_of("waiting").unwrap(), Shown::Waiting);

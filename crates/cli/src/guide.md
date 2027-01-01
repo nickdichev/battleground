@@ -14,6 +14,9 @@ Workers
   bgr wait t7                     until t7 is blocked or done
   bgr wait t7 --until idle,done   other states: working, waiting, blocked, done, idle, unknown
   bgr read t7 -n 40               its screen
+  A terminal is its id (t7, t2q; box/t7 on machine box), its name, or "self".
+  An id beats a name; a name that looks like an id (t2q) works only while no
+  terminal has that id.
 
 If you are a worker
   When your task is done, or you are stuck, tell your parent in one line
