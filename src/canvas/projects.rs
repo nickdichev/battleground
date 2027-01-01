@@ -145,6 +145,53 @@ impl CanvasView {
         }
     }
 
+    /// Keep each live terminal's `bg.project` label ([`st::labels::Project`])
+    /// the project its node is shown in, so an agent finds its project with
+    /// `bgr whoami`, also on a machine that can't read this computer's core.
+    /// Only for projects stored on this computer's core: a label naming
+    /// another core belongs to the app there, and is neither rewritten nor
+    /// cleared here. Only from the state as read (the canvas shown before
+    /// it, or while reconnecting, may not say where nodes are).
+    pub(super) fn label_projects(&mut self, cx: &mut Context<Self>) {
+        let (Some(c), Some(_)) = (self.hc.clone(), self.state.as_ref()) else { return };
+        let Some(core) = c.core().map(|i| i.id) else { return };
+        let now = Instant::now();
+        // (terminal, wanted label, already so)
+        let mut all: Vec<(battleground_hcclient::Addr, String, bool)> = Vec::new();
+        for n in self.nodes.iter().filter(|n| !n.held(now)) {
+            let Some(t) = n.addr.as_ref().and_then(|a| self.records.get(a)).filter(|t| t.is_live()) else { continue };
+            let have = t.labels.get(st::labels::PROJECT).map(String::as_str).unwrap_or("");
+            let want = match &n.project {
+                Some(p) if p.machine.is_local() => st::labels::Project { id: p.id.clone(), core: core.clone(), name: self.project_name(Some(p)) }.to_label(),
+                // A project on another core: its own app's to label.
+                Some(_) => continue,
+                // The Inbox: clear only a label this computer wrote.
+                None if st::labels::Project::parse(have).is_some_and(|h| h.core == core) => String::new(),
+                None => continue,
+            };
+            let ok = st::labels::Project::parse(have) == st::labels::Project::parse(&want) && have.is_empty() == want.is_empty();
+            all.push((t.addr.clone(), want, ok));
+        }
+        // Settled or gone: forgotten.
+        let records = &self.records;
+        self.project_labels.retain(|a, _| records.contains_key(a) && !all.iter().any(|(b, _, ok)| b == a && *ok));
+        let want: Vec<_> = all.into_iter().filter(|(a, w, ok)| !ok && self.project_labels.get(a) != Some(w)).map(|(a, w, _)| (a, w)).collect();
+        for (a, want) in want {
+            self.project_labels.insert(a.clone(), want.clone());
+            let labels = std::collections::BTreeMap::from([(st::labels::PROJECT.to_string(), want)]);
+            let (c, a2) = (c.clone(), a.clone());
+            let lanes = [writes::terminal_lane(&a)];
+            self.run_write(cx, format!("labelling {a}'s project"), &lanes, async move { c.label(&a2, &labels).await }, move |v, r, _| {
+                if let Ok(labels) = r
+                    && let Some(t) = v.records.get_mut(&a)
+                {
+                    t.labels = labels;
+                }
+                // On an error the entry stays: not retried until the wanted label changes.
+            });
+        }
+    }
+
     /// `project` and `cameras` from `bg-view` (the camera there is the
     /// project's on screen).
     pub(super) fn apply_project_view(&mut self, view: &Value) {

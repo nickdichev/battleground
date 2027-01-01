@@ -48,7 +48,10 @@ Mail
 Canvas
   The canvas is split into projects (one canvas each); everything in no
   project is the Inbox. `bgr whoami` says where you are: "region" and
-  "project" (null: the Inbox), wherever the project is stored.
+  "project" (null: the Inbox), wherever the project is stored. On a
+  machine that can't read the project's core, "project" comes from a label
+  the app keeps on your terminal ("elsewhere": true); region create and
+  your workers use it too.
   bgr region create "run 42"                 in your project (--project inbox: not)
   bgr region list; bgr region move t7 "run 42"
   bgr spawn --region "run 42" ...            a worker inside a region (and its project)

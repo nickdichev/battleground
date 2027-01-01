@@ -211,6 +211,13 @@ pub fn region_ref(canvas: &Canvas, k: Option<&RegionKey>) -> Value {
     }
 }
 
+/// A project known only from a terminal's `bg.project` label: stored on a
+/// core this machine can't read, so `machine` is `null` and `elsewhere` is
+/// true (`core`: that core's id).
+pub fn label_project_ref(p: &battleground_state::labels::Project) -> Value {
+    json!({"id": clean(&p.id), "machine": Value::Null, "name": clean(&p.name), "home": false, "elsewhere": true, "core": clean(&p.core)})
+}
+
 /// `region list`: a region, its members, and the project it is in (`null`:
 /// the Inbox; a project is in itself).
 pub fn region_json(r: &RegionView, canvas: &Canvas) -> Value {
