@@ -57,8 +57,15 @@ Mail
   A recipient with neither (a plain shell, an agent Battleground has no
   harness for) is told of nothing: the mail is still stored (exit 0), its
   entry in the JSON has "inbox_only": true, and stderr says
-  "bgr: t7 has neither hooks nor a nudge: ...". A Claude typed into a shell
-  gets the nudge (no hooks).
+  "bgr: t7 has neither hooks nor a nudge: ...".
+  A Claude typed into a shell (not started by bgr) has no hooks. It is typed
+  one fixed line, "[Battleground] New mail from someone. Run `bgr mail read`
+  and act on it." (no sender name, never --via inject), and only while
+  herdr-core says it is an idle claude-code; else it is inbox_only. Known
+  risk: if the user quits that Claude while hc waits to type (about 3 s, up
+  to 60 s with a draft such as a typed /exit), the line lands at the shell
+  prompt, and its backticks run `bgr mail read` (the mail is printed and
+  marked read).
 
 Canvas
   The canvas is split into projects (one canvas each); everything in no

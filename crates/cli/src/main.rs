@@ -456,9 +456,9 @@ enum MailCmd {
     /// Send a message. TO: an id (t7, t2q, or box/t7 on machine box), a name (one terminal: several with it is an error), role:ROLE, tag:TAG, or all.
     /// Prints who got it as JSON. A recipient that neither has hooks nor takes a nudge (a plain
     /// shell; a program Battleground has no harness for) gets "inbox_only": true and a line on
-    /// stderr: nothing will tell it of the mail, which is stored anyway (exit 0). The harness is
-    /// the foreground program's (a Claude typed into a shell is reached by the nudge), else the
-    /// root command's.
+    /// stderr: nothing will tell it of the mail, which is stored anyway (exit 0). A Claude typed
+    /// into a shell (no hooks) gets only a fixed nudge without the sender's name, never an inject,
+    /// and only while herdr-core says it is an idle claude-code; else it is inbox_only too.
     Send {
         to: String,
         /// Message text ("-" = stdin).

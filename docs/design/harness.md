@@ -11,8 +11,9 @@ A **harness** is a plain Rust trait, `battleground_harness::Harness`, with one
 implementation per agent program, all inside `crates/harness`. Today there are
 two: `claude` and `generic` (anything else, including a plain shell). Callers
 pick one with `for_argv(argv)` (by program file name) or `by_name("claude")`
-(config, `bgr hook claude`). Mail picks with `for_foreground`, from the
-terminal's foreground program, else its root command.
+(config, `bgr hook claude`). Mail uses the root command's harness, else
+`for_foreground_program` (the foreground program's, which gets only a fixed
+nudge, and only while hc says it is idle: `docs/architecture/cli-and-harness.md`).
 
 A harness is **pure policy**. It never talks to herdr-core and never keeps
 state. It answers five questions, and the caller (`bgr`, the app) acts on the

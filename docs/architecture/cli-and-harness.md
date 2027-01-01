@@ -20,7 +20,7 @@ the harness.
 | `crates/cli/src/hook.rs` | `bgr hook claude`: one hook call, with a 4 s budget, that never fails |
 | `crates/cli/src/out.rs` | Everything `bgr` prints: JSON shapes and text formats; cleans untrusted strings |
 | `crates/cli/src/source.rs` | `source list`, and `read`/`wait`/`send`/`action` on source nodes |
-| `crates/harness/src/lib.rs` | The `Harness` trait; `for_argv`, `for_foreground` (mail), `by_name` |
+| `crates/harness/src/lib.rs` | The `Harness` trait; `for_argv`, `for_foreground_program` (mail), `by_name` |
 | `crates/harness/src/claude.rs` | Claude Code: launch argv, hook event map, resume argv, mail replies |
 | `crates/harness/src/generic.rs` | Any other program: argv as given, no hooks, mail to the inbox only |
 | `crates/harness/src/status.rs` | `State`, `Status`, `pick` (newer of hook report and program report wins) |
@@ -122,12 +122,39 @@ Stored in one mailbox document per terminal (`bg-mail-<id>`).
 | `inbox` | Inbox only | Inbox only |
 | `inject` | The whole message typed in, and marked read | Inbox only |
 
-Which column applies is picked from the **foreground program** (herdr-core's
-`foreground`: its `argv[0]`, else its process name, when a specific harness
-runs it), else from the root command (`harness::for_foreground`). So a Claude
-typed into a shell node (root `/bin/sh`) is Claude for mail: it has no hooks
-(they need a launch through `bgr` or the app), so the nudge is what reaches
-it. Back at the shell prompt it is generic again.
+Which column applies is picked from the **root command** when it is an
+agent (`bgr spawn`: hooks, inject, the nudge naming the sender, whatever runs
+in the foreground). A terminal whose root command is not an agent (a shell
+node) but whose **foreground program** is one (herdr-core's `foreground`:
+its `argv[0]`, else its process name; `harness::for_foreground_program`)
+follows the owner's rule, "type only a fixed nudge, only at an idle
+interactive Claude" (`state::mail_way`):
+
+- It has no hooks (they need a launch through `bgr` or the app), and
+  `--via inject` is never typed into it: that mail is stored, as for a
+  recipient without inject, and the recipient is `inbox_only`.
+- With `--via auto`, one fixed line is typed, and only while herdr-core's
+  own status says `app: claude-code` and `state: idle` (the send goes with
+  hc's `if: idle`, from the same foreground pid). The line names no sender
+  and has no other sender-chosen text: byte for byte
+  ``[Battleground] New mail from someone. Run `bgr mail read` and act on it.``
+  (`Harness::fixed_nudge_text`), then Enter, as hc's `terminal.send` does.
+- Anything else (no status, as for `claude -p`, `claude mcp list` or a
+  stand-in; working; blocked; another app) types nothing, and the recipient
+  is `inbox_only`. A `claude` that does not read the tty leaves a typed line
+  in the tty's input, and the shell runs it when `claude` exits: that is why.
+- Back at the shell prompt it is generic again (hc drops a program's status
+  when it leaves the foreground, seen on an isolated core with a stand-in).
+
+**Known residual risk** (accepted by the owner): if the user quits Claude
+during hc's quiet wait before typing (about 3 s, up to 60 s while there is
+a draft such as a typed `/exit`), the fixed line lands at the shell prompt
+and its backticks run `bgr mail read` (the mail is printed and marked read).
+Closing it needs herdr-core to check the foreground pid when it types.
+Whether the `if: idle` check narrows this for a real Claude (hc dropping the
+`claude-code` status as Claude exits, before it types) is not verified. The
+check also trusts hc's status: a program that prints an OSC 7501 frame
+saying `app=claude-code:state=idle` is taken at its word.
 
 Nothing is typed when the recipient is working with live hooks (its next
 hook hands the mail over), is blocked, or has changed program. The mail
@@ -138,8 +165,9 @@ shell, or an agent Battleground has no harness for) is told of nothing: the
 mail is stored anyway (exit 0), its JSON entry has `"inbox_only": true`, and
 `bgr mail send` prints one line per such recipient on stderr:
 ``bgr: <address> has neither hooks nor a nudge: nothing will tell it of this
-mail, which waits until it runs `bgr mail read` ``. It depends on the
-recipient only, not on `--via`.
+mail, which waits until it runs `bgr mail read` ``. For a generic recipient
+it depends on the recipient only, not on `--via`; for an agent in the
+foreground of a shell, it is true whenever the fixed nudge was not typed.
 
 Text format: a header `--- message N from NAME`, then every body line
 indented by two spaces. The indent is a security rule: a body cannot forge a
@@ -341,9 +369,10 @@ values, `card.session`.
 
 1. **The harness is picked from the program's file name.** A wrapper script
    not named `claude` is `generic`: no hooks, no mail typing, no resume. A
-   shell that later runs `claude` is Claude for mail (the nudge, picked from
-   the foreground program) but has no hooks and no resume. `bgr mail send`
-   warns about a recipient nothing will tell (`inbox_only`).
+   shell that later runs `claude` has no hooks and no resume; mail types only
+   the fixed nudge into it, only while hc says it is an idle `claude-code`
+   ([Mail](#mail)). `bgr mail send` warns about a recipient nothing will
+   tell (`inbox_only`).
 2. **The user's own `--settings` turns Battleground's hooks off entirely.**
 3. **The user's own `--append-system-prompt` removes the worker note and the
    trust line.**
