@@ -137,8 +137,16 @@ flowchart LR
   libghostty hands it to `OnClipboardWrite` in `src/terminal.rs`, and
   `on_output` writes the clipboard from `take_copy`. Only the terminal with
   keyboard focus may copy; another one's attempt is dropped and named in
-  the status line. A program can never read or clear the clipboard. What is
-  still to come (dropping files, fetching one) is in
+  the status line. A program can never read or clear the clipboard.
+- Files come the other way on an offer. `bgr offer` writes the label
+  `bg.offer` on its own terminal; while that program runs, the header
+  shows a chip (`↓ name · size`). Its click (`fetch_offer` in
+  `src/canvas/transfer.rs`) reads each file through `machine.exec` in 4 MB
+  pieces (`Client::file_piece`) into a hidden file in `~/Downloads`,
+  checks it against the machine's own `cksum`, gives it its name without
+  ever replacing a file, and clears the label. The label is only data:
+  nothing is read before the click. The `offer` scene checks this in the
+  running app. The decisions behind all of this are in
   [../plans/clipboard-and-files.md](../plans/clipboard-and-files.md).
 
 ### Writing changes back

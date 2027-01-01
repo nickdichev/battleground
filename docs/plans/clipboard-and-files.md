@@ -94,13 +94,27 @@ pastes copied files. A drop anywhere else does nothing but say so.
 its own and prints `clipboard scene: PASS` or what failed. It uses this
 Mac's clipboard for a few seconds and puts it back.
 
-### 4. Fetch a file from a machine
+### 4. Fetch a file from a machine (done)
 
-No trigger is chosen yet. The likely one: an agent offers a file
-(`bgr offer <file>`), the offer shows on its terminal, and the user's click
-downloads it to `~/Downloads`. The offer is data; only the click moves
-bytes. The read is `machine.exec` in 8 MB pieces with a checksum at the
-end, unless herdr has grown a binary read by then.
+- `bgr offer <file>...` (at most 8 files of 1 GB each, `--clear` to take
+  it back) writes the label `bg.offer` on its own terminal: each file's
+  real absolute path and size, the time, and the terminal's pid. A new
+  offer replaces the last.
+- The offer counts only while that pid is the terminal's program. The app
+  shows it as a chip on the header, `↓ name · size`, with a × to dismiss.
+- The chip's click saves the files to `~/Downloads`. Each is read with
+  `dd` through `machine.exec`, 4 MB a call (`Client::file_piece`), into a
+  hidden `.part` file, and kept only if the machine's own `cksum` of the
+  file matches what arrived. It never replaces a file (`name-2.ext`).
+  Then the label is cleared.
+- The offer is data; only the click moves bytes. The path is the other
+  machine's string: it is passed to `dd` as one argument, never through a
+  shell, and the name saved here is cleaned.
+- `just shot offer` runs it in the real app (needs `bgr` built) into a
+  folder of its own, and prints `offer scene: PASS` or what failed.
+
+Limits: the machine needs `dd`, `sh` and `cksum` (POSIX) and `bgr`; the
+fetch shows no progress, only "Fetching…" and the result.
 
 ## Later
 

@@ -1234,3 +1234,35 @@ fn a_file_put_beside_a_terminal() {
     assert!(matches!(within(T, p.client.put(&gone, "x.png", b"x")), Err(Error::NotFound { .. })));
     let _ = (&p.sub, &p.a, &p.b);
 }
+
+#[test]
+fn a_file_read_from_a_machine_in_pieces() {
+    let hc = need_hc!();
+    let p = pair("fetch", &hc, None, |_| {});
+    // Two whole pieces and a bit, with a name a shell would trip on.
+    let bytes: Vec<u8> = (0..(2 * PIECE + 12345) as u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+    let path = p._root.0.join("-out $(x) 'q'.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let path = path.to_str().unwrap();
+    for machine in [Machine::Local, Machine::Named("b".into())] {
+        let (mut got, mut sum) = (Vec::new(), Cksum::default());
+        for n in 0.. {
+            let piece = within(T, p.client.file_piece(&machine, path, n)).unwrap();
+            sum.update(&piece);
+            got.extend_from_slice(&piece);
+            if piece.len() < PIECE {
+                assert_eq!(n, 2, "{machine:?}");
+                break;
+            }
+        }
+        assert!(got == bytes, "{machine:?}: {} bytes", got.len());
+        // The machine's own cksum agrees with ours.
+        assert_eq!(within(T, p.client.file_cksum(&machine, path)).unwrap(), sum.finish(), "{machine:?}");
+        assert_eq!(sum.finish().1, bytes.len() as u64);
+        // Past the end: nothing. A missing file: said so.
+        assert!(within(T, p.client.file_piece(&machine, path, 9)).unwrap().is_empty());
+        assert!(matches!(within(T, p.client.file_piece(&machine, "/no/such/file", 0)), Err(Error::NotFound { .. })));
+        assert!(matches!(within(T, p.client.file_cksum(&machine, "/no/such/file")), Err(Error::NotFound { .. })));
+    }
+    let _ = (&p.sub, &p.a, &p.b);
+}
