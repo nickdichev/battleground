@@ -602,12 +602,13 @@ impl CanvasView {
                 Change::Ended { why } => {
                     // The watch thread is gone (a panic is in the panic log
                     // too): nothing follows the documents now. The state
-                    // goes, as its lock may be poisoned; the canvas stays as
-                    // last read, dimmed, and terminals stay attached. Only a
-                    // restart reads it again (a retry could panic again).
+                    // stays (its lock recovers from a panic), so edits, the
+                    // camera and quit's flush and wait still write straight
+                    // to hc, and fail visibly if hc is gone too. Terminals
+                    // stay attached. Only a restart reads the documents
+                    // again (a retry could panic again).
                     self.status = format!("The canvas stopped updating ({}); restart Battleground", remote::clean(&why));
                     self.add_note(self.status.clone());
-                    self.state = None;
                     self.canvas_dirty = true;
                 }
             }
