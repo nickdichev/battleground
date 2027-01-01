@@ -2,7 +2,7 @@
 
 Where Battleground keeps regions, layout, cards, mail and session status on
 herdr-core, and how racing writers stay correct. Code: `crates/state`, on
-`crates/hcclient`. T4 of `plan-state-layer.md`, revised after three reviews
+`crates/hcclient`. T4 of `docs/archive/plan-state-layer.md`, revised after three reviews
 and Nick's answers; checked against hc 0.1.23 on 2026-12-23
 ([Facts](#facts-checked-against-hc-0123)).
 
@@ -689,9 +689,12 @@ pub struct Options { call_timeout /*10 s*/, conflict_budget /*5 s*/, pending_exp
 impl State {
     pub async fn watch(client: Arc<Client>, o: Options) -> Result<(State, Events), Error>; // app: events, cleanup, repair
     pub async fn once(client: Arc<Client>, o: Options) -> Result<State, Error>;           // `bgr`: reads on demand, never cleans up
+    pub async fn bare(client: Arc<Client>, o: Options) -> Result<State, Error>;           // like once, reads no terminals: a call about one terminal (a hook, `bgr status`)
+    pub async fn refresh(&self) -> Result<(), Error>;                                      // read the terminals and machines again
+    pub async fn load_all(&self);                                                           // read every machine's regions and cards (before a move or a listing)
     pub fn canvas(&self) -> Canvas;                                                        // one entry per node
 
-    pub async fn regions(&self, on: &Machine) -> Result<Vec<Region>, Error>;
+    pub async fn regions(&self, on: &Machine) -> Result<Vec<RegionView>, Error>;
     pub async fn find_region(&self, on: &Machine, name_or_id: &str) -> Result<RegionKey, Error>;
     pub async fn create_region(&self, on: &Machine, new: NewRegion) -> Result<RegionKey, Error>;
     pub async fn update_region(&self, r: &RegionKey, c: RegionChange) -> Result<(), Error>; // Name, Color, Rect, Meta(k, Option<v>)
@@ -701,16 +704,18 @@ impl State {
     pub fn set_layout(&self, n: &NodeRef, c: LayoutChange);  // queued, coalesced: Pos, Size, Min, MinWorkers, LockWorkers
     pub async fn flush(&self) -> Result<(), Error>;          // `bgr` before exit; the app on quit
 
-    pub async fn cards(&self, on: &Machine, archived: bool) -> Result<Vec<Card>, Error>;
+    pub async fn cards(&self, on: &Machine, archived: bool) -> Result<Vec<CardView>, Error>;
     pub async fn add_card(&self, on: &Machine, new: NewCard) -> Result<CardRef, Error>; // pinned, or into a region
     pub async fn update_card(&self, c: &CardRef, ch: CardChange) -> Result<(), Error>;  // Text, Color, Size, Min, Archived, PinOffset, Tick{text,k,done}, AddItem
     pub async fn remove_card(&self, c: &CardRef) -> Result<(), Error>;
 
     pub async fn send_mail(&self, on: &Machine, from: Option<&Addr>, to: &Address, body: &str, d: Delivery) -> Result<Vec<Sent>, Error>;
     pub async fn read_mail(&self, me: &Addr, all: bool, mark_read: bool) -> Result<MailRead, Error>; // { mail, marked: Result<(), Error> }
+    pub async fn mark_read(&self, me: &Addr, ns: &[u64]) -> Result<(), Error>;           // mark those messages read
     pub fn unread(&self, t: &Addr) -> u32;
 
     pub fn attention(&self, t: &Addr, now_ms: u64) -> Attention;  // pure over the terminals read
+    pub fn typing_held(&self, t: &TerminalInfo) -> Option<String>;  // why nothing may be typed into t now (any signal says blocked), or None
     pub async fn report_hook(&self, t: &Addr, s: Option<harness::Status>, new_turn: bool) -> Result<(), Error>; // new_turn: UserPromptSubmit, a Stop handing over mail
     pub async fn declare(&self, t: &Addr, d: Option<Declaration>) -> Result<(), Error>; // NeedUser{why}, Waiting{what, until_ms}
     pub async fn mark_seen(&self, t: &Addr) -> Result<(), Error>;
@@ -718,6 +723,8 @@ impl State {
     pub async fn resume(&self, t: &Addr, go: bool) -> Result<(), Error>;  // a click: type, or dismiss
     pub async fn resume_all(&self, on: &Machine) -> Result<Vec<(Addr, Result<(), Error>)>, Error>;
     pub async fn wait(&self, t: &Addr, until: &[Shown], timeout: Duration) -> Result<Attention, Error>; // `bgr wait`
+    pub async fn view(&self) -> Result<Value, Error>;                      // this computer's `bg-view`: minimap, sidebar, camera, `open`
+    pub async fn set_view(&self, key: &str, v: Value) -> Result<(), Error>; // one field
     pub async fn import(&self, sources: ImportSources) -> Result<ImportReport, Error>;
 }
 
@@ -739,6 +746,7 @@ pub enum Change {
     Terminal { addr, change: hcclient::Change }, Machine { name, link: Option<Link> /* None: removed */ },
     WriteFailed { what, error },          // a queued write refused, out of budget, or expired
     Resynced,
+    View { value },                       // this computer's `bg-view` changed (`bgr open` asks the app to show a node)
     Failed { why },                       // hcclient gave up; nothing follows
 }
 

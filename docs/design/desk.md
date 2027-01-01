@@ -16,7 +16,7 @@ on topic `queue`, with `Item` records and `item` pushes.
 ## Decisions in one screen
 
 1. **A source names its topic.** `source "desk" url=… topic="queue"`. The
-   default stays `fleet`; `topic=` takes `fleet` or `queue`, anything else is
+   default stays `fleet`; `topic=` takes `fleet`, `queue` or `deploys`, anything else is
    a config problem. The client joins that topic, sends `read` and `action`
    on it, and takes pushes from it. A queue gets no `history` request.
 2. **Items are nodes:** `desk:item/<id>`. `Item` is typed for what the views
@@ -119,7 +119,9 @@ an answer held, answered, ⌘J to the next, the own-words ask line.
 
 Against a local agent-desk (`mix phx.server`): only as an agent, since its
 dev login covers the pages, not the Desk socket, which takes a token or
-Tailscale Serve's login header (Battleground sends no headers). Make a token
+Tailscale Serve's login header (Battleground sends no login header; with
+`token-in="header"` on the source it sends the token as `Authorization:
+Bearer`, otherwise in the URL's query). Make a token
 on `/tokens` and use
 `url="ws://127.0.0.1:4000/desk/socket/websocket" topic="queue" token-env="AGENT_DESK_TOKEN"`.
 Answering from the app needs the deployed service behind Tailscale Serve.

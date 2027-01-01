@@ -130,6 +130,6 @@ were deleted (plan item 1.1); they are in git history.
 Live code that still knows about the old world: the `BG_NO_DAEMON` variable, and the
 `command="ssh … battleground-daemon proxy"` host form in the config.
 
-`docs/spike-findings.md` and `docs/plan-state-layer.md` are history. The
+`docs/archive/spike-findings.md` and `docs/archive/plan-state-layer.md` are history. The
 `docs/design/` notes were written as proposals; most of what they propose is
 built, and the scan page lists where each one has drifted.

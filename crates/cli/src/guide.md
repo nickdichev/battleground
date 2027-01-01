@@ -12,6 +12,7 @@ Workers
   --no-parent for a terminal that isn't your worker.
   bgr list -H                     who is working, waiting, blocked, done
   bgr wait t7                     until t7 is blocked or done
+  bgr wait t7 --until idle,done   other states: working, waiting, blocked, done, idle, unknown
   bgr read t7 -n 40               its screen
 
 If you are a worker
@@ -54,6 +55,8 @@ Declared agents and other sources
   bgr read portal:agent/o11y-triage          its settings and last runs (--json: the record)
   bgr read portal:run/<id>                   a run's fields and timeline
   bgr open portal:run/<id>                   show it to the user: the app opens its run node
+                                             (open takes a run, agent, item, target, deployment,
+                                             promotion or request)
   bgr wait portal:run/<id> --timeout 900     until it finishes (exit 0; the outcome is printed;
                                              exit 3 when the source removes it: it took no job)
   bgr send portal:agent/o11y-triage "look at X"    a job for it (exit 1 when refused)
@@ -78,3 +81,8 @@ Declared agents and other sources
   bgr wait deploy:promotion/<id> --ok       until approved (a passkey, in the browser) or closed
   bgr action deploy:target/cms-staging request_staging --arg commit=<sha>   prints its attempt id;
                                              after a lost reply resend with --arg attempt_id=<it>
+
+Exit codes
+  0 ok; 1 failed, refused or a wait timed out; 2 usage; 3 bgr wait on a source
+  run the source removed (it took no job); 75 a write whose outcome is unknown
+  (run it again).

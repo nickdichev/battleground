@@ -1,5 +1,7 @@
 # Plan: state layer rebuild on herdr-core
 
+> **Historical (archived 2026-12-31).** A finished plan: the state-layer rebuild on herdr-core, merged 2026-12-27. Its working rules (branch `state-layer`, no pull requests) no longer apply, and the paths it cites for the old daemon are gone or going. For how the code works now, read [docs/architecture/](../architecture/README.md); for what to do next, [docs/plan.md](../plan.md).
+
 Input for `/herdr-orchestrator`. Written 2026-12-23.
 
 ## Goal
@@ -11,7 +13,7 @@ Done means: the app and `bgr` run against a herdr-core on this machine and on a 
 ## Background a worker needs
 
 - Decisions and their reasons: `~/Documents/Notes/01 - Notes/Projects/Battleground/Roadmap - Orchestration Phase.md`, section "Decisions (2026-12-22)". Read-only for workers.
-- What was built and measured: `docs/spike-findings.md`. §18 covers herdr-core behind the daemon protocol, §19 the remote test, §17 the iroh link.
+- What was built and measured: `docs/archive/spike-findings.md`. §18 covers herdr-core behind the daemon protocol, §19 the remote test, §17 the iroh link.
 - The existing translator, `crates/hc/src/main.rs`, is the reference for how Battleground concepts map onto hc today: holders own PTYs, labels are `bg.*`, cards and mail live in documents `bg-cards` and `bg-mail`. Reuse its mapping; do not reuse its shape (it re-serves the old postcard protocol).
 - Today's protocol surface is `crates/proto/src/lib.rs` (`ClientMsg`, `DaemonMsg`). The new client must cover what the app and `bgr` actually use from it.
 - Today a host is a command whose stdio speaks the protocol: `src/remote.rs` (`HostSpec`, `Connection`) and `crates/cli/src/conn.rs` (`host_command`).
