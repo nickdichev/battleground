@@ -1,9 +1,14 @@
 {
   description = "Battleground: a canvas of terminals, and bgr, its command line";
 
-  # The same pins as devenv.lock: bump them together.
+  # The same pins as devenv.lock: bump them together. nixpkgs is the upstream
+  # commit under devenv.lock's devenv-nixpkgs (its nixpkgs-src), not
+  # devenv-nixpkgs itself: that one patches nixpkgs while it is evaluated (only
+  # Python, PHP and Deno packages, none of which we use), so evaluating bgr for
+  # Linux on a Mac would need a Linux build. That broke deploying the Linux
+  # machines that get bgr from the dotfiles (liveoak, the framework) from a Mac.
   inputs = {
-    nixpkgs.url = "github:cachix/devenv-nixpkgs/b85fb0e0ef73cf33bd9411b5cb0329e107265c8d";
+    nixpkgs.url = "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c";
     rust-overlay = {
       url = "github:oxalica/rust-overlay/cbb147b0c1ba528cf4cf888be59d4b236ed0c59f";
       inputs.nixpkgs.follows = "nixpkgs";
