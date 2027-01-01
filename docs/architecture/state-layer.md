@@ -79,10 +79,11 @@ The `local` launch decides three things:
    launched from (`HERDR_*`, `GHOSTTY_*`, `KITTY_*`, `TMUX*`, …) are removed,
    because `hc connect` may start the core and its terminals would inherit
    them.
-3. **Which core**: if `HC_TERMINAL_SOCKET` is set, it is passed on as
-   `HC_SOCKET`. So a program inside an hc terminal talks to the core that
-   owns that terminal. **This beats an `HC_SOCKET` you set by hand, and
-   `HC_SESSION` and `XDG_STATE_HOME` too.** See the isolation rule in
+3. **Which core**: if `HC_TERMINAL_SOCKET` is set and `HC_SOCKET` is not,
+   it is passed on as `HC_SOCKET`. So a program inside an hc terminal talks
+   to the core that owns that terminal. **This beats `HC_SESSION` and
+   `XDG_STATE_HOME`**; an `HC_SOCKET` you set by hand beats it, and hc reads
+   that one itself (`terminal_core`). See the isolation rule in
    [../development.md](../development.md).
 
 `process::spawn` is the careful part:
@@ -301,7 +302,7 @@ signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
 | Variable | Read by | Meaning |
 |---|---|---|
 | `HC_TERMINAL_ID` | `bgr` | Set by hc in each terminal: who "self" is |
-| `HC_TERMINAL_SOCKET` | transport, `bgr hook` | Set by hc in each terminal: the owning core's socket. Passed on as `HC_SOCKET` |
+| `HC_TERMINAL_SOCKET` | transport, `bgr hook`, the screenshot guard | Set by hc in each terminal: the owning core's socket. Passed on as `HC_SOCKET` unless that is set |
 | `HC_SOCKET`, `HC_SESSION`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` | hc itself | Which core, and where it keeps state |
 | `XDG_CONFIG_HOME` | hc, `crates/config` | Config location |
 | `BG_HC` | transport | Another hc binary |

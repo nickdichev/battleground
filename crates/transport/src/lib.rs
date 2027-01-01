@@ -93,7 +93,8 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// `hc connect` on this machine. Inside an hc terminal, the core that
-/// terminal belongs to (`HC_TERMINAL_SOCKET`), unless `session` picks one.
+/// terminal belongs to (`HC_TERMINAL_SOCKET`), unless `session` picks one
+/// or `HC_SOCKET` is set ([`terminal_core`]).
 fn local(target: &Target, env: &Transports) -> Result<Launch, Error> {
     let default_bin = || {
         std::env::var("BG_HC")
@@ -121,11 +122,24 @@ fn local(target: &Target, env: &Transports) -> Result<Launch, Error> {
         }
     }
     if target.session.is_none()
-        && let Some(s) = std::env::var("HC_TERMINAL_SOCKET").ok().filter(|s| !s.is_empty())
+        && let Some(s) = terminal_core(|k| std::env::var(k).ok())
     {
         l.env.push(("HC_SOCKET".into(), Some(s)));
     }
     Ok(l)
+}
+
+/// The socket to pass on as `HC_SOCKET`: the core of the hc terminal we run
+/// in (`HC_TERMINAL_SOCKET`, which hc sets in each terminal; it doesn't set
+/// `HC_SOCKET`). An `HC_SOCKET` set by hand wins, so a core isolated that way
+/// stays isolated inside a terminal: then `None`, and hc reads it itself.
+/// Empty counts as unset.
+fn terminal_core(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |k| var(k).filter(|s: &String| !s.is_empty());
+    if set("HC_SOCKET").is_some() {
+        return None;
+    }
+    set("HC_TERMINAL_SOCKET")
 }
 
 /// Where programs are found, and how connections are run.
@@ -217,6 +231,27 @@ mod tests {
         assert_eq!(l.argv(), ["/opt/hc", "connect", "--session", "scratch"]);
         assert!(!l.env.iter().any(|(k, _)| k == "HC_SOCKET"));
         assert!(matches!(local(&Target::new("x", " "), &env()), Err(Error::Config(_))));
+    }
+
+    fn vars<'a>(set: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| set.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn an_explicit_hc_socket_beats_the_terminal_socket() {
+        let set = [("HC_TERMINAL_SOCKET", "/home/u/.local/state/herdr-core/default/default.sock"), ("HC_SOCKET", "/tmp/bg-x/hc.sock")];
+        assert_eq!(terminal_core(vars(&set)), None);
+        assert_eq!(terminal_core(vars(&set[1..])), None);
+    }
+
+    #[test]
+    fn inside_a_terminal_its_core_is_reached() {
+        // What hc sets in a terminal: HC_TERMINAL_SOCKET, and no HC_SOCKET.
+        let sock = "/home/u/.local/state/herdr-core/default/default.sock";
+        assert_eq!(terminal_core(vars(&[("HC_TERMINAL_SOCKET", sock)])).as_deref(), Some(sock));
+        assert_eq!(terminal_core(vars(&[("HC_TERMINAL_SOCKET", sock), ("HC_SOCKET", "")])).as_deref(), Some(sock));
+        assert_eq!(terminal_core(vars(&[("HC_TERMINAL_SOCKET", "")])), None);
+        assert_eq!(terminal_core(vars(&[])), None);
     }
 
     #[test]

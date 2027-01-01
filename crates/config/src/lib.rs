@@ -5,6 +5,7 @@
 //! it in the status bar, `bgr config check` prints it) and its default used.
 //! `bgr config default` prints a commented starting point ([`template`]).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use kdl::{KdlDocument, KdlNode, KdlValue};
@@ -330,11 +331,17 @@ agent "claude"
 /// `$BG_CONFIG`, else `$XDG_CONFIG_HOME/battleground/config.kdl`, else
 /// `~/.config/battleground/config.kdl`.
 pub fn path() -> PathBuf {
-    if let Some(p) = std::env::var_os("BG_CONFIG") {
+    path_from(|k| std::env::var_os(k))
+}
+
+/// [`path`], reading the environment through `var`: the app's screenshot
+/// guard (`src/isolation.rs`) checks where the config would come from.
+pub fn path_from(var: impl Fn(&str) -> Option<OsString>) -> PathBuf {
+    if let Some(p) = var("BG_CONFIG") {
         return p.into();
     }
-    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".config")
+    let base = var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        var("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(".config")
     });
     base.join("battleground/config.kdl")
 }

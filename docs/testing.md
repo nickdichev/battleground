@@ -154,7 +154,7 @@ computer.
 | No automation | No CI, no flake check |
 | A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
-| Six copies of the isolation recipe | They already differ in which variables they remove |
+| Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
 | The app | Key routing, drag and drop, the minimap, quit-after-writes, reconnect, how state becomes nodes |
 | Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
 | Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |

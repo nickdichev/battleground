@@ -49,19 +49,25 @@ enter that worktree's own devenv shell instead.
 
 **Never let a run reach the user's real herdr-core.** Agents run inside the
 user's herdr terminals, so `HC_TERMINAL_SOCKET` is inherited and wins over
-`HC_SESSION`. Before running the app, `bgr` or an `hc` core from a worktree:
+`HC_SESSION` (only an `HC_SOCKET` you set wins over it). Before running the
+app, `bgr` or an `hc` core from a worktree:
 
-- `unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET`
+- `unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE HC_SOCKET BG_CONFIG BG_HOSTS`
+  (a `BG_CONFIG` beats `XDG_CONFIG_HOME`, and the hosts in a real config or
+  in `BG_HOSTS` are machines the core would reach)
 - point `XDG_STATE_HOME` and `XDG_CONFIG_HOME` at a temp dir (with an empty
-  `battleground/config.kdl`) and set a unique `HC_SESSION`, as
-  `Core::isolate` in `crates/cli/tests/cli.rs` does
+  `battleground/config.kdl`), set `HC_SOCKET` to `hc.sock` in it and a unique
+  `HC_SESSION`, as `Core::isolate` in `crates/cli/tests/cli.rs` does
 - start the isolated core first and check its socket is under the temp dir
 - `hc server stop` with the same environment when done
 
 Parallel worktrees each need their own temp dir and `HC_SESSION`.
 
-Screenshots: `BG_SHOT_DIR=out BG_SHOT_SCENE=<scene> cargo run --features screenshot`
-(scenes are `scene_step` in `src/canvas.rs`), with the isolation above.
+Screenshots: `just shot <scene>` from the worktree, in the dev shell above
+(scenes are `scene_step` in `src/canvas.rs`). It makes its own temp dir,
+`HC_SESSION` and core, saves to `target/shots`, and stops the core when the
+scene ends or fails, so parallel worktrees don't collide. A screenshot build
+started without isolation refuses to run (`src/isolation.rs`).
 
 ## Remove
 
