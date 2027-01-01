@@ -73,10 +73,11 @@ impl std::error::Error for LaunchError {}
 /// Whether an agent is told to act on the mail its hooks hand over (the
 /// trust line; `--trust-mail`). **The one place its default is decided**: on
 /// for workers (spawned by another terminal), off otherwise (Nick,
-/// 2026-12-24; harness.md, "Open questions" 1). A system prompt of the
-/// user's own gets the line appended to it, as it does the note.
-pub fn trusts_mail(asked: bool, parent: Option<&Addr>) -> bool {
-    asked || parent.is_some()
+/// 2026-12-24; harness.md, "Open questions" 1). A worker given a system
+/// prompt of its own doesn't get the line by default (4.2 left mail trust as
+/// it was); an explicit `--trust-mail` appends it to theirs.
+pub fn trusts_mail(asked: bool, parent: Option<&Addr>, own_prompt: bool) -> bool {
+    asked || (parent.is_some() && !own_prompt)
 }
 
 /// One line for a worker's system prompt.
@@ -97,7 +98,8 @@ pub fn agent_spec(a: AgentLaunch) -> Result<(Spec, Option<String>), LaunchError>
     }
     let h = harness::for_argv(&a.argv);
     let local = a.machine.is_local();
-    let trust = trusts_mail(a.trust_mail, a.parent.as_ref());
+    let own_prompt = a.argv.iter().any(|x| x == "--append-system-prompt" || x.starts_with("--append-system-prompt="));
+    let trust = trusts_mail(a.trust_mail, a.parent.as_ref(), own_prompt);
     // A worker's note (Claude): who its parent is and how to tell it it's
     // done, on one line (a multi-line system prompt can't be resumed by OSC
     // 7577). The harness appends it, and the trust line, to a system prompt
@@ -172,9 +174,11 @@ mod tests {
     #[test]
     fn mail_trust_is_on_for_workers_only_unless_asked() {
         let parent = Addr::local("t3");
-        assert!(!trusts_mail(false, None), "off for an agent the user starts");
-        assert!(trusts_mail(false, Some(&parent)), "on for a worker");
-        assert!(trusts_mail(true, None));
+        assert!(!trusts_mail(false, None, false), "off for an agent the user starts");
+        assert!(trusts_mail(false, Some(&parent), false), "on for a worker");
+        assert!(!trusts_mail(false, Some(&parent), true), "a worker's own system prompt: off unless asked (4.2 left this as it was)");
+        assert!(trusts_mail(true, Some(&parent), true), "asked for: on, appended to theirs");
+        assert!(trusts_mail(true, None, false));
     }
 
     #[test]
@@ -229,9 +233,10 @@ mod tests {
     }
 
     /// 4.2: a worker with a system prompt and settings of its own gets the
-    /// note, the trust line and the hooks merged into them, through the one
-    /// shared path; what the resume record keeps is theirs plus the merged
-    /// prompt, never a merged copy of the settings.
+    /// note and the hooks merged into them, through the one shared path, and
+    /// no trust line (mail trust left as it was: review B3); what the resume
+    /// record keeps is theirs plus the merged prompt, never a merged copy of
+    /// the settings.
     #[test]
     fn a_launch_with_the_users_own_flags_merges_both_and_the_record_keeps_theirs() {
         let mut a = worker(false, ParentKind::Caller);
@@ -242,7 +247,7 @@ mod tests {
         let merged: serde_json::Value = serde_json::from_str(&argv[2]).unwrap();
         assert_eq!(merged["model"], "mine");
         assert!(merged["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap().contains("hook claude"));
-        assert!(argv[4].starts_with("be brief ") && argv[4].contains("started by terminal t3") && argv[4].ends_with(TRUST_LINE), "{}", argv[4]);
+        assert!(argv[4].starts_with("be brief ") && argv[4].contains("started by terminal t3") && !argv[4].contains(TRUST_LINE), "{}", argv[4]);
         assert_eq!(argv[4].matches("--append-system-prompt").count(), 0);
         assert_eq!(argv[5..], s(&["fix it", "--model", "opus"])[..]);
         assert_eq!(argv.iter().filter(|x| *x == "--settings" || *x == "--append-system-prompt").count(), 2, "{argv:?}");
@@ -250,5 +255,24 @@ mod tests {
         assert_eq!(saved[..2], s(&["--settings", "{\"model\":\"mine\"}"])[..], "their settings, as given");
         assert_eq!((saved[2].as_str(), saved[3].as_str()), ("--append-system-prompt", argv[4].as_str()));
         assert_eq!(saved[4..], s(&["--model", "opus"])[..]);
+    }
+
+    /// Review B3: the old default, pinned. A worker with its own
+    /// `--append-system-prompt` gets the note appended but not the trust
+    /// line; `--trust-mail` appends the line too (it used to be an error).
+    #[test]
+    fn a_worker_with_its_own_system_prompt_trusts_mail_only_when_asked() {
+        for form in [&["--append-system-prompt", "be brief"][..], &["--append-system-prompt=be brief"][..]] {
+            for asked in [false, true] {
+                let mut a = worker(false, ParentKind::Caller);
+                a.argv = std::iter::once("claude".to_string()).chain(form.iter().map(|x| x.to_string())).collect();
+                a.trust_mail = asked;
+                let (spec, _) = agent_spec(a).unwrap();
+                let i = spec.argv.iter().position(|x| x == "--append-system-prompt").unwrap();
+                let prompt = &spec.argv[i + 1];
+                assert!(prompt.starts_with("be brief ") && prompt.contains("started by terminal t3"), "{prompt}");
+                assert_eq!(prompt.contains(TRUST_LINE), asked, "{form:?} asked={asked}: {prompt}");
+            }
+        }
     }
 }

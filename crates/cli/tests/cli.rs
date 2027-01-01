@@ -1651,8 +1651,8 @@ fn a_hook_does_not_start_a_stopped_core() {
 }
 
 /// A worker (spawned from another terminal) is told to act on Battleground
-/// mail; an agent the user starts isn't, and a worker with a system prompt
-/// of its own gets the line appended to theirs.
+/// mail; an agent the user starts isn't, nor is a worker with a system prompt
+/// of its own unless `--trust-mail` asks (then the line is appended to theirs).
 #[test]
 fn a_worker_trusts_mail_by_default() {
     let hc = need_hc!();
@@ -1677,7 +1677,10 @@ fn a_worker_trusts_mail_by_default() {
     assert!(!users.contains(line), "{users}");
     let own = ["spawn", "--", stand_in, "--append-system-prompt", "mine"];
     let own = started_with(c.run_as(&orch, &own), &own);
-    assert!(own.contains("mine ") && own.contains(line), "{own}");
+    assert!(own.contains("mine") && !own.contains(line), "{own}");
+    let asked = ["spawn", "--trust-mail", "--", stand_in, "--append-system-prompt", "mine"];
+    let asked = started_with(c.run_as(&orch, &asked), &asked);
+    assert!(asked.contains("mine ") && asked.contains(line), "{asked}");
 }
 
 /// Strings from labels and documents are printed without control
