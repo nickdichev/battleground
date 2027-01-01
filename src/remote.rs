@@ -212,6 +212,19 @@ impl PtyBackend for HcPty {
 mod tests {
     use super::*;
     use battleground_config::Host;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Text from another machine (a host name, a reason) is printed only
+        /// through `clean`: nothing in it moves the cursor, recolors the
+        /// screen or reorders the text around it.
+        #[test]
+        fn clean_leaves_nothing_to_print_wrong(s in "\\PC{0,30}|[\\x00-\\x1f\\x7f-\\x9f\\u{200b}-\\u{200f}\\u{202a}-\\u{202e}\\u{2066}-\\u{2069}a-z ]{0,30}") {
+            let c = clean(&s);
+            prop_assert!(!c.chars().any(|ch| ch.is_control() || battleground_state::invisible(ch)));
+            prop_assert_eq!(clean(&c), c);
+        }
+    }
 
     #[test]
     fn config_hosts_become_hc_machines() {

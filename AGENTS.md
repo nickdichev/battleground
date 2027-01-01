@@ -87,6 +87,7 @@ pull request.
 | `docs/design/` | Design notes written as proposals; mostly built, partly drifted |
 | `docs/scan-2026-12-31.md`, `docs/plan.md` | Known bugs and risks, the decisions made on them, and the ordered plan |
 | `spikes/` | Experiments outside the workspace |
+| `fuzz/` | `cargo fuzz` targets for the frame readers; its own workspace, never built by `cargo build` or Nix (`docs/testing.md`) |
 
 ## How the system works, in six lines
 

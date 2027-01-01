@@ -237,6 +237,8 @@ mod error;
 mod events;
 mod fetch;
 mod frame;
+#[cfg(test)]
+mod proptests;
 mod sub;
 mod terminal;
 mod types;

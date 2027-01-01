@@ -98,6 +98,59 @@ isolates itself from the real core.
 The usual loop: unit tests, then the one integration file for the crate you
 changed, then everything before a pull request.
 
+## Property tests and fuzzing
+
+**Properties** (`proptest`, plan 5.3) sit beside the code in a `proptests.rs`
+module per crate (`crates/{config,hcclient,harness,source,state}/src/`), plus
+one in `crates/cli/src/out.rs` (`clean_text`) and one in `src/remote.rs`
+(`clean`). They are unit tests: they run in `cargo test --workspace --lib
+--bins` and in the flake's `test` check, in about 2 s in all (200-300 cases
+each). What they check:
+
+| Where | Rules |
+|---|---|
+| `hcclient` frames, `Addr`, `id_shaped` | Encode then read is the identity, however the bytes arrive; a cut frame is an error, a cut between frames a clean end; a huge length is refused; any bytes never panic; `parse` then `to_string` is the identity |
+| `source` frames and `NodeAddr` | Round trip; any text is a frame or a reason; a reserved prefix is never a source |
+| `harness` OSC 7577 | Encode then `decode` is the identity; a wrong token or a clock 61 s off is refused; **any single changed byte** is refused |
+| `state` labels, keys, ids | Every label round-trips; any text parses to an answer; any key writes back as it was read |
+| `state` documents | Any JSON parses, inside the documented limits and clamps |
+| `state` cleaners (and `remote::clean`, `out::clean_text`) | No control or invisible character comes out; cleaning twice is cleaning once |
+| `state` operations | Every operation applied to its own result changes nothing; a node operation touches only its node and keeps unknown fields; a move (put, drop, repeats, repair) never leaves a node in no region and ends with it in exactly one; a deleted region's nodes land in `home` |
+| `state` attention | Any world (parent loops included) gets a consistent answer; a declared need is counted; a terminal that is not live asks for nothing |
+| `config` | Any text parses; what Settings saves reads back equal; a number out of range does not get in |
+
+When a property fails, proptest prints the smallest input that fails and
+writes its seed to `proptest-regressions/<file>.txt` beside the crate's
+`src/`. Commit that file when the failure is real: it replays first on every
+run. Then follow the bug rule: add the minimal input to
+`docs/scan-2026-12-31.md`, and `#[ignore = "reason"]` the property only if it
+cannot pass without a fix. One is ignored now: scan bug 19 (`card.edit_item`
+is not safe to apply twice). To run more cases once:
+`PROPTEST_CASES=20000 cargo test -p battleground-state --lib proptests`.
+
+**Fuzz targets** (`fuzz/`, plan 5.3) are `cargo fuzz` targets for the byte
+readers: `hc_frame` (the framed stream from `hc connect`; it includes
+`crates/hcclient/src/frame.rs` by path, as that module is private),
+`source_frame` (a source's line) and `osc7577`. `fuzz/` is its own workspace
+(`[workspace]` in its `Cargo.toml`), so `cargo build`, `cargo test
+--workspace`, clippy and the Nix build never compile it, and no flake check
+runs it. It has its own `Cargo.lock`. To fuzz, with a nightly toolchain and
+`cargo install cargo-fuzz`:
+
+```sh
+cd fuzz
+cargo +nightly fuzz build                       # all targets
+cargo +nightly fuzz run hc_frame -- -max_total_time=60
+cargo +nightly fuzz run osc7577 -- -max_total_time=60
+```
+
+A crash is saved in `fuzz/artifacts/`; replay it with `cargo +nightly fuzz
+run <target> fuzz/artifacts/<target>/<file>`, shrink it with `cargo fuzz
+tmin`, and put the input in the scan document. Without nightly, `cd fuzz &&
+cargo build` checks that the targets compile (each is a plain binary that
+takes libFuzzer's flags, e.g. `target/debug/hc_frame -runs=20000`, with no
+coverage guidance).
+
 ## The flake checks
 
 `flake.nix` has a `checks` output: each check is a Nix build of its own,
@@ -366,7 +419,7 @@ computer.
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
-| Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
+| Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source line readers and `config::parse` have no fuzz target yet |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
 | Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
@@ -564,6 +617,8 @@ The owner decided against pixel goldens. `sgr_attributes` records that only
 bold and inverse reach the frame; item 3.4 changes it.)
 
 ### 6. Property tests and fuzzing for parsers and wire formats (one to two days)
+
+**Done (plan 5.3)**: see [Property tests and fuzzing](#property-tests-and-fuzzing) for what was built; the table below is the original sketch. Not built: a random *sequence* of different operations (the move protocol is modeled instead), and "a blocked terminal always holds typing" (that rule is in `State`, not in `attention.rs`).
 
 A property test generates many random inputs and checks a rule that must
 always hold. `proptest` is already in the dependency tree.

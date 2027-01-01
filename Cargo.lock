@@ -526,6 +526,7 @@ dependencies = [
  "insta",
  "libc",
  "libghostty-vt",
+ "proptest",
  "serde_json",
  "smallvec",
 ]
@@ -547,6 +548,7 @@ dependencies = [
  "clap",
  "futures-lite",
  "libc",
+ "proptest",
  "serde_json",
 ]
 
@@ -555,6 +557,7 @@ name = "battleground-config"
 version = "0.0.1"
 dependencies = [
  "kdl",
+ "proptest",
 ]
 
 [[package]]
@@ -565,6 +568,7 @@ dependencies = [
  "base64 0.22.1",
  "battleground-testkit",
  "libc",
+ "proptest",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -582,6 +586,7 @@ dependencies = [
  "event-listener",
  "futures-lite",
  "libc",
+ "proptest",
  "serde",
  "serde_json",
 ]
@@ -595,6 +600,7 @@ dependencies = [
  "battleground-config",
  "fastrand",
  "futures-lite",
+ "proptest",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",
@@ -616,6 +622,7 @@ dependencies = [
  "fastrand",
  "futures-lite",
  "libc",
+ "proptest",
  "serde",
  "serde_json",
 ]

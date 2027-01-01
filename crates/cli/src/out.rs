@@ -239,3 +239,28 @@ pub fn region_json(r: &RegionView, canvas: &Canvas) -> Value {
         "nodes": r.nodes.iter().map(node_json).collect::<Vec<_>>(),
     })
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// A mail body from another agent keeps its lines and tabs and
+        /// nothing else that acts on a terminal.
+        #[test]
+        fn clean_text_keeps_only_newline_and_tab_of_the_controls(s in "\\PC{0,30}|[\\x00-\\x1f\\x7f-\\x9f\\u{200b}-\\u{200f}\\u{202a}-\\u{202e}\\u{2066}-\\u{2069}a-z \\n\\t]{0,30}") {
+            let c = clean_text(&s);
+            prop_assert!(c.chars().all(|ch| (!ch.is_control() || ch == '\n' || ch == '\t') && !invisible(ch)));
+            prop_assert_eq!(clean_text(&c), c.clone());
+        }
+
+        /// `clean` is `clean_text` with the lines and tabs gone too.
+        #[test]
+        fn clean_is_clean_text_without_lines(s in "\\PC{0,30}|[a-z \\n\\t\\x1b]{0,30}") {
+            let one: String = clean_text(&s).chars().filter(|&c| c != '\n' && c != '\t').collect();
+            prop_assert_eq!(clean(&s), one);
+        }
+    }
+}
