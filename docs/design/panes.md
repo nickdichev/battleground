@@ -27,13 +27,13 @@ view is `model.rs`, `render.rs`, `input_mouse.rs` and `input_keys.rs`, and `canv
 | What | Where |
 |---|---|
 | `Split { dir, ratio, other, second_active, keyboard_second }`: one other pane, two booleans | `splits.rs:105`, held at `model.rs:400`; `pane_inactive` `model.rs:404` |
-| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `model.rs:769`, `hosts.rs:1306`, `projects.rs:226`, `sync.rs:311` |
+| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `model.rs:815`, `hosts.rs:1306`, `projects.rs:226`, `sync.rs:311` |
 | Loading: pane 1 from `bg-view`'s top level, then pane 2 from `split` | `apply_view` `hosts.rs:328`, `:359`; `apply_split_view` `splits.rs:399` |
 | Saving routes on "first or second": pane 1 to the top level, pane 2 to `split` | `hosts.rs:372`, `:387`, `:411`, `:421`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`; `save_split` marks pane 2 saved `splits.rs:388` |
 | Loops written as "first, then second" | `sync.rs:295-302` (regions), `sync.rs:358` (glides), `projects.rs:104-105` (project gone), `hosts.rs:458-459` (quit), `hosts.rs:1049-1051` (output needs a frame) |
 | Layout: two rectangles and one divider | `layout` `splits.rs:134`, `split_rects` `:228`, `divider_rect` `:239`, `drag_divider` `:348`, `render_divider` `:419`; a window too small: `MIN_SPLIT` `:28`, `clamp_ratio` `:156` |
 | Divider drags | `Drag::Divider` `model.rs:210`; in `input_mouse.rs`: move `:198-199`, release `:250`, `:383-385` (`save_split`) |
-| Drawing: the other pane, then this one; ids `split-1`/`split-2` | `render.rs:430-442`, the divider `:463`, the other pane's status line `:538` (`inactive_status` `splits.rs:448`), ids `render.rs:543` |
+| Drawing: the other pane, then this one; ids `split-1`/`split-2` | `render.rs:449-461`, the divider `:482`, the other pane's status line `:557` (`inactive_status` `splits.rs:448`), ids `render.rs:562` |
 | Mouse: "over the other split" | `over_other_split` `splits.rs:250`; `input_mouse.rs:11` (a click there: `activate_other_split` at `:21`), `:435`, `:472`; `transfer.rs:207` |
 | Keys ⌘D ⌘⇧D ⌘⇧W ⌘[ ⌘] | `hosts.rs:1712-1716`, `passes_board` `machines.rs:458` (they pass an open machine canvas), help `windows.rs:82` |
 | Opening, closing, moving the keyboard | `activate_other_split` `splits.rs:259`, `focus_split` `:278`, `open_split` `:288`, `close_split` `:312` |
