@@ -75,7 +75,7 @@ pull request.
 
 | Path | What |
 |---|---|
-| `src/` | The macOS app (package `battleground`): gpui view, libghostty-vt terminals. `src/canvas.rs` is the view; `src/canvas/*.rs` are its features |
+| `src/` | The macOS app (package `battleground`): gpui view, libghostty-vt terminals. `src/canvas.rs` lists the view's modules; `src/canvas/model.rs`, `render.rs`, `input_mouse.rs` and `input_keys.rs` are the view itself, and the other `src/canvas/*.rs` files are its features |
 | `crates/cli` | `bgr` |
 | `crates/state` | Regions, layout, cards, mail and attention as herdr-core documents and labels |
 | `crates/hcclient` | The typed client for herdr-core |

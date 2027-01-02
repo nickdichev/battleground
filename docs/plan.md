@@ -176,7 +176,7 @@ After 5.6 and 5.7, so the harness protects each step.
 | # | Item | Notes |
 |---|---|---|
 | 6.1 | A test that fails when `PaneState` and `swap_pane` disagree | **Done**: `swap_pane` takes `PaneState` apart with every field named, so a new field is a compile error until swapped; `swap_pane_exchanges_every_pane_field` (`src/canvas/tests/panes.rs`) checks the pairs |
-| 6.2 | Split `src/canvas.rs` | `model.rs`, `render.rs`, `input_mouse.rs`, `input_keys.rs`; scenes are already out after 5.7. No behavior change |
+| 6.2 | Split `src/canvas.rs` | **Done.** `model.rs`, `render.rs`, `input_mouse.rs`, `input_keys.rs`; scenes are already out after 5.7. No behavior change. The four files are in `src/canvas/`; `canvas.rs` keeps the module list and imports |
 | 6.3 | Split `src/canvas/hosts.rs` and `crates/cli/src/main.rs` | Connection and events, attach and output, creation, keys; one module per `bgr` command group with a method saying which start a command needs. The `bgr` half is done (`Cmd::start`, one module per command group); `hosts.rs` is not |
 | 6.4 | A real `PaneState` | The owner answered (agent-desk, 2027-01-02): more than two panes are likely, so it is designed for N: [design/panes.md](design/panes.md) (the pane in hand plus a list, pane ids, a split tree; six steps, the UI still opens two until the owner picks the keys). Was: `CanvasView` holds two panes and functions take a pane. Depends on whether more than two panes are likely |
 | 6.5 | The watch loop | Read documents concurrently, read mailboxes lazily, time-box `list_all`; drop the cache when a machine's core id changes; timeouts on the start-up calls |

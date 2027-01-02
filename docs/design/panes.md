@@ -1,7 +1,7 @@
 # Panes: from two swapped splits to N panes
 
 > A proposal for plan item 6.4 ([plan.md](../plan.md), phase 6), 2027-01-02, line numbers as on
-> `main` at `83b471e`. Docs only. The owner answered on agent-desk: **more than two panes are
+> `main` at `83b471e`, except the ones into the old `src/canvas.rs`, which follow the 6.2 split. Docs only. The owner answered on agent-desk: **more than two panes are
 > likely**, so this is designed for N. Items 6.2 and 6.3 move the code of `src/canvas.rs` and
 > `src/canvas/hosts.rs` into `model.rs`, `render.rs`, `input_*.rs` and four hosts files first.
 
@@ -21,20 +21,20 @@ act on a given pane, `on_pane(second, f)` (`splits.rs:212`) swaps, runs `f`, swa
 per-pane field must go in `CanvasView`, `PaneState` and `swap_pane`, and forgetting one puts state
 in the wrong pane (scan R6: six such fixes in two days).
 
-**Every place that assumes exactly two** (files are in `src/canvas/`, except `canvas.rs`, which is
-`src/canvas.rs`):
+**Every place that assumes exactly two** (files are in `src/canvas/`; after 6.2 the
+view is `model.rs`, `render.rs`, `input_mouse.rs` and `input_keys.rs`, and `canvas.rs` is the module list):
 
 | What | Where |
 |---|---|
-| `Split { dir, ratio, other, second_active, keyboard_second }`: one other pane, two booleans | `splits.rs:105`, held at `canvas.rs:463`; `pane_inactive` `canvas.rs:467` |
-| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `canvas.rs:851`, `hosts.rs:1306`, `projects.rs:226`, `sync.rs:311` |
+| `Split { dir, ratio, other, second_active, keyboard_second }`: one other pane, two booleans | `splits.rs:105`, held at `model.rs:400`; `pane_inactive` `model.rs:404` |
+| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `model.rs:769`, `hosts.rs:1306`, `projects.rs:226`, `sync.rs:311` |
 | Loading: pane 1 from `bg-view`'s top level, then pane 2 from `split` | `apply_view` `hosts.rs:328`, `:359`; `apply_split_view` `splits.rs:399` |
 | Saving routes on "first or second": pane 1 to the top level, pane 2 to `split` | `hosts.rs:372`, `:387`, `:411`, `:421`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`; `save_split` marks pane 2 saved `splits.rs:388` |
 | Loops written as "first, then second" | `sync.rs:295-302` (regions), `sync.rs:358` (glides), `projects.rs:104-105` (project gone), `hosts.rs:458-459` (quit), `hosts.rs:1049-1051` (output needs a frame) |
 | Layout: two rectangles and one divider | `layout` `splits.rs:134`, `split_rects` `:228`, `divider_rect` `:239`, `drag_divider` `:348`, `render_divider` `:419`; a window too small: `MIN_SPLIT` `:28`, `clamp_ratio` `:156` |
-| Divider drags | `Drag::Divider` `canvas.rs:273`; move `:1125-1126`, release `:1177`, `:1310-1312` (`save_split`) |
-| Drawing: the other pane, then this one; ids `split-1`/`split-2` | `canvas.rs:2134-2146`, the divider `:2167`, the other pane's status line `:2242` (`inactive_status` `splits.rs:448`), ids `canvas.rs:2247` |
-| Mouse: "over the other split" | `over_other_split` `splits.rs:250`; `canvas.rs:938` (a click there: `activate_other_split` at `:948`), `:1362`, `:1399`; `transfer.rs:207` |
+| Divider drags | `Drag::Divider` `model.rs:210`; in `input_mouse.rs`: move `:198-199`, release `:250`, `:383-385` (`save_split`) |
+| Drawing: the other pane, then this one; ids `split-1`/`split-2` | `render.rs:430-442`, the divider `:463`, the other pane's status line `:538` (`inactive_status` `splits.rs:448`), ids `render.rs:543` |
+| Mouse: "over the other split" | `over_other_split` `splits.rs:250`; `input_mouse.rs:11` (a click there: `activate_other_split` at `:21`), `:435`, `:472`; `transfer.rs:207` |
 | Keys ⌘D ⌘⇧D ⌘⇧W ⌘[ ⌘] | `hosts.rs:1712-1716`, `passes_board` `machines.rs:458` (they pass an open machine canvas), help `windows.rs:82` |
 | Opening, closing, moving the keyboard | `activate_other_split` `splits.rs:259`, `focus_split` `:278`, `open_split` `:288`, `close_split` `:312` |
 | Palette: "Go to the other split" | `palette.rs:100`, `palette.rs:559-564` (no side or node menu rows) |
@@ -121,7 +121,7 @@ today's `split`, so nothing is migrated.
 **An older app erases panes 3 and up.** It shows panes 1 and 2, but its `split_json`
 (`src/canvas/splits.rs:361-375`) builds `split` fresh from its seven keys for every write of
 `split`. `save_split` (`splits.rs:377`) writes one on any move of the keyboard to the other pane
-(⌘[, ⌘], a click or a drop there, `splits.rs:274`), a divider drag (`canvas.rs:1312`), ⌘D/⌘⇧D
+(⌘[, ⌘], a click or a drop there, `splits.rs:274`), a divider drag (`input_mouse.rs:385`), ⌘D/⌘⇧D
 turning the split (`splits.rs:295`) and ⌘⇧W (`:337`); from pane 2 only, on a camera save
 (`hosts.rs:388`), ⌘\ or the palette's sidebar and minimap toggles (`save_prefs`, `hosts.rs:422`)
 and a project switch (`projects.rs:291`). Quit writes one only if pane 2's camera moved
