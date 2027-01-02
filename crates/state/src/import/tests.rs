@@ -1,0 +1,514 @@
+//! The import's tests: a real-sized scene of today's documents reads the
+//! same from the canvas document as from them (parity), importing twice
+//! changes nothing, a core read later is imported then, what the
+//! documents no longer hold goes, and when the read switch falls back.
+
+use super::*;
+use crate::canvas::{Access, Canvas, Why, build};
+use crate::keys::{Cores, RegionKey, test_machine};
+use battleground_hcclient::{Addr, Compat, Link, TerminalInfo};
+use serde_json::json;
+
+const L: &str = "11111111111111111111111111111111";
+const B: &str = "22222222222222222222222222222222";
+
+fn cores() -> Cores {
+    Cores::new(L, [test_machine("box", B)])
+}
+
+fn boxm() -> Machine {
+    Machine::named("box")
+}
+
+fn term(addr: Addr) -> TerminalInfo {
+    TerminalInfo {
+        addr,
+        name: None,
+        labels: BTreeMap::from([("bg".to_string(), "1".to_string())]),
+        argv: vec![],
+        cwd: String::new(),
+        state: "live".into(),
+        cols: 80,
+        rows: 24,
+        pid: Some(1),
+        title: String::new(),
+        status: None,
+        status_ms: None,
+        foreground: None,
+        exit_code: None,
+        signal: None,
+        reason: None,
+        keep: false,
+        created_ms: 0,
+        finished_ms: None,
+        parent: None,
+        die_with_parent: false,
+        turn: 0,
+        reported: false,
+        raw: Value::Null,
+    }
+}
+
+fn src(m: Machine, id: &str, version: u64, ms: u64, value: Value) -> RegionSrc {
+    RegionSrc { key: RegionKey::new(m, id), version, value, ms }
+}
+
+fn region(name: &str, meta: Value, rect: Option<(f64, f64, f64, f64)>, nodes: Value) -> Value {
+    let mut v = json!({"bg": "region", "v": 1, "name": name, "meta": meta, "nodes": nodes, "created": {"ms": 5, "by": "t9", "op": "op1"}});
+    if let Some((x, y, w, h)) = rect {
+        v["rect"] = json!({"x": x, "y": y, "w": w, "h": h});
+    }
+    v
+}
+
+fn lt(id: &str) -> String {
+    format!("t/{L}/{id}")
+}
+
+fn bt(id: &str) -> String {
+    format!("t/{B}/{id}")
+}
+
+/// Today's documents on this computer and on box: projects (one of them a
+/// name box has too), workspaces in a project by id and by name, one in a
+/// project that isn't there, one of another kind; terminals, cards (one
+/// gone), a source's widget with its pins, a source's node on box, an
+/// unknown kind; layout fields; a node with entries on both cores (near
+/// beats a newer far one; among near ones the newer); box's terminal in
+/// this computer's `home`; a `home` with a color; box's empty `home`.
+fn scene() -> Vec<RegionSrc> {
+    let home = json!({"bg": "region", "v": 1, "color": "#112233", "meta": {"note": "x"}, "nodes": {
+        lt("t2"): {"x": 1, "y": 2, "placed": 3},
+        bt("t9"): {"x": 5, "y": 5, "placed": 6},
+        lt("t4"): {"x": 3, "y": 3, "placed": 4},
+        "unit/1": {"x": 7, "y": 8, "label": "u"},
+    }});
+    let alpha = region(
+        "alpha",
+        json!({"kind": "project"}),
+        Some((0.0, 0.0, 1.0, 1.0)),
+        json!({
+            lt("t1"): {"x": 5, "y": 6, "placed": 10, "cols": 90, "rows": 30, "font": 13.5, "label": "one"},
+            "s/portal/widget/w1": {"x": 40, "y": 60, "placed": 5, "w": 900, "h": 400, "filter": "red", "label": "widget · portal",
+                "items": {"agent/x": {"x": 1, "y": 2, "at": 3}, "agent/y": {"x": 4.5, "y": -2, "at": 9}}},
+        }),
+    );
+    let mut alpha = alpha;
+    alpha["color"] = json!("#aabbcc");
+    let in_alpha = region(
+        "in alpha",
+        json!({"project": "pppppppp"}),
+        Some((100.0, 100.0, 500.0, 400.0)),
+        json!({
+            lt("t3"): {"x": 5, "y": 6, "placed": 7, "min": true, "min_workers": false, "lock_workers": true},
+            format!("c/{L}/1"): {"x": 1, "y": 1, "placed": 2},
+            format!("c/{L}/9"): {"x": 1, "y": 1, "placed": 2},
+            bt("t3"): {"x": 9, "y": 9, "placed": 50},
+        }),
+    );
+    let notes = region("notes", json!({"kind": "notes"}), None, json!({}));
+    let by_name = region(
+        "by name",
+        json!({"project": "alpha"}),
+        Some((0.0, 0.0, 300.0, 300.0)),
+        json!({
+            bt("t3"): {"x": 1, "y": 1, "placed": 60},
+            lt("t4"): {"x": 2, "y": 2, "placed": 99},
+        }),
+    );
+    let dangling = region("dangling", json!({"project": "gone1234"}), Some((2000.0, 0.0, 300.0, 300.0)), json!({"s/beads/issue/7": {"x": 2, "y": 3, "placed": 4}}));
+    let alpha2 = region("alpha", json!({"kind": "project"}), Some((0.0, 0.0, 1.0, 1.0)), json!({}));
+    vec![
+        src(Machine::Local, "home", 3, 0, home),
+        src(Machine::Local, "pppppppp", 1, 1, alpha),
+        src(Machine::Local, "aaaaaaaa", 4, 2, in_alpha),
+        src(Machine::Local, "bbbbbbbb", 1, 3, notes),
+        src(boxm(), "home", 2, 0, json!({"bg": "region", "v": 1, "nodes": {}})),
+        src(boxm(), "cccccccc", 7, 4, by_name),
+        src(boxm(), "dddddddd", 1, 5, dangling),
+        src(boxm(), "eeeeeeee", 1, 6, alpha2),
+    ]
+}
+
+fn terms() -> Vec<TerminalInfo> {
+    let mut ts: Vec<TerminalInfo> = ["t1", "t2", "t3", "t4", "t5"].iter().map(|t| term(Addr::local(*t))).collect();
+    ts.extend(["t3", "t9"].iter().map(|t| term(Addr::on(boxm(), *t))));
+    ts
+}
+
+fn cards() -> BTreeMap<Machine, Vec<CardData>> {
+    BTreeMap::from([(Machine::Local, doc::cards(&json!({"cards": {"1": {"text": "a"}, "2": {"text": "b", "pin": {"t": "t7", "dx": 1, "dy": 1}}}})))])
+}
+
+/// What `old` says was read: each machine's index (version 1) and regions.
+fn docs_of(srcs: &[RegionSrc]) -> BTreeMap<Machine, Docs> {
+    let mut out: BTreeMap<Machine, Docs> = BTreeMap::new();
+    for s in srcs {
+        let d = out.entry(s.key.machine.clone()).or_insert_with(|| Docs { versions: BTreeMap::from([(keys::INDEX.to_string(), 1)]), usable: true });
+        d.versions.insert(s.key.doc(), s.version);
+        d.usable &= matches!(doc::envelope(Kind::Region, &s.value), Envelope::Ok | Envelope::Absent);
+    }
+    out
+}
+
+fn copy(core: &str) -> LoroDoc {
+    let d = LoroDoc::new();
+    d.set_peer_id(syncstore::peer_of(core).unwrap()).unwrap();
+    d
+}
+
+fn import(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) {
+    let snap = Snapshot { cores: c.clone(), regions: srcs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    apply(d, &snap, &docs_of(srcs)).expect("imports");
+}
+
+/// The canvas from the documents, and from the canvas document `d` when
+/// the read switch would use it.
+fn both(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) -> (Canvas, Option<Canvas>) {
+    let (ts, cs) = (terms(), cards());
+    let snap = Snapshot { cores: c.clone(), regions: srcs.iter().collect(), terminals: ts.iter().collect(), cards: cs };
+    let m = sm::read(d);
+    let new = fresh(&m, &snap, &docs_of(srcs)).map(|only| sm::view(&m, &snap, Some(&only)));
+    (build(&snap), new)
+}
+
+fn same(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) -> Canvas {
+    let (old, new) = both(d, c, srcs);
+    let new = new.expect("the read switch uses the canvas document");
+    assert_eq!(new, old);
+    new
+}
+
+fn key(m: Machine, id: &str) -> RegionKey {
+    RegionKey::new(m, id)
+}
+
+#[test]
+fn a_real_scene_reads_the_same_from_the_canvas_document() {
+    let srcs = scene();
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    let c = same(&d, &cores(), &srcs);
+    // What the scene is there for, so a mistake in both isn't missed.
+    assert_eq!(c.regions.len(), 8);
+    let node = |k: &str| c.node(&NodeRef::parse(k)).unwrap_or_else(|| panic!("{k} shown"));
+    assert_eq!(node(&lt("t4")).region, Some(RegionKey::home(Machine::Local)), "near beats a newer far entry");
+    assert_eq!(node(&bt("t3")).region, Some(key(boxm(), "cccccccc")), "among near ones the newer");
+    assert_eq!(node(&bt("t9")).region, Some(RegionKey::home(Machine::Local)), "in this computer's home");
+    assert_eq!(node("s/portal/widget/w1").layout.items.len(), 2);
+    assert_eq!(c.region(&RegionKey::home(Machine::Local)).unwrap().color.as_deref(), Some("#112233"));
+    assert!(c.region(&RegionKey::home(boxm())).unwrap().nodes.is_empty(), "box's empty home is shown");
+    assert_eq!(c.region(&key(Machine::Local, "bbbbbbbb")).unwrap().meta.get("kind").map(String::as_str), Some("notes"));
+    // (c) Two projects named alpha: a workspace naming it is on the Inbox, as today.
+    assert_eq!(c.project_of(&key(boxm(), "cccccccc")), None);
+    assert_eq!(c.project_of(&key(Machine::Local, "aaaaaaaa")), Some(key(Machine::Local, "pppppppp")));
+
+    // Box unreachable, or too old: dimmed the same way.
+    for link in [Link::Unreachable { since_ms: None, why: None }, Link::Silent { for_ms: 6000 }] {
+        let mut b = test_machine("box", B);
+        b.link = link;
+        let c = same(&d, &Cores::new(L, [b]), &srcs);
+        assert!(matches!(c.region(&key(boxm(), "cccccccc")).unwrap().access, Access::Dimmed(Why::Unreachable { .. })));
+    }
+    let mut b = test_machine("box", B);
+    b.compat = Compat::Unknown;
+    same(&d, &Cores::new(L, [b]), &srcs);
+}
+
+#[test]
+fn importing_twice_changes_nothing() {
+    let srcs = scene();
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    let (vv, value) = (d.oplog_vv(), d.get_deep_value());
+    import(&d, &cores(), &srcs);
+    assert_eq!(d.oplog_vv(), vv, "nothing recorded");
+    assert_eq!(d.get_deep_value(), value);
+    // From a reload too.
+    let again = copy(L);
+    again.import(&d.export(loro::ExportMode::Snapshot).unwrap()).unwrap();
+    import(&again, &cores(), &srcs);
+    assert_eq!(again.oplog_vv(), vv);
+}
+
+/// Box offline when the app started (not read): this computer's documents
+/// are imported, and the canvas reads the same without box; box is
+/// imported once read, and then box's regions and moves show.
+#[test]
+fn a_core_read_later_is_imported_then() {
+    let all = scene();
+    let mine: Vec<RegionSrc> = all.iter().filter(|s| s.key.machine.is_local()).cloned().collect();
+    let mut down = test_machine("box", B);
+    down.link = Link::Unreachable { since_ms: None, why: None };
+    let offline = Cores::new(L, [down]);
+    let d = copy(L);
+    import(&d, &offline, &mine);
+    let c = same(&d, &offline, &mine);
+    assert!(c.regions.iter().all(|r| r.key.machine.is_local()));
+    assert!(!sm::read(&d).imported.contains_key(B));
+
+    let snap = Snapshot { cores: cores(), regions: all.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    assert!(!current(&sm::read(&d), &snap, &docs_of(&all)), "box read: something to import");
+    assert_eq!(both(&d, &cores(), &all).1, None, "until then, the old documents are read");
+    import(&d, &cores(), &all);
+    assert!(current(&sm::read(&d), &snap, &docs_of(&all)));
+    let c = same(&d, &cores(), &all);
+    assert_eq!(c.node(&NodeRef::parse(&bt("t3"))).unwrap().region, Some(key(boxm(), "cccccccc")), "box's newer entry now wins");
+}
+
+/// A node taken out of a region, a region deleted (its document `null`
+/// while still listed), one no longer listed: the canvas document says so
+/// after the next import. What a core not read placed stays.
+#[test]
+fn what_the_documents_no_longer_hold_goes() {
+    let mut srcs = scene();
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    // t3 out of "in alpha"; "notes" unlisted; box's "by name" deleted.
+    srcs[2].value["nodes"].as_object_mut().unwrap().remove(&lt("t3"));
+    srcs[2].version += 1;
+    srcs.remove(3);
+    let by_name = srcs.iter_mut().find(|s| s.key.id == "cccccccc").unwrap();
+    by_name.value = Value::Null;
+    by_name.version += 1;
+    import(&d, &cores(), &srcs);
+    let c = same(&d, &cores(), &srcs);
+    assert_eq!(c.node(&NodeRef::parse(&lt("t3"))).unwrap().region, None, "unplaced");
+    assert_eq!(c.node(&NodeRef::parse(&bt("t3"))).unwrap().region, Some(key(Machine::Local, "aaaaaaaa")), "its other entry shows it");
+    let m = sm::read(&d);
+    assert!(m.regions["cccccccc"].deleted, "a document read null is a deletion");
+    assert!(m.regions["bbbbbbbb"].live(), "one no longer listed stays, unshown");
+
+    // Box not read this time: what its documents placed stays.
+    let mine: Vec<RegionSrc> = srcs.iter().filter(|s| s.key.machine.is_local()).cloned().collect();
+    import(&d, &cores(), &mine);
+    let m = sm::read(&d);
+    assert_eq!(m.place[&bt("t3")].as_ref().and_then(|p| p.r.as_deref()), Some("aaaaaaaa"));
+    assert!(m.place.contains_key("s/beads/issue/7"), "placed in box's region");
+    same(&d, &cores(), &mine);
+}
+
+#[test]
+fn the_switch_falls_back_to_the_old_documents() {
+    let srcs = scene();
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    let (ts, cs) = (terms(), cards());
+    let snap = Snapshot { cores: cores(), regions: srcs.iter().collect(), terminals: ts.iter().collect(), cards: cs };
+    let m = sm::read(&d);
+    assert!(fresh(&m, &snap, &docs_of(&srcs)).is_some());
+    // A document changed since the import.
+    let mut newer = docs_of(&srcs);
+    newer.get_mut(&boxm()).unwrap().versions.insert(keys::INDEX.into(), 2);
+    assert!(fresh(&m, &snap, &newer).is_none());
+    // One of a newer schema.
+    let mut v7 = srcs.clone();
+    v7[1].value["v"] = json!(7);
+    assert!(fresh(&m, &snap, &docs_of(&v7)).is_none());
+    // Box's core id isn't unique any more.
+    let dup = Cores::new(L, [test_machine("box", B), test_machine("box2", B)]);
+    assert!(fresh(&m, &Snapshot { cores: dup, ..snap.clone() }, &docs_of(&srcs)).is_none());
+    // Imported by another core: its rank may differ when a node has
+    // entries on two cores (t3, t4 here)...
+    let there = Cores::new(B, [test_machine("mac", L)]);
+    let theirs: Vec<RegionSrc> = srcs
+        .iter()
+        .map(|s| RegionSrc { key: RegionKey::new(if s.key.machine.is_local() { Machine::named("mac") } else { Machine::Local }, s.key.id.clone()), ..s.clone() })
+        .collect();
+    let on_box = Snapshot { cores: there.clone(), regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    assert!(fresh(&m, &on_box, &docs_of(&theirs)).is_none());
+    // ...and is used when none has.
+    let single: Vec<RegionSrc> = scene().into_iter().filter(|s| s.key.id != "cccccccc").collect();
+    let d2 = copy(L);
+    import(&d2, &cores(), &single);
+    let theirs: Vec<RegionSrc> = single
+        .iter()
+        .map(|s| RegionSrc { key: RegionKey::new(if s.key.machine.is_local() { Machine::named("mac") } else { Machine::Local }, s.key.id.clone()), ..s.clone() })
+        .collect();
+    let on_box = Snapshot { cores: there, regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    let m2 = sm::read(&d2);
+    let only = fresh(&m2, &on_box, &docs_of(&theirs)).expect("no node on two cores");
+    assert_eq!(sm::view(&m2, &on_box, Some(&only)), build(&on_box));
+}
+
+/// A region id two cores both have, or a region whose kind changed, can't
+/// be imported: the record says so and the old documents are read.
+#[test]
+fn what_cant_be_imported_is_left_to_the_old_documents() {
+    let mut srcs = scene();
+    srcs.push(src(boxm(), "aaaaaaaa", 1, 9, region("clash", json!({}), Some((0.0, 0.0, 10.0, 10.0)), json!({}))));
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    let m = sm::read(&d);
+    assert!(m.imported[B].partial && !m.imported[L].partial);
+    assert_eq!(m.regions["aaaaaaaa"].name, "in alpha", "the first core's stays");
+    assert_eq!(both(&d, &cores(), &srcs).1, None);
+
+    let mut srcs = scene();
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    srcs[3].value["meta"] = json!({"kind": "project"});
+    srcs[3].version += 1;
+    import(&d, &cores(), &srcs);
+    assert!(sm::read(&d).imported[L].partial);
+    assert_eq!(both(&d, &cores(), &srcs).1, None);
+}
+
+/// (d) A project whose frame isn't at the origin: its nodes are made
+/// absolute, and show where they did; the project's own frame is still
+/// listed as it was (`region list`), and not used to place.
+#[test]
+fn a_projects_frame_is_made_absolute() {
+    let p = region("alpha", json!({"kind": "project"}), Some((100.0, 50.0, 10.0, 10.0)), json!({lt("t1"): {"x": 5, "y": 6, "placed": 1}}));
+    let srcs = vec![src(Machine::Local, "pppppppp", 1, 1, p)];
+    let d = copy(L);
+    import(&d, &cores(), &srcs);
+    assert_eq!(sm::read(&d).place[&lt("t1")].as_ref().and_then(|p| p.pos), Some((105.0, 56.0)));
+    let (old, new) = both(&d, &cores(), &srcs);
+    let new = new.unwrap();
+    assert_eq!(new.node(&NodeRef::parse(&lt("t1"))).unwrap().pos, Some((105.0, 56.0)));
+    assert_eq!(new, old);
+}
+
+/// (f) What a relay round costs with a real-sized imported canvas: 20
+/// projects, 100 workspaces and 1,000 nodes (terminals with layout fields,
+/// widgets with pins) on two cores. `cargo test -p battleground-state
+/// --release --lib relay_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn relay_cost_of_an_imported_canvas() {
+    use std::time::Instant;
+    // Core ids whose halves differ, so the two peer ids do.
+    const LA: &str = "0123456789abcdef0000000000000001";
+    const LB: &str = "fedcba98765432100000000000000002";
+    let cores2 = Cores::new(LA, [test_machine("box", LB)]);
+    let mut srcs = Vec::new();
+    let mut n = 0;
+    for (m, core) in [(Machine::Local, LA), (boxm(), LB)] {
+        for p in 0..10 {
+            let pid = format!("p{core:.1}{p:06}");
+            let mut nodes = serde_json::Map::new();
+            for i in 0..20 {
+                n += 1;
+                nodes.insert(
+                    format!("t/{core}/t{n}"),
+                    json!({"x": i * 10, "y": p * 7, "placed": 1_700_000_000_000u64 + n, "cols": 120, "rows": 40, "font": 13.0, "label": format!("worker {n} · box")}),
+                );
+            }
+            srcs.push(src(m.clone(), &pid, 3, p, region(&format!("project {p}"), json!({"kind": "project"}), Some((0.0, 0.0, 1.0, 1.0)), Value::Object(nodes))));
+            for w in 0..5 {
+                let mut nodes = serde_json::Map::new();
+                for i in 0..((1000 - 400) / 100) {
+                    n += 1;
+                    nodes.insert(
+                        format!("t/{core}/t{n}"),
+                        json!({"x": i * 10, "y": w * 7, "placed": 1_700_000_000_000u64 + n, "cols": 100, "rows": 30, "min": false, "label": format!("agent {n} · box")}),
+                    );
+                }
+                let items: serde_json::Map<String, Value> = (0..20).map(|k| (format!("agent/a{k}"), json!({"x": k, "y": k, "at": k}))).collect();
+                nodes.insert(format!("s/portal/widget/{core:.1}{p}{w}"), json!({"x": 0, "y": 0, "placed": 5, "w": 900, "h": 400, "filter": "red", "items": items}));
+                n += 1;
+                let id = format!("w{core:.1}{p:05}{w}");
+                srcs.push(src(
+                    m.clone(),
+                    &id,
+                    5,
+                    100 + p * 5 + w,
+                    region(&format!("ws {p}.{w}"), json!({"project": pid}), Some((w as f64 * 600.0, 0.0, 500.0, 400.0)), Value::Object(nodes)),
+                ));
+            }
+        }
+    }
+    let t = Instant::now();
+    let a = copy(LA);
+    import(&a, &cores2, &srcs);
+    let import_ms = t.elapsed().as_secs_f64() * 1e3;
+    let snap = a.export(loro::ExportMode::Snapshot).unwrap();
+    let env = |d: &LoroDoc, peer: u64| syncstore::envelope("bg-sync", &Value::Null, peer, &d.export(loro::ExportMode::Snapshot).unwrap()).unwrap();
+    let (pa, pb) = (syncstore::peer_of(LA).unwrap(), syncstore::peer_of(LB).unwrap());
+    let va = env(&a, pa);
+    // Box's copy: behind by one import (a layout change on every node of one workspace).
+    let b = copy(LB);
+    b.import(&snap).unwrap();
+    let mut moved = srcs.clone();
+    for (_, e) in moved[1].value["nodes"].as_object_mut().unwrap().iter_mut() {
+        e["cols"] = json!(80);
+    }
+    moved[1].version += 1;
+    import(&a, &cores2, &moved);
+    let va2 = env(&a, pa);
+    let vb = env(&b, pb);
+    let round = |inputs: &[(&str, u64, &Value)]| {
+        let ins: Vec<crate::relay::Input> = inputs.iter().map(|(w, p, v)| crate::relay::Input { what: (*w).into(), peer: *p, value: v }).collect();
+        let t = Instant::now();
+        let m = crate::relay::merge(&ins, &crate::relay::Rule::NEVER);
+        (t.elapsed().as_secs_f64() * 1e3, m)
+    };
+    let (same_ms, m) = round(&[("a", pa, &va), ("b", pb, &env(&b, pb))]);
+    assert!(m.copies.iter().all(|c| matches!(c, Ok(crate::relay::Fate::Has))), "{:?}", m.copies);
+    let (lacks_ms, m) = round(&[("a", pa, &va2), ("b", pb, &vb)]);
+    assert!(matches!(m.copies[1], Ok(crate::relay::Fate::Lacks)));
+    let (canvas_ms, nodes) = {
+        let t = Instant::now();
+        let d = syncstore::load("bg-sync", &va2, pa).unwrap();
+        let mm = sm::read(&d);
+        let c = sm::canvas(&mm, &Snapshot { cores: cores2.clone(), ..Snapshot::default() });
+        (t.elapsed().as_secs_f64() * 1e3, c.regions.iter().map(|r| r.nodes.len()).sum::<usize>())
+    };
+    let stored = serde_json::to_string(&va2).unwrap().len();
+    println!(
+        "S4 relay cost: {} regions, {} nodes; stored bg-sync {} KiB (snapshot {} KiB); import {:.1} ms; round, copies the same {:.1} ms; round, one copy lacking one import {:.1} ms (updates {} KiB); load+read+canvas {:.1} ms ({nodes} nodes drawn)",
+        srcs.len(),
+        n,
+        stored.div_ceil(1024),
+        snap.len().div_ceil(1024),
+        import_ms,
+        same_ms,
+        lacks_ms,
+        m.updates.len().div_ceil(1024),
+        canvas_ms,
+    );
+}
+
+fn home_with(nodes: Value) -> Value {
+    json!({"bg": "region", "v": 1, "nodes": nodes})
+}
+
+/// The review's repro: a node whose winner (by this computer's rank) is in
+/// a workspace box doesn't see, with a lower-ranked entry in box's `home`.
+/// Box reading the copy this computer imported must not read it unplaced:
+/// it reads the documents it has.
+#[test]
+fn a_copy_imported_elsewhere_is_not_read_when_its_winner_is_out_of_sight() {
+    let t5 = lt("t5");
+    let ws = region("w", json!({}), Some((0.0, 0.0, 500.0, 500.0)), json!({t5.clone(): {"x": 1, "y": 1, "placed": 30}}));
+    let box_home = home_with(json!({t5.clone(): {"x": 2, "y": 2, "placed": 20}}));
+    let on_mac = vec![src(Machine::Local, "wwwwwwww", 1, 1, ws), src(boxm(), "home", 1, 0, box_home.clone())];
+    let d = copy(L);
+    import(&d, &cores(), &on_mac);
+    let m = sm::read(&d);
+    // Box reads its own documents only, and the copy the Mac imported.
+    let theirs = vec![src(Machine::Local, "home", 1, 0, box_home)];
+    let box_cores = Cores::new(B, []);
+    let snap = Snapshot { cores: box_cores, regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    assert!(fresh(&m, &snap, &docs_of(&theirs)).is_none());
+    // The Mac itself, with every document, still reads the copy.
+    assert!(both(&d, &cores(), &on_mac).1.is_some());
+}
+
+/// A machine that leaves `cores` after the import: the node it won is in
+/// another entry's spot now, and the copy isn't read.
+#[test]
+fn a_machine_removed_after_the_import_falls_back() {
+    let t5 = bt("t5");
+    let mac_home = home_with(json!({t5.clone(): {"x": 1, "y": 1, "placed": 20}}));
+    let box_home = home_with(json!({t5.clone(): {"x": 2, "y": 2, "placed": 30}}));
+    let both_read = vec![src(Machine::Local, "home", 1, 0, mac_home.clone()), src(boxm(), "home", 1, 0, box_home)];
+    let d = copy(L);
+    import(&d, &cores(), &both_read);
+    assert!(both(&d, &cores(), &both_read).1.is_some());
+    let alone = vec![src(Machine::Local, "home", 1, 0, mac_home)];
+    let m = sm::read(&d);
+    let snap = Snapshot { cores: Cores::new(L, []), regions: alone.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    assert!(fresh(&m, &snap, &docs_of(&alone)).is_none());
+}

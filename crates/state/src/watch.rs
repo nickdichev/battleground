@@ -200,8 +200,9 @@ async fn load_machine(inner: &Inner, m: &Machine, tell: bool) {
         let _ = inner.read(m, keys::VIEW).await;
     }
     // The relay's copy: fresh, so a machine back is merged with what it
-    // did while away.
-    if inner.relay.is_some() {
+    // did while away. This core's: the canvas is read from it when it
+    // holds what the region documents hold (`import.rs`).
+    if inner.relay.is_some() || m.is_local() {
         let _ = inner.read(m, syncstore::NAME).await;
     }
     let ids: Vec<String> = inner.lock().terminals.keys().filter(|a| &a.machine == m).map(|a| a.id.clone()).collect();
@@ -293,11 +294,14 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
                 }
             }
             inner.emit(Change::Regions { machine: m.clone() });
+            // The app imports it again (`import.rs`).
+            inner.wake_relay();
             look_soon(inner);
         }
         Some(Kind::Region) => {
             let id = region_id(name);
             inner.emit(Change::Region { key: RegionKey::new(m.clone(), id) });
+            inner.wake_relay();
             look_soon(inner);
         }
         Some(Kind::Cards) => {
@@ -318,7 +322,13 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             let id = name.strip_prefix("bg-mail-").unwrap_or(name).to_string();
             mailbox(inner, m, &id, true, false).await;
         }
-        Some(Kind::Sync) => inner.wake_relay(),
+        Some(Kind::Sync) => {
+            inner.wake_relay();
+            // The canvas may be read from this core's copy now.
+            if m.is_local() {
+                inner.emit(Change::Regions { machine: Machine::Local });
+            }
+        }
         Some(Kind::View) if m.is_local() => {
             if let Some(c) = inner.cached(m, name) {
                 inner.emit(Change::View { value: c.value.clone() });

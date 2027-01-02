@@ -11,7 +11,7 @@ use battleground_hcclient::{self as hc, Addr, Client, Link, Machine, TerminalInf
 use serde_json::{Map, Value, json};
 
 use crate::attention::{self, Attention, Facts, Shown, Until, World};
-use crate::canvas::{self, Canvas, CardView, RegionSrc, RegionView, Snapshot};
+use crate::canvas::{self, Canvas, CardView, RegionView, Snapshot};
 use crate::doc::{self, Kind, Rect};
 use crate::engine::{Cached, Inner, Shared, now_ms, within};
 use crate::keys::{self, CardRef, Cores, NodeRef, RegionKey};
@@ -691,9 +691,19 @@ impl State {
 
     // ----- the canvas -----
 
-    /// One entry per node, from the documents read.
+    /// One entry per node, from the documents read (from this core's
+    /// `bg-sync` when it holds what the region documents read hold: the
+    /// same canvas).
     pub fn canvas(&self) -> Canvas {
         self.inner.canvas()
+    }
+
+    /// Test hook (S4's read switch): the canvas built from the region
+    /// documents read, and the one built from this core's `bg-sync` when
+    /// [`State::canvas`] reads it from there.
+    #[doc(hidden)]
+    pub fn canvas_both(&self) -> (Canvas, Option<Canvas>) {
+        self.inner.canvas_both()
     }
 
     /// Read every machine's regions and cards (`once` clients, before a
@@ -704,6 +714,8 @@ impl State {
             let _ = self.inner.load_regions(&m).await;
             let _ = self.inner.read(&m, keys::CARDS).await;
         }
+        // The canvas is read from it when it holds what those hold.
+        let _ = self.inner.read(&Machine::Local, syncstore::NAME).await;
     }
 
     /// The regions saved on `on` (home included), as the canvas shows them.
@@ -1521,31 +1533,31 @@ impl Inner {
         Ok(())
     }
 
-    /// The canvas from what was read.
+    /// The canvas from what was read: from this core's `bg-sync` when it
+    /// holds what the region documents read hold ([`crate::import`]), else
+    /// from those documents.
     pub(crate) fn canvas(&self) -> Canvas {
+        let model = crate::import::sync_model(self);
         let st = self.lock();
-        let mut srcs: Vec<RegionSrc> = Vec::new();
-        let mut machines: Vec<Machine> = vec![Machine::Local];
-        machines.extend(st.cores.machines().map(|m| Machine::Named(m.name.clone())));
-        let mut cards = BTreeMap::new();
-        for m in &machines {
-            let ix = st.docs.get(&(m.clone(), keys::INDEX.to_string()));
-            let listed: Vec<(String, u64)> = ix.map(|c| doc::index_entries(&c.value)).unwrap_or_default();
-            let mut ids: Vec<(String, u64)> = listed.into_iter().filter(|(id, _)| id != keys::HOME).collect();
-            ids.push((keys::HOME.to_string(), 0));
-            for (id, ms) in ids {
-                if let Some(c) = st.docs.get(&(m.clone(), keys::region_doc(&id))) {
-                    srcs.push(RegionSrc { key: RegionKey::new(m.clone(), id), version: c.version, value: c.value.clone(), ms });
-                }
-            }
-            if let Some(c) = st.docs.get(&(m.clone(), keys::CARDS.to_string()))
-                && doc::envelope(Kind::Cards, &c.value) != doc::Envelope::Unreadable
-            {
-                cards.insert(m.clone(), doc::cards(&c.value));
-            }
+        let old = crate::import::old(&st);
+        let snap = Snapshot { cores: st.cores.clone(), regions: old.srcs.iter().collect(), terminals: st.terminals.values().collect(), cards: old.cards };
+        if let Some(m) = &model
+            && let Some(only) = crate::import::fresh(m, &snap, &old.docs)
+        {
+            return crate::syncmodel::view(m, &snap, Some(&only));
         }
-        let snap = Snapshot { cores: st.cores.clone(), regions: srcs.iter().collect(), terminals: st.terminals.values().collect(), cards };
         canvas::build(&snap)
+    }
+
+    /// The canvas from the region documents, and from this core's
+    /// `bg-sync` when [`Self::canvas`] would read it from there.
+    pub(crate) fn canvas_both(&self) -> (Canvas, Option<Canvas>) {
+        let model = crate::import::sync_model(self);
+        let st = self.lock();
+        let old = crate::import::old(&st);
+        let snap = Snapshot { cores: st.cores.clone(), regions: old.srcs.iter().collect(), terminals: st.terminals.values().collect(), cards: old.cards };
+        let new = model.as_deref().and_then(|m| Some(crate::syncmodel::view(m, &snap, Some(&crate::import::fresh(m, &snap, &old.docs)?))));
+        (canvas::build(&snap), new)
     }
 
     pub(crate) fn rect_of(&self, r: &RegionKey) -> Rect {

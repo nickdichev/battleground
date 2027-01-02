@@ -100,10 +100,10 @@ fn a_project_and_its_workspace_as_todays_canvas() {
     assert_eq!(create_region(&d, "bbbbbbbb", "op3", &workspace("loose", None, (0.0, 0.0, 10.0, 10.0)), "9".repeat(32).as_str(), 5), Ok(Created::Ours));
     let c = view(&d);
     // Home first, then by creation.
-    assert_eq!(c.regions.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(), ["home", "bbbbbbbb", "pppppppp", "aaaaaaaa"]);
+    assert_eq!(c.regions.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(), ["home", "pppppppp", "aaaaaaaa"]);
     let alpha = c.region(&key("pppppppp")).expect("the project");
     assert!(alpha.is_project());
-    assert_eq!((alpha.name.as_str(), alpha.color.as_deref(), alpha.rect, alpha.ms), ("alpha", Some("#aabbcc"), Rect::HOME, 10));
+    assert_eq!((alpha.name.as_str(), alpha.color.as_deref(), alpha.rect, alpha.ms), ("alpha", Some("#aabbcc"), DEFAULT_RECT, 10));
     assert_eq!(alpha.meta, BTreeMap::from([("kind".to_string(), "project".to_string()), ("note".to_string(), "x".to_string())]));
     assert_eq!(alpha.created_by.as_deref(), Some("t9"));
     // A workspace made on box: box's key and box's access, as today.
@@ -111,9 +111,9 @@ fn a_project_and_its_workspace_as_todays_canvas() {
     let w = c.region(&ws).expect("the workspace");
     assert_eq!((w.rect, w.access.clone()), (Rect { x: 100.0, y: 50.0, w: 400.0, h: 300.0 }, Access::Write));
     assert_eq!(c.project_of(&ws), Some(key("pppppppp")));
-    // Made on a core that is no machine here: read-only, as today's would be unreadable.
-    assert_eq!(c.region(&key("bbbbbbbb")).expect("loose").access, Access::ReadOnly(Why::MachineNotAdded));
-    assert_eq!(c.project_of(&key("bbbbbbbb")), None);
+    // Made on a core that is no machine here: not shown, as today (its
+    // documents can't be read here), under no machine's key.
+    assert!(c.regions.iter().all(|r| r.key.id != "bbbbbbbb"));
 }
 
 #[test]
@@ -142,6 +142,8 @@ fn create_is_idempotent_and_refuses_taken_ids_and_names() {
 fn region_changes() {
     let d = doc(1);
     create_region(&d, "pppppppp", "o", &project("alpha"), L, 1).unwrap();
+    // A project's frame is listed, not used to place: the import copies it.
+    set(&d.get_map(PROJECTS), "pppppppp/rect", rect_value(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })).unwrap();
     create_region(&d, "aaaaaaaa", "o", &workspace("ws", Some("pppppppp"), (100.0, 100.0, 500.0, 500.0)), L, 2).unwrap();
     create_region(&d, "bbbbbbbb", "o", &workspace("other", None, (0.0, 0.0, 5.0, 5.0)), L, 3).unwrap();
     let n = t(L, "t1");
@@ -181,6 +183,8 @@ fn region_changes() {
 fn a_move_is_one_write_and_a_node_is_in_one_region() {
     let d = doc(1);
     create_region(&d, "pppppppp", "o", &project("alpha"), L, 1).unwrap();
+    // A project's frame is listed, not used to place: the import copies it.
+    set(&d.get_map(PROJECTS), "pppppppp/rect", rect_value(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })).unwrap();
     create_region(&d, "aaaaaaaa", "o", &workspace("ws", Some("pppppppp"), (100.0, 100.0, 500.0, 500.0)), L, 2).unwrap();
     let n = t(L, "t1");
     place(&d, &n, Some("aaaaaaaa"), Some((150.0, 160.0)), Some("claude · mac"), 10).unwrap();
@@ -188,7 +192,7 @@ fn a_move_is_one_write_and_a_node_is_in_one_region() {
     assert_eq!(at(&c, &n), Some(("aaaaaaaa".into(), Some((150.0, 160.0)))));
     let v = c.node(&n).unwrap();
     assert_eq!((v.placed, v.label.as_deref()), (10, Some("claude · mac")));
-    assert_eq!(read(&d).place[&n.key()], Some(Place { r: Some("aaaaaaaa".into()), pos: Some((50.0, 60.0)), at: 10 }), "relative to its region");
+    assert_eq!(read(&d).place[&n.key()], Some(Place { r: Some("aaaaaaaa".into()), pos: Some((50.0, 60.0)), at: 10, home: None }), "relative to its region");
     // Again: nothing.
     let vv = d.oplog_vv();
     place(&d, &n, Some("aaaaaaaa"), Some((150.0, 160.0)), Some("claude · mac"), 10).unwrap();
@@ -236,6 +240,8 @@ fn child_placement_is_automatic_and_only_when_absent() {
 fn delete_sends_members_to_the_inbox_where_they_are() {
     let d = doc(1);
     create_region(&d, "pppppppp", "o", &project("alpha"), L, 1).unwrap();
+    // A project's frame is listed, not used to place: the import copies it.
+    set(&d.get_map(PROJECTS), "pppppppp/rect", rect_value(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })).unwrap();
     create_region(&d, "aaaaaaaa", "o", &workspace("ws", Some("pppppppp"), (100.0, 100.0, 500.0, 500.0)), L, 2).unwrap();
     let (n1, n2, n3) = (t(L, "t1"), t(L, "t2"), t(B, "t3"));
     place(&d, &n1, Some("aaaaaaaa"), Some((150.0, 160.0)), None, 10).unwrap();
@@ -434,13 +440,13 @@ fn the_same_canvas_as_todays_documents() {
         },
         RegionSrc { key: key("bbbbbbbb"), version: 1, ms: 3, value: region("by name", json!({"project": "alpha"}), r(0.0, 0.0), json!({})) },
         RegionSrc { key: key("cccccccc"), version: 1, ms: 4, value: region("dangling", json!({"project": "gone1234"}), r(0.0, 0.0), json!({})) },
-        // Deleted: its entry for t4 went with it.
+        // Deleted: t4 went to `home` at its spot, as `bgr region delete` does.
         RegionSrc { key: key("dddddddd"), version: 2, ms: 5, value: Value::Null },
         RegionSrc {
             key: RegionKey::home(Machine::Local),
             version: 1,
             ms: 0,
-            value: json!({"bg": "region", "v": 1, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "nodes": {n2.key(): {"x": 1, "y": 2, "placed": 3}}}),
+            value: json!({"bg": "region", "v": 1, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "nodes": {n2.key(): {"x": 1, "y": 2, "placed": 3}, n4.key(): {"x": 1, "y": 1, "placed": 8}}}),
         },
     ];
     let old = build(&Snapshot { cores: cores.clone(), regions: srcs.iter().collect(), terminals: ts.iter().collect(), cards: BTreeMap::new() });
@@ -448,6 +454,8 @@ fn the_same_canvas_as_todays_documents() {
     // The canvas document.
     let d = doc(1);
     create_region(&d, "pppppppp", "o", &project("alpha"), L, 1).unwrap();
+    // A project's frame is listed, not used to place: the import copies it.
+    set(&d.get_map(PROJECTS), "pppppppp/rect", rect_value(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })).unwrap();
     create_region(&d, "aaaaaaaa", "o", &workspace("in alpha", Some("pppppppp"), (100.0, 100.0, 500.0, 400.0)), L, 2).unwrap();
     create_region(&d, "bbbbbbbb", "o", &workspace("by name", Some("alpha"), (0.0, 0.0, 500.0, 400.0)), L, 3).unwrap();
     create_region(&d, "cccccccc", "o", &workspace("dangling", Some("gone1234"), (0.0, 0.0, 500.0, 400.0)), L, 4).unwrap();
@@ -468,7 +476,7 @@ fn the_same_canvas_as_todays_documents() {
     assert_eq!(new, old);
     assert_eq!(new.project_of(&key("bbbbbbbb")), Some(key("pppppppp")), "by name");
     assert_eq!(new.project_of(&key("cccccccc")), None, "a project that isn't there: the Inbox");
-    assert_eq!(at(&new, &n4), Some(("unplaced".into(), None)), "placed in a deleted workspace: as if no entry");
+    assert_eq!(at(&new, &n4), Some(("home".into(), Some((1.0, 1.0)))), "placed in a deleted workspace: in the Inbox at its spot");
 }
 
 // ----- property tests -----
