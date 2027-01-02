@@ -347,30 +347,91 @@ proptest! {
 
 // ----- the cleaners -----
 
-fn unsafe_char(c: char) -> bool {
-    c.is_control() || invisible(c)
+/// The characters that must never reach a terminal: Unicode general
+/// categories Cc (controls), Cf (format: soft hyphen, zero-width, bidi
+/// marks and isolates, word joiner, invisible operators, the BOM, tag
+/// characters), Zl and Zp (line and paragraph separators). Written out from
+/// the Unicode character database, not from `invisible`, so that a gap in
+/// the cleaner shows. (The same table is in `crates/cli/src/out.rs` and
+/// `src/remote.rs`: a test cannot share it across crates without a new one.)
+const HOSTILE: &[std::ops::RangeInclusive<char>] = &[
+    '\u{0}'..='\u{1f}',
+    '\u{7f}'..='\u{9f}',
+    '\u{ad}'..='\u{ad}',
+    '\u{600}'..='\u{605}',
+    '\u{61c}'..='\u{61c}',
+    '\u{6dd}'..='\u{6dd}',
+    '\u{70f}'..='\u{70f}',
+    '\u{890}'..='\u{891}',
+    '\u{8e2}'..='\u{8e2}',
+    '\u{180e}'..='\u{180e}',
+    '\u{200b}'..='\u{200f}',
+    '\u{2028}'..='\u{202e}',
+    '\u{2060}'..='\u{2064}',
+    '\u{2066}'..='\u{206f}',
+    '\u{feff}'..='\u{feff}',
+    '\u{fff9}'..='\u{fffb}',
+    '\u{110bd}'..='\u{110bd}',
+    '\u{110cd}'..='\u{110cd}',
+    '\u{13430}'..='\u{1343f}',
+    '\u{1bca0}'..='\u{1bca3}',
+    '\u{1d173}'..='\u{1d17a}',
+    '\u{e0001}'..='\u{e0001}',
+    '\u{e0020}'..='\u{e007f}',
+];
+
+fn hostile(c: char) -> bool {
+    HOSTILE.iter().any(|r| r.contains(&c))
+}
+
+/// Text from the whole scalar range, with the hostile characters (and a
+/// few plain ones around them) drawn as often as any other.
+fn hostile_text() -> impl Strategy<Value = String> {
+    let ch = prop_oneof![
+        4 => proptest::char::any(),
+        4 => proptest::char::ranges(std::borrow::Cow::Borrowed(HOSTILE)),
+        2 => proptest::char::range('a', 'z'),
+        1 => Just('\n'),
+        1 => Just('\t'),
+    ];
+    proptest::collection::vec(ch, 0..40).prop_map(|v| v.into_iter().collect())
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(300))]
+    #![proptest_config(ProptestConfig::with_cases(400))]
 
-    /// What `clean` returns can be printed: no control character, no
-    /// invisible one; it is what was there, less those; and cleaning again
-    /// changes nothing. `remote::clean` is this function (`src/remote.rs`).
+    /// `clean` removes only what is hostile, keeps everything else in
+    /// order, and cleaning again changes nothing. (Whether it removes all
+    /// of the hostile is the next property.)
     #[test]
-    fn clean_is_safe_and_idempotent(s in "\\PC{0,40}|[\\x00-\\x1f\\x7f-\\x9f\\u{200b}-\\u{200f}\\u{202a}-\\u{202e}\\u{2066}-\\u{2069}\\u{2028}\\u{feff}a-z ]{0,40}") {
+    fn clean_keeps_everything_else_and_is_idempotent(s in hostile_text()) {
         let c = clean(&s);
-        prop_assert!(!c.chars().any(unsafe_char));
         prop_assert_eq!(clean(&c), c.clone());
-        let kept: String = s.chars().filter(|&ch| !unsafe_char(ch)).collect();
-        prop_assert_eq!(c, kept);
+        let plain = |t: &str| t.chars().filter(|&ch| !hostile(ch)).collect::<String>();
+        prop_assert_eq!(plain(&c), plain(&s), "a character that is not hostile was lost or one appeared");
     }
 
-    /// Text with nothing to remove comes back as it was.
+    /// Scan bug 20: no control, format or separator character comes out.
+    /// Fails today: the tag characters (U+E0001, U+E0020-E007F: text
+    /// smuggled to agents), U+2060-2064, U+00AD and U+180E pass.
     #[test]
-    fn clean_keeps_plain_text(s in "[ -~\\u{a1}-\\u{2000}]{0,40}") {
-        prop_assume!(!s.chars().any(unsafe_char));
+    #[ignore = "scan bug 20: clean lets Cf characters through (tag characters, U+2060-2064, U+00AD, U+180E, ...)"]
+    fn clean_leaves_nothing_hostile(s in hostile_text()) {
+        prop_assert!(!clean(&s).chars().any(hostile));
+    }
+
+    /// Text with nothing hostile in it comes back as it was.
+    #[test]
+    fn clean_keeps_plain_text(s in proptest::collection::vec(proptest::char::any().prop_filter("not hostile", |c| !hostile(*c)), 0..40)) {
+        let s: String = s.into_iter().collect();
         prop_assert_eq!(clean(&s), s);
+    }
+
+    /// The characters `clean` does know are gone (a regression guard for
+    /// what already works: `invisible` and the C0 and C1 controls).
+    #[test]
+    fn clean_removes_what_it_knows(s in hostile_text()) {
+        prop_assert!(!clean(&s).chars().any(|c| c.is_control() || invisible(c)));
     }
 }
 

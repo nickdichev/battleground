@@ -4,4 +4,5 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
+cc cfe1ecec11c99e402f1a200f01080594986c718faf93619fe8eceb468c2ab8f8 # shrinks to s = "\u{e0020}"
 cc d41009993072ad11b0dcd83ad8772bc899cd7c57fdce1650c9e0541c6ce45e5a # shrinks to text = "b", want = "b", k = 0, done = false, new = None

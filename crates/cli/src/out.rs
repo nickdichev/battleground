@@ -246,19 +246,84 @@ mod proptests {
 
     use super::*;
 
+    /// The characters that must never reach a terminal: Unicode general
+    /// categories Cc, Cf, Zl and Zp, written out from the Unicode character
+    /// database and not from `invisible`, so a gap in the cleaner shows.
+    /// (Copied in `crates/state/src/proptests.rs` and `src/remote.rs`.)
+    const HOSTILE: &[std::ops::RangeInclusive<char>] = &[
+        '\u{0}'..='\u{1f}',
+        '\u{7f}'..='\u{9f}',
+        '\u{ad}'..='\u{ad}',
+        '\u{600}'..='\u{605}',
+        '\u{61c}'..='\u{61c}',
+        '\u{6dd}'..='\u{6dd}',
+        '\u{70f}'..='\u{70f}',
+        '\u{890}'..='\u{891}',
+        '\u{8e2}'..='\u{8e2}',
+        '\u{180e}'..='\u{180e}',
+        '\u{200b}'..='\u{200f}',
+        '\u{2028}'..='\u{202e}',
+        '\u{2060}'..='\u{2064}',
+        '\u{2066}'..='\u{206f}',
+        '\u{feff}'..='\u{feff}',
+        '\u{fff9}'..='\u{fffb}',
+        '\u{110bd}'..='\u{110bd}',
+        '\u{110cd}'..='\u{110cd}',
+        '\u{13430}'..='\u{1343f}',
+        '\u{1bca0}'..='\u{1bca3}',
+        '\u{1d173}'..='\u{1d17a}',
+        '\u{e0001}'..='\u{e0001}',
+        '\u{e0020}'..='\u{e007f}',
+    ];
+
+    fn hostile(c: char) -> bool {
+        HOSTILE.iter().any(|r| r.contains(&c))
+    }
+
+    /// Text from the whole scalar range, with the hostile characters drawn
+    /// as often as any other.
+    fn hostile_text() -> impl Strategy<Value = String> {
+        let ch = prop_oneof![
+            4 => proptest::char::any(),
+            4 => proptest::char::ranges(std::borrow::Cow::Borrowed(HOSTILE)),
+            2 => proptest::char::range('a', 'z'),
+            1 => Just('\n'),
+            1 => Just('\t'),
+        ];
+        proptest::collection::vec(ch, 0..40).prop_map(|v| v.into_iter().collect())
+    }
+
     proptest! {
-        /// A mail body from another agent keeps its lines and tabs and
-        /// nothing else that acts on a terminal.
+        /// A mail body from another agent: `clean_text` removes only what is
+        /// hostile and keeps every other character in order, lines and tabs
+        /// included, and cleaning again changes nothing.
         #[test]
-        fn clean_text_keeps_only_newline_and_tab_of_the_controls(s in "\\PC{0,30}|[\\x00-\\x1f\\x7f-\\x9f\\u{200b}-\\u{200f}\\u{202a}-\\u{202e}\\u{2066}-\\u{2069}a-z \\n\\t]{0,30}") {
+        fn clean_text_keeps_everything_else_and_is_idempotent(s in hostile_text()) {
             let c = clean_text(&s);
-            prop_assert!(c.chars().all(|ch| (!ch.is_control() || ch == '\n' || ch == '\t') && !invisible(ch)));
             prop_assert_eq!(clean_text(&c), c.clone());
+            let plain = |t: &str| t.chars().filter(|&ch| !hostile(ch) || ch == '\n' || ch == '\t').collect::<String>();
+            prop_assert_eq!(plain(&c), plain(&s));
+            prop_assert!(s.chars().filter(|&ch| ch == '\n' || ch == '\t').count() == c.chars().filter(|&ch| ch == '\n' || ch == '\t').count());
+        }
+
+        /// Scan bug 20: nothing hostile except the line and tab comes out.
+        /// Fails today (tag characters, U+2060-2064, U+00AD, U+180E pass).
+        #[test]
+        #[ignore = "scan bug 20: clean_text lets Cf characters through (tag characters, U+2060-2064, U+00AD, U+180E, ...)"]
+        fn clean_text_leaves_nothing_hostile(s in hostile_text()) {
+            prop_assert!(clean_text(&s).chars().all(|ch| !hostile(ch) || ch == '\n' || ch == '\t'));
+        }
+
+        /// What `clean_text` knows is gone: controls other than the line and
+        /// tab, and `invisible`.
+        #[test]
+        fn clean_text_removes_what_it_knows(s in hostile_text()) {
+            prop_assert!(clean_text(&s).chars().all(|ch| (!ch.is_control() || ch == '\n' || ch == '\t') && !invisible(ch)));
         }
 
         /// `clean` is `clean_text` with the lines and tabs gone too.
         #[test]
-        fn clean_is_clean_text_without_lines(s in "\\PC{0,30}|[a-z \\n\\t\\x1b]{0,30}") {
+        fn clean_is_clean_text_without_lines(s in hostile_text()) {
             let one: String = clean_text(&s).chars().filter(|&c| c != '\n' && c != '\t').collect();
             prop_assert_eq!(clean(&s), one);
         }
