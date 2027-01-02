@@ -78,8 +78,9 @@ marked slow is in the [slow set](#the-slow-set).
 | `crates/state/tests/local.rs` | 16 | 15.7 s | hc |
 | `crates/state/tests/remote.rs` | 4 | 3.9 s | hc, two cores |
 | `crates/state/tests/frozen.rs` | 2 + 2 slow | 9.5 s | hc, three cores |
-| `crates/state/tests/faults.rs` (5.10) | 13 + 3 ignored (scan bugs 26, 28, 30) | 35.8 s (10.7 s: the leak check's own test waits out its 10 s; the tests take turns) | hc; hcclient's `failpoints` feature (its dev-dependency) |
+| `crates/state/tests/faults.rs` (5.10; two more in 6.5: the start-up calls) | 15 + 3 ignored (scan bugs 26, 28, 30); one fails since the sync engine (scan bug 36) | 35.8 s (10.7 s: the leak check's own test waits out its 10 s; the tests take turns) | hc; hcclient's `failpoints` feature (its dev-dependency) |
 | `crates/state/tests/scale.rs` (5.10) | 2 + 1 slow (10 and 50 terminals by default, 200 slow) | 0.8 s | hc; ptys |
+| `crates/state/tests/watch.rs` (6.5) | 5 | 18.1 s | hc, three cores; python3 for two (a line that delays each chunk) |
 | `crates/transport` unit, `tests/connect.rs` | 11, 10 | 3.4 s, 2.1 s | `/bin/sh`; hc for 1 |
 | Doctests (`hcclient`, `source`, `state`) | 3 | 0.0 s | `cargo test --doc` only: nextest does not run them |
 

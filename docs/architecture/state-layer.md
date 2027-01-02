@@ -212,12 +212,23 @@ program offers the user: `bgr offer`).
 
 | Constructor | For | At start | Cleans up? |
 |---|---|---|---|
-| `State::watch` | the app | Subscribes, reads every machine's documents and terminals, starts `bg-state-watch` | Yes |
+| `State::watch` | the app | Subscribes, lists every machine's terminals, reads every machine's documents (all together), starts `bg-state-watch`; mailboxes are counted by the loop after | Yes |
 | `State::once` | `bgr` commands that list | One listing of every machine | No |
 | `State::bare` | hooks and one-terminal commands | Nothing | No |
 
 `bare` exists because hc's listing waits about 3 s for any machine that does
 not answer, which made every hook take 3 s.
+
+**The start-up calls have timeouts.** `State::start` gives `machine.list`,
+and `State::watch` gives `events.subscribe` and its first event, the call
+timeout (`Options::call_timeout`, 10 s); the listing has its own,
+`Options::list_timeout` (6 s: hc waits about 3 s for a machine that doesn't
+answer, so a listing that takes longer means the core itself isn't
+answering). One that runs out is `Error::DidNotHappen { machine: this
+machine, silent: true }`, "this machine is not answering; nothing was
+changed": these are reads, so nothing was sent that changes anything (`bgr`
+exit 1, never 75). The app's start tries again, as after any failed start;
+it never hangs on a core that took the connection and stopped answering.
 
 ### The write engine
 
@@ -515,10 +526,53 @@ Items S4 and S5 of [the sync-engine plan](../plans/sync-engine.md), in
 
 One thread, `bg-state-watch`. On every 100 ms tick or event it handles hc
 events (reading a document unless the cache already has that version, which
-is how our own writes are skipped), keeps terminal records current, places a
+is how our own writes are skipped; the documents a batch of queued events
+names are read together first, `prefetch`), keeps terminal records current, places a
 new child terminal in its parent's region, recomputes attention and resume
 offers, flushes queued layout, and, once documents have been quiet 500 ms,
 cleans up (a node proved gone leaves `bg-sync`).
+
+**It reads together.** The thread runs one future (`block_on`), so "together"
+means several requests out on hc's one connection at once, their replies
+awaited side by side (`join_all`, `zip`), not more threads. A resync lists
+every machine's terminals (inside `list_timeout`), reads this core's
+`bg-sync`, then every usable machine's documents at once, and each machine's
+documents at once (`load_machine`: index and `home`, then the listed regions;
+cards, claims, the view, `bg-sync`). So a slow machine costs one round trip
+or one call timeout, not one per document, and machines don't wait for each
+other. Measured with two machines behind a line that holds each chunk
+0.25 s (`tests/watch.rs`, `documents_are_read_together`): the first full read
+went from 12.3 s to 1.5 s, a resync from 12.1 s to 1.3 s, `bgr`'s
+`once` + `load_all` from 4.6 s to 1.5 s. Documents whose read failed
+(`reread_dirty`) are read again together too.
+
+**Mailboxes are read lazily.** Reading a machine's documents doesn't read its
+terminals' mailboxes: it queues them (`Shared::mail_due`), and the loop
+counts up to 64 at a time, together, on machines that are usable, after the
+start has returned (`read_due_mail`); one whose read fails is tried 2 s
+later. A count arrives as `Change::Mailbox`, so a badge can appear a moment
+after the canvas. As at start before, counting tells no message as new
+(`Change::Mail`): a mailbox whose first read since a resync comes from its
+own `doc` event is counted only, too. Mail delivery does not depend on it:
+`send_mail` writes the mailbox and types, and the recipient reads it
+itself.
+
+**A listing that times out is no listing.** The resync, a machine coming
+back and the look each list every machine inside `list_timeout`; one that
+runs out is skipped (records kept, nobody asked, nothing cleaned up), never
+taken as empty.
+
+**A new core id forgets the old core.** Each machine's core id is kept as
+last seen (`Shared::core_ids`, kept when the machine goes). hc refuses a
+different core on an existing machine's line ("a different core answers
+there"), so this happens when the user removes a machine and adds it again
+under the same name (reinstalled, its state lost), or when this process
+reconnects to another local core under the same socket. Then everything read
+from the old core is forgotten (`Shared::set_machine`, `set_local`:
+documents, terminal records, counts, the cached `bg-sync` parse); otherwise
+the old core's documents, at higher versions, would beat the new core's in
+the cache for ever. This is this client's memory only: nothing is written,
+and nothing is cleaned up because of it.
 
 **Its end is told.** The thread ends quietly when the last `State` handle
 goes, and after telling `Change::Failed`. Otherwise (it panicked, caught
@@ -567,7 +621,8 @@ signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
 5. **Deleted is `null` above version 0; never-written is `null` at 0.**
 6. **A new document type needs an entry in `Kind::of_name`**, or it is
    treated as a region.
-7. **Key any cache by (machine, document name).**
+7. **Key any cache by (machine, document name),** and forget a machine's
+   entries when its core id changes (`Shared::set_machine`).
 
 ### Machines
 
@@ -597,7 +652,9 @@ signal, not a working Claude whose hooks run, and it passes `if: idle` to hc.
     terminal's or subscription's own lock.
 18. **Never hold a lock across `.await`.** Copy what you need out first.
 19. **The watch thread is one loop.** Anything slow inside it delays every
-    other change.
+    other change: read documents together (`join_all`), not one after
+    another, and give every call that can wait on another machine a
+    timeout.
 20. **Dropping is an action.** Dropping a `Terminal` detaches; a
     `Subscription`, unsubscribes; the last `Client`, kills `hc connect`; the
     last `State`, stops the watch thread. A dropped `doc_set` future may
