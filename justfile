@@ -1,6 +1,4 @@
-    # Stop the core first, then remove the dir (only the one this run made).
-    stop() { hc server stop >/dev/null 2>&1 || true; rm -rf "$D"; }
-    trap stop EXIT# Portal's niks3 binary cache (the tailnet one; machines already list it as a substituter).
+# Portal's niks3 binary cache (the tailnet one; machines already list it as a substituter).
 cache := env_var_or_default("NIKS3_SERVER_URL", "https://nix-cache.tailb22a98.ts.net")
 
 default:
