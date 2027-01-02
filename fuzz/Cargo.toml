@@ -1,6 +1,6 @@
 # Fuzz targets for the frame readers (plan 5.3). Not part of the workspace:
 # `cargo build`, `cargo test --workspace`, clippy and the Nix build never see
-# it. How to run: docs/testing.md, "Fuzzing".
+# it. How to run: docs/testing.md, "Property tests and fuzzing".
 [package]
 name = "battleground-fuzz"
 version = "0.0.0"

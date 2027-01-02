@@ -1,6 +1,11 @@
 //! hc's framed mode: after `hello` with `framed: true`, both directions are
 //! frames of `channel: u32 LE, kind: u8, len: u32 LE, payload`. Channel 0
 //! carries JSON-RPC; `terminal.attach` and `events.subscribe` open others.
+//!
+//! `fuzz/fuzz_targets/hc_frame.rs` includes this file by `#[path]`, outside the
+//! crate: keep it free of `crate::` and `super::` paths and of any import but
+//! `std` and `futures_lite`, or that target stops building (nothing in the
+//! workspace builds `fuzz/`).
 
 use futures_lite::io::{AsyncRead, AsyncReadExt as _};
 

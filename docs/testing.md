@@ -113,10 +113,10 @@ each). What they check:
 | `source` frames and `NodeAddr` | Round trip; any text is a frame or a reason; a reserved prefix is never a source |
 | `harness` OSC 7577 | Encode then `decode` is the identity; a wrong token or a clock 61 s off is refused; **any single changed byte** is refused |
 | `state` labels, keys, ids | Every label round-trips; any text parses to an answer; any key writes back as it was read |
-| `state` documents | Any JSON parses, inside the documented limits and clamps |
-| `state` cleaners (and `remote::clean`, `out::clean_text`) | No control or invisible character comes out; cleaning twice is cleaning once |
-| `state` operations | Every operation applied to its own result changes nothing; a node operation touches only its node and keeps unknown fields; a move (put, drop, repeats, repair) never leaves a node in no region and ends with it in exactly one; a deleted region's nodes land in `home` |
-| `state` attention | Any world (parent loops included) gets a consistent answer; a declared need is counted; a terminal that is not live asks for nothing |
+| `state` documents | Any JSON parses, inside the numeric clamps; inputs just under, at and over `MAX_NODES`, `MAX_CARDS`, `MAX_MAIL` (the newest are kept), `MAX_REGIONS` (the oldest), `MAX_LABEL`, `MAX_FILTER` and `MAX_ITEMS` (widget pins) are cut there and nowhere else |
+| `state` cleaners (and `remote::clean`, `out::clean_text`) | Checked against a table of Unicode Cc, Cf, Zl and Zp written in the test, over the whole scalar range: cleaning removes only those, keeps everything else in order, and twice is once. *That no such character survives fails today (scan bug 20) and is `#[ignore]`d* |
+| `state` operations | Every operation (`node_items` too) applied to its own result changes nothing and returns what it returned the first time; a node operation touches only its node and keeps unknown fields; a move (put, drop, repeats, repair) never leaves a node in no region and ends with it in exactly one; a deleted region's nodes land in `home` |
+| `state` attention | Any world (parent loops included, and label times of 0, `u64::MAX` and far past and future) gets a consistent answer; a declared need is counted; a terminal that is not live asks for nothing |
 | `config` | Any text parses; what Settings saves reads back equal; a number out of range does not get in |
 
 When a property fails, proptest prints the smallest input that fails and
@@ -124,8 +124,7 @@ writes its seed to `proptest-regressions/<file>.txt` beside the crate's
 `src/`. Commit that file when the failure is real: it replays first on every
 run. Then follow the bug rule: add the minimal input to
 `docs/scan-2026-12-31.md`, and `#[ignore = "reason"]` the property only if it
-cannot pass without a fix. One is ignored now: scan bug 19 (`card.edit_item`
-is not safe to apply twice). To run more cases once:
+cannot pass without a fix. Four are ignored now: scan bug 19 (`card.edit_item` is not safe to apply twice) and scan bug 20 (`clean` lets Cf characters through; one property in each of `state`, `out.rs` and `remote.rs`). `cargo test --workspace --lib --bins -- --ignored` shows each failing with its input. The seed of a failing case is saved only when no earlier seed in the file fails first, so when recording a new one, move the file aside, run the property, and merge the new `cc` line back. To run more cases once:
 `PROPTEST_CASES=20000 cargo test -p battleground-state --lib proptests`.
 
 **Fuzz targets** (`fuzz/`, plan 5.3) are `cargo fuzz` targets for the byte
@@ -419,7 +418,7 @@ computer.
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
-| Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source line readers and `config::parse` have no fuzz target yet |
+| Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
 | Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
