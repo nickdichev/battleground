@@ -615,7 +615,7 @@ out.
 # from: the fake: bg-fake-source --desk --play
 # made-by: bg-fake-source --record --for 22 --keep-text
 # recorded: 2027-01-02
-# scrubbed: 2027-01-02, scrub rules 3
+# scrubbed: 2027-01-02, scrub rules 4
 # text: kept (a recording of the fake, --keep-text)
 # time-base: 1800000000
 # tried-against-real: not yet
@@ -627,7 +627,7 @@ out.
 - The first line is the magic line. Then the header, `# key: value`:
   `topic` (the channel joined), `from` (what was recorded, in words),
   `made-by` (the command), `recorded` and `scrubbed` (UTC dates, and the
-  version of the scrub rules: `recording::SCRUB_RULES`, 3 today), `text`
+  version of the scrub rules: `recording::SCRUB_RULES`, 4 today), `text`
   (how the text was written: `replaced (only the keep-list's fields are as
   sent)`, or `kept (a recording of the fake, --keep-text)`), `time-base`,
   and `tried-against-real`.
@@ -637,7 +637,7 @@ out.
   object keys sorted (the same bytes whatever serde_json features a build
   has). Heartbeats are left out.
 - Times (`at`, `deadline`, `since`, `until`, `time`, `timestamp`, `ts`,
-  `expires`, and any key ending in `_at`, when it holds unix seconds) are
+  `expires`, and any key ending in `_at` or `_until`, when it holds unix seconds) are
   moved so the session starts at `time-base` (1800000000), a fixed value so a
   re-recorded file differs only where the service did. The replayer moves
   them to its own clock, so a week of history stays a week old and a deadline
@@ -676,7 +676,7 @@ fake's three recordings: each fake runs as a command source
 
 ### Scrubbing
 
-`recording::scrub`, rules version 3. **The model is default-deny.** A
+`recording::scrub`, rules version 4. **The model is default-deny.** A
 recording exists to replay the protocol's structure to the client; it does
 not need the real words. So every string value the source sent is replaced
 by a placeholder, unless it is one of a fixed set of words the client

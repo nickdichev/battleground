@@ -120,12 +120,14 @@ fn item(
         keeps_running: "the other workers".into(),
         created_at: Some(((t - age).floor() as u64).into()),
         updated_at: Some(((t - age).floor() as u64).into()),
+        kind: "decision".into(),
         ..Item::default()
     }
 }
 
 /// The demo queue: an urgent item due soon that blocks an orchestrator, two
-/// ordinary ones, and one sent back to its agent.
+/// ordinary ones, one sent back to its agent, an FYI, a reminder pushed back
+/// once and a decision snoozed for two hours.
 pub fn desk_items() -> Vec<Item> {
     let mut v = vec![
         item(
@@ -199,6 +201,49 @@ pub fn desk_items() -> Vec<Item> {
         ..ItemMessage::default()
     }];
     v.push(back);
+    // agent-desk's attention queue: an FYI, a reminder the owner pushed back
+    // once, and a decision snoozed for two hours (its `attention` still set,
+    // as a source may send it). No `url`, as from an agent-desk before it:
+    // the app makes the page's address from the socket's URL.
+    let t = now();
+    let mut fyi = item(
+        "01JD8R2F9M",
+        "Nightly restore drill passed",
+        "normal",
+        false,
+        None,
+        40. * 60.,
+        "Restored last night's backup to a scratch instance in 11 min; row counts match production. Nothing to do.",
+        &[],
+        0,
+        "",
+        "",
+        "",
+    );
+    fyi.kind = "fyi".into();
+    fyi.keeps_running.clear();
+    let mut reminder =
+        item("01JD8S4H1K", "Check the canary dashboard", "low", false, None, 3. * 3600., "Before the 16:00 release: error rate and p99 on the canary.", &[], 0, "", "", "");
+    reminder.kind = "reminder".into();
+    reminder.keeps_running.clear();
+    reminder.deferred_at = Some(((t - 30. * 60.).floor() as u64).into());
+    let mut snoozed = item(
+        "01JD8T6J3N",
+        "Archive the 2024 audit logs?",
+        "normal",
+        true,
+        None,
+        6. * 3600.,
+        "Move 2024's audit logs to cold storage (retrieval takes hours), or keep them hot until the audit closes?",
+        &[("Archive now", None), ("Keep hot until the audit closes", None)],
+        1,
+        "The auditors asked for 2024 samples last week.",
+        "",
+        "",
+    );
+    snoozed.deferred_until = Some(((t + 2. * 3600.).floor() as u64).into());
+    snoozed.deferred_at = Some(((t - 15. * 60.).floor() as u64).into());
+    v.extend([fyi, reminder, snoozed]);
     v[0].links = vec![
         ItemLink { key: "pr".into(), value: "https://github.com/example/app/pull/812".into(), href: Some("https://github.com/example/app/pull/812".into()), ..ItemLink::default() },
         ItemLink { key: "table".into(), value: "legacy_invoices".into(), ..ItemLink::default() },
@@ -274,6 +319,10 @@ pub fn act(m: &Model, actor: DeskActor, node: &str, action: &str, args: &Value) 
             }
             if n.state == "sent_back" && !matches!(form, "close_stale" | "decide_yourself") {
                 return Ok((reply("refused", "a sent-back item takes only close_stale or decide_yourself"), None));
+            }
+            if !n.is_decision() && !matches!(form, "close_stale" | "decide_yourself") {
+                let what = if n.kind == "fyi" { "an FYI" } else { "a reminder" };
+                return Ok((reply("refused", format!("{what} takes only close_stale or decide_yourself here; mark it done on the page")), None));
             }
             let ans = |form: &str, option: Option<String>, text: Option<String>| ItemAnswer {
                 form: form.into(),
@@ -416,6 +465,12 @@ mod tests {
         let back = "item/01JD8Q1B7E";
         let (r, _) = act(&m, DeskActor::Person, back, "answer", &json!({"form": "accept_recommendation"})).unwrap();
         assert_eq!(r.status, "refused");
+        // An FYI or a reminder takes only close_stale and decide_yourself.
+        let fyi = "item/01JD8R2F9M";
+        let (r, _) = act(&m, DeskActor::Person, fyi, "answer", &json!({"form": "accept_recommendation"})).unwrap();
+        assert!(r.status == "refused" && r.message.contains("mark it done on the page"), "{r:?}");
+        let (r, i) = act(&m, DeskActor::Person, fyi, "answer", &json!({"form": "close_stale"})).unwrap();
+        assert!(r.accepted() && i.unwrap().state == "closed", "{r:?}");
         assert!(act(&m, DeskActor::Person, "item/nope", "answer", &json!({})).is_err());
         assert!(act(&m, DeskActor::Person, open, "step_in", &json!({})).is_err());
 

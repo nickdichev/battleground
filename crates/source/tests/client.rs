@@ -391,8 +391,14 @@ fn a_desk_joins_queue_and_holds_its_items() {
     c.wait_connected(T).unwrap();
     assert_eq!(c.topic(), "queue");
     let m = c.model();
-    assert_eq!((m.source.name.as_str(), m.items.len(), m.agents.len()), ("desk", 4, 0));
-    assert_eq!(m.items_to_answer().len(), 3, "the sent-back one waits on its agent");
+    assert_eq!((m.source.name.as_str(), m.items.len(), m.agents.len()), ("desk", 7, 0));
+    assert_eq!(m.items_to_answer().len(), 3, "the sent-back one waits on its agent; an FYI and a reminder want no answer; a snoozed one waits");
+    // The attention queue's fields are typed: an FYI, a reminder, a snoozed decision (last).
+    assert_eq!((m.items["item/01JD8R2F9M"].kind.as_str(), m.items["item/01JD8S4H1K"].kind.as_str()), ("fyi", "reminder"));
+    assert!(m.items.values().all(|i| i.extra.is_empty()), "no field left untyped");
+    assert_eq!(m.active_items().last().map(|i| i.id.as_str()), Some("item/01JD8T6J3N"));
+    assert_eq!(m.snoozed_items(), 1);
+    assert!(m.items["item/01JD8T6J3N"].attention.is_some() && !m.items_needing_attention().iter().any(|i| i.id == "item/01JD8T6J3N"), "snoozed: never needs attention");
     assert_eq!(m.active_items()[0].urgency, "urgent");
     // No `history` on a queue.
     assert!(f.state.history_asks().is_empty());
@@ -414,10 +420,12 @@ fn an_answer_is_pushed_back_and_kept_as_decided() {
     assert_eq!((i.state.as_str(), i.answer.as_ref().and_then(|a| a.option.as_deref())), ("answered", Some("3 × 30 s, then dead-letter")));
     let m = c.model();
     assert!(!m.items["item/01JD8N0K2A"].is_active());
-    assert_eq!(m.active_items().len(), 3);
+    assert_eq!(m.active_items().len(), 6);
     // A refusal is a reply; an unknown node an error.
     let r = c.action("item/01JD8Q1B7E", "answer", json!({"form": "accept_recommendation"})).wait(T).unwrap();
     assert_eq!(r.status, "refused");
+    let r = c.action("item/01JD8R2F9M", "answer", json!({"form": "accept_recommendation"})).wait(T).unwrap();
+    assert!(r.status == "refused" && r.message.contains("mark it done on the page"), "an FYI: {r:?}");
     assert!(matches!(c.action("item/nope", "answer", json!({})).wait(T), Err(Error::Reply(_))));
     // A new item filed elsewhere arrives as a push.
     f.state.push_item(battleground_source::fakedesk::filed_item(1));
@@ -728,7 +736,7 @@ fn a_token_file_connects_as_the_agent_and_a_bad_one_never_connects() {
     let c = battleground_source::start(&entry(&dir.file("good", "s3cret-real\n", 0o400)));
     c.wait_connected(Duration::from_secs(5)).unwrap();
     let m = c.model();
-    assert_eq!(m.active_items().len(), 4);
+    assert_eq!(m.active_items().len(), 7);
     assert!(m.items_to_answer().is_empty(), "an agent token never answers");
     assert!(c.describe().ends_with("/desk/socket/websocket") && !c.describe().contains("s3cret"), "{}", c.describe());
 
