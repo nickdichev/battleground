@@ -171,8 +171,8 @@ pub struct SourceEntry {
     /// A program speaking the frames on stdio, split on whitespace.
     pub command: Vec<String>,
     /// The channel topic joined: `fleet` (the agent console's Fleet feed,
-    /// the default), `queue` (agent-desk's decision queue) or `deploys`
-    /// (deploy-control).
+    /// the default), `queue` (agent-desk's decision queue), `deploys`
+    /// (deploy-control) or `signoz` (SigNoz's alerts, through `bg-signoz`).
     pub topic: Option<String>,
     /// `token-in="header"`: send the token as `Authorization:
     /// Bearer` on the handshake rather than as `?token=` (`"query"`, the
@@ -181,7 +181,7 @@ pub struct SourceEntry {
 }
 
 /// The topics a source may name with `topic=`.
-pub const SOURCE_TOPICS: &[&str] = &["fleet", "queue", "deploys"];
+pub const SOURCE_TOPICS: &[&str] = &["fleet", "queue", "deploys", "signoz"];
 
 impl SourceEntry {
     /// The channel topic joined (`topic=`, else `fleet`).
@@ -313,6 +313,9 @@ agent "claude"
 // deploy-control's deploys (topic "deploys"). No token: you, through
 // Tailscale Serve; an agent key goes in a header (token-in="header").
 // source "deploy" url="wss://<deploy-control host>/deploy/socket/websocket" topic="deploys"
+// SigNoz's alerts (topic "signoz"): bg-signoz polls SigNoz and speaks for it.
+// The key is read from the variable --key-env names (a viewer service account).
+// source "signoz" topic="signoz" command="bg-signoz --url https://<tenant>.us2.signoz.cloud --key-env SIGNOZ_API_KEY"
 
 // Colors. Built-in schemes: battleground-dark (the default), catppuccin-mocha,
 // catppuccin-latte, tokyo-night, gruvbox-dark. ⌘K → Color scheme… (or
@@ -505,7 +508,7 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                     _ if token_in.is_some() && token_env.is_none() && token_file.is_none() => Some("token-in= goes with token-env= or token-file="),
                     (Some(u), true) if !u.starts_with("ws://") && !u.starts_with("wss://") => Some("url= should start with ws:// (or wss://)"),
                     _ if topic.as_deref().is_some_and(|t| !SOURCE_TOPICS.contains(&t)) => {
-                        Some("topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)")
+                        Some("topic= is \"fleet\" (the default), \"queue\" (agent-desk), \"deploys\" (deploy-control) or \"signoz\" (bg-signoz)")
                     }
                     _ => None,
                 };
@@ -711,6 +714,7 @@ source "fake" command="bg-fake-source --stdio --play"
 source "desk" url="wss://desk.example/desk/socket/websocket" topic="queue"
 source "deploy" url="wss://deploy.example/deploy/socket/websocket" topic="deploys" token-env="DC_KEY" token-in="header"
 source "agentdesk" url="wss://desk.example/desk/socket/websocket" topic="queue" token-file="~/.config/agent-desk/tokens/x" token-in="query"
+source "signoz" topic="signoz" command="bg-signoz --url https://x.us2.signoz.cloud"
 "#,
         );
         assert!(problems.is_empty(), "{problems:?}");
@@ -731,6 +735,7 @@ source "agentdesk" url="wss://desk.example/desk/socket/websocket" topic="queue" 
         assert!(c.sources[3].token_header);
         let d = &c.sources[4];
         assert_eq!((d.token_file.as_deref(), d.token_env.as_deref(), d.token_header), (Some("~/.config/agent-desk/tokens/x"), None, false));
+        assert_eq!((c.sources[5].topic(), c.sources[5].command.len()), ("signoz", 3));
         let (c, problems) = parse(
             "source \"role\" url=\"ws://x\"\nsource \"a\" url=\"ws://x\" command=\"y\"\nsource \"b\"\nsource \"c\" command=\"y\" token-env=\"T\"\nsource \"d\" url=\"http://x\"\nsource \"e\" url=\"ws://x\" bogus=1\nsource \"e\" url=\"ws://y\"\nsource \"f\" url=\"ws://x\" topic=\"items\"\nsource \"g\" url=\"ws://x\" token-in=\"header\"\nsource \"h\" url=\"ws://x\" token-env=\"T\" token-in=\"body\"\nsource \"i\" command=\"y\" token-file=\"/t\"\nsource \"j\" url=\"ws://x\" token-env=\"T\" token-file=\"/t\"\nsource \"k\" url=\"ws://x\" token-file=\"\"\n",
         );
@@ -745,7 +750,7 @@ source "agentdesk" url="wss://desk.example/desk/socket/websocket" topic="queue" 
                 "line 5: url= should start with ws:// (or wss://)",
                 "line 6: source has no setting \"bogus\"",
                 "line 7: source \"e\" is listed twice",
-                "line 8: topic= is \"fleet\" (the default), \"queue\" (agent-desk) or \"deploys\" (deploy-control)",
+                "line 8: topic= is \"fleet\" (the default), \"queue\" (agent-desk), \"deploys\" (deploy-control) or \"signoz\" (bg-signoz)",
                 "line 9: token-in= goes with token-env= or token-file=",
                 "line 10: token-in= is \"query\" (the default) or \"header\"",
                 "line 11: token-file= goes with url=",

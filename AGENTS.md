@@ -81,7 +81,8 @@ pull request.
 | `crates/hcclient` | The typed client for herdr-core |
 | `crates/transport` | Runs `hc connect` as a child and guarantees it is cleaned up |
 | `crates/harness` | Per-agent knowledge: Claude hooks, mail policy, resume (OSC 7577) |
-| `crates/source` | Sources (fleet, desk, deploys): client, models, fakes |
+| `crates/source` | Sources (fleet, desk, deploys, signoz): client, models, fakes |
+| `crates/signoz` | `bg-signoz`: polls SigNoz and speaks the source protocol for it (`command=`) |
 | `crates/config` | `config.kdl` and color schemes |
 | `docs/architecture/` | How the code works today |
 | `docs/design/` | Design notes written as proposals; mostly built, partly drifted |

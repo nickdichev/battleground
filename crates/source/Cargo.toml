@@ -6,7 +6,7 @@ publish.workspace = true
 description = "Sources: programs that own a namespace of nodes (the agent console's Fleet feed), over Phoenix v2 frames"
 
 [features]
-# The fake source server (`fake`, `fakedesk`, `fakedeploys`), the recorder and
+# The fake source server (`fake`, `fakedesk`, `fakedeploys`, `fakesignoz`), the recorder and
 # replayer (`recording`) and `bg-fake-source`: for tests, demos and screenshot
 # scenes. Off by default, so a shipped `bgr` and the app leave them out; a
 # crate that needs them turns it on in its own manifest (dev-dependencies, or
@@ -14,7 +14,7 @@ description = "Sources: programs that own a namespace of nodes (the agent consol
 fake = []
 
 [[bin]]
-# A fake source (Fleet, desk or deploys; websocket or stdio), a recording
+# A fake source (Fleet, desk, deploys or SigNoz; websocket or stdio), a recording
 # replayed, or a recorder: for demos and tests. Built only with `fake`.
 name = "bg-fake-source"
 path = "src/bin/fake_source.rs"

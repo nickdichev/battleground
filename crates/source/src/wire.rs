@@ -301,7 +301,12 @@ struct Stdio_ {
 impl Stdio_ {
     fn spawn(argv: &[String]) -> Result<Stdio_, String> {
         let (prog, args) = argv.split_first().ok_or("command= is empty")?;
-        let mut child = Command::new(prog).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("start {prog}: {e}"))?;
+        // A bare name is looked for beside this program first, then on PATH,
+        // as transports are: the app started from Finder has almost no PATH,
+        // and `bg-signoz` ships beside it and `bgr`.
+        let beside = (!prog.contains('/')).then(|| std::env::current_exe().ok().map(|e| e.with_file_name(prog))).flatten().filter(|p| p.is_file());
+        let program = beside.map_or_else(|| std::ffi::OsString::from(prog), std::path::PathBuf::into_os_string);
+        let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e| format!("start {prog}: {e}"))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let (tx, lines) = mpsc::channel();

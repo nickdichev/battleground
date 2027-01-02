@@ -305,7 +305,8 @@ pub(super) enum Cmd {
     /// (sent back: reply to it).
     Wait {
         /// Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>,
-        /// <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>.
+        /// <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>,
+        /// <source>:alert/<rule id> (until its state changes).
         target: String,
         /// Terminal states to wait for instead, comma-separated: working,
         /// waiting, blocked, done, idle, unknown. Without it: blocked or
@@ -323,6 +324,7 @@ pub(super) enum Cmd {
         json: bool,
         /// For a deploy node: exit 1 unless it went through (a deployment
         /// succeeded, a request admitted or prepared, a promotion approved).
+        /// For an alert: wait until it recovers, not just until it changes.
         #[arg(long)]
         ok: bool,
     },

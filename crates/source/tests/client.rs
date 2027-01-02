@@ -761,3 +761,67 @@ fn a_token_file_is_read_again_on_reconnect() {
     dir.file("tok", "s3cret-real", 0o600);
     c.wait_connected(Duration::from_secs(10)).unwrap();
 }
+
+fn signoz() -> FakeFleet {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    FakeFleet::serve("127.0.0.1:0", FakeState::signoz(battleground_source::fakesignoz::signoz_alerts(now))).unwrap()
+}
+
+fn signoz_client(f: &FakeFleet) -> Client {
+    Client::start_on("signoz", Endpoint::Url { url: f.url(), token: None, bearer: false }, "signoz", None)
+}
+
+#[test]
+fn a_signoz_source_holds_its_alerts_and_takes_pushes() {
+    let f = signoz();
+    let c = signoz_client(&f);
+    c.wait_connected(T).unwrap();
+    let m = c.model();
+    let order: Vec<(&str, &str)> = m.active_alerts().iter().map(|a| (a.state.as_str(), a.severity.as_str())).collect();
+    assert_eq!(order, [("firing", "critical"), ("firing", "warning"), ("pending", "critical")]);
+    // No read of its own: Battleground's text view.
+    let t = read_text(&c, "alert/0199a1f2-checkout-p99", T).unwrap();
+    assert!(t.starts_with("signoz:alert/0199a1f2-checkout-p99 checkout p99 latency\nstate: firing · critical · for 20m"), "{t}");
+    assert!(t.contains("label service.name: cms-backend\n"), "{t}");
+
+    // A recovery is pushed, and kept after it is no longer active.
+    let rx = c.subscribe();
+    let mut a = m.alerts["alert/0199a1f3-email-ingest"].clone();
+    a.state = "inactive".into();
+    a.ended_at = Some(1.into());
+    f.state.push_alert(a);
+    let Update::Alert(got) = next(&rx, |u| matches!(u, Update::Alert(_))) else { unreachable!() };
+    assert_eq!(got.state, "inactive");
+    assert!(!c.model().alerts["alert/0199a1f3-email-ingest"].is_active());
+    assert_eq!(c.model().active_alerts().len(), 2);
+
+    // A push that doesn't parse is counted, not applied.
+    f.state.push_raw("alert", json!({"alert": {"id": "alert/x", "labels": {"a": 1}}}));
+    let mut after = m.alerts["alert/0199a1f4-auth-errors"].clone();
+    after.state = "firing".into();
+    f.state.push_alert(after);
+    next(&rx, |u| matches!(u, Update::Alert(a) if a.state == "firing" && a.rule_id == "0199a1f4-auth-errors"));
+    let m = c.model();
+    assert_eq!(m.parse_failures, 1);
+    assert!(m.last_parse_error.as_deref().unwrap().starts_with("alert: "), "{:?}", m.last_parse_error);
+    assert!(!m.alerts.contains_key("alert/x"));
+
+    // Actions are refused, as a reply.
+    let r = c.action("alert/0199a1f2-checkout-p99", "silence", json!({})).wait(T);
+    assert!(matches!(r, Err(Error::Reply(ref why)) if why.contains("no actions")), "{r:?}");
+}
+
+#[test]
+fn a_channel_closed_with_a_reason_is_down_with_that_reason() {
+    let f = signoz();
+    let c = signoz_client(&f);
+    c.wait_connected(T).unwrap();
+    f.state.close_channel("SigNoz didn't answer 3 polls (HTTP 503)");
+    let end = Instant::now() + T;
+    while c.last_down().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(c.last_down().as_deref(), Some("the source closed the channel (phx_error): SigNoz didn't answer 3 polls (HTTP 503)"));
+    // It rejoins.
+    c.wait_connected(T).unwrap();
+}

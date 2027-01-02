@@ -1,5 +1,6 @@
 ---
 source: crates/cli/tests/golden.rs
+assertion_line: 338
 ---
 ## source list: the token
 
@@ -182,7 +183,7 @@ bgr: no run portal:run/nope
 BG_GOLD_TOKEN=tok $ bgr read portal:flavor/x
 exit: 1
 stderr:
-bgr: portal:flavor/x: portal has no node kind "flavor" that bgr knows (agent, run, item, target, deployment, promotion, request)
+bgr: portal:flavor/x: portal has no node kind "flavor" that bgr knows (agent, run, item, target, deployment, promotion, request, alert)
 
 BG_GOLD_TOKEN=tok $ bgr read beads:issue/1
 exit: 1
@@ -282,7 +283,7 @@ bgr: --until is for terminals; a source node is waited on until it finishes
 BG_GOLD_TOKEN=tok $ bgr wait portal:run/b2c3d4e5f6071829 --ok
 exit: 1
 stderr:
-bgr: --ok is for a deployment, a request or a promotion
+bgr: --ok is for a deployment, a request, a promotion or an alert
 
 ## wait on a run that ends while it waits
 

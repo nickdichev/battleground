@@ -125,6 +125,16 @@ pub fn list(json: bool) -> Result<()> {
             "token": token,
         });
         match r {
+            Ok(()) if c.topic() == "signoz" => {
+                row["source"] = json!(m.source);
+                row["topic"] = json!("signoz");
+                let active = m.active_alerts();
+                row["alerts"] = json!(active.len());
+                row["firing"] = json!(active.iter().filter(|a| a.state == "firing").count());
+                row["pending"] = json!(active.iter().filter(|a| a.state == "pending").count());
+                // Whether an alert needs you is still open (docs/design/signoz.md).
+                row["attention"] = json!([]);
+            }
             Ok(()) if c.topic() == "deploys" => {
                 row["source"] = json!(m.source);
                 row["topic"] = json!("deploys");
@@ -163,7 +173,9 @@ pub fn list(json: bool) -> Result<()> {
     for r in &rows {
         let counts = if r["status"] == "connected" {
             let att = r["attention"].as_array().map_or(0, Vec::len);
-            if r["topic"] == "deploys" {
+            if r["topic"] == "signoz" {
+                format!("{} firing, {} pending", r["firing"], r["pending"])
+            } else if r["topic"] == "deploys" {
                 format!("{} targets, {} deploying, {} need attention{}", r["targets"], r["deploying"], att, if r["fenced"] == true { ", restore fence holds" } else { "" })
             } else if r["topic"] == "queue" {
                 format!("{} open items, {} to answer, {} need attention", r["items"], r["to_answer"], att)
@@ -224,7 +236,11 @@ fn no_node(n: &NodeAddr, m: &source::Model) -> anyhow::Error {
             anyhow!("no target {n} (targets: {})", if names.is_empty() { "none".into() } else { names.join(", ") })
         }
         "deployment" | "promotion" | "request" => anyhow!("no {} {n} in the snapshot (an older one: `bgr read {n}`)", n.kind()),
-        k => anyhow!("{n}: {} has no node kind {k:?} that bgr knows (agent, run, item, target, deployment, promotion, request)", n.source),
+        "alert" => {
+            let ids: Vec<String> = m.active_alerts().iter().map(|a| format!("{}:{}", n.source, a.id)).collect();
+            anyhow!("no alert {n} is firing or pending (listed: {})", if ids.is_empty() { "none".into() } else { ids.join(", ") })
+        }
+        k => anyhow!("{n}: {} has no node kind {k:?} that bgr knows (agent, run, item, target, deployment, promotion, request, alert)", n.source),
     }
 }
 
@@ -376,24 +392,68 @@ fn until<T>(c: &Client, updates: &async_channel::Receiver<Update>, end: Instant,
 
 fn down_note(c: &Client) -> String {
     match c.status() {
-        Status::Down { reason } => format!(" (source unreachable: {reason})"),
+        // The reason can hold the source's own words.
+        Status::Down { reason } => format!(" (source unreachable: {})", battleground_state::clean(&reason)),
         _ => String::new(),
     }
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Whether an alert's wait is over, and its line. Without `--ok`: once its
+/// state is no longer `from`; with it: once it recovered. One the model lost
+/// on a rejoin (the new snapshot doesn't list it) recovered unseen.
+fn alert_settled(m: &source::Model, n: &NodeAddr, from: &str, recovered: bool) -> Option<String> {
+    match m.alerts.get(&n.path) {
+        None => Some(format!("{n} recovered (no longer listed)")),
+        Some(a) if (recovered && !a.is_active()) || (!recovered && a.state != from) => Some(format!("{n} {}", text::alert_status(a, now_secs()))),
+        Some(_) => None,
+    }
+}
+
+/// `bgr wait <source>:alert/<rule id>`, with or without `--ok`.
+fn wait_alert(c: &Client, n: &NodeAddr, end: Instant, json: bool, recovered: bool) -> Result<()> {
+    let updates = c.subscribe();
+    let from = match c.model().alerts.get(&n.path) {
+        Some(a) => a.state.clone(),
+        None => return Err(no_node(n, &c.model())),
+    };
+    let Some(line) = until(c, &updates, end, |m| alert_settled(m, n, &from, recovered)) else {
+        let now = c.model().alerts.get(&n.path).map(|a| format!("{n} {}", text::alert_status(a, now_secs()))).unwrap_or_else(|| n.to_string());
+        bail!("timed out; {}{}", battleground_state::clean(&now), down_note(c));
+    };
+    if json {
+        match c.model().node_json(&n.path) {
+            Some(mut v) => {
+                v["node"] = json!(n.to_string());
+                print_json(&v);
+            }
+            None => print_json(&json!({"node": n.to_string(), "id": n.path, "state": "inactive", "listed": false})),
+        }
+    } else {
+        println!("{}", battleground_state::clean(&line));
+    }
+    Ok(())
 }
 
 /// `bgr wait <source>:run/<id>` (until it isn't running) or
 /// `<source>:agent/<name>` (until it has no live run).
 pub fn wait(e: &SourceEntry, n: &NodeAddr, timeout: Duration, json: bool, ok: bool) -> Result<()> {
-    if !matches!(n.kind(), "run" | "agent" | "item" | "deployment" | "request" | "promotion") {
-        bail!("{n}: bgr waits on runs, agents, items, deployments, requests and promotions");
+    if !matches!(n.kind(), "run" | "agent" | "item" | "deployment" | "request" | "promotion" | "alert") {
+        bail!("{n}: bgr waits on runs, agents, items, deployments, requests, promotions and alerts");
     }
-    if ok && !matches!(n.kind(), "deployment" | "request" | "promotion") {
-        bail!("--ok is for a deployment, a request or a promotion");
+    if ok && !matches!(n.kind(), "deployment" | "request" | "promotion" | "alert") {
+        bail!("--ok is for a deployment, a request, a promotion or an alert");
     }
     let end = Instant::now() + timeout;
     let c = connect(e)?;
     if n.kind() == "item" {
         return wait_item(&c, n, end, json);
+    }
+    if n.kind() == "alert" {
+        return wait_alert(&c, n, end, json, ok);
     }
     if matches!(n.kind(), "deployment" | "request" | "promotion") {
         return wait_deploy(&c, n, end, json, ok);

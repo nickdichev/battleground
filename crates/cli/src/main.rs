@@ -103,7 +103,7 @@ fn run(cli: Cli) -> Result<()> {
                 return source::wait(&e, &n, Duration::from_secs(*timeout), *json, *ok);
             }
             if *ok {
-                bail!("--ok is for a deploy node (<source>:deployment/<id>, …)");
+                bail!("--ok is for a deploy node (<source>:deployment/<id>, …) or an alert");
             }
         }
         Cmd::Send { target, text, wait, timeout, json } => {

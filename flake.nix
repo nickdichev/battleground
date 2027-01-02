@@ -86,11 +86,12 @@
             common
             // {
               pname = "bgr";
-              cargoExtraArgs = "--locked -p battleground-cli";
+              # bg-signoz too: the SigNoz source's adapter (command="bg-signoz …").
+              cargoExtraArgs = "--locked -p battleground-cli -p battleground-signoz";
               meta.mainProgram = "bgr";
             }
           );
-          # The fake source (Fleet, desk, deploys), the recording replayer and the
+          # The fake source (Fleet, desk, deploys, SigNoz), the recording replayer and the
           # recorder: crates/source's `fake` feature, which bgr and the app leave
           # out. For demos, tests and recordings (docs/testing.md); `nix run
           # .#bg-fake-source -- --desk --play`. It reuses bgr's compiled
@@ -135,8 +136,8 @@
             // appArgs
             // {
               pname = "battleground-unwrapped";
-              # bgr too: the app looks for it beside itself.
-              cargoExtraArgs = "--locked -p battleground -p battleground-cli";
+              # bgr too: the app looks for it beside itself; bg-signoz for a SigNoz source.
+              cargoExtraArgs = "--locked -p battleground -p battleground-cli -p battleground-signoz";
               meta = {
                 mainProgram = "battleground";
                 platforms = [ "aarch64-darwin" ];
@@ -166,7 +167,7 @@
           } ''
             contents=$out/Applications/Battleground.app/Contents
             mkdir -p $contents/MacOS $out/bin
-            ln -s ${app}/bin/{battleground,bgr} $out/bin/
+            ln -s ${app}/bin/{battleground,bgr,bg-signoz} $out/bin/
             cp ${infoPlist} $contents/Info.plist
             $CC -O2 -Wall -Werror '-DAPP="${app}/bin/battleground"' ${./nix/launcher.c} -o $contents/MacOS/Battleground
           '';

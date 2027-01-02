@@ -117,6 +117,20 @@ impl FakeState {
         s
     }
 
+    /// A fake `bg-signoz`: topic `signoz`, these alerts. It answers no
+    /// `read` and takes no action, as the adapter.
+    pub fn signoz(alerts: Vec<crate::signoz::Alert>) -> FakeState {
+        let s = FakeState::new(crate::fakesignoz::signoz_model(alerts));
+        s.0.lock().unwrap().topic = "signoz".into();
+        s
+    }
+
+    /// An alert changed (fired, recovered): into the model, pushed as `alert`.
+    pub fn push_alert(&self, a: crate::signoz::Alert) {
+        self.0.lock().unwrap().model.upsert_alert(a.clone());
+        self.broadcast("alert", json!({ "alert": a }));
+    }
+
     /// The model as it is now.
     pub fn model(&self) -> Model {
         self.0.lock().unwrap().model.clone()
@@ -238,6 +252,12 @@ impl FakeState {
         self.broadcast("run_removed", json!({ "run_id": run_id.trim_start_matches("run/") }));
     }
 
+    /// End every client's session with `phx_error` on the topic, and a
+    /// reason in its payload (as `bg-signoz` does when SigNoz stops answering).
+    pub fn close_channel(&self, reason: &str) {
+        self.broadcast("phx_error", json!({ "reason": reason }));
+    }
+
     /// Close every connection (clients reconnect).
     pub fn drop_all(&self) {
         self.0.lock().unwrap().conns.clear();
@@ -253,6 +273,20 @@ impl FakeState {
     pub fn handle(&self, f: &Frame) -> Vec<Frame> {
         let mut g = self.0.lock().unwrap();
         let reply = |status: &str, v: Value| vec![Frame::reply_to(f, status, v)];
+        if g.topic == "signoz" {
+            return match (f.topic.as_str(), f.event.as_str()) {
+                ("phoenix", "heartbeat") | (_, "phx_leave") => reply("ok", json!({})),
+                ("signoz", "phx_join") => {
+                    g.joins += 1;
+                    reply("ok", crate::fakesignoz::join_reply(&g.model))
+                }
+                ("signoz", "action") => {
+                    g.actions.push(f.payload.clone());
+                    reply("error", json!({"reason": "SigNoz nodes take no actions"}))
+                }
+                (_, event) => reply("error", json!({"reason": format!("unknown event {event:?}")})),
+            };
+        }
         if g.topic == "deploys" {
             return match (f.topic.as_str(), f.event.as_str()) {
                 ("phoenix", "heartbeat") | (_, "phx_leave") => reply("ok", json!({})),
@@ -587,6 +621,7 @@ impl FakeFleet {
         let path = match self.state.topic().as_str() {
             "queue" => "desk",
             "deploys" => "deploy",
+            "signoz" => "signoz",
             _ => "fleet",
         };
         format!("{}://{}/{path}/socket/websocket", if self.tls { "wss" } else { "ws" }, self.addr)
