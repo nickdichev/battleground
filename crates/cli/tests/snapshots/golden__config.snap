@@ -68,6 +68,9 @@ agent "claude"
 // agent-desk's decision queue (topic "queue"). No token: through Tailscale
 // Serve the app is you, and answers; with a token it is that agent.
 // source "desk" url="wss://<agent-desk host>/desk/socket/websocket" topic="queue"
+// A token may also be read from a file, at every connect (it must not be
+// open to group or others), e.g. agent-desk's agent token on a tagged machine:
+// source "desk" url="wss://<agent-desk host>/desk/socket/websocket" topic="queue" token-file="~/.config/agent-desk/tokens/herdr-orchestrator"
 // deploy-control's deploys (topic "deploys"). No token: you, through
 // Tailscale Serve; an agent key goes in a header (token-in="header").
 // source "deploy" url="wss://<deploy-control host>/deploy/socket/websocket" topic="deploys"

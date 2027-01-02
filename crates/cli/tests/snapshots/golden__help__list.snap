@@ -9,9 +9,10 @@ List terminals as JSON
 Usage: bgr list [OPTIONS]
 
 Options:
-      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
-      --role <ROLE>  Only terminals with this role
-      --all          Finished terminals too
-  -H, --human        One line per terminal instead of JSON ("!" marks what needs the user)
-  -h, --help         Print help
+      --host <HOST>    The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --role <ROLE>    Only terminals with this role
+      --all            Finished terminals too
+  -H, --human          One line per terminal instead of JSON ("!" marks what needs the user)
+      --every-machine  This machine and every machine hc has added, in one list (each JSON entry has a "machine"; ignores --host). A machine that doesn't answer is one entry with an "error", not a failure
+  -h, --help           Print help
 stderr:

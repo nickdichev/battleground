@@ -99,7 +99,8 @@ stdout:
         ]
       }
     ]
-  }
+  },
+  "promptSuggestionEnabled": false
 }
 
 ## a hook never fails: not outside a terminal, not on garbage, not without a core
