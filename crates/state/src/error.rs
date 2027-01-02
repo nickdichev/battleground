@@ -48,8 +48,9 @@ pub enum Error {
     },
     /// The relay can't merge this `bg-sync` with the other machines'
     /// copies: its core's peer id is another core's too, or the sync
-    /// library refuses its history (ids already used for other changes,
-    /// history the others lack). Left out of the merge, never written over.
+    /// library refuses its history (ids already used for other changes), or
+    /// it is behind a trim and its own history no longer shows what it
+    /// changed. Left out of the merge, never written over.
     Unmergeable {
         doc: String,
         why: String,

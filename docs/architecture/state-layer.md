@@ -148,6 +148,7 @@ How it runs:
 | `labels.rs` | The `bg.*` labels |
 | `resume.rs`, `watch.rs` | The resume fallback; the watch loop |
 | `relay.rs` | The app's relay of `bg-sync` between machines: the pure merge and its thread |
+| `trim.rs` | The relay's trim of `bg-sync`'s history and its replay of a copy left behind it (pure), and its record in the envelope |
 
 ### Documents
 
@@ -257,6 +258,16 @@ S5) comes later, so nothing reads it to draw the canvas yet. One document per co
 - `lib` must be exactly this client's (`syncstore::LIB`, equal to the pins
   in `crates/state/Cargo.toml`); another is `Error::OtherLib`, never
   decoded. A newer `v` is `ReadOnly` for writes and still decoded for reads.
+- `snap` may be trimmed (a Loro shallow snapshot, written by the relay:
+  [below](#the-relay)); an edit of a trimmed copy saves it trimmed.
+- On the app's own core, `relay` is the relay's record (`{"synced",
+  "trimmed"}`, ms). Other clients keep it, like any field they don't know.
+- `trim` (`{"at": <ms>, "by": "<peer>", "root": "<trim point>"}`) says which
+  trim a trimmed copy holds and when it was made (the trimming relay's
+  clock and core); the relay writes it with every snapshot it writes over a
+  copy. `dropped` (`{"at": <ms>, "ops": <n>}`) notes the last time the relay
+  wrote over this copy and dropped its edits ([below](#the-relay)). Both are
+  kept by every other write.
 - Every client of a core edits with the same Loro peer id, derived from
   that core's id (`syncstore::peer_of`: the two 64-bit halves XORed). A
   write forwarded to `box` edits as `box`. The compare-and-swap is what
@@ -285,47 +296,125 @@ S5) comes later, so nothing reads it to draw the canvas yet. One document per co
 
 ### The relay
 
-Item S3 of [the sync-engine plan](../plans/sync-engine.md) (the trim, S3b,
-comes next), in `relay.rs`. It keeps every machine's copy of `bg-sync` the
-same. Only the app runs it: `Options::relay`, which the app sets and only
-`State::watch` reads; `bgr` never relays, and a watch client without the
-option doesn't either.
+Item S3 of [the sync-engine plan](../plans/sync-engine.md), in `relay.rs`
+(S3a: the merge and the write-back) and `trim.rs` (S3b: the trim and the
+replay). It keeps every machine's copy of `bg-sync` the same. Only the app
+runs it: `Options::relay`, which the app sets and only `State::watch`
+reads; `bgr` never relays, trims or replays, and a watch client without
+the option doesn't either.
 
 - **Its own thread**, `bg-state-relay`, beside the watch loop's. The watch
   loop wakes it (a bounded channel of one) when it hears a `bg-sync` change
   on any machine, when a machine comes back (after reading that machine's
-  copy afresh in `load_machine`), after a resync, and once at start. A
-  round starts 200 ms after the first wake-up, so a burst is one round.
+  copy afresh in `load_machine`, so the round doesn't write at a version
+  read before it went away), after a resync, and once at start. A round
+  starts 200 ms after the first wake-up, so a burst is one round.
 - **A round** reads every usable machine's copy (this one first) from the
   cache and merges them with `relay::merge`, which is pure: copies whose
   cores share a peer id are refused before either is loaded
   (docs/design/sync.md §5); the rest go through `syncstore::load` (the
-  guarded load) and are imported one by one into one fresh document. A copy
-  Loro refuses (`UsedOpID`: ids already used for other changes; or changes
-  left waiting for history the others lack) is left out, and the merge
-  starts again without it. Left out means `Error::Unmergeable` (or the
-  load's `Corrupt`, `OtherLib`, `Unreadable`; a newer `v` is `ReadOnly`
-  and isn't merged either): logged to stderr when it changes, kept for
+  guarded load). The merge starts from a copy of the one trimmed last (the
+  only one the others' changes can go into; with none trimmed, this
+  machine's) and imports the others one by one, in the listing's order. A
+  copy Loro refuses (`UsedOpID`: ids already used for other changes) is
+  left out, and the merge starts again without it, so **when two copies
+  conflict, the one imported later is left out** (fine while every machine
+  added is the owner's). Left out means `Error::Unmergeable` (or the load's
+  `Corrupt`, `OtherLib`, `Unreadable`; a newer `v` is `ReadOnly` and isn't
+  merged either): logged to stderr when it changes, kept for
   `State::relay_problems`, never written over.
-- **The write-back**: each copy whose version vector isn't the merge's gets
-  the merge imported, through `Inner::update_sync_from`, which is
-  `update_sync` with its first attempt at the version the round read. A
-  write that lost the race reads again and imports into the fresh copy, so
-  the racing write survives. The relay makes no edits of its own (an import
-  only), and writes nothing when every copy has everything. Writes to
-  several machines run together.
-- **Errors**: a read or write that fails (unreachable, `Busy`, an unknown
-  outcome that stayed unknown past the expiry) is logged, kept, and the
-  round runs again after 5 s. After an unknown outcome the write loop
+- **A copy behind the trim** (below) can't be imported: Loro says its
+  changes depend on history the trim dropped
+  (`ImportUpdatesThatDependsOnOutdatedVersion`), or would keep them
+  waiting. A copy that imports but lacks the history the merge's changes
+  start from is behind too. Each is kept aside, and its edits are replayed
+  into the merge (`trim::replay`): its version that the merge also has
+  (every change of it the merge's version vector counts) is its last sync;
+  each key of a root map it changed since (set or removed) is set again as
+  a new edit if the merge still holds what it held then, and lost to the
+  newer value otherwise. The replay edits with a fresh random peer id, so
+  they can't collide with the ids the copy used while away. Values are
+  compared, so a key changed and changed back by another machine counts as
+  untouched. Several copies behind: in the listing's order, a later one's
+  edit to a key an earlier one replayed is lost.
+- **Two copies trimmed apart** (two relays cut off from each other for more
+  than 7 days, each trimming its own side; or one relay whose trim reached
+  one copy and not another, then a second trim): the copy behind is
+  trimmed past its own last sync too, so neither copy holds the state at
+  their split and what it changed can't be told (`trim::replay` returns
+  `None`: its trim point isn't in the version the merge also has). **The
+  copy with the most recent trim wins** (decided by the owner): the other
+  is written over with it (`Fate::Drop`, compare-and-swap at the version
+  read, like `Replace`), its edits since its last sync are dropped, the log
+  says how many ops, and its envelope gets `dropped`. "Most recent" is
+  `trim::Stamp`, compared as (`at`, `by`, `root`) from the copies' own
+  `trim` fields: the trimming relay's clock, then its core's peer id, then
+  the trim point. A `trim` field that doesn't name the copy's own trim
+  point, or is missing or junk, counts as time 0. Read from the copies
+  alone, it is the same on every relay, whichever copy it reads first, and
+  the winner's stamp is written with its snapshot, so once one relay has
+  written, no relay finds anything to do (no ping-pong). When the copy
+  apart wins, the merge starts again from it (each restart from a greater
+  stamp, so it ends), and the copies on the losing side are behind it or
+  apart from it in turn. Two Macs' clocks are compared as they are, so
+  one running ahead wins. Only this case drops edits. A copy merely
+  behind the trim (its history reaches its last sync) is still replayed,
+  and a copy refused for any other reason (a peer id, bytes that don't
+  load, ids the library refuses) is still left out and never written.
+- **The trim** (`trim.rs`, decision 6): when the merge would be stored at
+  900 KiB or more, or when the relay's record says some machine's copy
+  hasn't been merged for more than 7 days and nothing was trimmed since,
+  the merge is trimmed at its latest version: a Loro shallow snapshot,
+  which drops the history before it. Loro puts the trim point at one head
+  (at two, their common ancestor). A trim that drops nothing, or doesn't
+  shrink the document, isn't made. The version vector, and so ops per
+  peer, stays the same.
+- **The relay's record**, `{"synced": <ms>, "trimmed": <ms>}` in the
+  `relay` field of this core's own envelope (kept by every write, like any
+  field a client doesn't know): `synced`, the last round in which every
+  machine added here was read and merged with no problem (written at most
+  hourly, and at once when there is none yet); `trimmed`, the last trim.
+  "Away more than 7 days" is `now - synced > 7 days` with `trimmed` older
+  than `synced`, so an absence is trimmed past once. The clock is
+  `Options::relay_clock` in tests.
+- **The write-back**, each copy at the version the round read (its fate,
+  `relay::Fate`):
+  - `Lacks` (its version vector isn't the merge's): the merge's changes
+    imported through `Inner::update_sync_from`, which is `update_sync` with
+    its first attempt at that version. A write that lost the race reads
+    again and imports into the fresh copy, so the racing write survives.
+  - `Replace` (the merge is trimmed and this copy isn't, or is trimmed
+    elsewhere; or it is behind the trim): the merge's snapshot written over
+    it with `Inner::set_at`, compare-and-swap at the version read, so it
+    can't drop a change the merge didn't see. One that loses the race is
+    read again, and the round runs again 200 ms later: the racing write is
+    merged then (or, its copy now behind the trim, replayed).
+  - `Drop`: the same write as `Replace`, for a copy trimmed apart whose
+    trim lost (above); `dropped` is set in its envelope.
+  - `Has`: nothing.
+
+  The relay makes no edits of its own but the replays, and writes nothing
+  when every copy has everything. Writes to several machines run together.
+- **Errors**: a read or write that may pass without any change to the
+  copies (an unknown outcome that stayed unknown past the expiry, `Busy`,
+  a failure on the line) is logged, kept, and the round runs again after
+  5 s. A refusal that would only repeat (a write past 1 MiB, a copy left
+  out, a newer schema) is logged and kept, and waits for the next wake-up:
+  a change, or a machine back. After an unknown outcome the write loop
   itself reads again and imports again; an import of changes already there
-  records nothing, so it writes nothing. The relay has no caller, so
-  `MayNotHaveBeenSaved` and a refusal after an unknown outcome are only
-  logged; the next round re-reads everything. A panic ends the relay's
-  thread (logged), not the app.
-- **Nothing is told to the user.** `bgr sync status` runs `relay::merge` on
-  the copies it reads, without writing, and calls a copy the relay would
-  leave out `unmergeable`.
-- The trim (S3b) goes between the merge and the write-back.
+  records nothing, so it writes nothing. The relay has no caller, so its
+  errors are only logged. A panic ends the relay's thread (logged), not the
+  app.
+- **Cost**, per round: every copy decoded, about three times each held in
+  memory (the loaded copy, its export, the merge), one snapshot of the
+  merge to measure it, and a whole snapshot per write; each round that
+  writes is followed by one that finds nothing to do. S4 measures it once
+  the app writes `bg-sync` on drags.
+- **Nothing is told to the user.** `bgr sync status` runs `relay::merge`
+  (without trimming) on the copies it reads, without writing, and calls a
+  copy the relay would leave out `unmergeable`, one behind the trim
+  `behind`, and one trimmed apart whose trim loses `apart`; each copy's
+  `dropped` is shown as read.
 
 Moving a node between regions has no transaction: `State::place` writes the
 target first with a `placed` stamp, then drops the source entry. A crash in
