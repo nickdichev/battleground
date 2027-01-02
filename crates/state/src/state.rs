@@ -75,10 +75,10 @@ pub struct Options {
     /// and call their outcome unknown (as if the line went first).
     #[doc(hidden)]
     pub drop_writes: usize,
-    /// Run the relay ([`crate::relay`]) beside the watch loop: merge every
-    /// machine's copy of `bg-sync` and write back what each lacks. Only
-    /// the app sets it, and only [`State::watch`] reads it (`bgr` never
-    /// relays).
+    /// Run the relay beside the watch loop (`relay.rs`, described in
+    /// docs/architecture/state-layer.md): merge every machine's copy of
+    /// `bg-sync` and write back what each lacks. Only the app sets it, and
+    /// only [`State::watch`] reads it (`bgr` never relays).
     pub relay: bool,
     /// Test hook: the relay, once it has merged and before it writes back,
     /// creates `<path>.at` and waits while `path` exists (at most 60 s),
