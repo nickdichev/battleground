@@ -219,16 +219,30 @@ program offers the user: `bgr offer`).
 `bare` exists because hc's listing waits about 3 s for any machine that does
 not answer, which made every hook take 3 s.
 
-**The start-up calls have timeouts.** `State::start` gives `machine.list`,
-and `State::watch` gives `events.subscribe` and its first event, the call
-timeout (`Options::call_timeout`, 10 s); the listing has its own,
-`Options::list_timeout` (6 s: hc waits about 3 s for a machine that doesn't
-answer, so a listing that takes longer means the core itself isn't
-answering). One that runs out is `Error::DidNotHappen { machine: this
-machine, silent: true }`, "this machine is not answering; nothing was
-changed": these are reads, so nothing was sent that changes anything (`bgr`
-exit 1, never 75). The app's start tries again, as after any failed start;
-it never hangs on a core that took the connection and stopped answering.
+**The start-up calls have timeouts.** In order, the app's start
+(`src/canvas/hosts.rs`, `start_watch`) makes these calls, each with a bound:
+
+| Call | Bound | When it runs out |
+|---|---|---|
+| hcclient `Client::connect`: start `hc connect`, `hello` | `hello_timeout` (10 s) | `hc::Error::HelloTimeout` |
+| hcclient `Client::connect`: the first `machine.list` | `ping_timeout` (5 s) | `hc::Error::HelloTimeout`; the connection is closed |
+| `State::start`: `machine.list` | `Options::call_timeout` (10 s) | `DidNotHappen { silent: true }` |
+| `State::watch`: `events.subscribe`, then its first event | `call_timeout` each | `DidNotHappen { silent: true }` |
+| `State::watch`: the resync's listing of every machine | `Options::list_timeout` (6 s: hc waits about 3 s for a machine that doesn't answer, so longer means the core itself isn't answering) | skipped, not a failure (below) |
+| The resync's document reads, then `view()` and `cards()` | `call_timeout` each | the read failed; the document is read again later |
+
+`DidNotHappen { machine: this machine, silent: true }` is "this machine is
+not answering; nothing was changed": every call here is a read (or a
+subscribe), so nothing was sent that changes anything (`bgr` exit 1, never
+75). `relay::start` starts a thread and makes no call. So neither
+`Client::connect` nor `State::watch` hangs on a core that took the
+connection and stopped answering: the start fails and the app tries again
+3 s later, as after any failed start. Not bounded: the app's early listing
+of this machine's terminals (`connected`, hcclient's `list`, no timeout),
+which runs beside the start and holds nothing; and, after the start,
+hcclient's reconnect, whose re-subscribes and re-attaches have no timeout of
+their own (its first `machine.list` has `ping_timeout`, as on the first
+connect).
 
 ### The write engine
 
@@ -546,12 +560,39 @@ went from 12.3 s to 1.5 s, a resync from 12.1 s to 1.3 s, `bgr`'s
 `once` + `load_all` from 4.6 s to 1.5 s. Documents whose read failed
 (`reread_dirty`) are read again together too.
 
+Only mailboxes have a cap (64 at a time, below). Everything else sends all
+its reads at once, so what bounds the requests out together is the number
+of documents: at a resync, for each usable machine, index and `home`, then
+its regions (those its index lists, and those an earlier import recorded),
+then cards, claims, the view and `bg-sync`; after that, the distinct
+documents in one batch of events, or those whose read failed. Since the sync
+engine (S5) the canvas is one `bg-sync` per core and no new region document
+is written, so the region count is what old-format cores already had and
+doesn't grow. That is acceptable because a request out costs one small
+frame and one future on the watch thread, no thread and no buffer of its
+own, and all of them share hc's one connection, so more of them queue on
+the line rather than add load. The cost shows on a slow line with many large
+documents: each read has the plain `call_timeout` (10 s, not scaled by size
+like a write's), so the last replies of a big batch can run out. One from a
+batch of events is marked dirty and read again 2 s later, together with the
+others; one from a resync stays unread until its document's next change or
+the next resync. The canvas draws meanwhile from what came. A cap like
+`MAIL_BATCH` would bound it if a machine ever has hundreds of documents.
+
 **Mailboxes are read lazily.** Reading a machine's documents doesn't read its
 terminals' mailboxes: it queues them (`Shared::mail_due`), and the loop
 counts up to 64 at a time, together, on machines that are usable, after the
 start has returned (`read_due_mail`); one whose read fails is tried 2 s
-later. A count arrives as `Change::Mailbox`, so a badge can appear a moment
-after the canvas. As at start before, counting tells no message as new
+later. A count arrives as `Change::Mailbox`, so an unread badge appears after
+the canvas. How long after, measured in `tests/watch.rs`
+(`documents_are_read_together`: 3 machines, 2 of them behind a line that
+holds each chunk 0.25 s, 6 terminals with mail each): every badge was in
+2.1 to 8.1 s after the start began, with the canvas at 1.5 s (eight runs:
+2.1, 2.6, 4.6, 5.1, 5.1, 5.1, 6.6, 8.1 s). One batch of 18 mailboxes takes
+about 0.5 s there; the rest is the loop's first pass, which handles the
+events queued during the start (the relay's writes among them, one read per
+event) before it counts mail. It is one thread, so a busier start, or a
+slower line, waits longer. As at start before, counting tells no message as new
 (`Change::Mail`): a mailbox whose first read since a resync comes from its
 own `doc` event is counted only, too. Mail delivery does not depend on it:
 `send_mail` writes the mailbox and types, and the recipient reads it
@@ -573,6 +614,24 @@ documents, terminal records, counts, the cached `bg-sync` parse); otherwise
 the old core's documents, at higher versions, would beat the new core's in
 the cache for ever. This is this client's memory only: nothing is written,
 and nothing is cleaned up because of it.
+
+When the new id is noticed matters, because herdr-core's compare-and-swap
+compares version numbers only: a write at the old core's cached version
+lands on the new core when its document happens to be at that version
+(`tests/watch.rs`, `a_write_after_a_new_local_core_…`, shows it without
+the guard: the old core's cards went over the new core's). Otherwise it
+conflicts, and the next attempt reads again. The local core's id comes from
+the connection's `hello`, and `gate` (before every read and write) checks
+it, so the old core is forgotten before anything is read from or written
+to the new one; the one gap left is a reconnect that lands between `gate`
+and the call being sent. A named machine's id comes from hcclient's
+`machine.list` poll (every 500 ms, longer on a slow line). A poll that sees
+the machine gone makes `gate` refuse it (not added) until a poll sees it
+back with its new id, which forgets the old core first. So the window is
+open only when the machine is removed and added again between two polls:
+until the next poll, reads are answered from the old core's cache, and a
+write built from that cache lands on the new core if the versions match
+(scan bug 37).
 
 **Its end is told.** The thread ends quietly when the last `State` handle
 goes, and after telling `Change::Failed`. Otherwise (it panicked, caught
