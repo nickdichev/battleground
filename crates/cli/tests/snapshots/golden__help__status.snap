@@ -1,0 +1,20 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr status --help
+exit: 0
+stdout:
+Report this terminal's state (for hooks and scripts)
+
+Usage: bgr status [OPTIONS] <STATE>
+
+Arguments:
+  <STATE>  working, blocked, done, idle, or unknown (clears the report)
+
+Options:
+      --host <HOST>        The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --kind <KIND>        For blocked: permission, question, ...
+  -m, --message <MESSAGE>  
+      --on <ON>            Terminal (default: self) [default: self]
+  -h, --help               Print help
+stderr:

@@ -1,0 +1,46 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## open asks the app to show a node (this core has no app)
+
+$ bgr open portal:run/b2c3d4e5f6071829
+exit: 0
+stdout:
+portal:run/b2c3d4e5f6071829: asked the app to show it
+
+$ bgr open portal:agent/o11y-triage
+exit: 0
+stdout:
+portal:agent/o11y-triage: asked the app to show it
+
+$ bgr open t7
+exit: 1
+stderr:
+bgr: "t7" isn't a source node (<source>:<kind>/<id>; `bgr source list`)
+
+$ bgr open portal:nothing/x
+exit: 1
+stderr:
+bgr: bgr open shows a run, an agent, an item or a deploy node (got portal:nothing/x)
+
+$ bgr --host box open portal:agent/o11y-triage
+exit: 1
+stderr:
+bgr: no machine "box" here (`hc machine ls` lists them; `hc machine add` adds one)
+
+## step_in --open: the spec's host is not one of the core's machines
+
+$ bgr action portal:run/b2c3d4e5f6071829 step_in --open
+exit: 1
+stderr:
+bgr: not opened: the spawn spec names host "netc-man-agents-1", which isn't one of hc's machines (`hc machine ls`), so it would run on this computer: agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829   (--allow-local runs it here)
+
+$ bgr action portal:run/b2c3d4e5f6071829 step_in --open --allow-local
+exit: 1
+stderr:
+bgr: the spawn spec names host "netc-man-agents-1", which isn't one of hc's machines (`hc machine ls`); running it on this computer (--allow-local)
+bgr: opening on this computer: agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829
+bgr: cannot start "agent-portal-review-database-interactive": No such file or directory (os error 2) (check the program name and cwd)
+
+$ bgr list --all -H
+exit: 0

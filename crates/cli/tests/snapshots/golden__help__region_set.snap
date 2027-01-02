@@ -1,0 +1,22 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr region set --help
+exit: 0
+stdout:
+Change a region
+
+Usage: bgr region set [OPTIONS] <REGION>
+
+Arguments:
+  <REGION>  Region name or id
+
+Options:
+      --host <HOST>      The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --name <NAME>      
+      --color <COLOR>    
+      --rect <RECT>      X,Y,W,H
+      --meta <META>      KEY=VALUE (repeatable)
+      --unmeta <UNMETA>  Remove a meta key (repeatable)
+  -h, --help             Print help
+stderr:

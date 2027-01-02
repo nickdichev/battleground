@@ -1,0 +1,855 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## nothing yet
+
+$ bgr list
+exit: 0
+stdout:
+[]
+
+$ bgr list -H
+exit: 0
+
+## spawn, in the ways it takes
+
+$ bgr spawn --name a -- cat
+exit: 0
+stdout:
+{
+  "id": "t1"
+}
+
+$ bgr spawn --name b --role worker --tag x --tag y --size 80x24 --env K=V --cwd <DIR> -- cat
+exit: 0
+stdout:
+{
+  "id": "t2"
+}
+
+## the config's agent, with no command
+
+$ bgr spawn --name c
+exit: 0
+stdout:
+{
+  "id": "t3"
+}
+
+## spawn's refusals
+
+$ bgr spawn --name t1 -- cat
+exit: 1
+stderr:
+bgr: "t1" is the id of a terminal on this machine; pick another name
+
+$ bgr spawn --name self -- cat
+exit: 1
+stderr:
+bgr: "self" is a reserved word (self, all, *); pick another name
+
+$ bgr spawn --name all -- cat
+exit: 1
+stderr:
+bgr: "all" is a reserved word (self, all, *); pick another name
+
+$ bgr spawn --name "*" -- cat
+exit: 1
+stderr:
+bgr: "*" is a reserved word (self, all, *); pick another name
+
+$ bgr spawn --name a:b -- cat
+exit: 1
+stderr:
+bgr: "a:b" has a ':' or '/', which addresses use (role:x, box/t7); pick another name
+
+$ bgr spawn --name a/b -- cat
+exit: 1
+stderr:
+bgr: "a/b" has a ':' or '/', which addresses use (role:x, box/t7); pick another name
+
+$ bgr spawn --size big -- cat
+exit: 1
+stderr:
+bgr: --size must be COLSxROWS
+
+$ bgr spawn --at 1 -- cat
+exit: 1
+stderr:
+bgr: --at must be X,Y
+
+$ bgr spawn --env NOEQUALS -- cat
+exit: 1
+stderr:
+bgr: "NOEQUALS" isn't KEY=VALUE
+
+$ bgr spawn --region nowhere --at 1,2 -- cat
+exit: 1
+stdout:
+{
+  "id": "t4"
+}
+stderr:
+bgr: t4 started, but placing it failed
+
+$ bgr spawn --prompt-file /nonexistent/prompt -- cat
+exit: 1
+stderr:
+bgr: read /nonexistent/prompt: No such file or directory (os error 2)
+
+## a name another live terminal has is allowed, with a warning
+
+$ bgr spawn --name a -- cat
+exit: 0
+stdout:
+{
+  "id": "t5"
+}
+stderr:
+bgr: warning: a terminal is already named "a" (t1); by name it will need an id to tell them apart
+
+## list
+
+$ bgr list
+exit: 0
+stdout:
+[
+  {
+    "alive": true,
+    "attention": {
+      "kind": null,
+      "message": null,
+      "needs_user": false,
+      "reports_to": null,
+      "signal": null,
+      "since_ms": 0,
+      "state": "unknown",
+      "waiting_on": null
+    },
+    "battleground": true,
+    "cols": 100,
+    "command": "cat",
+    "id": "t1",
+    "name": "a",
+    "parent": null,
+    "pwd": "<DIR>",
+    "role": null,
+    "rows": 30,
+    "tags": [],
+    "title": "",
+    "unread": 0
+  },
+  {
+    "alive": true,
+    "attention": {
+      "kind": null,
+      "message": null,
+      "needs_user": false,
+      "reports_to": null,
+      "signal": null,
+      "since_ms": 0,
+      "state": "unknown",
+      "waiting_on": null
+    },
+    "battleground": true,
+    "cols": 80,
+    "command": "cat",
+    "id": "t2",
+    "name": "b",
+    "parent": null,
+    "pwd": "<DIR>",
+    "role": "worker",
+    "rows": 24,
+    "tags": [
+      "x",
+      "y"
+    ],
+    "title": "",
+    "unread": 0
+  },
+  {
+    "alive": true,
+    "attention": {
+      "kind": null,
+      "message": null,
+      "needs_user": false,
+      "reports_to": null,
+      "signal": null,
+      "since_ms": 0,
+      "state": "unknown",
+      "waiting_on": null
+    },
+    "battleground": true,
+    "cols": 100,
+    "command": "cat",
+    "id": "t3",
+    "name": "c",
+    "parent": null,
+    "pwd": "<DIR>",
+    "role": null,
+    "rows": 30,
+    "tags": [],
+    "title": "",
+    "unread": 0
+  },
+  {
+    "alive": true,
+    "attention": {
+      "kind": null,
+      "message": null,
+      "needs_user": false,
+      "reports_to": null,
+      "signal": null,
+      "since_ms": 0,
+      "state": "unknown",
+      "waiting_on": null
+    },
+    "battleground": true,
+    "cols": 100,
+    "command": "cat",
+    "id": "t4",
+    "name": "",
+    "parent": null,
+    "pwd": "<DIR>",
+    "role": null,
+    "rows": 30,
+    "tags": [],
+    "title": "",
+    "unread": 0
+  },
+  {
+    "alive": true,
+    "attention": {
+      "kind": null,
+      "message": null,
+      "needs_user": false,
+      "reports_to": null,
+      "signal": null,
+      "since_ms": 0,
+      "state": "unknown",
+      "waiting_on": null
+    },
+    "battleground": true,
+    "cols": 100,
+    "command": "cat",
+    "id": "t5",
+    "name": "a",
+    "parent": null,
+    "pwd": "<DIR>",
+    "role": null,
+    "rows": 30,
+    "tags": [],
+    "title": "",
+    "unread": 0
+  }
+]
+
+$ bgr list -H
+exit: 0
+stdout:
+    t1   a            -             unknown                                       cat
+    t2   b            worker        unknown                  x,y                  cat
+    t3   c            -             unknown                                       cat
+    t4   -            -             unknown                                       cat
+    t5   a            -             unknown                                       cat
+
+$ bgr list --role worker
+exit: 0
+stdout:
+[
+  {
+    "alive": true,
+    "attention": {
+      "kind": null,
+      "message": null,
+      "needs_user": false,
+      "reports_to": null,
+      "signal": null,
+      "since_ms": 0,
+      "state": "unknown",
+      "waiting_on": null
+    },
+    "battleground": true,
+    "cols": 80,
+    "command": "cat",
+    "id": "t2",
+    "name": "b",
+    "parent": null,
+    "pwd": "<DIR>",
+    "role": "worker",
+    "rows": 24,
+    "tags": [
+      "x",
+      "y"
+    ],
+    "title": "",
+    "unread": 0
+  }
+]
+
+$ bgr list --role nobody
+exit: 0
+stdout:
+[]
+
+## read a screen, after typing into it
+
+$ bgr type t1 "hello there" --enter
+exit: 0
+
+$ bgr read t1
+exit: 0
+stdout:
+hello there
+hello there
+
+$ bgr read t1 --json
+exit: 0
+stdout:
+{
+  "id": "t1",
+  "text": "hello there\nhello there"
+}
+
+$ bgr read t1 -n 1
+exit: 0
+stdout:
+hello there
+
+$ bgr read t1 -s
+exit: 0
+stdout:
+hello there
+hello there
+
+$ bgr read t1 -n 1 --json
+exit: 0
+stdout:
+{
+  "id": "t1",
+  "text": "hello there"
+}
+
+$ bgr read nobody
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr read t99
+exit: 1
+stderr:
+bgr: no terminal "t99" on this machine
+
+$ bgr type nobody x
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+## two live terminals named a: by name it is ambiguous, by id it is not
+
+$ bgr read a
+exit: 1
+stderr:
+bgr: 2 terminals are named "a"; use an id (t1, t5)
+
+## set
+
+$ bgr set t3 --name cee --role lead --tag k
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t3",
+  "name": "cee",
+  "parent": null,
+  "pwd": "<DIR>",
+  "role": "lead",
+  "rows": 30,
+  "tags": [
+    "k"
+  ],
+  "title": "",
+  "unread": 0
+}
+
+$ bgr set t3 --untag k --no-role
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t3",
+  "name": "cee",
+  "parent": null,
+  "pwd": "<DIR>",
+  "role": null,
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+$ bgr set t3 --name t1
+exit: 1
+stderr:
+bgr: "t1" is the id of a terminal on this machine; pick another name
+
+$ bgr set nobody --role r
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+(in terminal t3) $ bgr set --role self-set
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t3",
+  "name": "cee",
+  "parent": null,
+  "pwd": "<DIR>",
+  "role": "self-set",
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+## status, seen and wait
+
+$ bgr status blocked --on t2 --kind permission -m "run rm -rf?"
+exit: 0
+
+$ bgr status weird --on t2
+exit: 1
+stderr:
+bgr: unknown state "weird" (working, blocked, done, idle, unknown)
+
+$ bgr status working --on nobody
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr list -H
+exit: 0
+stdout:
+    t1   a            -             unknown                                       cat
+    t2 ! b            worker        blocked (permission)     x,y                  cat
+    t3   cee          self-set      unknown                                       cat
+    t4   -            -             unknown                                       cat
+    t5   a            -             unknown                                       cat
+
+$ bgr wait t2
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": "permission",
+    "message": "run rm -rf?",
+    "needs_user": true,
+    "reports_to": null,
+    "signal": "hook",
+    "since_ms": <ms>,
+    "state": "blocked",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 80,
+  "command": "cat",
+  "id": "t2",
+  "name": "b",
+  "parent": null,
+  "pwd": "<DIR>",
+  "role": "worker",
+  "rows": 24,
+  "tags": [
+    "x",
+    "y"
+  ],
+  "title": "",
+  "unread": 0
+}
+
+$ bgr wait t2 --until working --timeout 1
+exit: 1
+stderr:
+bgr: timed out; t2 is blocked (permission)
+
+$ bgr wait t2 --until sleepy --timeout 1
+exit: 1
+stderr:
+bgr: unknown state "sleepy" (working, waiting, blocked, done, idle, unknown)
+
+$ bgr status done --on t2
+exit: 0
+
+$ bgr wait t2 --until done --timeout 5
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": true,
+    "reports_to": null,
+    "signal": "hook",
+    "since_ms": <ms>,
+    "state": "done",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 80,
+  "command": "cat",
+  "id": "t2",
+  "name": "b",
+  "parent": null,
+  "pwd": "<DIR>",
+  "role": "worker",
+  "rows": 24,
+  "tags": [
+    "x",
+    "y"
+  ],
+  "title": "",
+  "unread": 0
+}
+
+$ bgr seen t2
+exit: 0
+
+$ bgr seen nobody
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr status unknown --on t2
+exit: 0
+
+$ bgr status working
+exit: 1
+stderr:
+bgr: not inside a herdr-core terminal (HC_TERMINAL_ID is unset)
+
+(in terminal t3) $ bgr status working
+exit: 0
+
+## what the agent declares about itself
+
+$ bgr need-user why
+exit: 1
+stderr:
+bgr: not inside a herdr-core terminal (HC_TERMINAL_ID is unset)
+
+$ bgr waiting "CI run 7"
+exit: 1
+stderr:
+bgr: not inside a herdr-core terminal (HC_TERMINAL_ID is unset)
+
+$ bgr offer x
+exit: 1
+stderr:
+bgr: not inside a herdr-core terminal (HC_TERMINAL_ID is unset)
+
+$ bgr on-restart --on t3 --cwd /tmp -- cat -n
+exit: 0
+
+$ bgr on-restart --on t3
+exit: 0
+
+$ bgr on-restart --on nobody cat
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+(in terminal t3) $ bgr need-user "decide X"
+exit: 0
+
+(in terminal t3) $ bgr waiting "CI run 7" --for 20m
+exit: 0
+
+(in terminal t3) $ bgr waiting "CI run 7" --for soon
+exit: 1
+stderr:
+bgr: not a duration: "soon" (90s, 20m, 2h): cannot parse integer from empty string
+
+(in terminal t3) $ bgr waiting --clear
+exit: 0
+
+(in terminal t3) $ bgr need-user --clear
+exit: 0
+
+## offer: the files are real ones in the test's directory
+
+(in terminal t3) $ bgr offer report.txt
+exit: 0
+stdout:
+offered <DIR>/report.txt (12 bytes)
+
+(in terminal t3) $ bgr offer folder
+exit: 1
+stderr:
+bgr: folder is not a file (archive a folder first)
+
+(in terminal t3) $ bgr offer missing.txt
+exit: 1
+stderr:
+bgr: missing.txt: No such file or directory (os error 2)
+
+(in terminal t3) $ bgr offer f0 f1 f2 f3 f4 f5 f6 f7 f8
+exit: 1
+stderr:
+bgr: 9 files: at most 8 can be offered at once (archive them first)
+
+(in terminal t3) $ bgr offer --clear
+exit: 0
+
+## whoami, inside a terminal
+
+(in terminal t3) $ bgr whoami
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": "hook",
+    "since_ms": <ms>,
+    "state": "working",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t3",
+  "name": "cee",
+  "parent": null,
+  "project": null,
+  "pwd": "<DIR>",
+  "region": null,
+  "role": "self-set",
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+(in terminal t99) $ bgr whoami
+exit: 1
+stderr:
+bgr: no terminal t99
+
+## a terminal started by a terminal is its worker; the flags that change that
+
+(in terminal t3) $ bgr spawn --name kid --trust-mail -- cat
+exit: 0
+stdout:
+{
+  "id": "t6"
+}
+
+(in terminal t3) $ bgr spawn --name loner --no-parent -- cat
+exit: 0
+stdout:
+{
+  "id": "t7"
+}
+
+(in terminal t3) $ bgr spawn --name helper --die-with-parent -- cat
+exit: 0
+stdout:
+{
+  "id": "t8"
+}
+
+(in terminal t6) $ bgr whoami
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t6",
+  "name": "kid",
+  "parent": "t3",
+  "project": null,
+  "pwd": "<DIR>",
+  "region": null,
+  "role": null,
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+(in terminal t7) $ bgr whoami
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t7",
+  "name": "loner",
+  "parent": null,
+  "project": null,
+  "pwd": "<DIR>",
+  "region": null,
+  "role": null,
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+## a prompt typed in once the program is ready
+
+$ bgr spawn --name typed --prompt "hello typed" --type -- cat
+exit: 0
+stdout:
+{
+  "id": "t9"
+}
+
+$ bgr read typed
+exit: 0
+stdout:
+hello typed
+hello typed
+
+## a machine that is not there
+
+$ bgr --host box list
+exit: 1
+stderr:
+bgr: no machine "box" here (`hc machine ls` lists them; `hc machine add` adds one)
+
+$ bgr --host box spawn -- cat
+exit: 1
+stderr:
+bgr: no machine "box" here (`hc machine ls` lists them; `hc machine add` adds one)
+
+## typing into a blocked terminal answers its dialog, and says so
+
+$ bgr status blocked --on t5 --kind question -m "continue?"
+exit: 0
+
+$ bgr type t5 yes --enter
+exit: 0
+stderr:
+bgr: t5 is blocked (its hook says it is blocked); typed into it anyway, which may answer its dialog
+
+## browse: without a terminal-browser it can only be refused
+
+$ bgr browse localhost:1 --size wide
+exit: 1
+stderr:
+bgr: --size must be COLSxROWS
+
+$ bgr browse localhost:1 --name all
+exit: 1
+stderr:
+bgr: "all" is a reserved word (self, all, *); pick another name
+
+## kill, twice
+
+$ bgr kill t2
+exit: 0
+
+$ bgr kill t2
+exit: 1
+stderr:
+bgr: no terminal "t2" on this machine
+
+$ bgr kill nobody
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr list -H
+exit: 0
+stdout:
+    t1   a            -             unknown                                       cat
+    t3   cee          self-set      working                                       cat
+    t4   -            -             unknown                                       cat
+    t5 ! a            -             blocked (question)                            cat
+    t6   kid          -             unknown                                       cat
+    t7   loner        -             unknown                                       cat
+    t8   helper       -             unknown                                       cat
+    t9   typed        -             unknown                                       cat
+
+$ bgr list --all -H
+exit: 0
+stdout:
+    t1   a            -             unknown                                       cat
+    t3   cee          self-set      working                                       cat
+    t4   -            -             unknown                                       cat
+    t5 ! a            -             blocked (question)                            cat
+    t6   kid          -             unknown                                       cat
+    t7   loner        -             unknown                                       cat
+    t8   helper       -             unknown                                       cat
+    t9   typed        -             unknown                                       cat

@@ -1,0 +1,124 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## the settings that install the hooks (this build's path is <BGR>)
+
+$ bgr hook claude --print-settings
+exit: 0
+stdout:
+{
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "<BGR> hook claude",
+            "timeout": 5,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}
+
+## a hook never fails: not outside a terminal, not on garbage, not without a core
+
+$ bgr hook claude   (stdin: "{}")
+exit: 0
+
+(in terminal t1) $ bgr hook claude
+exit: 0
+
+$ bgr hook claude   (stdin: "not json")
+exit: 0
+
+$ bgr hook claude   (stdin: "{\"hook_event_name\":\"Stop\"}")
+exit: 0
+
+## an unknown harness is the one failure
+
+$ bgr hook codex   (stdin: "{}")
+exit: 1
+stderr:
+bgr: unknown harness "codex" (supported: claude)

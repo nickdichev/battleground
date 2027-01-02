@@ -1,0 +1,699 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr spawn --name a -- cat
+exit: 0
+stdout:
+{
+  "id": "t1"
+}
+
+## regions: create, list, set, move, remove, delete
+
+$ bgr region create Work --color #ff0000 --meta k=v
+exit: 0
+stdout:
+{
+  "id": "<region-Work>",
+  "name": "Work",
+  "project": null
+}
+
+$ bgr region create Second --rect 10,20,300,400
+exit: 0
+stdout:
+{
+  "id": "<region-Second>",
+  "name": "Second",
+  "project": null
+}
+
+$ bgr region create Bad --rect 1,2
+exit: 1
+stderr:
+bgr: --rect must be X,Y,W,H
+
+$ bgr region create Bad --meta novalue
+exit: 1
+stderr:
+bgr: "novalue" isn't KEY=VALUE
+
+$ bgr region create Bad --project nowhere
+exit: 1
+stderr:
+bgr: no project "nowhere" (`bgr region list --all` lists them: meta.kind = "project")
+
+$ bgr region create Bad --project self
+exit: 1
+stderr:
+bgr: not inside a herdr-core terminal (HC_TERMINAL_ID is unset)
+
+$ bgr region create Bad --project inbox --meta project=x
+exit: 1
+stderr:
+bgr: --project and --meta project=… both name its project; give one
+
+$ bgr region list
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": "#ff0000",
+    "created_by": null,
+    "home": false,
+    "id": "<region-Work>",
+    "machine": null,
+    "meta": {
+      "k": "v"
+    },
+    "name": "Work",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  }
+]
+
+$ bgr region list --all
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": "#ff0000",
+    "created_by": null,
+    "home": false,
+    "id": "<region-Work>",
+    "machine": null,
+    "meta": {
+      "k": "v"
+    },
+    "name": "Work",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  }
+]
+
+$ bgr region set Work --name Work2 --color #00ff00 --rect 5,5,50,50 --meta a=b --unmeta k
+exit: 0
+
+$ bgr region set Work2
+exit: 1
+stderr:
+bgr: nothing to change (--name, --color, --rect, --meta, --unmeta)
+
+$ bgr region set nobody --name x
+exit: 1
+stderr:
+bgr: region "nobody" not found
+
+$ bgr region set Work2 --rect x
+exit: 1
+stderr:
+bgr: --rect must be X,Y,W,H
+
+$ bgr region move a Work2
+exit: 0
+
+$ bgr region move a Second --at 30,40
+exit: 0
+
+$ bgr region move a nobody
+exit: 1
+stderr:
+bgr: region "nobody" not found
+
+$ bgr region move nobody Second
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr region list
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": "#00ff00",
+    "created_by": null,
+    "home": false,
+    "id": "<region-Work>",
+    "machine": null,
+    "meta": {
+      "a": "b"
+    },
+    "name": "Work2",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 50.0,
+      "w": 50.0,
+      "x": 5.0,
+      "y": 5.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t1",
+        "kind": "terminal",
+        "label": "a · core-canvas",
+        "placed": <ms>,
+        "what": "t1",
+        "x": 30.0,
+        "y": 40.0
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  }
+]
+
+$ bgr region move a home
+exit: 0
+
+$ bgr region remove a Second
+exit: 0
+
+$ bgr region remove a nobody
+exit: 1
+stderr:
+bgr: region "nobody" not found
+
+$ bgr region delete Work2
+exit: 0
+
+$ bgr region delete Work2
+exit: 1
+stderr:
+bgr: region "Work2" not found
+
+$ bgr region list
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t1",
+        "kind": "terminal",
+        "label": "a · core-canvas",
+        "placed": <ms>,
+        "what": "t1",
+        "x": null,
+        "y": null
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  }
+]
+
+## a terminal spawned into a region
+
+$ bgr spawn --region Second --at 1,2 --name in-second -- cat
+exit: 0
+stdout:
+{
+  "id": "t2"
+}
+
+$ bgr region list
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t1",
+        "kind": "terminal",
+        "label": "a · core-canvas",
+        "placed": <ms>,
+        "what": "t1",
+        "x": null,
+        "y": null
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t2",
+        "kind": "terminal",
+        "label": "in-second · core-canvas",
+        "placed": <ms>,
+        "what": "t2",
+        "x": 1.0,
+        "y": 2.0
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  }
+]
+
+(in terminal t1) $ bgr whoami
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t1",
+  "name": "a",
+  "parent": null,
+  "project": null,
+  "pwd": "<DIR>",
+  "region": {
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "name": ""
+  },
+  "role": null,
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+(in terminal t2) $ bgr whoami
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t2",
+  "name": "in-second",
+  "parent": null,
+  "project": null,
+  "pwd": "<DIR>",
+  "region": {
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "name": "Second"
+  },
+  "role": null,
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+## cards: add, list, check, add-item, archive, restore, rm
+
+$ bgr card list
+exit: 0
+stdout:
+[]
+
+$ bgr card add "a note"
+exit: 0
+stdout:
+{
+  "id": 1
+}
+
+$ bgr card add pinned --on a --color red
+exit: 0
+stdout:
+{
+  "id": 2
+}
+
+$ bgr card add "[ ] one\n[ ] two" -c todo --free
+exit: 0
+stdout:
+{
+  "id": 3
+}
+
+$ bgr card add x --color purple
+exit: 1
+stderr:
+bgr: unknown card color "purple" (red, yellow, green, blue or todo)
+
+$ bgr card add x --on nobody
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+(in terminal t1) $ bgr card add "from a terminal"
+exit: 0
+stdout:
+{
+  "id": 4
+}
+
+$ bgr card list
+exit: 0
+stdout:
+[
+  {
+    "archived": false,
+    "author": null,
+    "color": "yellow",
+    "id": 1,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "a note"
+  },
+  {
+    "archived": false,
+    "author": null,
+    "color": "red",
+    "id": 2,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "pinned"
+  },
+  {
+    "archived": false,
+    "author": null,
+    "color": "blue",
+    "id": 3,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "[ ] one\n[ ] two"
+  },
+  {
+    "archived": false,
+    "author": "t1",
+    "color": "yellow",
+    "id": 4,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "from a terminal"
+  }
+]
+
+$ bgr card check 3 1
+exit: 0
+
+$ bgr card check 3 2
+exit: 0
+
+$ bgr card check 3 1 --undo
+exit: 0
+
+$ bgr card check 3 9
+exit: 1
+stderr:
+bgr: card 3 has no item 9
+
+$ bgr card check 99 1
+exit: 1
+stderr:
+bgr: no card 99
+
+$ bgr card add-item 3 three
+exit: 0
+
+$ bgr card add-item 99 three
+exit: 1
+stderr:
+bgr: card 99 not found
+
+$ bgr card archive 1
+exit: 0
+
+$ bgr card list
+exit: 0
+stdout:
+[
+  {
+    "archived": false,
+    "author": null,
+    "color": "red",
+    "id": 2,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "pinned"
+  },
+  {
+    "archived": false,
+    "author": null,
+    "color": "blue",
+    "id": 3,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "[ ] one\n[x] two\n[ ] three"
+  },
+  {
+    "archived": false,
+    "author": "t1",
+    "color": "yellow",
+    "id": 4,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "from a terminal"
+  }
+]
+
+$ bgr card list --all
+exit: 0
+stdout:
+[
+  {
+    "archived": true,
+    "author": null,
+    "color": "yellow",
+    "id": 1,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "a note"
+  },
+  {
+    "archived": false,
+    "author": null,
+    "color": "red",
+    "id": 2,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "pinned"
+  },
+  {
+    "archived": false,
+    "author": null,
+    "color": "blue",
+    "id": 3,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "[ ] one\n[x] two\n[ ] three"
+  },
+  {
+    "archived": false,
+    "author": "t1",
+    "color": "yellow",
+    "id": 4,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "from a terminal"
+  }
+]
+
+$ bgr card restore 1
+exit: 0
+
+$ bgr card rm 2
+exit: 0
+
+$ bgr card rm 2
+exit: 1
+stderr:
+bgr: no card 2
+
+$ bgr card archive 99
+exit: 1
+stderr:
+bgr: card 99 not found
+
+$ bgr card list --all
+exit: 0
+stdout:
+[
+  {
+    "archived": false,
+    "author": null,
+    "color": "yellow",
+    "id": 1,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "a note"
+  },
+  {
+    "archived": false,
+    "author": null,
+    "color": "blue",
+    "id": 3,
+    "machine": null,
+    "min": false,
+    "session": null,
+    "text": "[ ] one\n[x] two\n[ ] three"
+  },
+  {
+    "archived": false,
+    "author": "t1",
+    "color": "yellow",
+    "id": 4,
+    "machine": null,
+    "min": false,
+    "session": "t1",
+    "text": "from a terminal"
+  }
+]

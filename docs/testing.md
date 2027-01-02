@@ -57,6 +57,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
+| `crates/cli/tests/golden.rs` (item 5.2) | 15 | 50 s | hc for 4; the fake source for 5 (one of them with hc); `--help`, usage, config and hook need nothing |
 | `crates/config` unit | 17 | 0.1 s | |
 | `crates/harness` unit | 22 | 0.0 s | |
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
@@ -93,7 +94,8 @@ isolates itself from the real core.
 | Everything | `cargo test --workspace` (about 4 minutes) |
 | Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
 | Frame goldens | `cargo test -p battleground golden` |
-| Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden`, then read the `.snap` diff (or `cargo insta review`, if installed) |
+| `bgr` goldens | `cargo test -p battleground-cli --test golden` |
+| Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden` (frame) or `-p battleground-cli --test golden` (`bgr`), then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
@@ -599,7 +601,7 @@ computer.
 | The app | Key routing, focus, navigation, layout (sizes, arrangements, the lasso and the wand), the sidebar (projects, folds, order, machine rings), splits, cards and the node menu, a new terminal's focus, attention and ⌘J, the resume button, mail's envelopes, widgets and Settings' rows have harness tests (5.6, 5.7). Drop onto the minimap, quit-after-writes, reconnect, what the view does right after a write it sends (it has no `State`), and most other features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes (bold, italic, faint, each underline style, strikethrough, inverse, invisible), colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided); unit tests check the pure steps from a run's attributes to the text run and the lines it paints (`run_style`, `drawn_lines`, `run_lines`), including that every line stays inside its row and run over a range of cell sizes and screen scales |
 | Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
-| `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
+| `bgr`'s output | Goldens (item 5.2) hold every command's output whole; what they cannot reach is listed under "Goldens for `bgr`" below |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
 | Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
 | The hc version | Tests depend on 0.1.23's timings. `hc_facts.rs` (item 5.5) prints the version and asserts each row of the Facts table in `docs/design/state.md`; its failure says which fact and which version, and `the_hc_version_is_the_one_the_table_names` fails when the version is not the one the table names. They run only in a local `just test`, not in Nixbot |
@@ -705,7 +707,45 @@ A `crates/testkit` crate (`publish = false`, a dev-dependency only) holding
 and checks the socket path is under 100 bytes. This is the code that keeps
 tests away from the real core; it should exist once.
 
-### 3. Golden tests for `bgr`'s output (one day)
+### 3. Golden tests for `bgr`'s output
+
+**Done (item 5.2).** The text below is the proposal; what was built is this section.
+
+`crates/cli/tests/golden.rs` runs the real `bgr` against an isolated
+herdr-core (through the test kit) or the fake source, records each call as
+`$ bgr ARGS`, `exit: N`, `stdout:`, `stderr:`, and snapshots a scenario's
+calls together with `insta` in `crates/cli/tests/snapshots/golden__NAME.snap`:
+
+- `help`, `help__COMMAND`: the `--help` of `bgr` and of every command,
+  found by walking clap's own `Commands:` list. One test fails when a
+  command has no committed `--help` golden (or one is left of a command that
+  is gone), so a command cannot be added without one.
+- `guide`, `usage_errors` (exit 2), `no_hc`, `config`, `hook`.
+- `terminals`, `mail`, `regions_and_cards`: every command with a core, as
+  text and `--json`, and each error line with its exit code.
+- `source_portal`, `source_portal_with_a_core`, `source_ask`, `source_desk`,
+  `source_deploy`: the source verbs on the fake source (`wait` on a run the
+  source removes is exit 3).
+
+Redactions are made in one place (`Env::clean`) and are narrow: the temp
+directory, this build's `bgr` path, the numbers after `since_ms`, `sent_ms`,
+`created_ms` and `placed`, `N ago` ages, action attempt ids, and the ids a
+test names with `Env::redact` (region ids, job ids, the core id, the fake's
+URL). Terminal ids are not redacted: a fresh core hands out `t1`, `t2`, ....
+The fake's demo fleet and queue are built from the clock, so the test moves
+their times to a fixed moment first.
+
+Not reached: **exit 75** (a write whose outcome is unknown needs a line lost
+while it is out; `ctx.rs` has a unit test of the mapping), a successful
+`browse` (needs `terminal-browser`), `--host` with a real second machine, the
+fixed nudge to a Claude typed into a shell (needs hc to see an idle
+`claude-code`), and `spawn` of the real Claude. `bgr` prints the bugs it
+showed as they are: see `docs/scan-2026-12-31.md`, bugs 21 to 24. The keys of a JSON stdout are sorted
+before they are recorded: `bgr`'s key order depends on the build (`gpui` turns on
+`serde_json/preserve_order`, so `cargo test --workspace` builds a `bgr` that
+prints them in code order; bug 24), and the goldens pass in both.
+
+**The proposal, as written before it was built:**
 
 A golden (snapshot) test keeps the expected output as a file in git; the
 test fails on any difference and a reviewer approves changes. With the

@@ -1,0 +1,31 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr spawn --help
+exit: 0
+stdout:
+Start a terminal (an agent, by default the config's `agent`, `claude`). Prints {"id": "t7"}
+
+Usage: bgr spawn [OPTIONS] [-- <COMMAND>...]
+
+Arguments:
+  [COMMAND]...  Command to run (default: the config's `agent`)
+
+Options:
+      --host <HOST>                The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --role <ROLE>                Role tag, e.g. orchestrator or worker
+      --name <NAME>                Name, e.g. worker-3. Refused when it is the id of a terminal, `self`, `all`, `*`, or has a `:` or `/`. A name another live terminal has is allowed, with a warning; by name it is then ambiguous
+      --tag <TAGS>                 Extra tags (repeatable)
+  -p, --prompt <PROMPT>            Initial prompt. Passed as an argument (claude, codex and most agent CLIs accept that), or typed in with --type
+      --prompt-file <PROMPT_FILE>  Read the initial prompt from a file ("-" = stdin)
+      --type                       Type the prompt in once the program is ready, instead of passing it as an argument
+      --cwd <CWD>                  Working directory (default: the caller's, on this machine)
+      --size <SIZE>                Terminal size, COLSxROWS [default: 100x30]
+      --region <REGION>            Put it in this region (name or id, on the same machine)
+      --at <AT>                    Canvas position, X,Y (absolute). Without --region: in no region
+      --env <ENV>                  Extra environment variable, KEY=VALUE (repeatable)
+      --no-parent                  No parent: it isn't this terminal's worker
+      --die-with-parent            End it when this terminal's program ends (a helper, such as a dev server)
+      --trust-mail                 Tell the agent to act on Battleground mail its hooks hand over (Claude: a line in its system prompt, appended to your own `--append-system-prompt` if you pass one). On by default for an agent that another terminal spawns, unless you pass your own `--append-system-prompt`; off otherwise
+  -h, --help                       Print help
+stderr:

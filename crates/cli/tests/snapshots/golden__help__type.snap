@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr type --help
+exit: 0
+stdout:
+Type text into a terminal (raw terminal input). Types also into a blocked terminal (answering its dialog), and says so
+
+Usage: bgr type [OPTIONS] <TARGET> <TEXT>
+
+Arguments:
+  <TARGET>  
+  <TEXT>    
+
+Options:
+  -e, --enter        Press Enter afterwards
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

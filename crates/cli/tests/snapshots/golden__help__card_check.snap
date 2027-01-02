@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr card check --help
+exit: 0
+stdout:
+Tick (or with --undo, untick) item N (1-based) on a todo card
+
+Usage: bgr card check [OPTIONS] <ID> <ITEM>
+
+Arguments:
+  <ID>    
+  <ITEM>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --undo         
+  -h, --help         Print help
+stderr:
