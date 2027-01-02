@@ -228,14 +228,14 @@ fn local_reaches_an_isolated_core() {
     let isolate = battleground_testkit::isolation_env(&dir.0, "bgtransport");
     let stop = || {
         let mut c = Command::new(&hc);
-        c.args(["server", "stop"]).stdout(Stdio::null()).stderr(Stdio::null());
+        c.args(["server", "stop"]);
         for (k, v) in &isolate {
             match v {
                 Some(v) => c.env(k, v),
                 None => c.env_remove(k),
             };
         }
-        let _ = c.status();
+        let _ = battleground_testkit::output(&mut c);
     };
     let t = Transports { env: isolate.clone(), ..dir.transports() };
     let target = Target::new("local", &format!("{} connect", hc.display()));
