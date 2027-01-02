@@ -58,7 +58,7 @@ marked slow is in the [slow set](#the-slow-set).
 
 | Test binary | Tests | Time (slowest) | Needs |
 |---|---|---|---|
-| `crates/testkit` unit, `tests/core.rs` | 15, 2 | 0.3 s, 0.4 s | `sh`; hc and `ps` for `core.rs` |
+| `crates/testkit` unit, `tests/core.rs` | 17, 2 | 0.3 s, 0.4 s | `sh`; hc and `ps` for `core.rs` |
 | App unit tests (`src/**`) | 168 + 3 ignored (the frame benchmark, a recording replay, scan bug 20) | 3.2 s for the binary (2.6 s) | nothing (terminals are `TerminalSession::offline`) |
 | App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored (scan bug 27) | (in the same binary) | nothing (gpui's test platform) |
 | `crates/cli` unit | 17 + 1 ignored (scan bug 20) | 0.0 s | |
@@ -152,14 +152,34 @@ the sum of each binary's slowest test.
   they keep running, and so do the `/tmp/bgt-*` directories. Ctrl-C under
   `cargo test` has always left the same. None of it can reach the owner's
   real core (each test's socket, state and session are under its own temp
-  dir). To find them: `ps -axo pid,command | grep '/tmp/bgt-'` lists only
-  processes whose command line names a test dir. To stop them, stop by
-  socket, never by name: for each `/tmp/bgt-*/…/hc.sock` that no test is
-  using now, run `HC_SOCKET=<that socket> hc server stop` (with
-  `HC_TERMINAL_SOCKET` unset), then `rm -rf` the `/tmp/bgt-*` directory;
-  kill a leftover `hold` or relay by the pid `ps` showed, after checking
-  its command line names that directory. Never `pkill herdr-core` or a
-  pattern without `/tmp/bgt-`: that could match the owner's real core.
+  dir).
+  **Find the leftovers by the test directories, not by `ps`.** List the
+  `/tmp/bgt-*` directories (a short `$TMPDIR` or `BG_TEST_TMP` moves them
+  to that directory) and, inside each, the socket
+  (`find /tmp/bgt-XXXX -name 'hc.sock'`). Do not use `ps … | grep
+  /tmp/bgt-` to find them: it matches any process whose arguments merely
+  mention that path (an agent's own terminal on the owner's real core, for
+  one), and it never lists the servers, whose command line is `herdr-core
+  --hc-launchd /tmp/hc-launchd-…/ready`, the same as the real core's.
+  **Stop each core by its socket**, for a directory no running test is
+  using (check that no `cargo`/`nextest` is running):
+
+  ```sh
+  D=/tmp/bgt-XXXXXX            # one directory you listed
+  unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE XDG_RUNTIME_DIR
+  for s in $(find "$D" -name hc.sock); do HC_SOCKET=$s hc server stop; done
+  rm -rf "$D"
+  ```
+
+  `HC_SOCKET` beats everything else `hc` reads, so the stop can only reach
+  the core that socket belongs to. A directory with no socket in it has no
+  core to stop: `rm -rf` it. If a `herdr-core hold --socket "$D/…"` or a
+  relay is still in `ps -axo pid,command` afterwards, read its whole command
+  line: only when it names your `$D` (and nothing else) stop that one pid by
+  number (`kill <pid>`), never by name. **Never `pkill` or `kill` by a pattern**
+  (`herdr-core`, `hold`, `python`, even `/tmp/bgt-`): a pattern cannot tell
+  a test's process from the owner's real core or a terminal of an agent
+  that mentions the path, and killing those loses work.
 - **Nothing that ran before stopped running.** Before 5.9 `cargo test
   --workspace` ran 725 tests and 3 doctests, with 13 ignored; nextest ran the
   same 725 with the same 13 skipped, binary for binary. Now there are 801 (745 when 5.9 was written; 5.8 and the
@@ -246,8 +266,8 @@ above 1000 counts as 1000) multiplies every deadline and "must be fast" limit
 that means *patience*, so one variable lets a slow or loaded machine pass. It
 never shortens anything.
 
-**Two kinds of limit.** Of the 39 lines outside the kit that called `budget()`
-or `budget_kib()`, 27 are patience: waiting longer for something that will
+**Two kinds of limit.** Of the 36 lines outside the kit that called `budget()`
+or `budget_kib()`, 24 are patience: waiting longer for something that will
 come (a deadline, a leak check, a perf ceiling of the scale tests, a sleep
 until a thing has happened), where a bigger number only makes the test more
 forgiving. 12 *race a product timer*: the limit says "this happens before
@@ -257,6 +277,13 @@ multiplier, never above 95% of `timer`, never below `d`, with the timer named
 as a constant in the test file. They are the table below. Before adding a
 "must be fast" limit, ask what the next timer in the product above it is; if
 there is one, it is `budget_below`.
+
+**Patience limits with a ceiling.** `cli.rs` about 1026 and 1074 (the dialog
+tests' scaled sleeps) pass hc's quiet-wait cap at a multiplier of about 30 or
+more; the test then fails, it is not vacuous. `process.rs` about 692 becomes
+vacuous at 150 or more, because its fixture sleeps 300 s. `faults.rs` about
+162 passes a literal 30 s to `rig.state(..)`: it stands for the pending
+expiry and is not scaled.
 
 **Not scaled past a timer** (`budget_below`: at any multiplier the limit stays
 under the timer it races; 13 calls: `frozen_with_calls` takes its deadline from its caller now, and two of its three callers race a timer):
