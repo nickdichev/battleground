@@ -3,7 +3,7 @@
 //! every core keeps a copy. Pure: functions on a [`LoroDoc`], no herdr-core.
 //! S2 stores the document (`bg-sync`) and runs these operations in its
 //! load-apply-save loop; S3 relays it between cores; S4 builds the canvas
-//! from it with [`canvas`]; S5 writes through these operations.
+//! from it with [`canvas()`]; S5 writes through these operations.
 //!
 //! # The document
 //!
@@ -44,7 +44,7 @@
 //! and filters cut to their limits, colors checked, numbers clamped);
 //! callers clean them before printing. Only a value's own fields are read,
 //! never recursively, so a deeply nested value from a hostile copy costs
-//! nothing. [`canvas`] builds today's [`Canvas`] from a [`Model`]: a
+//! nothing. [`canvas()`] builds today's [`Canvas`] from a [`Model`]: a
 //! reference to a deleted or unknown project or region resolves as it does
 //! today (a workspace in a deleted project is on the Inbox; a node placed
 //! in a deleted workspace is as if it had no entry, so unplaced).
