@@ -8,9 +8,9 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 
 - **Green and stable**: 349 tests passed, 0 failed, 3 ignored, in 3 min 48 s
   for `cargo test --workspace`. The five slowest binaries passed a second
-  time with near-identical times. (On 2027-01-01, after item 5.9: 745
-  tests and 3 doctests; `just test` runs 731 and the doctests in about a
-  minute under nextest, skipping the 7 of the slow set and 10 ignored for a
+  time with near-identical times. (On 2027-01-01, after items 5.8 and 5.9: 801
+  tests and 3 doctests; `just test` runs 782 and the doctests in about a
+  minute under nextest, skipping the 7 of the slow set and 12 ignored for a
   bug or run by hand. [Speed](#speed).)
 - **Strong where the product is riskiest for agents**: `bgr` end to end, the
   mail and typing rules, machines that freeze, slow down or vanish. These
@@ -62,7 +62,7 @@ marked slow is in the [slow set](#the-slow-set).
 | App unit tests (`src/**`) | 168 + 3 ignored (the frame benchmark, a recording replay, scan bug 20) | 3.2 s for the binary (2.6 s) | nothing (terminals are `TerminalSession::offline`) |
 | App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored (scan bug 27) | (in the same binary) | nothing (gpui's test platform) |
 | `crates/cli` unit | 17 + 1 ignored (scan bug 20) | 0.0 s | |
-| `crates/cli/tests/cli.rs` | 37 + 3 slow | 24.7 s (21.5 s) | hc; python3 for 8 (3 of them slow) |
+| `crates/cli/tests/cli.rs` | 38 + 3 slow | 24.7 s (21.5 s) | hc; python3 for 8 (3 of them slow) |
 | `crates/cli/tests/source.rs` | 22 | 21.7 s (20.5 s) | the fake source |
 | `crates/cli/tests/golden.rs` (item 5.2) | 19 | 50.8 s (50.6 s) | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-source` for 1; `--help`, usage, config and hook need nothing |
 | `crates/config` unit | 36 | 0.2 s | |
@@ -71,7 +71,7 @@ marked slow is in the [slow set](#the-slow-set).
 | `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 17 + 1 slow | 17.6 s (16.6 s) | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 6.9 s | hc |
-| `crates/source` unit | 37 | 0.1 s | |
+| `crates/source` unit | 81 | 0.1 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 29, 5 | 11.7 s, 2.0 s | the fake source; its own CA |
 | `crates/source/tests/replay.rs` (item 5.8) | 7 + 2 ignored | 1.8 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
 | `crates/state` unit | 110 + 2 ignored (scan bugs 19, 20) | 0.7 s | |
@@ -162,10 +162,10 @@ the sum of each binary's slowest test.
   pattern without `/tmp/bgt-`: that could match the owner's real core.
 - **Nothing that ran before stopped running.** Before 5.9 `cargo test
   --workspace` ran 725 tests and 3 doctests, with 13 ignored; nextest ran the
-  same 725 with the same 13 skipped, binary for binary. Now there are 745:
-  the 93 s test became five (two in the slow set) and the dialog test four,
-  so `just test` runs 731 and the 3 doctests, and skips 17 (the 7 of the slow
-  set and 10 ignored for a scan bug or run by hand). The counts per binary
+  same 725 with the same 13 skipped, binary for binary. Now there are 801 (745 when 5.9 was written; 5.8 and the
+  mail work added the rest): the 93 s test became five (two in the slow set)
+  and the dialog test four, so `just test` runs 782 and the 3 doctests, and
+  skips 19 (the 7 of the slow set and 12 ignored for a scan bug or run by hand). The counts per binary
   are in the table under [Three layers](#three-layers).
 - **A skip still fails.** `just test` and `just slow` set `BG_REQUIRE_HC=1`
   (the dev shell does too), so a test that cannot find `hc`, `python3` or
