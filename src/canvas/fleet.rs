@@ -169,12 +169,18 @@ pub struct Fleet {
     pub widget_cfg: HashMap<NodeRef, super::widgets::WidgetCfg>,
     /// A frame or filter written, until the read says it.
     pub cfg_pending: HashMap<NodeRef, (super::widgets::WidgetCfg, Instant)>,
-    /// A widget's corner being dragged: its header and the frame so far.
-    pub resizing: Option<(usize, Size<f32>)>,
     /// Item nodes in widgets: (widget, item) → node id.
     pub items: HashMap<(NodeAddr, NodeAddr), usize>,
     /// An item node's place from its widget's corner (an agent: its centre).
     pub item_offsets: HashMap<usize, Point<f32>>,
+    /// Pins dropped while several nodes are saved together
+    /// (`save_layouts`): written at the end, one write per widget.
+    pub pin_batch: Option<Vec<super::widgets::PinWrite>>,
+    /// An agent was placed on its own or put back in its widgets during
+    /// `save_layouts`: the source nodes are rebuilt once at its end, not
+    /// at once, which would put the items not saved yet back in their
+    /// slots (and read them as clicks).
+    pub sync_after_batch: bool,
     /// Per fleet widget: its cluster boxes, as last drawn.
     pub cluster_boxes: HashMap<NodeAddr, Vec<ClusterBox>>,
     /// The widget the palette's filter line is for.
@@ -896,7 +902,6 @@ impl CanvasView {
         let (w, h) = super::fleetviz::form_px(z);
         let want = size(w / z, h / z);
         let moving = self.fleet_moving();
-        let now = Instant::now();
         let headers: HashMap<NodeAddr, (Point<f32>, Option<RegionKey>)> =
             self.fleet.widgets.iter().filter_map(|w| self.node_index(w.node).map(|i| (w.addr.clone(), (self.nodes[i].pos, self.nodes[i].project.clone())))).collect();
         let offsets = &self.fleet.item_offsets;
@@ -911,7 +916,9 @@ impl CanvasView {
             let Some(widget) = &n.in_widget else { continue };
             let (Some(off), Some((at, project))) = (offsets.get(&n.id), headers.get(widget)) else { continue };
             n.project = project.clone();
-            if moving.contains(&n.id) || n.held(now) {
+            // A held item (its pin on its way) still follows its widget:
+            // its offset is kept (`layout_widgets`), not its place.
+            if moving.contains(&n.id) {
                 continue;
             }
             n.pos = if agent { point(at.x + off.x - want.width / 2., at.y + off.y - want.height / 2.) } else { point(at.x + off.x, at.y + off.y) };
@@ -947,17 +954,40 @@ impl CanvasView {
         self.fleet.cluster_boxes = out;
     }
 
-    /// A drop (or arrange) of a source node, instead of `save_layout`'s:
-    /// a widget is placed where it was dropped; an agent dragged out of a
-    /// fleet widget is placed on its own, and one dropped onto a fleet
-    /// widget of its source goes back (its entry removed). Anything else in
-    /// a widget goes back to its slot; runs are never saved. True when it
-    /// was a source node.
+    /// A drop (or arrange) of a source node, instead of `save_layout`'s.
+    /// [`super::widgets::drop_rule`] decides; this makes the one write it
+    /// names: a widget's place (its corner writes its size instead:
+    /// `save_widget_size`), an item's pin in its widget, an agent placed
+    /// on its own or back in its widgets, or nothing (a run; an item its
+    /// widget carries; a decision or deploy card dragged out, which goes
+    /// back to its slot and says so). True when it was a source node.
     pub(super) fn fleet_save(&mut self, ni: usize) -> bool {
+        use super::widgets::{Drop, What, Why, drop_rule};
         let Some(addr) = self.source_node_of(&self.nodes[ni]).cloned() else { return false };
+        let r = NodeRef::source(addr.source.as_str(), addr.path.as_str());
+        let n = &self.nodes[ni];
+        let id = n.id;
+        let home = n.in_widget.clone();
+        let loose = home.is_none() && self.fleet.placed.contains(&r);
         let widget = is_widget_path(&addr.path);
-        if !widget && addr.kind() != "agent" {
-            return true;
+        let landed = self.landed(&addr.source, home.as_ref(), Self::center(n));
+        let widget_moving = home.as_ref().and_then(|h| self.widget_by_addr(h)).is_some_and(|w| self.fleet_moving().contains(&w.node));
+        // An item not moved from its slot (or pin): a click, not a drop.
+        let still = home.is_some() && (n.pos.x - n.auto_at.x).abs() <= 0.5 && (n.pos.y - n.auto_at.y).abs() <= 0.5;
+        let name = crate::remote::clean(&n.title);
+        let drop = drop_rule(What::of(&addr), home.is_some(), landed, loose, widget_moving);
+        match drop {
+            Drop::Nothing => return true,
+            _ if still => return true,
+            Drop::Back(why) => {
+                self.nodes[ni].hold_until = None;
+                self.status = match why {
+                    Why::NotLooseYet => format!("{name} went back to its place in the widget: only agents can be placed outside their widget so far"),
+                    Why::OtherWidget => format!("{name} went back to its place: it can be pinned only in its own widget"),
+                };
+                return true;
+            }
+            _ => {}
         }
         let state = self.state.clone();
         // Where it lands is read from the state's documents (the headless
@@ -970,47 +1000,46 @@ impl CanvasView {
             self.status = super::sync::STILL_READING.into();
             return true;
         }
-        let r = NodeRef::source(addr.source.as_str(), addr.path.as_str());
-        let n = &self.nodes[ni];
-        let id = n.id;
-        let in_widget = n.in_widget.is_some();
-        let placed = self.fleet.placed.contains(&r);
-        let at = if widget { n.pos } else { Self::center(n) };
-        let name = crate::remote::clean(&n.title);
         let tx = self.write_errors.clone();
-        let onto = !widget && self.fleet_widget_at(&addr.source, at).is_some();
-        if onto {
-            if in_widget {
-                // Dropped back inside: its slot again.
+        match drop {
+            Drop::Pin => {
+                self.pin_item(ni);
                 return true;
             }
-            self.nodes[ni].hold_until = None;
-            if let (true, Some(from)) = (placed, self.nodes[ni].region.clone()) {
-                self.fleet.unplacing.insert(r.clone(), Instant::now() + super::sync::HOLD);
-                self.fleet.placing.remove(&r);
-                self.fleet.placed.remove(&r);
-                self.status = format!("{name}: back in the {} fleet", crate::remote::clean(&addr.source));
-                let lanes = [writes::node_lane(&r), writes::region_lane(&from)];
-                match state {
-                    Some(s) => self.write_thread("bg-layout", format!("{name} back in its fleet"), &lanes, async move {
-                        if let Err(e) = s.remove_entry(&r, &from).await {
-                            let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
-                        }
-                    }),
-                    #[cfg(test)]
-                    None => self.unsent.push(writes::Unsent::Unplace { node: r, from }),
-                    #[cfg(not(test))]
-                    None => {}
+            Drop::Unplace => {
+                self.nodes[ni].hold_until = None;
+                if let Some(from) = self.nodes[ni].region.clone() {
+                    self.fleet.unplacing.insert(r.clone(), Instant::now() + super::sync::HOLD);
+                    self.fleet.placing.remove(&r);
+                    self.fleet.placed.remove(&r);
+                    self.status = format!("{name}: back in the {} fleet", crate::remote::clean(&addr.source));
+                    let lanes = [writes::node_lane(&r), writes::region_lane(&from)];
+                    match state {
+                        Some(s) => self.write_thread("bg-layout", format!("{name} back in its fleet"), &lanes, async move {
+                            if let Err(e) = s.remove_entry(&r, &from).await {
+                                let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
+                            }
+                        }),
+                        #[cfg(test)]
+                        None => self.unsent.push(writes::Unsent::Unplace { node: r, from }),
+                        #[cfg(not(test))]
+                        None => {}
+                    }
+                    self.sync_fleet_nodes_after_save();
                 }
-                self.sync_fleet_nodes();
+                return true;
             }
-            return true;
+            _ => {}
         }
-        let moved = match (widget, placed, in_widget) {
-            (_, _, true) => true,
-            (true, true, _) => n.saved.pos != Some(n.pos),
-            (false, true, _) => n.saved.pos.is_none_or(|p| (p.x - at.x).abs() > 0.5 || (p.y - at.y).abs() > 0.5),
-            (_, false, _) => n.pos != n.auto_at,
+        // `Place` (a widget; an agent placed on its own) or `Loosen` (an
+        // agent dragged out of its widget).
+        let n = &self.nodes[ni];
+        let at = if widget { n.pos } else { Self::center(n) };
+        let moved = match (drop, widget) {
+            (Drop::Loosen, _) => true,
+            (_, true) if loose => n.saved.pos != Some(n.pos),
+            (_, false) if loose => n.saved.pos.is_none_or(|p| (p.x - at.x).abs() > 0.5 || (p.y - at.y).abs() > 0.5),
+            _ => n.pos != n.auto_at,
         };
         if !moved {
             return true;
@@ -1020,7 +1049,10 @@ impl CanvasView {
             Some(k) if k.machine.is_local() => k,
             _ => self.project.clone().unwrap_or_else(|| RegionKey::home(Machine::Local)),
         };
-        if in_widget {
+        let mut unpin = None;
+        if drop == Drop::Loosen {
+            // Its pin in the widget it leaves goes with it.
+            unpin = self.item_pin(id).map(|(w, path)| super::widgets::PinWrite { widget: w.addr, path, at: None });
             self.detach_from_widget(ni, &r);
             self.status = format!("{name} placed on its own (drop it on a {} fleet widget to put it back)", crate::remote::clean(&addr.source));
         }
@@ -1040,10 +1072,45 @@ impl CanvasView {
             None => {}
         }
         self.flush_layout_soon(format!("the place of {name}"), vec![writes::node_lane(&r)]);
-        if in_widget {
-            self.sync_fleet_nodes();
+        if drop == Drop::Loosen {
+            if let Some(p) = unpin {
+                self.queue_pin(p);
+            }
+            self.sync_fleet_nodes_after_save();
         }
         true
+    }
+
+    /// Rebuild the source nodes after an agent left or rejoined its
+    /// widgets: now, or at the end of the `save_layouts` under way, so the
+    /// nodes after it in the batch are still where they were dropped.
+    fn sync_fleet_nodes_after_save(&mut self) {
+        if self.fleet.pin_batch.is_some() {
+            self.fleet.sync_after_batch = true;
+        } else {
+            self.sync_fleet_nodes();
+        }
+    }
+
+    /// Save several nodes dropped or arranged together (`save_layout` for
+    /// each): pins among them are written at the end, one write per
+    /// widget, and the source nodes rebuilt once after the last.
+    pub(super) fn save_layouts(&mut self, ids: &[usize]) {
+        let outer = self.fleet.pin_batch.is_none();
+        if outer {
+            self.fleet.pin_batch = Some(Vec::new());
+        }
+        for &id in ids {
+            if let Some(i) = self.node_index(id) {
+                self.save_layout(i);
+            }
+        }
+        if outer && let Some(pins) = self.fleet.pin_batch.take() {
+            self.write_pins(pins);
+            if std::mem::take(&mut self.fleet.sync_after_batch) {
+                self.sync_fleet_nodes();
+            }
+        }
     }
 
     /// Whether a source node needs the user, and why: a run node whose run

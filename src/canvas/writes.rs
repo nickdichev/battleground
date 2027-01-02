@@ -158,8 +158,10 @@ pub enum Unsent {
     /// An agent dropped back into its fleet widget (`fleet_save`): its entry
     /// in `from` goes.
     Unplace { node: battleground_state::NodeRef, from: battleground_state::RegionKey },
-    /// A widget's frame and filter (`write_widget`); `saved`: it has an
-    /// entry (a stand-in is placed first, which is not kept here).
+    /// A widget's entry written (`write_entry`): its frame and filter
+    /// (`write_widget`), or its pins (`ItemAt`, `ItemsCleared`: `write_pins`,
+    /// `reset_widget_layout`); `saved`: it has an entry (a stand-in is placed
+    /// first, which is not kept here).
     Layout { node: battleground_state::NodeRef, saved: bool, changes: Vec<battleground_state::LayoutChange> },
     /// A widget added (`add_widget`): its source, the canvas, where, and its filter.
     AddWidget { source: String, project: Option<battleground_state::RegionKey>, at: gpui::Point<f32>, filter: String },

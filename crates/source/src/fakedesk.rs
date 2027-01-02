@@ -1,5 +1,5 @@
 //! The fake's Desk side: agent-desk's decision queue (topic `queue`, Desk
-//! source protocol v1), for tests, `bg-fake-fleet --desk` and the `desk`
+//! source protocol v1), for tests, `bg-fake-source --desk` and the `desk`
 //! screenshot scene. It answers as agent-desk's README specifies: the open
 //! and sent-back items on join, `item` pushes after every change (the one
 //! that makes an item terminal included), `read`, and `action` with
@@ -377,13 +377,13 @@ pub fn play_desk(state: crate::fake::FakeState, every: std::time::Duration) {
                         at: Some((now().floor() as u64).into()),
                         ..ItemMessage::default()
                     });
-                    eprintln!("bg-fake-fleet: {} replied to, back with its owner", i.id);
+                    eprintln!("bg-fake-source: {} replied to, back with its owner", i.id);
                     state.push_item(i);
                 }
             }
             k += 1;
             let i = filed_item(k);
-            eprintln!("bg-fake-fleet: filed {} ({})", i.id, i.title);
+            eprintln!("bg-fake-source: filed {} ({})", i.id, i.title);
             state.push_item(i);
         }
     });

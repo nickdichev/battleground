@@ -1429,6 +1429,15 @@ mod tests {
         s.feed(b"\x1b[34mBLUE\x1b[0m plain");
         let before = s.frame();
         assert_eq!(before.background, crate::theme::c(crate::theme::t().background));
+        // Put the scheme back before the lock goes, also on a panic: declared
+        // after `_scheme`, this drops first.
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::theme::set(&self.0);
+            }
+        }
+        let _restore = Restore(crate::theme::current());
         let name = crate::theme::names().into_iter().find(|n| *n != crate::theme::current()).unwrap();
         assert!(crate::theme::set(&name));
         assert!(!crate::theme::set("no-such-scheme"));
