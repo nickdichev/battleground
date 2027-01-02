@@ -25,6 +25,14 @@ pub fn time(secs: f64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// A time as a clock shows it, `offset` seconds east of UTC: `HH:MM` on
+/// `now`'s day, else `MM-DD HH:MM`.
+pub fn clock(secs: f64, offset: i64, now: f64) -> String {
+    let (t, today) = (time(secs + offset as f64), time(now + offset as f64));
+    let same_day = t.get(..10) == today.get(..10);
+    t.get(if same_day { 11..16 } else { 5..16 }).unwrap_or(&t).to_string()
+}
+
 pub fn num(n: &Option<Number>) -> Option<f64> {
     n.as_ref().and_then(Number::as_f64)
 }
@@ -220,6 +228,14 @@ pub fn item_status(i: &Item, now: f64) -> String {
         return s;
     }
     let mut parts = vec![i.state.clone()];
+    if !i.is_decision() {
+        parts.push(i.kind.clone());
+    }
+    match i.deferred_until() {
+        Some(t) if t > now => parts.push(format!("snoozed until {}", time(t))),
+        _ if i.deferred_at().is_some() => parts.push("pushed back".into()),
+        _ => {}
+    }
     if !i.urgency.is_empty() && i.urgency != "normal" {
         parts.push(i.urgency.clone());
     }
@@ -266,6 +282,9 @@ pub fn item_text(source: &str, i: &Item, now: f64) -> String {
             a.option.as_ref().map(|o| format!(" {o:?}")).unwrap_or_default(),
             a.text.as_ref().map(|t| format!(": {t}")).unwrap_or_default()
         ));
+    }
+    if let Some(u) = &i.url {
+        s.push_str(&format!("page: {u}\n"));
     }
     if !i.actions.is_empty() {
         s.push_str(&format!("actions: {}\n", i.actions.join(", ")));
@@ -491,6 +510,10 @@ mod tests {
         assert_eq!(time(1_766_534_400.0), "2025-12-24 00:00:00Z");
         assert_eq!(time(951_782_400.0 + 3_723.0), "2000-02-29 01:02:03Z");
         assert_eq!((duration(42.0), duration(185.0), duration(3720.0)), ("42s".into(), "3m05s".into(), "1h02m".into()));
+        let t = 1_766_534_400.0 + 15.5 * 3600.;
+        assert_eq!(clock(t, 3600, t), "16:30");
+        assert_eq!(clock(t + 86_400., 0, t), "12-25 15:30");
+        assert_eq!(clock(t + 9. * 3600., -3600, t), "23:30", "the same local day");
     }
 
     #[test]

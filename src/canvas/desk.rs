@@ -18,7 +18,12 @@
 //!   the blocked terminals, the rest after.
 //! - **Keys** on a focused card: `a` accept the recommendation, `1`–`9` an
 //!   option, `w` own words, `r` send back, `s` close as stale, `d` let the
-//!   agent decide, `u` undo.
+//!   agent decide, `u` undo, `o` open its page in the browser.
+//! - **Kinds** (agent-desk's attention queue): an FYI or a reminder shows its
+//!   note, no options, and only Stale and Agent decides (agent-desk takes no
+//!   other answer for them over the socket; the rest is done on the page). A
+//!   snoozed item is dimmed, says until when, and neither needs the user nor
+//!   counts as theirs until then, whatever `attention` the source sends.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -112,6 +117,56 @@ pub(super) fn decided_text(it: &Item) -> Option<String> {
     decided_word(it).map(|w| format!("{w} · no longer on the desk (⋯ → Back in its widgets clears it)"))
 }
 
+/// A non-decision's kind in a word for status lines (`fyi`, `reminder`);
+/// `None` for a decision.
+fn kind_word(it: &Item) -> Option<&'static str> {
+    match it.kind.as_str() {
+        _ if it.is_decision() => None,
+        "fyi" => Some("fyi"),
+        "reminder" => Some("reminder"),
+        _ => Some("note"),
+    }
+}
+
+/// A non-decision's chip: `FYI`, `Reminder`, or the kind as sent.
+fn kind_label(it: &Item) -> Option<String> {
+    match it.kind.as_str() {
+        _ if it.is_decision() => None,
+        "fyi" => Some("FYI".into()),
+        "reminder" => Some("Reminder".into()),
+        k => Some(crate::remote::clean(k)),
+    }
+}
+
+/// Why an answer of `form` is not sent, if it isn't: agent-desk refuses
+/// all but `close_stale` and `decide_yourself` on an FYI, a reminder or a
+/// sent-back item, so the app says so instead of sending a refused action.
+pub(super) fn refused_form(it: Option<&Item>, form: &str) -> Option<String> {
+    let Some(it) = it else { return Some("no longer on the desk".into()) };
+    let forms = it.answer_forms();
+    if forms.contains(&form) {
+        return None;
+    }
+    Some(if forms.is_empty() {
+        "not yours to answer now".into()
+    } else if let Some(k) = kind_word(it) {
+        let what = match k {
+            "fyi" => "an FYI",
+            "reminder" => "a reminder",
+            _ => "this item",
+        };
+        format!("{what} has no options to answer: s closes it as stale, d lets the agent decide, o opens its page to mark it done")
+    } else {
+        "sent back: only Stale or Agent decides until its agent replies".into()
+    })
+}
+
+/// Every answer form is open: an open decision the owner may answer
+/// (snoozed or not: answering early is allowed).
+fn full_answer(it: &Item) -> bool {
+    it.answer_forms().contains(&"accept_recommendation")
+}
+
 fn urgency_color(u: &str) -> Hsla {
     c(urgency_tone(u).token())
 }
@@ -137,31 +192,34 @@ impl CanvasView {
         Some((a, it))
     }
 
-    /// An item card needs the user while it waits on their answer: why, and
-    /// since when (ms).
+    /// An item card needs the user while it is in their queue (open, theirs,
+    /// not snoozed): a decision to answer, an FYI or a reminder to look at.
+    /// Why, and since when (ms).
     pub(super) fn item_attention(&self, n: &Node) -> Option<(String, u64)> {
         let (_, it) = self.item_of(n)?;
-        if !it.needs_answer() {
+        if !it.wants_owner() {
             return None;
         }
+        let verb = kind_word(&it).unwrap_or("decide");
         let why = match &it.attention {
-            Some(a) if !a.text.is_empty() => format!("decide · {}", a.text),
-            _ => format!("decide · {}", it.title),
+            Some(a) if !a.text.is_empty() => format!("{verb} · {}", a.text),
+            _ => format!("{verb} · {}", it.title),
         };
         Some((crate::remote::clean(&why), (it.created() * 1000.) as u64))
     }
 
     /// Urgent, blocks an orchestrator, or has a deadline: queued with the
-    /// blocked terminals.
+    /// blocked terminals. Never while snoozed.
     pub(super) fn item_pressing(&self, n: &Node) -> bool {
-        self.item_of(n).is_some_and(|(_, it)| it.needs_answer() && it.attention.is_some())
+        self.item_of(n).is_some_and(|(_, it)| it.wants_owner() && it.attention.is_some())
     }
 
     /// Hold an answer (5 s, Undo), then send it.
     pub(super) fn hold_answer(&mut self, item: NodeAddr, args: Value, cx: &mut Context<Self>) {
         let it = self.fleet_model(&item.source).and_then(|m| m.items.get(&item.path).cloned());
-        if !it.as_ref().is_some_and(Item::needs_answer) && !it.as_ref().is_some_and(|i| i.state == "sent_back" && i.has_action("answer")) {
-            self.status = format!("{item}: not yours to answer now");
+        let form = args.get("form").and_then(Value::as_str).unwrap_or("");
+        if let Some(why) = refused_form(it.as_ref(), form) {
+            self.status = format!("{item}: {why}");
             return;
         }
         if let Some(prev) = self.desk.held.take()
@@ -270,15 +328,20 @@ impl CanvasView {
     pub(super) fn handle_desk_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let Some((addr, it)) = self.focused_item() else { return false };
         let form = |f: &str| json!({ "form": f });
-        let open = it.needs_answer();
+        let open = full_answer(&it);
+        let digit = key.len() == 1 && key.chars().all(|c| c.is_ascii_digit());
         match key {
             "u" => self.undo_answer(),
+            "o" => self.open_item_page(&addr, cx),
+            // An FYI or a reminder: say why instead of sending what agent-desk refuses.
+            "a" | "w" | "r" if !it.is_decision() => self.status = format!("{addr}: {}", refused_form(Some(&it), "accept_recommendation").unwrap_or_default()),
+            _ if digit && !it.is_decision() => self.status = format!("{addr}: {}", refused_form(Some(&it), "choose_option").unwrap_or_default()),
             "a" if open => self.hold_answer(addr, form("accept_recommendation"), cx),
             "w" if open => self.ask_item_text(addr, Cmd::DeskOwnWords),
             "r" if open => self.ask_item_text(addr, Cmd::DeskSendBack),
             "s" => self.hold_answer(addr, form("close_stale"), cx),
             "d" => self.hold_answer(addr, form("decide_yourself"), cx),
-            k if open && k.len() == 1 && k.chars().all(|c| c.is_ascii_digit()) => {
+            k if open && digit => {
                 let n: usize = k.parse().unwrap_or(0);
                 match n.checked_sub(1).and_then(|k| it.options.get(k)) {
                     Some(o) => self.hold_answer(addr, json!({"form": "choose_option", "option": o.label}), cx),
@@ -302,6 +365,24 @@ impl CanvasView {
         }
     }
 
+    /// Open an item's page on the agent-desk web app in the browser: its
+    /// `url`, else one made from the source's socket URL
+    /// ([`Item::page_url`]). Snooze, move to the end and done are there.
+    pub(super) fn open_item_page(&mut self, item: &NodeAddr, cx: &mut Context<Self>) {
+        let Some(it) = self.fleet_model(&item.source).and_then(|m| m.items.get(&item.path).cloned()) else {
+            self.status = format!("{item}: no longer on the desk");
+            return;
+        };
+        let socket = self.fleet_source(&item.source).map(|s| s.describe());
+        match it.page_url(socket.as_deref()) {
+            Some(u) => {
+                cx.open_url(&u);
+                self.status = format!("{item}: opened {} in your browser", crate::remote::clean(&u));
+            }
+            None => self.status = format!("{item}: no page to open (the source sends no url, and isn't reached by a ws:// or wss:// URL)"),
+        }
+    }
+
     /// An item card's body: what is asked, the options, the recommendation,
     /// and the answers (held for 5 s with Undo).
     pub(super) fn item_body(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -317,14 +398,20 @@ impl CanvasView {
         }
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
-        let open = it.needs_answer();
+        let open = full_answer(&it);
+        let decision = it.is_decision();
+        let snoozed = it.snoozed_at(now);
         let sent_back = it.state == "sent_back";
         let held = self.desk.held.as_ref().filter(|h| h.item == addr).cloned();
         let busy = self.desk.busy.contains(&addr);
 
-        // Meta: urgency, blocks, deadline, who and when.
+        // Meta: the kind (an FYI, a reminder), urgency, blocks, deadline, who and when.
         let look = |solid: bool| if solid { Look::Solid } else { Look::Outline };
-        let mut meta: Vec<AnyElement> = vec![Chip::new(it.urgency.clone(), urgency_color(&it.urgency), look(it.urgency == "urgent")).zoom(z).build().into_any_element()];
+        let mut meta: Vec<AnyElement> = Vec::new();
+        if let Some(k) = kind_label(&it) {
+            meta.push(Chip::new(k, c(pal::accent()), look(true)).zoom(z).build().into_any_element());
+        }
+        meta.push(Chip::new(it.urgency.clone(), urgency_color(&it.urgency), look(it.urgency == "urgent")).zoom(z).build().into_any_element());
         if it.blocks_orchestrator {
             meta.push(Chip::new("blocks its orchestrator", c(pal::timeout()), look(false)).zoom(z).build().into_any_element());
         }
@@ -342,11 +429,21 @@ impl CanvasView {
         }
         let age = text::duration(now - it.created());
         let who = mono(TextSize::Small, pal::dim()).truncate().child(clean(&format!("{} · {} ago", it.filer, age)));
+        // Snoozed (until when, local time) or pushed back (how long ago).
+        let deferred = match (it.deferred_until(), it.deferred_at()) {
+            (Some(t), at) if snoozed => Some(format!(
+                "snoozed until {}{}",
+                text::clock(t, self.fleet.tz_offset, now),
+                at.map(|a| format!(" · pushed back {} ago", text::duration((now - a).max(0.)))).unwrap_or_default()
+            )),
+            (_, Some(a)) => Some(format!("pushed back {} ago", text::duration((now - a).max(0.)))),
+            _ => None,
+        };
 
-        // Options: a click chooses one (held).
+        // Options: a click chooses one (held). An FYI or a reminder has none (and takes no choice).
         let rec = it.recommended_option().map(|o| o.label.clone());
         let mut opts: Vec<AnyElement> = Vec::new();
-        for (k, o) in it.options.iter().enumerate().take(9) {
+        for (k, o) in it.options.iter().enumerate().take(9).filter(|_| decision) {
             let is_rec = rec.as_deref() == Some(o.label.as_str());
             let chosen = held.as_ref().is_some_and(|h| {
                 h.args.get("option").and_then(Value::as_str) == Some(o.label.as_str()) || (is_rec && h.args.get("form").and_then(Value::as_str) == Some("accept_recommendation"))
@@ -441,6 +538,8 @@ impl CanvasView {
             acts.push(("Stale", "s", false, |v, a, cx| v.hold_answer(a, json!({"form": "close_stale"}), cx)));
             acts.push(("Agent decides", "d", false, |v, a, cx| v.hold_answer(a, json!({"form": "decide_yourself"}), cx)));
         }
+        // Every card: its page on the web app (snooze, move to the end, done are there).
+        acts.push(("Open in browser", "o", false, |v, a, cx| v.open_item_page(&a, cx)));
         let buttons: Vec<AnyElement> = acts
             .into_iter()
             .map(|(label, k, primary, f)| {
@@ -504,7 +603,10 @@ impl CanvasView {
             .flex_col()
             .gap(u(8.))
             .overflow_hidden()
+            // Snoozed: dimmed until it is back in the queue.
+            .when(snoozed, |d| d.opacity(0.55))
             .child(div().flex_none().flex().items_center().gap(u(6.)).children(meta).child(div().flex_1().min_w_0().child(who)))
+            .when_some(deferred, |d, t| d.child(mono(TextSize::Small, pal::faint()).flex_none().truncate().child(t)))
             // The middle is clipped when it doesn't fit; nothing in it shrinks
             // into its neighbours. The footer always shows.
             .child(
@@ -515,9 +617,14 @@ impl CanvasView {
                     .flex()
                     .flex_col()
                     .gap(u(8.))
-                    .child(div().flex_none().text_scaled(TextSize::Title, z).text_color(c(pal::text())).whitespace_normal().line_clamp(4).child(clean(&it.question)))
+                    // A decision asks its question; an FYI or a reminder shows its note as text.
+                    .child(if decision {
+                        div().flex_none().text_scaled(TextSize::Title, z).text_color(c(pal::text())).whitespace_normal().line_clamp(4).child(clean(&it.question))
+                    } else {
+                        div().flex_none().text_scaled(TextSize::Body, z).text_color(c(pal::text())).whitespace_normal().line_clamp(10).child(clean(&it.question))
+                    })
                     .child(div().flex_none().flex().flex_col().gap(u(5.)).children(opts))
-                    .when(!it.recommendation_reason.is_empty(), |d| {
+                    .when(decision && !it.recommendation_reason.is_empty(), |d| {
                         d.child(
                             mono(TextSize::Small, pal::accent())
                                 .flex_none()
@@ -535,10 +642,14 @@ impl CanvasView {
 
     /// A new item filed (or one coming back from its agent): say so.
     pub(super) fn desk_update(&mut self, src: &str, it: &Item, known: bool) {
-        if !self.is_desk(src) || !it.needs_answer() {
+        if !self.is_desk(src) || !it.wants_owner() {
             return;
         }
-        let what = if known { "back with you" } else { "new decision" };
+        let what = match (known, kind_word(it)) {
+            (true, _) => "back with you".to_string(),
+            (false, Some(k)) => format!("new {k}"),
+            (false, None) => "new decision".to_string(),
+        };
         self.status = crate::remote::clean(&format!("{src}: {what} · {} ({})", it.title, it.urgency));
     }
 }

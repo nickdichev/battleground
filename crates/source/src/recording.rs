@@ -11,7 +11,7 @@
 //! # from: the real agent-desk
 //! # made-by: bg-fake-source --record --for 60
 //! # recorded: 2027-01-01
-//! # scrubbed: 2027-01-01, scrub rules 3
+//! # scrubbed: 2027-01-01, scrub rules 4
 //! # text: replaced (only the keep-list's fields are as sent)
 //! # time-base: 1800000000
 //! # tried-against-real: not yet
@@ -49,7 +49,7 @@ use crate::wire::{Endpoint, Tls};
 /// The first line of every recording.
 pub const MAGIC: &str = "# bg-source-recording 1";
 /// The version of the rules in [`scrub`], written in the `scrubbed` header.
-pub const SCRUB_RULES: u32 = 3;
+pub const SCRUB_RULES: u32 = 4;
 /// A recording's times are moved so its session starts here (unix seconds,
 /// 2027-01-15): a fixed value, so a committed file does not change per run.
 pub const TIME_BASE: u64 = 1_800_000_000;
@@ -371,6 +371,13 @@ pub const KEEP: &[Keep] = &[
         values: &["open", "sent_back", "answered", "expired", "withdrawn", "closed"],
         from: "`Item::state`, `is_active`, `needs_answer` (`model.rs`)",
     },
+    Keep {
+        kinds: DESK,
+        record: Some(("items", "item")),
+        field: "kind",
+        values: &["decision", "fyi", "reminder"],
+        from: "`Item::kind`, `is_decision` (`model.rs`); the app's `desk.rs`",
+    },
     Keep { kinds: DESK, record: Some(("items", "item")), field: "urgency", values: &["low", "normal", "urgent"], from: "`Item::urgency`, `urgency_rank` (`model.rs`)" },
     Keep {
         kinds: DESK,
@@ -569,6 +576,9 @@ pub const DESK_KEYS: &[&str] = &[
     "by",
     "created_at",
     "updated_at",
+    "deferred_until",
+    "deferred_at",
+    "url",
 ];
 /// deploy-control's fields (`deploys.rs`).
 pub const DEPLOYS_KEYS: &[&str] = &[
@@ -722,10 +732,10 @@ fn secret_name(n: &str) -> bool {
     SECRET_WORDS.iter().any(|w| joined.contains(w)) || n.split('_').any(|p| SECRET_PARTS.contains(&p))
 }
 
-/// A time: [`TIME_KEYS`] or a key ending in `_at`, when its value is a
+/// A time: [`TIME_KEYS`] or a key ending in `_at` or `_until`, when its value is a
 /// number of unix seconds (1e9 to 1e10).
 fn time_key(k: &str) -> bool {
-    TIME_KEYS.contains(&k) || k.ends_with("_at")
+    TIME_KEYS.contains(&k) || k.ends_with("_at") || k.ends_with("_until")
 }
 
 /// Keys holding a time (besides `*_at`).

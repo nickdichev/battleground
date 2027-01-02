@@ -1083,11 +1083,15 @@ fn the_desk_source() {
     let e = &s.env;
     let items = fixed_desk();
     let open = &items[0].id;
-    let back = &items[items.len() - 1].id;
+    let back = &items.iter().find(|i| i.state == "sent_back").expect("a sent-back item").id;
+    let fyi = &items.iter().find(|i| i.kind == "fyi").expect("an FYI").id;
+    let snoozed = &items.iter().find(|i| i.deferred_until.is_some()).expect("a snoozed item").id;
     e.note("read an item");
     e.run(&["read", &format!("desk:{open}")]);
     e.run(&["read", &format!("desk:{open}"), "--json"]);
     e.run(&["read", &format!("desk:{back}")]);
+    e.run(&["read", &format!("desk:{fyi}")]);
+    e.run(&["read", &format!("desk:{snoozed}")]);
     e.run(&["read", "desk:item/nope"]);
     e.note("what an agent may do with them");
     e.run(&["action", &format!("desk:{open}"), "answer", "--arg", "form=accept_recommendation"]);
@@ -1183,6 +1187,13 @@ fn fixed_desk() -> Vec<battleground_source::Item> {
         }
         for m in &mut it.messages {
             m.at = Some(Number::from(AT - 1800));
+        }
+        // Snoozed until 2100 (still ahead when the test runs), pushed back at a fixed time.
+        if it.deferred_until.is_some() {
+            it.deferred_until = Some(Number::from(4_102_444_800u64));
+        }
+        if it.deferred_at.is_some() {
+            it.deferred_at = Some(Number::from(AT - 900));
         }
     }
     items

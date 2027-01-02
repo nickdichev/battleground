@@ -191,3 +191,72 @@ fn the_desk_scene(cx: &mut TestAppContext) {
     assert_eq!(held.args, serde_json::json!({"form": "own_words", "text": "keep it, revisit in Q3"}));
     assert_eq!(held.item.path, second, "for the focused item");
 }
+
+/// agent-desk's attention queue on the cards: an FYI and a reminder take no
+/// option or Accept (the keys say why and send nothing), a snoozed decision
+/// is not "for you" and never needs the user, and `o` opens an item's page.
+#[gpui::test]
+fn fyis_reminders_and_snoozed_items(cx: &mut TestAppContext) {
+    let mut items = desk_items();
+    if let Some(fyi) = items.iter_mut().find(|i| i.kind == "fyi") {
+        fyi.url = Some("https://agent-desk.example.com/items/01JD8R2F9M".into());
+    }
+    let asked: Asked = Arc::default();
+    let log = asked.clone();
+    let src = StaticSource::new("desk", desk_model(items, DeskActor::Person)).with_topic("queue").with_actions(move |_, path, action, args| {
+        log.lock().unwrap().push((path.into(), action.into(), args.clone()));
+        Ok(ActionReply { status: "accepted".into(), message: "recorded".into(), ..ActionReply::default() })
+    });
+    let mut h = Harness::new(cx, Scene::new().source(Arc::new(src)));
+    h.fit_all();
+    let nodes = h.source_nodes();
+    for item in ["01JD8R2F9M", "01JD8S4H1K", "01JD8T6J3N"] {
+        assert!(nodes.contains(&format!("desk:item/{item}")), "a card for {item}: {nodes:?}");
+    }
+
+    // The widget: five for you (three decisions, the FYI, the reminder), one snoozed.
+    let summary = h.read(|v| v.fleet.widgets.iter().find(|w| w.kind == WKind::Desk).map(|w| (w.needs, w.summary.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>())));
+    let (needs, words) = summary.expect("a desk widget");
+    assert_eq!(needs, 5, "{words:?}");
+    assert!(words.contains(&"5 for you".to_string()) && words.contains(&"1 snoozed".to_string()), "{words:?}");
+
+    // The snoozed decision: its source still flags it, but it needs nobody.
+    let node = |h: &mut Harness, id: &str| h.read(|v| v.source_node_index(&NodeAddr::new("desk", format!("item/{id}"))).map(|i| v.nodes[i].id)).expect("its card");
+    let snoozed = node(&mut h, "01JD8T6J3N");
+    let (att, pressing, flagged) = h.read(|v| {
+        let n = &v.nodes[v.node_index(snoozed).unwrap()];
+        (v.item_attention(n), v.item_pressing(n), v.item_of(n).is_some_and(|(_, it)| it.attention.is_some()))
+    });
+    assert!(flagged && att.is_none() && !pressing, "snoozed: no attention ({att:?})");
+    assert!(!h.read(|v| v.attention_queue().contains(&snoozed)), "not in ⌘J");
+    // The FYI is in ⌘J, as an FYI.
+    let fyi = node(&mut h, "01JD8R2F9M");
+    let why = h.read(|v| v.item_attention(&v.nodes[v.node_index(fyi).unwrap()]).map(|(w, _)| w));
+    assert!(why.as_deref().is_some_and(|w| w.starts_with("fyi · ")), "{why:?}");
+
+    // On the FYI, `a` and `1` send nothing and say why; `s` is held as close_stale.
+    h.update(|v, _| v.focused_node = Some(fyi));
+    for k in ["a", "1", "w"] {
+        h.keys(k);
+        assert!(h.read(|v| v.desk.held.is_none()), "{k}: nothing held");
+        assert!(h.status().contains("an FYI has no options to answer"), "{k}: {}", h.status());
+    }
+    h.keys("s");
+    assert_eq!(h.read(|v| v.desk.held.as_ref().map(|x| x.args.clone())), Some(serde_json::json!({"form": "close_stale"})));
+    h.keys("u");
+    h.cx.executor().advance_clock(desk::HOLD + Duration::from_secs(1));
+    h.draw();
+    assert!(asked.lock().unwrap().is_empty(), "nothing was sent");
+
+    // `o` opens its page: the source's url.
+    h.keys("o");
+    assert_eq!(h.cx.opened_url().as_deref(), Some("https://agent-desk.example.com/items/01JD8R2F9M"));
+    assert!(h.status().contains("opened https://agent-desk.example.com/items/01JD8R2F9M"), "{}", h.status());
+    // The reminder has no url, and an in-memory source no socket URL: nothing to open, said so.
+    let reminder = node(&mut h, "01JD8S4H1K");
+    h.update(|v, _| v.focused_node = Some(reminder));
+    h.keys("o");
+    assert!(h.status().contains("no page to open"), "{}", h.status());
+    h.keys("2");
+    assert!(h.status().contains("a reminder has no options to answer"), "{}", h.status());
+}

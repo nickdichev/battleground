@@ -44,6 +44,7 @@ stdout:
   "id": "item/01JD8M3Q7Z",
   "item_id": "01JD8M3Q7Z",
   "keeps_running": "the other workers",
+  "kind": "decision",
   "links": [
     {
       "href": "https://github.com/example/app/pull/812",
@@ -100,6 +101,32 @@ recommended because: Two flaky runs last week were a minor bump.
 keeps running: the other workers
 question from nick@example.com: Which runs flaked? Link them.
 actions: reply, enqueue_job, withdraw
+
+$ bgr read desk:item/01JD8R2F9M
+exit: 0
+stdout:
+desk:item/01JD8R2F9M Nightly restore drill passed
+state: open · fyi
+queue: nick@example.com · filed by orchestrator-7 (box/t7)
+filed: 2025-12-23 09:26:40Z
+
+Restored last night's backup to a scratch instance in 11 min; row counts match production. Nothing to do.
+actions: withdraw
+
+$ bgr read desk:item/01JD8T6J3N
+exit: 0
+stdout:
+desk:item/01JD8T6J3N Archive the 2024 audit logs?
+state: open · snoozed until 2100-01-01 00:00:00Z · blocks its orchestrator
+queue: nick@example.com · filed by orchestrator-7 (box/t7)
+filed: 2025-12-23 07:26:40Z
+
+Move 2024's audit logs to cold storage (retrieval takes hours), or keep them hot until the audit closes?
+  - Archive now
+  * Keep hot until the audit closes
+recommended because: The auditors asked for 2024 samples last week.
+keeps running: the other workers
+actions: withdraw
 
 $ bgr read desk:item/nope
 exit: 1

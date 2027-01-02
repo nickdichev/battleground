@@ -148,7 +148,8 @@ pub fn list(json: bool) -> Result<()> {
                 row["topic"] = json!("queue");
                 row["items"] = json!(m.active_items().len());
                 row["to_answer"] = json!(m.items_to_answer().len());
-                row["attention"] = json!(m.active_items().iter().filter(|i| i.attention.is_some()).map(|i| format!("{}:{}", e.name, i.id)).collect::<Vec<_>>());
+                row["snoozed"] = json!(m.snoozed_items());
+                row["attention"] = json!(m.items_needing_attention().iter().map(|i| format!("{}:{}", e.name, i.id)).collect::<Vec<_>>());
             }
             Ok(()) => {
                 row["source"] = json!(m.source);
@@ -178,7 +179,7 @@ pub fn list(json: bool) -> Result<()> {
             } else if r["topic"] == "deploys" {
                 format!("{} targets, {} deploying, {} need attention{}", r["targets"], r["deploying"], att, if r["fenced"] == true { ", restore fence holds" } else { "" })
             } else if r["topic"] == "queue" {
-                format!("{} open items, {} to answer, {} need attention", r["items"], r["to_answer"], att)
+                format!("{} open items, {} to answer, {} snoozed, {} need attention", r["items"], r["to_answer"], r["snoozed"], att)
             } else {
                 format!("{} agents, {} live runs, {} need attention", r["agents"], r["live_runs"], att)
             }

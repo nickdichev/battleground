@@ -553,8 +553,61 @@ pub struct Item {
     /// orchestrator or has a deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<AttentionInfo>,
+    /// `decision` (options, an answer), `fyi` (a note to read) or `reminder`
+    /// (one the owner set). A source from before agent-desk's attention
+    /// queue sends none: a decision. FYIs and reminders have no options, no
+    /// recommendation and no deadline; `question` holds the note.
+    #[serde(default = "decision_kind")]
+    pub kind: String,
+    /// Unix seconds: snoozed (out of the owner's queue) until then. Sent
+    /// only while snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until: Option<Number>,
+    /// Unix seconds: when the owner last pushed it back (snoozed it, or
+    /// moved it to the end of the queue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_at: Option<Number>,
+    /// The item's page on the agent-desk web app. Older sources send none:
+    /// see [`Item::page_url`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+fn decision_kind() -> String {
+    "decision".into()
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// `http(s)://…`, any case.
+fn is_web_url(u: &str) -> bool {
+    u.split_once("://").is_some_and(|(s, rest)| (s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")) && !rest.is_empty())
+}
+
+/// The web app's page for item `id`, from the Desk socket's URL:
+/// `ws(s)://HOST[:port]/…` → `http(s)://HOST[:port]/items/<id>`. `None`
+/// for a URL that is not a websocket one (a command source) or an id that
+/// is not a plain word.
+pub fn item_page_from_socket(socket_url: &str, id: &str) -> Option<String> {
+    let (scheme, rest) = socket_url.split_once("://")?;
+    let web = match scheme.to_ascii_lowercase().as_str() {
+        "ws" | "http" => "http",
+        "wss" | "https" => "https",
+        _ => return None,
+    };
+    // The authority: up to the path, the query or the fragment; no login part.
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.contains('@') || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return None;
+    }
+    Some(format!("{web}://{host}/items/{id}"))
 }
 
 impl Item {
@@ -563,9 +616,68 @@ impl Item {
         matches!(self.state.as_str(), "open" | "sent_back")
     }
 
-    /// Waiting on the queue owner, and this actor may answer it.
+    /// A decision: it has options and takes every answer form. An empty
+    /// kind (a record built in code) is one too.
+    pub fn is_decision(&self) -> bool {
+        self.kind.is_empty() || self.kind == "decision"
+    }
+
+    /// Snoozed now: `deferred_until` is still ahead.
+    pub fn snoozed(&self) -> bool {
+        self.snoozed_at(now_secs())
+    }
+
+    /// Snoozed at `now` (unix seconds).
+    pub fn snoozed_at(&self, now: f64) -> bool {
+        self.deferred_until().is_some_and(|t| t > now)
+    }
+
+    pub fn deferred_until(&self) -> Option<f64> {
+        self.deferred_until.as_ref().and_then(Number::as_f64)
+    }
+
+    pub fn deferred_at(&self) -> Option<f64> {
+        self.deferred_at.as_ref().and_then(Number::as_f64)
+    }
+
+    /// In the owner's queue now, and this actor is the owner: open, the
+    /// `answer` action listed, not snoozed. Any kind: an FYI or a reminder
+    /// wants a look on its page.
+    pub fn wants_owner(&self) -> bool {
+        self.state == "open" && self.has_action("answer") && !self.snoozed()
+    }
+
+    /// A decision waiting on the queue owner's answer now, and this actor
+    /// may answer it. Not while snoozed, and never an FYI or a reminder:
+    /// they want a look on their page, not an answer ([`Item::wants_owner`]).
     pub fn needs_answer(&self) -> bool {
-        self.state == "open" && self.has_action("answer")
+        self.is_decision() && self.wants_owner()
+    }
+
+    /// The `answer` forms this actor may send now: every one on an open
+    /// decision; only `close_stale` and `decide_yourself` on a sent-back
+    /// item, an FYI or a reminder (agent-desk refuses the rest there).
+    pub fn answer_forms(&self) -> &'static [&'static str] {
+        const ALL: &[&str] = &["accept_recommendation", "choose_option", "own_words", "send_back", "close_stale", "decide_yourself"];
+        const CLOSE: &[&str] = &["close_stale", "decide_yourself"];
+        if !self.is_active() || !self.has_action("answer") {
+            &[]
+        } else if self.state == "open" && self.is_decision() {
+            ALL
+        } else {
+            CLOSE
+        }
+    }
+
+    /// The item's web page: its `url` when it is an `http(s)` one, else
+    /// derived from the Desk socket's URL ([`item_page_from_socket`]) with
+    /// `item_id`, or the id in `id` (`item/<id>`).
+    pub fn page_url(&self, socket_url: Option<&str>) -> Option<String> {
+        if let Some(u) = self.url.as_deref().map(str::trim).filter(|u| is_web_url(u)) {
+            return Some(u.to_string());
+        }
+        let id = if self.item_id.is_empty() { self.id.strip_prefix("item/").unwrap_or(&self.id) } else { self.item_id.as_str() };
+        item_page_from_socket(socket_url?, id)
     }
 
     pub fn has_action(&self, a: &str) -> bool {
@@ -1053,11 +1165,33 @@ impl Model {
         }
     }
 
-    /// The active items (open, sent back): urgent first, then the oldest.
+    /// The active items (open, sent back): urgent first, then the oldest;
+    /// snoozed ones after all the others.
     pub fn active_items(&self) -> Vec<&Item> {
+        let now = now_secs();
         let mut v: Vec<&Item> = self.items.values().filter(|i| i.is_active()).collect();
-        v.sort_by(|a, b| a.urgency_rank().cmp(&b.urgency_rank()).then_with(|| a.created().total_cmp(&b.created())).then_with(|| a.id.cmp(&b.id)));
+        v.sort_by(|a, b| {
+            a.snoozed_at(now)
+                .cmp(&b.snoozed_at(now))
+                .then_with(|| a.urgency_rank().cmp(&b.urgency_rank()))
+                .then_with(|| a.created().total_cmp(&b.created()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         v
+    }
+
+    /// Active items snoozed now.
+    pub fn snoozed_items(&self) -> usize {
+        let now = now_secs();
+        self.items.values().filter(|i| i.is_active() && i.snoozed_at(now)).count()
+    }
+
+    /// Active items the source flags (`attention`: urgent, blocks an
+    /// orchestrator, a deadline), but never a snoozed one, whatever the
+    /// source sends.
+    pub fn items_needing_attention(&self) -> Vec<&Item> {
+        let now = now_secs();
+        self.active_items().into_iter().filter(|i| i.attention.is_some() && !i.snoozed_at(now)).collect()
     }
 
     /// Items waiting on this actor's answer.
@@ -1450,6 +1584,69 @@ mod ask_tests {
         assert!(t.ends_with("answer:\np99 jumped at 14:10\nbecause of X\n"), "{t}");
         r.answer_truncated = Some(true);
         assert!(crate::text::run_text(&m, "portal", &r).contains("answer (truncated):\n"));
+    }
+
+    #[test]
+    fn an_items_kind_snooze_and_url_are_typed_and_default_to_a_decision() {
+        // An older source: no kind, no snooze, no url.
+        let old: Item = serde_json::from_value(json!({"id": "item/A1", "item_id": "A1", "state": "open", "actions": ["answer"]})).unwrap();
+        assert_eq!(old.kind, "decision");
+        assert!(old.is_decision() && !old.snoozed() && old.needs_answer() && old.wants_owner());
+        assert_eq!(old.answer_forms().len(), 6);
+        // A newer one: the fields leave `extra` and serialize once.
+        let now = now_secs();
+        let snoozed: Item = serde_json::from_value(json!({
+            "id": "item/A2", "state": "open", "actions": ["answer"], "kind": "decision",
+            "deferred_until": now as u64 + 3600, "deferred_at": now as u64 - 60, "url": "https://desk.example/items/A2",
+            "attention": {"reason": "urgent", "text": "x"}
+        }))
+        .unwrap();
+        assert!(snoozed.extra.is_empty(), "{:?}", snoozed.extra);
+        assert!(snoozed.snoozed() && !snoozed.needs_answer() && !snoozed.wants_owner());
+        assert!(!snoozed.snoozed_at(now + 7200.), "a snooze that has run out is over");
+        let back = serde_json::to_string(&snoozed).unwrap();
+        assert_eq!(back.matches("\"deferred_until\"").count(), 1);
+        let fyi: Item = serde_json::from_value(json!({"id": "item/A3", "state": "open", "actions": ["answer"], "kind": "fyi"})).unwrap();
+        assert!(!fyi.is_decision() && fyi.wants_owner() && !fyi.needs_answer());
+        assert_eq!(fyi.answer_forms(), ["close_stale", "decide_yourself"]);
+        let reminder: Item = serde_json::from_value(json!({"id": "item/A4", "state": "sent_back", "actions": ["answer"], "kind": "reminder"})).unwrap();
+        assert!(!reminder.wants_owner());
+        assert_eq!(reminder.answer_forms(), ["close_stale", "decide_yourself"]);
+        // The model: snoozed last, not to answer, not needing attention.
+        let mut m = Model::default();
+        for i in [snoozed, old, fyi, reminder] {
+            m.upsert_item(i);
+        }
+        assert_eq!(m.active_items().last().map(|i| i.id.as_str()), Some("item/A2"));
+        assert_eq!(m.items_to_answer().len(), 1);
+        assert_eq!(m.snoozed_items(), 1);
+        assert!(m.items_needing_attention().is_empty());
+    }
+
+    #[test]
+    fn an_items_page_is_its_url_or_derived_from_the_socket() {
+        let sock = "wss://agent-desk.tail.ts.net/desk/socket/websocket";
+        let mut i = Item { id: "item/01JD8M3Q7Z".into(), item_id: "01JD8M3Q7Z".into(), ..Item::default() };
+        assert_eq!(i.page_url(Some(sock)).as_deref(), Some("https://agent-desk.tail.ts.net/items/01JD8M3Q7Z"));
+        assert_eq!(i.page_url(Some("ws://127.0.0.1:4711/desk/socket/websocket?token=x")).as_deref(), Some("http://127.0.0.1:4711/items/01JD8M3Q7Z"));
+        assert_eq!(i.page_url(Some("WSS://h:8443")).as_deref(), Some("https://h:8443/items/01JD8M3Q7Z"));
+        // No item_id: the id in the node address.
+        i.item_id.clear();
+        assert_eq!(i.page_url(Some(sock)).as_deref(), Some("https://agent-desk.tail.ts.net/items/01JD8M3Q7Z"));
+        // The source's url wins, when it is a web one.
+        i.url = Some("https://desk.example/items/01JD8M3Q7Z".into());
+        assert_eq!(i.page_url(Some(sock)).as_deref(), Some("https://desk.example/items/01JD8M3Q7Z"));
+        assert_eq!(i.page_url(None).as_deref(), Some("https://desk.example/items/01JD8M3Q7Z"));
+        i.url = Some("javascript:alert(1)".into());
+        assert_eq!(i.page_url(Some(sock)).as_deref(), Some("https://agent-desk.tail.ts.net/items/01JD8M3Q7Z"));
+        // Nothing to derive from: a command source, a login part, an odd id.
+        i.url = None;
+        assert_eq!(i.page_url(None), None);
+        assert_eq!(i.page_url(Some("bg-fake-source --desk")), None);
+        assert_eq!(item_page_from_socket("wss://user:pw@h/desk", "X"), None);
+        assert_eq!(item_page_from_socket("file:///etc/passwd", "X"), None);
+        assert_eq!(item_page_from_socket("wss://h/desk", "../x"), None);
+        assert_eq!(item_page_from_socket("wss:///desk", "X"), None);
     }
 }
 

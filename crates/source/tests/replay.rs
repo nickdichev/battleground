@@ -116,8 +116,13 @@ fn the_fakes_desk_recording_replays() {
     let (c, rec) = replay(&recordings().join("desk-fake.rec"), "desk");
     let m = c.model();
     check_all_records_arrived(&m, &rec);
-    // The four demo items, and one the player filed.
-    assert_eq!(m.items.len(), 5);
+    // The seven demo items, and one the player filed.
+    assert_eq!(m.items.len(), 8);
+    // The attention queue's fields: an FYI, a reminder pushed back, a decision snoozed (its
+    // deferred_until moved with the other times, so still ahead: snoozed here too).
+    assert_eq!((m.items["item/01JD8R2F9M"].kind.as_str(), m.items["item/01JD8S4H1K"].kind.as_str()), ("fyi", "reminder"));
+    assert!(m.items["item/01JD8S4H1K"].deferred_at.is_some() && !m.items["item/01JD8S4H1K"].snoozed());
+    assert!(m.items["item/01JD8T6J3N"].snoozed() && !m.items["item/01JD8T6J3N"].needs_answer());
     let filed = &m.items["item/01JDPLAY0001"];
     assert_eq!(filed.state, "open");
     assert_eq!(filed.filer, m.items["item/01JD8M3Q7Z"].filer, "one filer, one pseudonym");

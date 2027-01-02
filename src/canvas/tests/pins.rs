@@ -26,6 +26,12 @@ use crate::canvas::writes::Unsent;
 
 type Rect = (f32, f32, f32, f32);
 
+/// The demo queue's four decisions (not its FYI, reminder or snoozed one):
+/// the geometry below is worked out for two rows of cards.
+fn four_decisions() -> Vec<battleground_source::Item> {
+    desk_items().into_iter().filter(|i| i.is_decision() && i.deferred_until.is_none()).collect()
+}
+
 /// One widget per source, side by side (`fleet` entries at y = 0),
 /// with these pins: (source, item path, x, y).
 fn scene(sources: &[&str], pins: &[(&str, &str, f64, f64)]) -> Scene {
@@ -33,7 +39,7 @@ fn scene(sources: &[&str], pins: &[(&str, &str, f64, f64)]) -> Scene {
     for &name in sources {
         let src = match name {
             "portal" => StaticSource::new("portal", demo_model()),
-            "desk" => StaticSource::new("desk", desk_model(desk_items(), DeskActor::Person)).with_topic("queue"),
+            "desk" => StaticSource::new("desk", desk_model(four_decisions(), DeskActor::Person)).with_topic("queue"),
             "deploy" => StaticSource::new("deploy", deploys_model(1_800_000_000.)).with_topic("deploys"),
             _ => panic!("no source {name}"),
         };
