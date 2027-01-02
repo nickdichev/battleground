@@ -19,3 +19,8 @@ libc.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Tests only (plan item 5.10): `Handle::kill_for_test` and `stop_for_test`,
+# which hcclient's failure points use. No shipped build turns it on.
+failpoints = []

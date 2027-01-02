@@ -185,6 +185,22 @@ impl Handle {
         self.inner.stop();
     }
 
+    /// Tests only (the `failpoints` feature, plan item 5.10): SIGKILL the
+    /// command's process group, as if it died. Once it is reaped nothing is
+    /// signalled (the same guard as [`Self::close`]), so a reused pid is safe.
+    #[cfg(feature = "failpoints")]
+    pub fn kill_for_test(&self) {
+        self.inner.shared.signal(libc::SIGKILL);
+    }
+
+    /// Tests only (the `failpoints` feature): SIGSTOP the command's process
+    /// group, so it stops reading and its pipe fills. [`Self::close`] still
+    /// ends it: the SIGKILL after the grace time reaches a stopped process.
+    #[cfg(feature = "failpoints")]
+    pub fn stop_for_test(&self) {
+        self.inner.shared.signal(libc::SIGSTOP);
+    }
+
     /// Something that waits for the end without keeping the connection
     /// alive (a `Handle` does: a task waiting on [`Self::closed`] would stop
     /// "drop the last half to close" from ever happening).
