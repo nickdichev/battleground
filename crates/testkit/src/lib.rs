@@ -17,8 +17,11 @@
 //! - [`output`] / [`wait_output`]: a child with a deadline, so a hang fails.
 //! - [`within`], [`until`]: a future or a condition with a deadline.
 //! - [`budget`], [`budget_kib`]: time and memory budgets scaled by
-//!   `BG_TEST_BUDGET`; [`Traces`], [`children`], [`rss_kib`]: what a test left
-//!   running or on disk, and how much memory a process holds.
+//!   `BG_TEST_BUDGET`. Every deadline above is scaled too, so one variable
+//!   lets a slow or loaded machine pass (plan item 5.9); a test's own "must
+//!   be fast" limit goes through [`budget`]. [`Traces`], [`children`],
+//!   [`rss_kib`]: what a test left running or on disk, and how much memory
+//!   a process holds.
 //! - [`tool`]: `ps`, `cat`, `script`, `zsh`, `perl` found on `PATH`, not at
 //!   `/bin/…`, so the tests can run in a Nix build (plan item 2.4).
 //! - [`need_hc!`], [`need_hc_dir!`], [`skip`]: a missing herdr-core is a skip
@@ -279,7 +282,8 @@ pub fn isolate<'a>(c: &'a mut Command, dir: &Path, session: &str) -> &'a mut Com
 // ---------------------------------------------------------------------------
 // Children with a deadline
 
-/// How long a child `bgr` (or `hc`) may run before the test fails.
+/// How long a child `bgr` (or `hc`) may run before the test fails (times
+/// [`budget_factor`], as every deadline here).
 pub const DEADLINE: Duration = Duration::from_secs(120);
 
 /// `cmd` to the end (stdin null, stdout and stderr captured), or a panic
@@ -317,9 +321,10 @@ pub fn wait_output_as(child: Child, what: &str) -> Output {
 }
 
 /// [`wait_output`] with a deadline of your choosing and a name for the failure.
-/// At the deadline the child's process group is killed when it leads one
-/// ([`output`] makes it so), else the child alone.
+/// At the deadline (`d` times [`budget_factor`]) the child's process group is
+/// killed when it leads one ([`output`] makes it so), else the child alone.
 pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
+    let d = budget(d);
     let drain = |r: Option<Box<dyn std::io::Read + Send>>| -> (Arc<Mutex<Vec<u8>>>, Option<std::thread::JoinHandle<()>>) {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let h = r.map(|mut r| {
@@ -378,8 +383,9 @@ fn kill_group_of(child: &Child) {
 // ---------------------------------------------------------------------------
 // Waiting
 
-/// `f`, or a panic after `d`.
+/// `f`, or a panic after `d` (times [`budget_factor`]).
 pub fn within<O>(d: Duration, f: impl Future<Output = O>) -> O {
+    let d = budget(d);
     block_on(futures_lite::future::or(async { Some(f.await) }, async {
         async_io::Timer::after(d).await;
         None
@@ -387,9 +393,10 @@ pub fn within<O>(d: Duration, f: impl Future<Output = O>) -> O {
     .unwrap_or_else(|| panic!("timed out after {d:?}"))
 }
 
-/// Polls `f` every 50 ms until it is true, or panics after `d`.
+/// Polls `f` every 50 ms until it is true, or panics after `d` (times
+/// [`budget_factor`]).
 pub fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + d;
+    let end = Instant::now() + budget(d);
     while !f() {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(50));
@@ -399,10 +406,12 @@ pub fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
 // ---------------------------------------------------------------------------
 // Budgets and leaks (plan item 5.10)
 
-/// The variable that multiplies every time and memory budget of the scale
-/// and fault tests ([`budget`], [`budget_kib`]): a number, default 1. Set it
-/// for a slow or loaded machine (`BG_TEST_BUDGET=3`); plan item 5.9 sets it
-/// for its slow runs.
+/// The variable that multiplies every time and memory budget of the tests
+/// ([`budget`], [`budget_kib`]) and every deadline of this kit ([`within`],
+/// [`until`], [`output`]): a number, default 1. Set it for a slow or loaded
+/// machine (`BG_TEST_BUDGET=3`). It never shortens anything, and a wait
+/// that proves something did *not* happen is not scaled (a longer one
+/// would prove no more).
 pub const BUDGET_VAR: &str = "BG_TEST_BUDGET";
 
 /// [`BUDGET_VAR`] as read: a finite number of at least 1, else 1.

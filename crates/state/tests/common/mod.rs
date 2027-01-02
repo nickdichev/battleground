@@ -13,7 +13,7 @@ use battleground_transport::{Target, Transports};
 use futures_lite::future::block_on;
 use serde_json::Value;
 
-pub use battleground_testkit::{Core, Pair, Root, need_hc, pair, tool_str, until, within};
+pub use battleground_testkit::{Core, Pair, Root, budget, need_hc, pair, tool_str, until, within};
 
 pub const T: Duration = Duration::from_secs(20);
 
@@ -64,7 +64,7 @@ impl PairExt for battleground_testkit::Pair {
 
 /// The next change matching `want`, skipping others.
 pub fn expect(ev: &Events, d: Duration, what: &str, mut want: impl FnMut(&Change) -> bool) -> Change {
-    let end = Instant::now() + d;
+    let end = Instant::now() + budget(d);
     loop {
         let left = end.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "no change: {what}");

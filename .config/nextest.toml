@@ -1,0 +1,59 @@
+# cargo nextest (plan item 5.9; docs/testing.md, "Speed"). `just test` runs it.
+# Each test is a process of its own, and the test binaries run side by side:
+# the run takes about its tests' total time over the slots (below), not the
+# sum of each binary's slowest test, as `cargo test` does.
+
+[profile.default]
+# A test still running after 30 s is reported SLOW (the slow set's
+# threshold is 25 s), and after 5 periods (150 s) it is killed, so a hung
+# test fails instead of hanging the run. The slowest test in the default set
+# takes about 51 s (a golden test, docs/testing.md), the kit's deadline for
+# one child is 120 s. Not scaled by BG_TEST_BUDGET: on a loaded machine add
+# `--profile slow`.
+slow-timeout = { period = "30s", terminate-after = 5 }
+# 16 at a time, not one per core (10 here): most of these tests wait on
+# herdr-core's timers, not the CPU; the run took 86 s at 10, 59 s at 16 and
+# 57 s at 24. On a smaller machine, `-j N` or NEXTEST_TEST_THREADS.
+test-threads = 16
+# Run every test, and print each failure's output where it happens and
+# again at the end.
+fail-fast = false
+failure-output = "immediate-final"
+
+# The slow set (`#[ignore = "slow: …"]`, in a `slow` module): `just slow`.
+# Their long waits are the point, so a longer leash.
+[profile.slow]
+slow-timeout = { period = "60s", terminate-after = 5 }
+fail-fast = false
+failure-output = "immediate-final"
+
+[test-groups]
+# The scale tests measure wall time and take hundreds of ptys: one at a time.
+scale = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = "package(battleground-state) & binary(scale)"
+test-group = "scale"
+# Alone: its budgets are wall times, so nothing else runs beside it.
+threads-required = "num-test-threads"
+
+[[profile.slow.overrides]]
+filter = "package(battleground-state) & binary(scale)"
+test-group = "scale"
+threads-required = "num-test-threads"
+
+# The long tests start first (docs/testing.md, "Speed"): tests start in
+# binary order, and the 51 s golden test starting late made the run about
+# 85 s instead of about its slowest test. The two longest by name (a rename
+# only loses its place), then the binaries that hold the others.
+[[profile.default.overrides]]
+filter = "package(battleground-cli) & binary(golden) & (test(=a_source_that_is_down_or_refuses_its_token) | test(=terminals_from_spawn_to_kill))"
+priority = 100
+
+[[profile.default.overrides]]
+filter = "package(battleground-cli) & (binary(golden) | binary(cli) | binary(source))"
+priority = 50
+
+[[profile.default.overrides]]
+filter = "binary(local) | binary(osc7577_hc) | (package(battleground-hcclient) & binary(client))"
+priority = 40
