@@ -12,6 +12,7 @@ mod nav;
 mod nodes;
 mod panes;
 mod pins;
+mod refit;
 mod sidebar;
 mod sources;
 mod widgets;

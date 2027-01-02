@@ -118,6 +118,7 @@ impl CanvasView {
 
     /// Redraw with the settings in use now.
     fn config_changed(&mut self, cx: &mut Context<Self>) {
+        self.remeasure_cells(cx);
         self.canvas_dirty = true;
         self.sync_if_dirty(cx);
         cx.notify();

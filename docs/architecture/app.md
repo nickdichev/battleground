@@ -349,6 +349,17 @@ one lock is not, it recovers.
     only when the user gave it one (its grip, the selection's sizes:
     `Node::user_sized`), never the grown height: that would become its
     minimum and the card could never shrink back (`card_changes`).
+16. **A terminal's box holds its whole grid.** Its size is always
+    `grid_node_size` of its grid, and nothing else may take height from its
+    body: the "typed bytes may not have arrived" and "typing is off" strips
+    lie over the top of the body instead of above it, since a shorter body
+    would hide the grid's last rows (a fullscreen agent's prompt). The cell
+    (`CanvasView::cell`) is measured again whenever the settings change
+    (`remeasure_cells`, from `config_changed`), because painting always uses
+    the font in use now. ⋯ → Refit and ⌘K "Refit focused terminal" repair
+    one by hand (`refit_terminal`): the box fitted to its grid, and its
+    program told its size again, one row shorter and back, since a resize to
+    the same size sends no SIGWINCH, so it redraws everything.
 
 Names the app depends on: hc labels `bg`, `bg.name`, `bg.role`, `bg.tags`;
 `bg-view` keys `camera`, `cameras`, `minimap`, `sidebar`, `project`, `split`,

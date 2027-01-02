@@ -411,6 +411,13 @@ impl TerminalSession {
         self.offline.as_ref().map(|o| o.take_sent()).unwrap_or_default()
     }
 
+    /// The grid sizes an offline terminal would have sent its program since
+    /// the last call. Always empty for a terminal with another backend.
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call it"))]
+    pub fn take_resizes(&self) -> Vec<(u16, u16)> {
+        self.offline.as_ref().map(|o| o.take_resizes()).unwrap_or_default()
+    }
+
     /// `answer_queries`: reply to VT queries (cursor position, device
     /// attributes, ...). False for daemon sessions: the daemon's own terminal
     /// answers, so replies work even when no app is attached and aren't doubled.
@@ -510,6 +517,17 @@ impl TerminalSession {
         let _ = self.term.resize(cols, rows, pw, ph);
         self.backend.resize(cols, rows, (cols as u32 * pw) as u16, (rows as u32 * ph) as u16);
         self.dirty = true;
+    }
+
+    /// Tell the program its size again, so it redraws everything: one row
+    /// shorter, then back (a resize to the size it has already sends no
+    /// SIGWINCH). The view goes back to the bottom.
+    pub fn refit(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        let other = if rows > 3 { rows - 1 } else { rows + 1 };
+        self.resize(cols, other);
+        self.resize(cols, rows);
+        self.snap_to_bottom();
     }
 
     /// A new cell size (the terminal's own text size) and the grid that

@@ -283,7 +283,7 @@ fn the_nodemenu_scene(cx: &mut TestAppContext) {
     assert!(matches!(&made[..], [Unsent::Workspace { name, members, .. }] if name == "Inbox" && members.is_empty()), "{made:?}");
     h.fit_all();
 
-    // Step 2: the menu on the focused terminal: Rename, Text size, Close,
+    // Step 2: the menu on the focused terminal: Rename, Text size, Refit, Close,
     // the cursor on the first.
     h.click("first");
     h.update(|v, _| {
@@ -292,7 +292,7 @@ fn the_nodemenu_scene(cx: &mut TestAppContext) {
     });
     let (rows, cursor) = h.read(|v| v.menu_titles()).expect("the menu is open");
     let labels: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(labels, vec!["Rename…", "Text size", "Close"]);
+    assert_eq!(labels, vec!["Rename…", "Text size", "Refit (redraw at its size)", "Close"]);
     assert_eq!(cursor, 0);
 
     // Steps 3–4: Enter asks for a name, with the one it has; cleared and
