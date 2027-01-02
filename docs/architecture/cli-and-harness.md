@@ -15,7 +15,17 @@ the harness.
 
 | File | Job |
 |---|---|
-| `crates/cli/src/main.rs` | The `clap` command tree and one `match` arm per command (`run`); `spawn`, `type_text`, `region_cmd`, `card_cmd` |
+| `crates/cli/src/main.rs` | `main`, and `run`: the steps before a core is opened, then one call per command group |
+| `crates/cli/src/cmd.rs` | The `clap` types (`Cli`, `Cmd`, `RegionCmd`, `CardCmd`, `MailCmd`, `SourceCmd`, `SyncCmd`, `ConfigCmd`), and `Cmd::start`: which start a command needs |
+| `crates/cli/src/args.rs` | Parsers for argument strings (`size_of`, `rect_of`, `duration_of`, …) and `read_body` |
+| `crates/cli/src/spawn.rs` | `spawn`, `browse`, and `action --open` (`open_spawn`); starting a terminal, typing its prompt |
+| `crates/cli/src/terminal.rs` | `list`, `read`, `type`, `set`, `kill`, `wait`, `open`, `seen`, `whoami` |
+| `crates/cli/src/declare.rs` | What a terminal says about itself: `status`, `need-user`, `waiting`, `offer`, `on-restart` |
+| `crates/cli/src/mail.rs` | `mail send` and `mail read` |
+| `crates/cli/src/region.rs` | `region`, and finding nodes, regions and projects by name |
+| `crates/cli/src/card.rs` | `card` |
+| `crates/cli/src/sync.rs` | `sync status` |
+| `crates/cli/src/config.rs` | `config` |
 | `crates/cli/src/ctx.rs` | `Ctx`: the connection, the `State`, the `--host` machine, "self"; error-to-exit-code mapping (`failure`) |
 | `crates/cli/src/hook.rs` | `bgr hook claude`: one hook call, with a 4 s budget, that never fails |
 | `crates/cli/src/out.rs` | Everything `bgr` prints: JSON shapes and text formats; cleans untrusted strings |
@@ -40,10 +50,10 @@ timeout.
 1. Commands that need nothing: `config`, `hook`, `guide`, `source list`.
 2. Source nodes: if the target parses as `<source>:<kind>/<id>`, `read`,
    `wait`, `send` and `action` are handled in `source.rs` without a core.
-3. Open the context. Commands about one terminal start **bare** (`status`,
+3. Open the context. `Cmd::start` (in `cmd.rs`) says which start: commands about one terminal start **bare** (`status`,
    `need-user`, `waiting`, `on-restart`, `mail read`, `type`, `read`,
    `kill`, and `sync status`, which reads machines, not terminals); everything else starts **listed**. Bare is for speed.
-4. The command's own arm.
+4. The command's group: one module per group (`spawn::run`, `terminal::run`, `declare::run`, `mail::run`, `sync::run`, `region::region_cmd`, `card::card_cmd`), each a `match` with one arm per command.
 
 On error `main` prints `bgr: <one line>` to stderr and exits with the code
 from `ctx::failure`.
@@ -464,9 +474,9 @@ values, `card.session`.
    walks the chain of causes looking for typed errors. `anyhow!("{e}")`
    quietly turns exit 75 into exit 1. Keep errors typed and add context with
    `.context(…)`.
-7. **Commands handled early are listed again as `unreachable!`** in the big
-   `match`. A new early command that does not return early panics at run
-   time.
+7. **Commands handled early are listed again in the final `match`** of `run`, as
+   `unreachable!("handled before connecting")`. A new early command that does not return early panics at run
+   time. The group functions have no `unreachable!`: `mail::run` and `sync::run` take their own enum, and the flat groups list the other groups' commands in one arm that returns an internal error.
 
 ## Ordering rules
 

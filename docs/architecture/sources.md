@@ -235,7 +235,7 @@ There is no single registration point. All of these change:
 5. `text.rs`: `node_text`.
 6. `crates/cli/src/source.rs`: `list`, the `wait` kind lists, `action_on`,
    `no_node`.
-7. `crates/cli/src/main.rs` (`bgr open` kinds) and `src/canvas/fleet.rs`.
+7. `crates/cli/src/terminal.rs` (`bgr open` kinds) and `src/canvas/fleet.rs`.
 8. `fake.rs`: `handle` and `FakeFleet::url` (behind the `fake` feature), and
    `bin/fake_source.rs` if the fake should play it.
 9. `crates/cli/src/guide.md` and a design note.

@@ -739,7 +739,7 @@ its push (event `<event>`, `<event>.<field>`); `[]` is an array's elements.
 | fleet | `runs` / `run` | `trigger_kind` | `operator`, `timer`, `webhook` | `Run::trigger_kind`; the app's `operator` (`fleetviz.rs`) |
 | fleet | `runs` / `run` | `attention.reason` | `failed`, `interrupted` | `AttentionInfo` |
 | fleet | `runs` / `run` | `subjects[].kind` | `pr`, `pull_request` | `viz::subject_label` |
-| fleet | `agents` / `agent` | `actions[]` | `run_now`, `enqueue_job`, `step_in` | `ActionReply::job_id`; the app's `ask.rs`, `fleet.rs`, `fleetviz.rs`; `bgr`'s `main.rs` |
+| fleet | `agents` / `agent` | `actions[]` | `run_now`, `enqueue_job`, `step_in` | `ActionReply::job_id`; the app's `ask.rs`, `fleet.rs`, `fleetviz.rs`; `bgr`'s `main.rs` and `spawn.rs` |
 | fleet | `agents` / `agent` | `trigger.kind` | `timer`, `webhook`, `manual` | `viz::trigger_label`, `viz::compute` |
 | fleet | `events` / `event` | `kind` | `init`, `turn`, `tool`, `tool_done`, `result`, `error` | `Event`, `Trace::fold` |
 | desk (`queue`) | `items` / `item` | `state` | `open`, `sent_back`, `answered`, `expired`, `withdrawn`, `closed` | `Item::state`, `is_active`, `needs_answer` |
