@@ -285,9 +285,11 @@ pub fn output(cmd: &mut Command) -> Output {
     output_within(cmd, DEADLINE)
 }
 
-/// [`output`] with a deadline of your choosing.
+/// [`output`] with a deadline of your choosing. The child leads a process
+/// group of its own, so a deadline kills whatever it started too.
 pub fn output_within(cmd: &mut Command, d: Duration) -> Output {
-    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
+    use std::os::unix::process::CommandExt as _;
+    let child = cmd.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
     wait_output_within(child, d, &describe(cmd))
 }
 
@@ -312,6 +314,8 @@ pub fn wait_output_as(child: Child, what: &str) -> Output {
 }
 
 /// [`wait_output`] with a deadline of your choosing and a name for the failure.
+/// At the deadline the child's process group is killed when it leads one
+/// ([`output`] makes it so), else the child alone.
 pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
     let drain = |r: Option<Box<dyn std::io::Read + Send>>| -> (Arc<Mutex<Vec<u8>>>, Option<std::thread::JoinHandle<()>>) {
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -336,6 +340,7 @@ pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
         match child.try_wait().unwrap() {
             Some(s) => break s,
             None if Instant::now() >= end => {
+                kill_group_of(&child);
                 let _ = child.kill();
                 let _ = child.wait();
                 let (o, e) = (out.lock().unwrap().clone(), err.lock().unwrap().clone());
@@ -353,6 +358,18 @@ pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
     }
     let (stdout, stderr) = (out.lock().unwrap().clone(), err.lock().unwrap().clone());
     Output { status, stdout, stderr }
+}
+
+/// SIGKILL to the process group `child` leads, if it leads one (not yet
+/// reaped, so its pid is still its own).
+fn kill_group_of(child: &Child) {
+    let Ok(pid) = i32::try_from(child.id()) else { return };
+    // SAFETY: plain syscalls about our own unreaped child's group.
+    unsafe {
+        if libc::getpgid(pid) == pid {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -910,6 +927,15 @@ mod tests {
         let r = std::panic::catch_unwind(|| output_within(Command::new("sh").args(["-c", "echo partial; sleep 30"]), Duration::from_millis(300)));
         let msg = *r.unwrap_err().downcast::<String>().unwrap();
         assert!(msg.contains("was killed") && msg.contains("partial"), "{msg}");
+    }
+
+    #[test]
+    fn a_deadline_kills_what_the_child_started_too() {
+        let r = std::panic::catch_unwind(|| output_within(Command::new("sh").args(["-c", "sleep 30 & echo \"grandchild $!\"; wait"]), Duration::from_millis(300)));
+        let msg = *r.unwrap_err().downcast::<String>().unwrap();
+        let pid: i32 = msg.split("stdout: grandchild ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("{msg}"));
+        // SAFETY: signal 0 only asks whether the pid exists.
+        until(Duration::from_secs(5), "the grandchild is gone", || unsafe { libc::kill(pid, 0) } != 0);
     }
 
     #[test]
