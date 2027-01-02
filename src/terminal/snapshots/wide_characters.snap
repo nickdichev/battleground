@@ -1,0 +1,19 @@
+---
+source: src/terminal/golden.rs
+---
+grid 10x4, background bg, cell 16x34 px, exited no
+cursor at 2,3: block, cursor
+row 0 |日本X     |
+  seg 0..2: "日" fg
+  seg 2..4: "本" fg
+  seg 4..10: "X     " fg
+row 1 |é👍a      |
+  seg 0..3: "e\u{301}👍" fg
+  seg 3..10: "a      " fg
+row 2 |123456789 |
+  seg 0..9: "123456789" fg
+row 3 |日        |
+  seg 0..2: "日" fg
+  seg 2..10: [8 blank] fg
+images: none
+images to free: 0

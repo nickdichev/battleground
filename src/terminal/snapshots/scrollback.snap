@@ -1,0 +1,38 @@
+---
+source: src/terminal/golden.rs
+---
+at the bottom:
+grid 10x3, background bg, cell 16x34 px, exited no
+cursor at 6,2: block, cursor
+row 0 |line 6    |
+  seg 0..10: "line 6    " fg
+row 1 |line 7    |
+  seg 0..10: "line 7    " fg
+row 2 |line 8    |
+  seg 0..10: "line 8    " fg
+images: none
+images to free: 0
+
+scrolled up 2:
+grid 10x3, background bg, cell 16x34 px, exited no
+cursor hidden (block, cursor)
+row 0 |line 4    |
+  seg 0..10: "line 4    " fg
+row 1 |line 5    |
+  seg 0..10: "line 5    " fg
+row 2 |line 6    |
+  seg 0..10: "line 6    " fg
+images: none
+images to free: 0
+
+at the top:
+grid 10x3, background bg, cell 16x34 px, exited no
+cursor hidden (block, cursor)
+row 0 |line 1    |
+  seg 0..10: "line 1    " fg
+row 1 |line 2    |
+  seg 0..10: "line 2    " fg
+row 2 |line 3    |
+  seg 0..10: "line 3    " fg
+images: none
+images to free: 0

@@ -1,0 +1,25 @@
+---
+source: src/terminal/golden.rs
+---
+after "ab\r\ncd":
+grid 10x3, background bg, cell 16x34 px, exited no
+cursor at 2,1: block, cursor
+row 0 |ab        |
+  seg 0..10: "ab        " fg
+row 1 |cd        |
+  seg 0..10: "cd        " fg
+row 2 |          |
+images: none
+images to free: 0
+
+shapes:
+CSI 1 SP q (blinking block): cursor at 2,1: block, cursor
+CSI 2 SP q (block): cursor at 2,1: block, cursor
+CSI 3 SP q (blinking underline): cursor at 2,1: underline, cursor
+CSI 4 SP q (underline): cursor at 2,1: underline, cursor
+CSI 5 SP q (blinking bar): cursor at 2,1: bar, cursor
+CSI 6 SP q (bar): cursor at 2,1: bar, cursor
+CSI 0 SP q (default): cursor at 2,1: block, cursor
+OSC 12 #ff8800 (color): cursor at 2,1: block, #ff8800
+CSI 1;5 H (moved): cursor at 4,0: block, #ff8800
+CSI ? 25 l (hidden): cursor hidden (block, #ff8800)

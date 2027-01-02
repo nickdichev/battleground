@@ -1,0 +1,25 @@
+---
+source: src/terminal/golden.rs
+---
+grid 20x6, background bg, cell 16x34 px, exited no
+cursor at 15,5: block, cursor
+row 0 |red bright idx1     |
+  seg 0..20: "red" red, " bright" br.red, " idx1" red, [5 blank] fg
+row 1 |green bg br.magenta |
+  seg 0..20: "green bg br.magenta " fg
+  bg 0..8: green
+  bg 9..19: br.magenta
+row 2 |208 on 22           |
+  seg 0..20: "208 on 22" #ff8700, [11 blank] fg
+  bg 3..9: #005f00
+row 3 |rgb on rgb          |
+  seg 0..20: "rgb on rgb" #010203, [10 blank] fg
+  bg 3..10: #fa8000
+row 4 |bold red            |
+  seg 0..20: "bold red" red bold, [12 blank] fg
+row 5 |inv default inv     |
+  seg 0..20: "inv" yellow, [1 blank] fg, "default inv" bg, [5 blank] fg
+  bg 0..3: blue
+  bg 4..15: fg
+images: none
+images to free: 0

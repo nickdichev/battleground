@@ -1,0 +1,10 @@
+[?1034h$ ls -G
+[31mbuild.sh[39;49m[0m  notes.txt page.txt  [34msrc[39;49m[0m
+$ printf '\e[1;32mok\e[0m 3 passed, \e[3 1m1 failed\e[0m\n'
+[1;32mok[0m 3 passed, [31m1 failed[0m
+$ printf 'build 10%%\rbuild 60%%\rbuilt    \n'
+build 10%build 60%built   
+$ echo a line long enough to wrap past f orty columns
+a line long enough to wrap past forty columns
+$ exit
+exit

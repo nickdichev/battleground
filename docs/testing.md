@@ -34,6 +34,8 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    check pure logic: layout maths, attention rules, document operations,
    config parsing, hook payloads. They can reach private functions and need
    no core.
+   Among them, the **frame goldens** (`src/terminal/golden.rs`, below)
+   compare what a terminal builds for the screen with committed text.
 2. **Integration tests** in `crates/*/tests/` run the real `bgr` binary and
    the real client libraries against real, isolated herdr-core processes, and
    against the in-process fake source server. Each file there is its own
@@ -87,6 +89,8 @@ isolates itself from the real core.
 | One test | `cargo test -p battleground-cli --test cli mail_addressing` |
 | Everything | `cargo test --workspace` (about 4 minutes) |
 | Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
+| Frame goldens | `cargo test -p battleground golden` |
+| Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden`, then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
@@ -277,6 +281,11 @@ it is merged, to show it is not flaky.
 - **Do not change or assert the process-wide color scheme in an app test**
   unless it is the one test that already does; results would depend on test
   order.
+  A test that needs fixed colors calls `theme::pin_default_for_test()`: its
+  own thread then sees the built-in default scheme (the frame goldens do).
+- **Never update a golden to get past a failure.** A changed `.snap` is
+  accepted only when the change is meant; say in the pull request why it
+  changed.
 - **A skipped test is not a passed test.** `need_hc!()` prints `skipped:` and
   returns, and Rust hides the output of passing tests. With `BG_REQUIRE_HC`
   on (non-empty and not `0`; the dev shell sets `1`) a missing `hc`, `python3` or `script` fails the
@@ -308,7 +317,7 @@ computer.
 | Scenes are not compiled by any routine check | They sit behind a feature |
 | Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
 | The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
-| Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
+| Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
 | Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
@@ -496,6 +505,15 @@ across a wrap, cursor shapes, a Kitty image at an offset. This would have
 shown that only bold and inverse are drawn. Pixel goldens are a later,
 optional step for three or four scenes; Ghostty removing its
 whole-screenshot tests is a warning about their upkeep.
+
+(Done, item 5.4, in `src/terminal/golden.rs`: `dump` prints the rows with
+their segments, runs (text, color, bold) and background spans, then the
+cursor, the images and the header fields; colors print as the scheme token
+they are, with the scheme pinned to the built-in default for the test's
+thread. Eleven snapshots in `src/terminal/snapshots/`, two of them replaying
+recorded byte streams (`src/terminal/recordings/`: a bash session, `less`).
+The owner decided against pixel goldens. `sgr_attributes` records that only
+bold and inverse reach the frame; item 3.4 changes it.)
 
 ### 6. Property tests and fuzzing for parsers and wire formats (one to two days)
 
