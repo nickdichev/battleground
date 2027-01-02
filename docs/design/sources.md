@@ -435,7 +435,10 @@ described here.
   do). It is drawn as it is in a widget (the same body, size, title and
   colour, `look_of_loose_cards`), and kept when its source no longer
   lists it (its body says it is gone). Dropped on any widget of its
-  source, its entry is removed and it is back in the flow. A deployment
+  source, or with **⋯ → Back in its widgets** on it (⌘K: "Put focused
+  item placed on its own back in its widgets"; the way to clear one where
+  no widget of its source is at hand), its entry is removed and it is back
+  in the flow. Nothing removes that entry on its own. A deployment
   is not placed on its own: it goes back beside its target
   (`Why::Deployment`), as it is gone when it finishes.
 - **A group follows the same rule, node by node.** An item whose widget is

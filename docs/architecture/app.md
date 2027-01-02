@@ -184,7 +184,9 @@ flowchart LR
   deploy target dragged out placed on its own (`State::place` of its own
   entry, `s/<source>/<path>`, at an agent's middle or a card's corner,
   in the workspace its middle is in; its pin taken out), or one placed on
-  its own dropped back on a widget of its source unplaced (inside
+  its own dropped back on a widget of its source unplaced (`unplace`,
+  which ⋯ → Back in its widgets and its ⌘K entry also call, through
+  `back_in_widgets`; inside
   `save_layouts`, the source nodes are rebuilt once after the last node,
   so the ones not saved yet are not put back in their slots first);
   nothing for a run, an item its widget carries, or a deployment dragged

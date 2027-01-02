@@ -960,6 +960,70 @@ impl CanvasView {
         self.fleet.cluster_boxes = out;
     }
 
+    /// A thing placed on its own (an agent, a decision, a deploy target)
+    /// back in its source's widgets: its entry removed, so they show it
+    /// again. A drop on one of them (`Drop::Unplace`), or ⋯ → Back in its
+    /// widgets and its ⌘K entry ([`Self::back_in_widgets`]). The caller has
+    /// checked that the documents are read.
+    fn unplace(&mut self, ni: usize, addr: &NodeAddr) {
+        let r = NodeRef::source(addr.source.as_str(), addr.path.as_str());
+        self.nodes[ni].hold_until = None;
+        let Some(from) = self.nodes[ni].region.clone() else { return };
+        let id = self.nodes[ni].id;
+        let name = crate::remote::clean(&self.nodes[ni].title);
+        self.fleet.unplacing.insert(r.clone(), Instant::now() + super::sync::HOLD);
+        self.fleet.placing.remove(&r);
+        self.fleet.placed.remove(&r);
+        self.status = format!("{name}: back in the {} widgets", crate::remote::clean(&addr.source));
+        let lanes = [writes::node_lane(&r), writes::region_lane(&from)];
+        let tx = self.write_errors.clone();
+        match self.state.clone() {
+            Some(s) => self.write_thread("bg-layout", format!("{name} back in its widgets"), &lanes, async move {
+                if let Err(e) = s.remove_entry(&r, &from).await {
+                    let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
+                }
+            }),
+            #[cfg(test)]
+            None => self.unsent.push(writes::Unsent::Unplace { node: r, from }),
+            #[cfg(not(test))]
+            None => {}
+        }
+        self.sync_fleet_nodes_after_save();
+    }
+
+    /// The source node `node_id` is placed on its own: not in a widget,
+    /// with an entry of its own.
+    pub(super) fn is_loose(&self, node_id: usize) -> bool {
+        let Some(ni) = self.node_index(node_id) else { return false };
+        let n = &self.nodes[ni];
+        n.in_widget.is_none()
+            && self
+                .source_node_of(n)
+                .is_some_and(|a| super::widgets::What::of(a).can_be_loose() && self.fleet.placed.contains(&NodeRef::source(a.source.as_str(), a.path.as_str())))
+    }
+
+    /// ⋯ → Back in its widgets (and ⌘K) on a thing placed on its own: its
+    /// entry removed, as a drop on one of its source's widgets does. The
+    /// way to clear a decision decided while on its own when no widget of
+    /// its source is at hand.
+    pub(super) fn back_in_widgets(&mut self, node_id: usize) {
+        if !self.is_loose(node_id) {
+            self.status = "Not placed on its own: it is in its widgets already".into();
+            return;
+        }
+        let Some(ni) = self.node_index(node_id) else { return };
+        let Some(addr) = self.source_node_of(&self.nodes[ni]).cloned() else { return };
+        #[cfg(test)]
+        let fixed = self.fixed_canvas.is_some();
+        #[cfg(not(test))]
+        let fixed = false;
+        if self.state.is_none() && !fixed {
+            self.status = super::sync::STILL_READING.into();
+            return;
+        }
+        self.unplace(ni, &addr);
+    }
+
     /// A drop (or arrange) of a source node, instead of `save_layout`'s.
     /// [`super::widgets::drop_rule`] decides; this makes the one write it
     /// names: a widget's place (its corner writes its size instead:
@@ -1014,26 +1078,7 @@ impl CanvasView {
                 return true;
             }
             Drop::Unplace => {
-                self.nodes[ni].hold_until = None;
-                if let Some(from) = self.nodes[ni].region.clone() {
-                    self.fleet.unplacing.insert(r.clone(), Instant::now() + super::sync::HOLD);
-                    self.fleet.placing.remove(&r);
-                    self.fleet.placed.remove(&r);
-                    self.status = format!("{name}: back in the {} widgets", crate::remote::clean(&addr.source));
-                    let lanes = [writes::node_lane(&r), writes::region_lane(&from)];
-                    match state {
-                        Some(s) => self.write_thread("bg-layout", format!("{name} back in its widgets"), &lanes, async move {
-                            if let Err(e) = s.remove_entry(&r, &from).await {
-                                let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
-                            }
-                        }),
-                        #[cfg(test)]
-                        None => self.unsent.push(writes::Unsent::Unplace { node: r, from }),
-                        #[cfg(not(test))]
-                        None => {}
-                    }
-                    self.sync_fleet_nodes_after_save();
-                }
+                self.unplace(ni, &addr);
                 return true;
             }
             _ => {}

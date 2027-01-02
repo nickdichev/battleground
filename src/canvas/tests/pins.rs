@@ -6,8 +6,9 @@
 //! and the two menu rows. And what a drop outside the frame does: an
 //! agent, a decision or a deploy target is placed on its own
 //! (`Unsent::Place`; its widgets leave it out, also after a rebuild) and
-//! dropped back on its widget rejoins it (`Unsent::Unplace`); a
-//! deployment goes back beside its target.
+//! dropped back on its widget rejoins it (`Unsent::Unplace`), as ⋯ → Back
+//! in its widgets (and ⌘K) does; a deployment goes back beside its
+//! target.
 
 use std::sync::Arc;
 
@@ -575,4 +576,63 @@ fn a_deployment_dragged_out_goes_back_beside_its_target(cx: &mut TestAppContext)
     let now = rect_of(&mut h, id);
     assert!(near((now.0, now.1), (r.0, r.1)), "back in its slot: {now:?} vs {r:?}");
     assert!(h.status().contains("a deployment stays beside its target"), "{}", h.status());
+}
+
+/// `left` and `source` side by side, with `source`'s `path` placed on its
+/// own far below both (its entry read from the documents, as after a
+/// restart): the harness and the loose node's id.
+fn with_loose<'a>(cx: &'a mut TestAppContext, left: &str, source: &str, path: &str) -> (Harness<'a>, usize) {
+    let mut h = Harness::new(cx, scene(&[left, source], &[]).entry(entry(source, path).at(900., 4000.)));
+    h.fit_all();
+    h.take_unsent();
+    let (id, _, _) = loose(&mut h, source, path).unwrap_or_else(|| panic!("{path} drawn on its own"));
+    (h, id)
+}
+
+/// ⋯ → Back in its widgets on a thing placed on its own, and the same from
+/// ⌘K: its entry removed (`Unsent::Unplace`), as a drop on its widget
+/// does, without a widget of its source at hand. Shown only on a thing
+/// placed on its own.
+fn back_in_its_widgets(cx: &mut TestAppContext, left: &str, source: &str, path: &str) {
+    let me = NodeRef::source(source, path);
+    for from_palette in [false, true] {
+        let (mut h, id) = with_loose(cx, left, source, path);
+        let shown = count(&mut h, source);
+        assert!(menu_rows(&mut h, id).contains(&"Back in its widgets".to_string()), "the row on a loose {path}");
+        let (_, other, _) = items(&mut h, source, "").into_iter().next().expect("something in its widget");
+        assert!(!menu_rows(&mut h, other).contains(&"Back in its widgets".to_string()), "not on what is in a widget");
+        if from_palette {
+            h.update(|v, _| v.focused_node = Some(id));
+            h.keys("cmd-k");
+            h.type_text("placed on its own back in its widgets");
+            h.keys("enter");
+        } else {
+            pick(&mut h, id, "Back in its widgets");
+        }
+        let sent = h.take_unsent();
+        assert!(matches!(&sent[..], [Unsent::Unplace { node, .. }] if *node == me), "one write, its entry removed: {sent:?}");
+        assert!(loose(&mut h, source, path).is_none(), "no node of its own");
+        assert_eq!(items(&mut h, source, path).len(), 1, "back in its widget");
+        assert_eq!(count(&mut h, source), shown + 1, "and counted");
+        assert!(h.status().contains("back in the"), "{}", h.status());
+    }
+}
+
+#[gpui::test]
+fn back_in_its_widgets_on_a_loose_decision(cx: &mut TestAppContext) {
+    back_in_its_widgets(cx, "portal", "desk", "item/01JD8M3Q7Z");
+}
+
+#[gpui::test]
+fn back_in_its_widgets_on_a_loose_deploy_target(cx: &mut TestAppContext) {
+    let path = {
+        let mut h = open(cx, &["desk", "deploy"], &[]);
+        items(&mut h, "deploy", "target/").into_iter().next().expect("a target").0
+    };
+    back_in_its_widgets(cx, "desk", "deploy", &path);
+}
+
+#[gpui::test]
+fn back_in_its_widgets_on_a_loose_agent(cx: &mut TestAppContext) {
+    back_in_its_widgets(cx, "desk", "portal", "agent/o11y-triage");
 }
