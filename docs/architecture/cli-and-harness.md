@@ -53,7 +53,6 @@ timeout.
 3. Open the context. `Cmd::start` (in `cmd.rs`) says which start: commands about one terminal start **bare** (`status`,
    `need-user`, `waiting`, `on-restart`, `mail read`, `type`, `read`,
    `kill`, and `sync status`, which reads machines, not terminals); everything else starts **listed**. Bare is for speed.
-4. The command's own arm.
 4. The command's group: one module per group (`spawn::run`, `terminal::run`, `declare::run`, `mail::run`, `sync::run`, `region::region_cmd`, `card::card_cmd`), each a `match` with one arm per command.
 
 On error `main` prints `bgr: <one line>` to stderr and exits with the code
