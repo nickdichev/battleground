@@ -85,6 +85,20 @@ fn kind_of(e: &SourceEntry) -> &'static str {
     if e.url.is_some() { "websocket" } else { "command" }
 }
 
+/// How the source's token is configured, for `source list`: the variable's
+/// name or the file's path, and whether a usable token is there now
+/// (`"set"`). Never the token.
+fn token_json(e: &SourceEntry) -> Value {
+    match (&e.token_env, &e.token_file) {
+        (Some(v), _) => json!({"env": v, "set": std::env::var(v).is_ok_and(|t| !t.is_empty())}),
+        (None, Some(f)) => {
+            let path = battleground_config::expand_home(f);
+            json!({"file": path, "set": source::read_token_file(std::path::Path::new(&path)).is_ok()})
+        }
+        (None, None) => Value::Null,
+    }
+}
+
 /// `bgr source list`.
 pub fn list(json: bool) -> Result<()> {
     let all = entries();
@@ -104,7 +118,7 @@ pub fn list(json: bool) -> Result<()> {
         let r = c.wait_connected(end.saturating_duration_since(Instant::now()));
         let connected = r.is_ok();
         let m = c.model();
-        let token = e.token_env.as_ref().map(|v| json!({"env": v, "set": std::env::var(v).is_ok_and(|t| !t.is_empty())}));
+        let token = token_json(e);
         let mut row = json!({
             "name": e.name, "transport": kind_of(e), "where": c.describe(),
             "status": match c.status() { Status::Connected => "connected", Status::Connecting if c.last_down().is_none() => "connecting", _ => "unreachable" },
@@ -168,6 +182,7 @@ pub fn list(json: bool) -> Result<()> {
         };
         let token = match &r["token"] {
             Value::Null => String::new(),
+            t if t["file"].is_string() => format!("  token file {}{}", t["file"].as_str().unwrap_or(""), if t["set"] == true { "" } else { " (refused)" }),
             t => format!("  token ${}{}", t["env"].as_str().unwrap_or(""), if t["set"] == true { "" } else { " (not set)" }),
         };
         println!("{:<10} {:<11} {:<52} {counts}{token}{dropped}", r["name"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""), r["where"].as_str().unwrap_or(""));
