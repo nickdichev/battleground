@@ -17,10 +17,11 @@
 //!
 //! The time budgets are about seven times what this Mac measured at 200
 //! terminals (numbers in `docs/testing.md`), with a floor of half a second
-//! to two seconds per step for the small run: a machine at load 20 passes,
-//! and at 50 and 200 a step ten times slower fails. At 10 the floors
-//! dominate, so the default run catches a hang or a blow-up, not a 10x
-//! slope. Memory does not swell with load: its budgets are about twice the
+//! to two seconds per step for the small run: a machine at load 20 passes. Only
+//! start, label, place and the burst at 200 are tight enough to fail when a
+//! step gets ten times slower; the other steps, and every step at 10 and 50,
+//! catch a hang or a blow-up, not a 10x slope (`docs/testing.md` has the
+//! numbers). Memory does not swell with load: its budgets are about twice the
 //! measured. `BG_TEST_BUDGET` multiplies all of them (`testkit::budget`).
 
 mod common;
@@ -59,7 +60,9 @@ fn timed<R>(what: &str, max: Duration, step: impl FnOnce() -> R) -> R {
 
 /// Free ptys, when the system says how many it allows (macOS).
 fn free_ptys() -> Option<usize> {
-    let out = battleground_testkit::output(std::process::Command::new("sysctl").args(["-n", "kern.tty.ptmx_max"]));
+    // No `sysctl` (Linux without procps), or no such name: no answer, no check.
+    let sysctl = battleground_testkit::find_on_path("sysctl")?;
+    let out = battleground_testkit::output(std::process::Command::new(sysctl).args(["-n", "kern.tty.ptmx_max"]));
     let max: usize = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
     let used = std::fs::read_dir("/dev").ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("ttys")).count();
     Some(max.saturating_sub(used))
@@ -88,7 +91,12 @@ fn scale(n: usize) {
     traces.cores.extend(core.pid());
     traces.paths.extend([root.0.clone(), core.dir.join("hc.sock")]);
     run(n, &core, &client);
+    // Clients first, and their children looked for while the core still
+    // runs: a live `hc connect` child exits with its core, so a leaked client
+    // would not show after it.
     drop(client);
+    let kids = traces.children_left(budget(Duration::from_secs(15)));
+    assert!(kids.is_empty(), "children left with the core still up: {kids:#?}");
     drop(core);
     drop(root);
     let left = traces.left(budget(Duration::from_secs(15)));

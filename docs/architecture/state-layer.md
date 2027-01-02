@@ -227,9 +227,12 @@ same inputs: a token made once per call. A second `bgr` run makes a new
 token, so running a command again after a 75 can apply it twice (scan bug
 26).
 
-Each of these outcomes has a failure point and a test
+The connection's failures on a write have a failure point and a test
 (`crates/state/tests/faults.rs`): the `hc connect` child dying or freezing,
-its pipe closed, a request or reply lost, a stale version. The points are
+its pipe closed, a request or reply lost, a stale version. These have none:
+the gate refusing at the start, a read that fails (scan bug 28 is one, an
+`#[ignore]`d test), a write refused after an unknown one, a permanent
+refusal, `set_at`'s plain conflict and a remote machine's `LineLost`. The points are
 hcclient's `fail` module, compiled only with its `failpoints` feature, which
 no shipped build turns on ([testing.md](../testing.md#scale-and-fault-tests)).
 

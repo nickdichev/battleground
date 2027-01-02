@@ -229,6 +229,8 @@ impl Client {
     /// Arming the same method and point again replaces it.
     #[cfg(feature = "failpoints")]
     pub fn arm(&self, method: &str, at: crate::fail::Point, fault: crate::fail::Fault, times: usize) {
+        // Checked before the lock: a panic under it would poison the client.
+        assert!(fault.fits(at), "{fault:?} is not a fault at {at:?}");
         self.core.lock().faults.arm(method, at, fault, times);
     }
 

@@ -52,7 +52,7 @@ pub enum Fault {
 }
 
 impl Fault {
-    fn fits(self, at: Point) -> bool {
+    pub(crate) fn fits(self, at: Point) -> bool {
         match at {
             Point::Send => true,
             Point::Reply => matches!(self, Fault::ChildDies | Fault::Lost),

@@ -35,17 +35,17 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const CARDS: &str = "bg-cards";
 const TOKEN: &str = "fault-test-card";
 
-/// A core, a client that can meet faults, and a second, clean client to look
-/// with. Fields drop in order: clients first, then the core, then its dir.
-struct Rig {
+/// A client that can meet faults and a second, clean client to look with, on
+/// a core and a dir that [`Rig::run_checked`] owns: it drops the clients
+/// first and looks for their children while the core still runs, then stops
+/// the core.
+struct Rig<'a> {
     looker: Arc<Client>,
     client: Arc<Client>,
-    // Kept for its drop: stops the core.
-    _core: Core,
-    root: Root,
+    root: &'a Root,
 }
 
-impl Rig {
+impl Rig<'_> {
     /// Run `f` on a fresh rig, then drop everything and fail if anything of
     /// it is left. The check runs when `f` panics too (and the panic is
     /// passed on after it), so a failing test is also checked for leaks.
@@ -61,7 +61,13 @@ impl Rig {
         assert!(left.is_empty(), "left behind: {left:#?}");
     }
 
-    /// [`Self::run`], returning `f`'s outcome and what was left behind.
+    /// [`Self::run`], returning `f`'s outcome and what was left behind. The
+    /// order matters: a live `hc connect` child exits with its core, so a
+    /// leaked client shows only while the core is up. So: `f`, drop the
+    /// clients, look for children (`hc connect` and its watchdog) with the
+    /// core still running, then stop the core and look for the rest (core
+    /// process, socket, temp dir). A teardown step that fails is reported in
+    /// the list, and the leak check runs regardless.
     fn run_checked(hc: &std::path::Path, tag: &str, f: impl FnOnce(&Rig)) -> (std::thread::Result<()>, Vec<String>) {
         let _turn = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let mut traces = Traces::new();
@@ -71,10 +77,21 @@ impl Rig {
         traces.cores.extend(core.pid());
         traces.paths.extend([root.0.clone(), core.dir.join("hc.sock")]);
         let client = Arc::new(within(T, Client::connect(dial_options(&core, &root))).expect("connect"));
-        let rig = Rig { looker, client, _core: core, root };
+        let rig = Rig { looker, client, root: &root };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&rig)));
         drop(rig);
-        (r, traces.left(budget(Duration::from_secs(10))))
+        let mut left: Vec<String> =
+            traces.children_left(budget(Duration::from_secs(10))).into_iter().map(|c| format!("{c} (after its clients were dropped, core still up)")).collect();
+        let mut teardown = |what: &str, drop_it: Box<dyn FnOnce()>| {
+            if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(drop_it)) {
+                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                left.push(format!("teardown of {what} failed: {msg}"));
+            }
+        };
+        teardown("the core", Box::new(move || drop(core)));
+        teardown("the temp dir", Box::new(move || drop(root)));
+        left.extend(traces.left(budget(Duration::from_secs(10))));
+        (r, left)
     }
 
     /// A `State` on the faulty client. `expiry`: how long a write whose
@@ -318,4 +335,48 @@ fn a_failing_fault_test_leaves_nothing_behind() {
     let msg = *r.unwrap_err().downcast::<String>().unwrap();
     assert!(msg.contains("timed out"), "{msg}");
     assert!(left.is_empty(), "left behind: {left:#?}");
+}
+
+/// The leak check itself: a client that is never dropped keeps its `hc
+/// connect` child, and the check, which looks while the core is still up,
+/// must say so (after the core stops the child would exit on its own and the
+/// leak would go unseen).
+#[test]
+fn a_leaked_client_is_seen_by_the_leak_check() {
+    let hc = need_hc!();
+    let (r, left) = Rig::run_checked(&hc, "leaked", |rig| {
+        // Its line is refused from now on, so the leaked client cannot dial a
+        // new core when this one stops; it keeps only the child it has.
+        rig.line_down(true);
+        Box::leak(Box::new(rig.client.clone()));
+    });
+    assert!(r.is_ok());
+    assert!(left.iter().any(|l| l.contains("connect")), "the leaked client's `hc connect` child is reported: {left:#?}");
+}
+
+/// The write lands, its reply is lost, and the read that resolves the
+/// unknown outcome meets a dying child: the engine returns the read's
+/// `ConnectionLost` as it is (`engine.rs`, `update`'s read arm only keeps
+/// waiting for `did_not_happen` and `MayNotHaveBeenSaved`), so `bgr` exits 1,
+/// "failed", for a card that was saved. It should be 75. Scan bug 28.
+#[test]
+#[ignore = "scan bug 28: a read that fails while a write's outcome is unknown returns Client(ConnectionLost) (exit 1), not MayNotHaveBeenSaved (75), though the write landed"]
+fn a_read_that_fails_after_an_unknown_write_is_75_not_a_plain_failure() {
+    Rig::run("readfails", |rig| {
+        let s = rig.state(Duration::from_secs(2));
+        let (v0, _) = rig.doc(CARDS);
+        rig.client.arm("doc.set", Point::Reply, Fault::Lost, 1);
+        // The read that resolves the unknown outcome meets the dying child,
+        // not the first read: arm it once the write's reply has been lost.
+        let e = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                common::until(T, "the write's fault was met", || rig.client.faults_met() >= 1);
+                rig.client.arm("doc.get", Point::Reply, Fault::ChildDies, 1);
+            });
+            within(T, s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap_err()
+        });
+        assert!(rig.client.faults_met() >= 2, "both faults were met: {} met, error {e:?}", rig.client.faults_met());
+        assert_eq!((rig.cards(), rig.doc(CARDS).0), (vec!["once".to_string()], v0 + 1), "it went in");
+        assert!(matches!(e, Error::MayNotHaveBeenSaved { .. }), "{e:?}");
+    });
 }

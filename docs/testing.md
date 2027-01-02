@@ -204,9 +204,15 @@ for N = 200:
 
 herdr-core holds about 1.1 MB per terminal (23 MB at 10, 68 MB at 50). The
 time budgets are about seven times the numbers at load 5, with floors of
-half a second to two seconds per step: at 50 and 200 a step ten times slower
-fails, and load 33 passes. At 10 the floors dominate, so the default run
-catches a hang or a blow-up, not a tenfold slope. Memory does not swell with
+half a second to two seconds per step, and load 33 passes. Only four steps
+have a budget tight enough to catch a tenfold slowdown, and only at 200:
+start, label, place and the burst (measured 1.5 s, 1.0 s, 1.5 s and 0.2 s
+against 13 s, 10.5 s, 12.5 s and 2 s). The others (both lists, the canvas
+read, attach, the event stream) sit 30 to 2,500 times under their budgets at
+every size, so a tenfold slowdown passes them; they catch a hang or a
+blow-up. Label and place at 50 are the same (0.26 s against 3 s). At 10 the
+floors dominate everything: the default run catches a hang or a blow-up, not
+a slope. The floors stay because a tighter budget would flake at load 33. Memory does not swell with
 load; its budgets are about twice what was measured.
 
 **`BG_TEST_BUDGET`** (`testkit::BUDGET_VAR`): a number, default 1, that
@@ -399,7 +405,9 @@ Every child a test starts and waits for runs under a deadline
 printed, instead of hanging the suite. A child started by `testkit::output`
 leads a process group of its own, and the deadline kills the whole group.
 (Until 5.10, `sh -c` and `kill` in `harness/tests/osc7577_hc.rs` and `hc
-server stop` in `transport/tests/connect.rs:238` waited with no deadline.) A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
+server stop` in `transport/tests/connect.rs:238` waited with no deadline.)
+
+A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
 short (a Nix build's), else `/tmp`; a core whose `hc.sock` path is too long for
 a unix socket fails at once with that said.
 

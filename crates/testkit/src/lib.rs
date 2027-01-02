@@ -484,7 +484,7 @@ impl Traces {
     /// still running, a path that still exists or that a process names (a
     /// core's holder, `herdr-core hold --socket DIR/…`).
     pub fn now(&self) -> Vec<String> {
-        let mut left: Vec<String> = children().into_iter().filter(|c| !self.before.contains(c)).map(|c| format!("child {c}")).collect();
+        let mut left = self.new_children();
         let me = std::process::id() as i32;
         for (pid, _, _, cmd) in processes() {
             if pid != me && self.paths.iter().any(|p| cmd.contains(&p.display().to_string())) {
@@ -494,6 +494,26 @@ impl Traces {
         left.extend(self.cores.iter().filter(|&&p| alive(p)).map(|p| format!("core process {p}")));
         left.extend(self.paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).map(|p| format!("path {}", p.display())));
         left
+    }
+
+    /// Children of this process that were not there before the test.
+    fn new_children(&self) -> Vec<String> {
+        children().into_iter().filter(|c| !self.before.contains(c)).map(|c| format!("child {c}")).collect()
+    }
+
+    /// Only the children, once there are none or `d` has passed. Call it
+    /// after the test's clients are dropped and while its core still runs: a
+    /// live `hc connect` child exits with its core, so after the core stops a
+    /// leaked client can no longer be seen ([`Self::left`] checks the rest).
+    pub fn children_left(&self, d: Duration) -> Vec<String> {
+        let end = Instant::now() + d;
+        loop {
+            let left = self.new_children();
+            if left.is_empty() || Instant::now() >= end {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// [`Self::now`], once it is empty or `d` has passed: stopping is not
