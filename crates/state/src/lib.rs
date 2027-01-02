@@ -129,6 +129,7 @@ mod relay;
 mod state;
 pub mod syncmodel;
 pub mod syncstore;
+mod trim;
 mod watch;
 
 pub use attention::{Attention, Shown, TurnEnd, Until, WaitingOn};

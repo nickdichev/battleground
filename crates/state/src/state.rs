@@ -85,6 +85,10 @@ pub struct Options {
     /// so a test can race it.
     #[doc(hidden)]
     pub relay_hold: Option<PathBuf>,
+    /// Test hook: the relay's clock (ms since 1970), instead of the
+    /// system's, for its "away more than 7 days" (`trim.rs`).
+    #[doc(hidden)]
+    pub relay_clock: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Default for Options {
@@ -100,6 +104,7 @@ impl Default for Options {
             drop_writes: 0,
             relay: false,
             relay_hold: None,
+            relay_clock: None,
         }
     }
 }
@@ -930,7 +935,8 @@ impl State {
     /// here by name), read now without writing: `bgr sync status`. A
     /// machine that can't be read has its error in [`SyncCopy::read`]. The
     /// copies read are merged as the app's relay would, without writing,
-    /// to say which it would leave out ([`SyncCopy::merge`]).
+    /// to say which it would leave out ([`SyncCopy::merge`]) and which are
+    /// behind the trim ([`SyncCopy::behind`]).
     pub async fn sync_status(&self) -> Vec<SyncCopy> {
         let names: Vec<String> = self.inner.lock().cores.machines().map(|m| m.name.clone()).collect();
         let mut out = Vec::new();
@@ -946,14 +952,17 @@ impl State {
                     syncstore::Info::of(&what, c.version, &c.value, p)
                 }),
             };
-            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read, merge: None });
+            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read, merge: None, behind: false });
         }
         let inputs: Vec<relay::Input> = values.iter().map(|(_, what, peer, v)| relay::Input { what: what.clone(), peer: *peer, value: v }).collect();
-        let merged = relay::merge(&inputs);
+        let merged = relay::merge(&inputs, &relay::Rule::NEVER);
         for ((i, ..), r) in values.iter().zip(merged.copies) {
-            // Only what the read doesn't say already.
-            if let (Err(e @ Error::Unmergeable { .. }), Some(c)) = (r, out.get_mut(*i)) {
-                c.merge = Some(e);
+            let Some(c) = out.get_mut(*i) else { continue };
+            match r {
+                // Only what the read doesn't say already.
+                Err(e @ Error::Unmergeable { .. }) => c.merge = Some(e),
+                Ok(relay::Fate::Replace { behind: true }) => c.behind = true,
+                _ => {}
             }
         }
         out

@@ -95,7 +95,10 @@ Canvas
                                              corrupt, unreadable (not our document, or its core id is
                                              unknown), unmergeable (the app's relay leaves it out: its
                                              core's peer id is another's too, or its history can't be
-                                             merged), unreachable or error; "ops" and
+                                             merged), behind (behind the trim of the others' history:
+                                             the app's relay writes the trimmed copy over it after
+                                             replaying its edits to keys nobody else changed since),
+                                             unreachable or error; "ops" and
                                              "lacks" are ops per peer id (16 hex). -H: one line each
 
 Declared agents and other sources

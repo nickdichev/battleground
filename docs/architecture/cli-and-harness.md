@@ -388,7 +388,7 @@ one line on stderr starting `bgr: `. The terminal object, printed by `list`,
 | `region list` | An array with `id`, `project`, `machine`, `name`, `color`, `rect`, `meta`, `access`, `nodes` |
 | `card add` / `card list` | `{"id": N}` / an array of `{"id", "text", "color", "session", "author", "archived", "min", "machine"}` |
 | `source list --json` | An array of `{"name", "transport", "where", "status", "token", …}` |
-| `sync status` | `{"lib", "copies": [{"machine", "host", "core", "state", "error", "version", "v", "lib", "peer", "bytes", "base64", "ops", "lacks"}], "peers": {"<peer>": {"machine", "host"}}}`. `state`: `ok`, `absent`, `read-only`, `other-lib`, `corrupt`, `unreadable`, `unmergeable` (the app's relay would leave it out: `relay::merge` run on the copies read, without writing), `unreachable`, `error`. `ops` and `lacks` map a peer id (16 hex) to a count of ops; `null` when the copy wasn't decoded. Exit 0 whatever the copies say |
+| `sync status` | `{"lib", "copies": [{"machine", "host", "core", "state", "error", "version", "v", "lib", "peer", "bytes", "base64", "ops", "lacks"}], "peers": {"<peer>": {"machine", "host"}}}`. `state`: `ok`, `absent`, `read-only`, `other-lib`, `corrupt`, `unreadable`, `unmergeable` (the app's relay would leave it out: `relay::merge` run on the copies read, without writing), `behind` (behind the trim of the other copies' history: the relay writes the trimmed copy over it, after replaying its edits to keys nobody else changed since its last sync), `unreachable`, `error`. `ops` and `lacks` map a peer id (16 hex) to a count of ops; `null` when the copy wasn't decoded. Exit 0 whatever the copies say |
 
 Field names with a history that callers may depend on: `attention.signal`
 values, `card.session`.

@@ -250,6 +250,7 @@ fn sync_state(c: &SyncCopy) -> &'static str {
         Err(_) => "error",
         Ok(i) => match &i.problem {
             None if c.merge.is_some() => "unmergeable",
+            None if c.behind => "behind",
             None if i.absent => "absent",
             None => "ok",
             Some(E::ReadOnly { .. }) => "read-only",
@@ -370,7 +371,7 @@ mod sync_tests {
             problem: None,
         };
         let why = state::Error::Unmergeable { doc: "bg-sync on b".into(), why: "its core's peer id 0000000000000007 is also the one of bg-sync on this machine".into() };
-        let copy = |m: Machine, merge: Option<state::Error>| SyncCopy { machine: m, host: "h".into(), core: None, peer: Some(7), read: Ok(info.clone()), merge };
+        let copy = |m: Machine, merge: Option<state::Error>| SyncCopy { machine: m, host: "h".into(), core: None, peer: Some(7), read: Ok(info.clone()), merge, behind: false };
         let copies = [copy(Machine::Local, None), copy(Machine::named("b"), Some(why))];
         let j = sync_json(&copies);
         assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("ok"), Value::Null));
@@ -378,6 +379,13 @@ mod sync_tests {
         assert!(j["copies"][1]["error"].as_str().is_some_and(|e| e.contains("can't be merged") && e.contains("peer id")), "{j:#}");
         let h = sync_lines(&copies);
         assert!(h.lines().nth(1).is_some_and(|l| l.starts_with("b (h): unmergeable") && l.contains("can't be merged")), "{h}");
+        // Behind the trim: said so, with no error (the relay handles it).
+        let mut behind = copies[1].clone();
+        behind.merge = None;
+        behind.behind = true;
+        let j = sync_json(std::slice::from_ref(&behind));
+        assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("behind"), Value::Null));
+        assert!(sync_lines(&[behind]).starts_with("b (h): behind,"));
     }
 }
 

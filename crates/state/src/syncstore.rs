@@ -173,17 +173,25 @@ pub(crate) fn apply<R>(what: &str, cur: &Value, peer: u64, f: &mut impl FnMut(&L
     if d.oplog_vv() == before {
         return Ok(Edit::Keep(r));
     }
+    // A trimmed copy saves as a trimmed snapshot (Loro keeps the trim).
     let snap = guarded(what, "saving it", || d.export(ExportMode::Snapshot).map_err(|e| Error::Corrupt { doc: what.into(), why: short(&format!("export: {e}")) }))?;
+    Ok(Edit::Write(envelope(what, cur, peer, &snap)?, r))
+}
+
+/// `cur`'s envelope (its other fields kept) holding `snap`, as written
+/// by `peer`'s core. Refused past herdr-core's 1 MiB, before anything is
+/// sent.
+pub(crate) fn envelope(what: &str, cur: &Value, peer: u64, snap: &[u8]) -> Result<Value, Error> {
     let mut m = doc::begin(Kind::Sync, cur);
     m.insert("lib".into(), LIB.into());
     m.insert("peer".into(), peer_hex(peer).into());
-    m.insert("snap".into(), B64.encode(&snap).into());
+    m.insert("snap".into(), B64.encode(snap).into());
     let out = Value::Object(m);
     let size = doc::size_of(&out);
     if size > MAX_DOC {
         return Err(Error::Refused(format!("{what} would be {} KiB, over herdr-core's 1 MiB limit; nothing was written", size / 1024)));
     }
-    Ok(Edit::Write(out, r))
+    Ok(out)
 }
 
 /// What one core's `bg-sync` says, read without writing
@@ -260,6 +268,11 @@ pub struct SyncCopy {
     /// `read` doesn't say it already: [`Error::Unmergeable`] (its core's
     /// peer id is another's too, or the sync library refuses its history).
     pub merge: Option<Error>,
+    /// It is behind the trim of the other copies' history (its machine
+    /// was away, or a write raced the trim): the relay writes the trimmed
+    /// copy over it, after replaying its edits to keys nobody else changed
+    /// since its last sync.
+    pub behind: bool,
 }
 
 /// For each copy's ops per peer (`None`: not decoded), what it lacks

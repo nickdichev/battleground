@@ -1,7 +1,7 @@
 //! The relay: keeps every machine's copy of `bg-sync` the same
 //! (docs/plans/sync-engine.md, S3; docs/design/sync.md). Only the app runs
 //! it ([`crate::Options::relay`], read only by [`crate::State::watch`]);
-//! `bgr` never relays.
+//! `bgr` never relays, trims or replays.
 //!
 //! The watch loop wakes the relay's thread (`bg-state-relay`) when it hears
 //! a copy change on any machine, or a machine come back, and once at start.
@@ -12,27 +12,49 @@
 //!    that comes back).
 //! 2. **Merge** them ([`merge`], pure). Copies whose cores share a peer id
 //!    are refused before any is loaded (docs/design/sync.md §5); the rest
-//!    go through S2's guarded load ([`syncstore::load`]) and are imported,
-//!    one by one, into one document. A copy the sync library refuses (ids
-//!    it already holds for other changes, history the others lack) is left
-//!    out and reported, never written over.
-//! 3. *(S3b: the trim goes here, between the merge and the writes.)*
-//! 4. **Write back** the merge to each copy that lacks something of it,
-//!    through S2's compare-and-swap loop ([`Inner::update_sync_from`]), each
-//!    at the version it read. A write that loses the race reads again and
-//!    imports the merge into the fresh copy, so the racing write survives.
-//!    The relay makes no edits of its own: it only imports.
+//!    go through S2's guarded load ([`syncstore::load`]). The merge starts
+//!    from the copy trimmed last (the most recent trim point; ties: this
+//!    machine first, then the listing's order) and imports the others one
+//!    by one. A copy the sync library refuses for any other reason (ids it
+//!    already holds for other changes) is left out and reported, never
+//!    written over; so when two copies conflict, the one imported later is
+//!    the one left out.
+//! 3. **Replay** each copy left behind a trim ([`crate::trim::replay`]):
+//!    its edits since its last sync, to keys nobody else changed since, go
+//!    into the merge as new edits; the rest are lost to the newer values.
+//! 4. **Trim** the merge ([`crate::trim`]) when it would be stored at
+//!    [`crate::trim::TRIM_AT`] or more, or when some machine's copy hasn't
+//!    been merged for more than [`crate::trim::AWAY`] (the relay's record
+//!    in this core's envelope says when all last were; the clock is
+//!    [`crate::Options::relay_clock`] in tests).
+//! 5. **Write back**, each copy at the version it read:
+//!    - a copy that lacks something of the merge imports it, through S2's
+//!      compare-and-swap loop ([`Inner::update_sync_from`]): a write that
+//!      loses the race reads again and imports into the fresh copy, so the
+//!      racing write survives;
+//!    - a copy not trimmed as the merge is (trimmed this round or before),
+//!      or behind the trim, is written over with the merge's snapshot
+//!      ([`Fate::Replace`]), compare-and-swap at the version read, so the
+//!      write can't drop anything the merge didn't see. One that loses the
+//!      race is read again and the round runs again after [`QUIET`]: the
+//!      racing write is merged (or, behind the trim now, replayed) then.
 //!
-//! **An unknown outcome** (the line went while a write was out): the write
-//! loop waits for the line, reads again and imports again, which changes
-//! nothing if the first write went in (an import of changes already there
-//! records nothing). If it stays unknown past the expiry, or a write fails
-//! any other way, the relay logs it and runs the round again after
-//! [`RETRY`]: it has no caller to tell, and a round re-reads everything.
+//!    The relay makes no edits of its own but the replays.
+//!
+//! **What runs again, and when.** A write whose outcome stays unknown past
+//! the expiry, or that keeps losing the race (`Busy`), or a read that fails
+//! on the line, runs the round again after [`RETRY`]. A refusal that
+//! would repeat (a merge over 1 MiB, a copy left out, a newer schema) is
+//! reported and waits for the next wake: a change, or a machine back.
 //!
 //! Problems are logged to stderr when they change and kept for
 //! [`crate::State::relay_problems`]. Nothing is shown to the user; `bgr
-//! sync status` runs the same [`merge`] itself.
+//! sync status` runs the same [`merge`] itself (without trimming).
+//!
+//! **Cost.** Each round decodes every copy and holds about three times each
+//! in memory (the loaded copy, its export, the merge), plus a snapshot of
+//! the merge to measure it; each write is a whole snapshot, and each
+//! round that writes is followed by one that finds nothing to do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -41,19 +63,22 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{self as hc, Machine};
-use loro::{ExportMode, LoroDoc};
+use loro::{ExportMode, LoroDoc, LoroError};
 use serde_json::Value;
 
 use crate::Error;
 use crate::doc::{self, Envelope, Kind};
 use crate::engine::{Cached, Inner, sleep, within};
+use crate::ops::Edit;
 use crate::syncstore::{self, guarded, ops, peer_hex, short};
+use crate::trim::{self, Record, Replayed};
 
 const TICK: Duration = Duration::from_millis(100);
 /// A round starts this long after the first wake-up, so a burst of changes
-/// is one round.
+/// is one round. A round whose write-over lost the race runs again after it.
 pub(crate) const QUIET: Duration = Duration::from_millis(200);
-/// A round that couldn't read or write a copy runs again after this.
+/// A round that couldn't read or write a copy for a reason that may pass
+/// (the line) runs again after this.
 pub(crate) const RETRY: Duration = Duration::from_secs(5);
 
 /// One machine's copy, for [`merge`].
@@ -66,16 +91,77 @@ pub(crate) struct Input<'a> {
     pub value: &'a Value,
 }
 
+/// When [`merge`] trims.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rule {
+    /// At this stored size or more ([`trim::TRIM_AT`]).
+    pub at: usize,
+    /// Whatever the size: a machine has been away too long.
+    pub force: bool,
+}
+
+impl Rule {
+    /// Never trim (`bgr sync status`, the tests of the merge alone).
+    pub const NEVER: Rule = Rule { at: usize::MAX, force: false };
+}
+
+/// What the relay does with one copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Fate {
+    /// It holds the whole merge: not written.
+    Has,
+    /// It lacks something: the merge's changes are imported into it.
+    Lacks,
+    /// Written over with the merge's snapshot at the version read. Either
+    /// the merge is trimmed and this copy isn't (or is trimmed elsewhere),
+    /// everything it holds being in the merge; or it is `behind` the trim,
+    /// and its edits were replayed into the merge first.
+    Replace { behind: bool },
+}
+
 /// What [`merge`] made of the copies.
 pub(crate) struct Merged {
-    /// Every change of the copies merged, as the sync library exports
-    /// updates: what is imported into each copy that lacks something.
-    /// Empty when no copy lacks anything.
+    /// The merge's changes, as the sync library exports updates: what is
+    /// imported into each copy that lacks something. Empty when none does.
     pub updates: Vec<u8>,
-    /// Per input, in order: `Ok(true)` when it lacks something of the
-    /// merge (it is written), `Ok(false)` when it has all of it, or why it
-    /// is left out (never written).
-    pub copies: Vec<Result<bool, Error>>,
+    /// The merge's snapshot (trimmed when it is): what is written over each
+    /// copy to replace. Empty when none is.
+    pub snapshot: Vec<u8>,
+    /// Per input, in order: what is done with it, or why it is left out
+    /// (never written).
+    pub copies: Vec<Result<Fate, Error>>,
+    /// Trimmed this round: the stored size before and after. `Err`: the
+    /// trim failed (the merge goes on untrimmed).
+    pub trimmed: Option<Result<(usize, usize), Error>>,
+    /// Per copy behind the trim (its index), what its replay did.
+    pub replayed: Vec<(usize, Replayed)>,
+}
+
+/// Why an import was refused: the copy is behind a trim (its changes
+/// depend on history the other side dropped, or it would keep changes
+/// waiting for history it lacks), or anything else.
+enum Refusal {
+    Behind(Error),
+    Other(Error),
+}
+
+impl Refusal {
+    fn error(self) -> Error {
+        match self {
+            Refusal::Behind(e) | Refusal::Other(e) => e,
+        }
+    }
+}
+
+fn try_import(what: &str, into: &LoroDoc, updates: &[u8]) -> Result<(), Refusal> {
+    let refuse = |why: &str| Error::Unmergeable { doc: what.into(), why: short(why) };
+    match guarded(what, "merging it", || Ok(into.import(updates))) {
+        Err(e) => Err(Refusal::Other(e)),
+        Ok(Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion)) => Err(Refusal::Behind(refuse("it is behind the trim of the other copies' history"))),
+        Ok(Err(e)) => Err(Refusal::Other(refuse(&e.to_string()))),
+        Ok(Ok(s)) if s.pending.is_some() => Err(Refusal::Behind(refuse("it holds changes whose history the other copies lack"))),
+        Ok(Ok(_)) => Ok(()),
+    }
 }
 
 /// Import `updates` into `into`: all of it, or an error and (Loro checks
@@ -83,20 +169,20 @@ pub(crate) struct Merged {
 /// wait for history `into` lacks (a copy left behind a trim) are refused,
 /// not kept waiting.
 pub(crate) fn import(what: &str, into: &LoroDoc, updates: &[u8]) -> Result<(), Error> {
-    let refuse = |why: String| Error::Unmergeable { doc: what.into(), why: short(&why) };
-    guarded(what, "merging it", || {
-        let s = into.import(updates).map_err(|e| refuse(e.to_string()))?;
-        if s.pending.is_some() {
-            return Err(refuse("it holds changes whose history the other copies lack".into()));
-        }
-        Ok(())
-    })
+    try_import(what, into, updates).map_err(Refusal::error)
+}
+
+/// How far back `d` is trimmed: the ops its trim dropped (0: not trimmed).
+fn trim_depth(d: &LoroDoc) -> u64 {
+    d.shallow_since_vv().to_vv().values().map(|n| u64::try_from(*n).unwrap_or(0)).fold(0, u64::saturating_add)
 }
 
 /// Merge the copies, purely: no herdr-core. Nothing here panics on what a
-/// copy holds (every load, export and import is guarded).
-pub(crate) fn merge(inputs: &[Input]) -> Merged {
-    let mut copies: Vec<Result<bool, Error>> = inputs.iter().map(|_| Ok(false)).collect();
+/// copy holds (every load, export, import and replay is guarded). Trims
+/// the merge as `rule` says.
+pub(crate) fn merge(inputs: &[Input], rule: &Rule) -> Merged {
+    let mut copies: Vec<Result<Fate, Error>> = inputs.iter().map(|_| Ok(Fate::Has)).collect();
+    let mut out = Merged { updates: Vec::new(), snapshot: Vec::new(), copies: Vec::new(), trimmed: None, replayed: Vec::new() };
     // Two cores with one peer id: both refused, before either is loaded.
     for (i, a) in inputs.iter().enumerate() {
         if let Some(b) = inputs.iter().enumerate().find(|(j, b)| *j != i && b.peer == a.peer).map(|(_, b)| b) {
@@ -132,45 +218,135 @@ pub(crate) fn merge(inputs: &[Input]) -> Merged {
             Err(e) => copies[i] = Err(e),
         }
     }
-    // One document with every copy that imports; a copy refused is left
-    // out, and the merge starts again without it (so nothing of it stays,
-    // not even changes left waiting).
-    let mut out: BTreeSet<usize> = BTreeSet::new();
+    // The copy trimmed last first (it is the only one the others' changes
+    // can go into), then the input's order.
+    let mut order: Vec<usize> = (0..inputs.len()).filter(|i| docs[*i].is_some()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(docs[*i].as_ref().map(trim_depth).unwrap_or(0)));
+    // One document with every copy that imports, starting from a copy of
+    // the first; a copy refused is left out (or, behind the trim, kept for
+    // the replay), and the merge starts again without it (so nothing of
+    // it stays, not even changes left waiting).
+    let mut behind: BTreeSet<usize> = BTreeSet::new();
     let merged = 'merge: loop {
-        let m = LoroDoc::new();
-        for (i, b) in blobs.iter().enumerate() {
-            let Some(b) = b.as_deref().filter(|_| !out.contains(&i)) else { continue };
-            if let Err(e) = import(&inputs[i].what, &m, b) {
-                copies[i] = Err(e);
-                out.insert(i);
-                continue 'merge;
+        let mut m: Option<LoroDoc> = None;
+        for &i in &order {
+            let (Some(d), Some(b), Ok(_)) = (&docs[i], &blobs[i], &copies[i]) else { continue };
+            if behind.contains(&i) {
+                continue;
+            }
+            let Some(into) = &m else {
+                match guarded(&inputs[i].what, "copying it", || Ok(d.fork())) {
+                    Ok(f) => m = Some(f),
+                    Err(e) => {
+                        copies[i] = Err(e);
+                        continue 'merge;
+                    }
+                }
+                continue;
+            };
+            match try_import(&inputs[i].what, into, b) {
+                Ok(()) => {}
+                Err(Refusal::Behind(_)) => {
+                    behind.insert(i);
+                    continue 'merge;
+                }
+                Err(Refusal::Other(e)) => {
+                    copies[i] = Err(e);
+                    continue 'merge;
+                }
             }
         }
         break m;
     };
-    let all = ops(&merged);
-    let mut any = false;
-    for (i, d) in docs.iter().enumerate() {
-        if let (Some(d), Ok(lacks)) = (d, &mut copies[i]) {
-            *lacks = ops(d) != all;
-            any |= *lacks;
+    let Some(mut merged) = merged else {
+        out.copies = copies;
+        return out;
+    };
+    // A copy merged with nothing of its own outside the merge, but that
+    // lacks the history the merge's changes start from, is behind too.
+    for &i in &order {
+        if let (Some(d), Ok(_)) = (&docs[i], &copies[i])
+            && !trim::can_take(d, &merged)
+        {
+            behind.insert(i);
         }
     }
-    // S3b: the trim replaces `merged` here, before anything is exported.
-    let mut updates = Vec::new();
-    if any {
-        match guarded("the merged copy", "saving it", || {
-            merged.export(ExportMode::all_updates()).map_err(|e| Error::Corrupt { doc: "the merged copy".into(), why: short(&e.to_string()) })
-        }) {
-            Ok(b) => updates = b,
-            Err(e) => {
-                for c in copies.iter_mut().filter(|c| matches!(c, Ok(true))) {
-                    *c = Err(e.clone());
+    // Replays, in the input's order: a later copy's edit to a key an
+    // earlier one replayed is lost to it. Each on a copy of the merge, kept
+    // only when it went through, so one that fails halfway leaves nothing.
+    for &i in &behind {
+        let Some(d) = &docs[i] else { continue };
+        if d.oplog_vv().is_empty() {
+            continue;
+        }
+        let what = &inputs[i].what;
+        match guarded(what, "replaying it", || Ok(merged.fork())).and_then(|trial| trim::replay(what, &trial, d).map(|r| (trial, r))) {
+            Ok((trial, r)) => {
+                out.replayed.push((i, r));
+                merged = trial;
+            }
+            Err(e) => copies[i] = Err(e),
+        }
+    }
+    // The trim.
+    let mut snap: Option<Result<Vec<u8>, Error>> = None;
+    if rule.force || rule.at < usize::MAX {
+        let s = trim::snapshot("the merged copy", &merged);
+        let before = s.as_ref().map(|b| trim::stored(b.len())).unwrap_or(0);
+        snap = Some(s);
+        if rule.force || before >= rule.at {
+            match trim::trimmed("the merged copy", &merged) {
+                Ok(Some(t)) => {
+                    // Kept only when it is smaller: at two heads whose
+                    // common ancestor is far back, it drops next to nothing.
+                    let s = trim::snapshot("the merged copy", &t);
+                    let after = s.as_ref().map(|b| trim::stored(b.len())).unwrap_or(usize::MAX);
+                    if after < before {
+                        out.trimmed = Some(Ok((before, after)));
+                        snap = Some(s);
+                        merged = t;
+                    }
                 }
+                Ok(None) => {}
+                Err(e) => out.trimmed = Some(Err(e)),
             }
         }
     }
-    Merged { updates, copies }
+    let all = ops(&merged);
+    let root = merged.shallow_since_frontiers();
+    for (i, d) in docs.iter().enumerate() {
+        let (Some(d), Ok(fate)) = (d, &mut copies[i]) else { continue };
+        *fate = if behind.contains(&i) {
+            Fate::Replace { behind: !d.oplog_vv().is_empty() }
+        } else if merged.is_shallow() && d.shallow_since_frontiers() != root {
+            Fate::Replace { behind: false }
+        } else if ops(d) != all {
+            Fate::Lacks
+        } else {
+            Fate::Has
+        };
+    }
+    let fail = |copies: &mut Vec<Result<Fate, Error>>, which: fn(&Fate) -> bool, e: Error| {
+        for c in copies.iter_mut().filter(|c| c.as_ref().is_ok_and(which)) {
+            *c = Err(e.clone());
+        }
+    };
+    if copies.iter().any(|c| matches!(c, Ok(Fate::Lacks))) {
+        match guarded("the merged copy", "saving it", || {
+            merged.export(ExportMode::all_updates()).map_err(|e| Error::Corrupt { doc: "the merged copy".into(), why: short(&e.to_string()) })
+        }) {
+            Ok(b) => out.updates = b,
+            Err(e) => fail(&mut copies, |f| *f == Fate::Lacks, e),
+        }
+    }
+    if copies.iter().any(|c| matches!(c, Ok(Fate::Replace { .. }))) {
+        match snap.unwrap_or_else(|| trim::snapshot("the merged copy", &merged)) {
+            Ok(b) => out.snapshot = b,
+            Err(e) => fail(&mut copies, |f| matches!(f, Fate::Replace { .. }), e),
+        }
+    }
+    out.copies = copies;
+    out
 }
 
 /// Start the relay's thread. It ends when every [`crate::State`] handle
@@ -193,7 +369,7 @@ pub(crate) fn start(inner: Arc<Inner>, wake: async_channel::Receiver<()>) -> Res
 
 async fn run(inner: &Inner, wake: async_channel::Receiver<()>) {
     let mut due: Option<Instant> = None;
-    let mut retry_at: Option<Instant> = None;
+    let mut again_at: Option<Instant> = None;
     let mut last: Option<Vec<(Machine, u64)>> = None;
     while !inner.closed.load(Ordering::SeqCst) {
         match within(TICK, wake.recv()).await {
@@ -205,27 +381,45 @@ async fn run(inner: &Inner, wake: async_channel::Receiver<()>) {
             None => {}
         }
         let now = Instant::now();
-        if retry_at.is_some_and(|r| now >= r) {
-            retry_at = None;
+        if again_at.is_some_and(|r| now >= r) {
+            again_at = None;
             due.get_or_insert(now);
         }
         if due.is_some_and(|d| now >= d) {
             due = None;
-            retry_at = round(inner, &mut last).await.then(|| Instant::now() + RETRY);
+            again_at = round(inner, &mut last).await.map(|d| Instant::now() + d);
         }
     }
 }
 
+/// The relay's clock, ms since 1970: the system's, or the test's
+/// ([`crate::Options::relay_clock`]).
+fn clock(inner: &Inner) -> u64 {
+    inner.o.relay_clock.as_ref().map(|c| c.load(Ordering::SeqCst)).unwrap_or_else(crate::engine::now_ms)
+}
+
+/// A problem that may pass without any change to the copies (the line, a
+/// write whose outcome is unknown, writers racing): worth a round again
+/// after [`RETRY`]. Anything else would only repeat until something
+/// changes, which wakes the relay anyway.
+fn transient(e: &Error) -> bool {
+    matches!(e, Error::MayNotHaveBeenSaved { .. } | Error::Busy) || (matches!(e, Error::Client(_)) && !e.did_not_happen())
+}
+
+fn sooner(a: Option<Duration>, b: Duration) -> Option<Duration> {
+    Some(a.map_or(b, |a| a.min(b)))
+}
+
 /// One round (see the module's notes). `last`: the copies' versions after
 /// the last round that found nothing to do, so the same copies aren't
-/// merged again. True when it should run again after [`RETRY`].
-async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> bool {
+/// merged again. `Some`: run again after that long.
+async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<Duration> {
     let mut problems: BTreeMap<Machine, Error> = BTreeMap::new();
-    let mut retry = false;
+    let mut again: Option<Duration> = None;
     let mut copies: Vec<(Machine, u64, Cached)> = Vec::new();
     for m in inner.usable_machines() {
         if inner.closed.load(Ordering::SeqCst) {
-            return false;
+            return None;
         }
         let peer = match inner.sync_peer(&m) {
             Ok(p) => p,
@@ -239,59 +433,140 @@ async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> bool {
             // A machine gone meanwhile wakes the relay when it is back.
             Err(e) if e.did_not_happen() => {}
             Err(e) => {
+                if transient(&e) {
+                    again = sooner(again, RETRY);
+                }
                 problems.insert(m, e);
-                retry = true;
             }
         }
     }
     let seen: Vec<(Machine, u64)> = copies.iter().map(|(m, _, c)| (m.clone(), c.version)).collect();
-    if !retry && last.as_ref() == Some(&seen) {
-        return false;
+    if again.is_none() && last.as_ref() == Some(&seen) {
+        return None;
     }
+    let now = clock(inner);
+    let local = copies.iter().find(|(m, ..)| m.is_local()).map(|(_, _, c)| c.clone());
+    let record = local.as_ref().map(|c| Record::of(&c.value)).unwrap_or_default();
+    let rule = Rule { at: trim::TRIM_AT, force: record.away_too_long(now) };
     let inputs: Vec<Input> = copies.iter().map(|(m, peer, c)| Input { what: syncstore::what(m), peer: *peer, value: &c.value }).collect();
-    let merged = merge(&inputs);
+    let merged = merge(&inputs, &rule);
     let mut writes = Vec::new();
     for ((m, _, c), r) in copies.iter().zip(&merged.copies) {
         match r {
-            Ok(true) => writes.push((m.clone(), c.clone())),
-            Ok(false) => {}
+            Ok(Fate::Has) => {}
+            Ok(f) => writes.push((m.clone(), c.clone(), *f)),
             Err(e) => {
                 problems.insert(m.clone(), e.clone());
             }
         }
     }
+    if let Some(Err(e)) = &merged.trimmed {
+        eprintln!("bg relay: the trim failed: {}", crate::clean(&e.to_string()));
+    }
+    let mut written = BTreeSet::new();
     if !writes.is_empty() {
         hold(inner).await;
-        let updates = &merged.updates;
+        let (updates, snap) = (&merged.updates, &merged.snapshot);
         let fs: Vec<_> = writes
             .iter()
-            .map(|(m, c)| {
+            .map(|(m, c, f)| {
                 let what = syncstore::what(m);
-                Box::pin(async move { inner.update_sync_from(m, Some(c.clone()), |d| import(&what, d, updates)).await })
+                let f = *f;
+                Box::pin(async move {
+                    match f {
+                        Fate::Replace { .. } => replace(inner, m, c, snap).await,
+                        _ => inner.update_sync_from(m, Some(c.clone()), |d| import(&what, d, updates)).await.map(|()| true),
+                    }
+                })
             })
             .collect();
-        for ((m, _), r) in writes.iter().zip(crate::state::join_all(fs).await) {
-            if let Err(e) = r {
-                problems.insert(m.clone(), e);
-                retry = true;
+        for ((m, _, _), r) in writes.iter().zip(crate::state::join_all(fs).await) {
+            match r {
+                Ok(true) => {
+                    written.insert(m.clone());
+                }
+                // Lost the race: read again (the cache may not have heard
+                // yet), and merge again soon.
+                Ok(false) => {
+                    let _ = inner.read(m, syncstore::NAME).await;
+                    again = sooner(again, QUIET);
+                }
+                Err(e) => {
+                    if transient(&e) {
+                        again = sooner(again, RETRY);
+                    }
+                    problems.insert(m.clone(), e);
+                }
             }
         }
     }
-    report(inner, problems);
-    *last = (writes.is_empty() && !retry).then_some(seen);
-    retry
+    let trimmed = matches!(merged.trimmed, Some(Ok(_))) && writes.iter().any(|(m, _, f)| matches!(f, Fate::Replace { .. }) && written.contains(m));
+    if trimmed && let Some(Ok((before, after))) = merged.trimmed {
+        eprintln!("bg relay: trimmed bg-sync's history ({} KiB to {} KiB stored)", before.div_ceil(1024), after.div_ceil(1024));
+    }
+    for (i, r) in &merged.replayed {
+        if let Some((m, ..)) = copies.get(*i).filter(|(m, ..)| written.contains(m)) {
+            eprintln!("bg relay: {} was behind the trim: {} of its edits replayed, {} lost to newer ones", crate::clean(&syncstore::what(m)), r.kept, r.lost);
+        }
+    }
+    // The record: every machine merged (and written where it lacked
+    // something) this round, and the trim.
+    let known = 1 + inner.lock().cores.machines().count();
+    let everyone = copies.len() == known && problems.is_empty() && again.is_none();
+    let mut rec = record;
+    if record.synced.is_none() || (everyone && record.synced.is_none_or(|s| now.saturating_sub(s) >= trim::SYNCED_EVERY)) {
+        rec.synced = Some(now);
+    }
+    if trimmed {
+        rec.trimmed = Some(now);
+    }
+    let remembered = rec != record && local.as_ref().is_some_and(|c| !c.value.is_null()) && !problems.contains_key(&Machine::Local);
+    if remembered && let Err(e) = remember(inner, rec).await {
+        if transient(&e) {
+            again = sooner(again, RETRY);
+        }
+        problems.insert(Machine::Local, e);
+    }
+    let read: BTreeSet<Machine> = copies.into_iter().map(|(m, ..)| m).collect();
+    report(inner, problems, &read);
+    *last = (writes.is_empty() && !remembered && again.is_none()).then_some(seen);
+    again
+}
+
+/// Write the merge's snapshot over `m`'s copy, at the version read (`c`):
+/// `Ok(false)` when it lost the race (the copy changed since).
+async fn replace(inner: &Inner, m: &Machine, c: &Cached, snap: &[u8]) -> Result<bool, Error> {
+    let what = syncstore::what(m);
+    let v = syncstore::envelope(&what, &c.value, inner.sync_peer(m)?, snap)?;
+    inner.set_at(m, syncstore::NAME, &v, c.version).await
+}
+
+/// Write the relay's record into this core's envelope (the snapshot, and
+/// every other field, as they are).
+async fn remember(inner: &Inner, rec: Record) -> Result<(), Error> {
+    inner
+        .update(&Machine::Local, syncstore::NAME, |cur| {
+            if cur.value.is_null() {
+                return Ok(Edit::Keep(()));
+            }
+            let mut e = doc::begin(Kind::Sync, cur.value);
+            rec.write(&mut e);
+            Ok(Edit::Write(Value::Object(e), ()))
+        })
+        .await
 }
 
 /// Keep this round's problems; log each that is new or changed, and each
-/// copy that merges again.
-fn report(inner: &Inner, now: BTreeMap<Machine, Error>) {
+/// copy read this round that merges again. A machine not read this round
+/// (gone) loses its problem without a word.
+fn report(inner: &Inner, now: BTreeMap<Machine, Error>, read: &BTreeSet<Machine>) {
     let before = std::mem::replace(&mut inner.lock().relay, now.clone());
     for (m, e) in &now {
         if before.get(m) != Some(e) {
             eprintln!("bg relay: {} ({})", crate::clean(&e.to_string()), crate::clean(&m.to_string()));
         }
     }
-    for m in before.keys().filter(|m| !now.contains_key(*m)) {
+    for m in before.keys().filter(|m| !now.contains_key(*m) && read.contains(*m)) {
         eprintln!("bg relay: {} merges again", crate::clean(&syncstore::what(m)));
     }
 }
@@ -355,8 +630,8 @@ mod tests {
         let a = set(&set(&Value::Null, A, "a1", 1), A, "a2", 2);
         let b = set(&Value::Null, B, "b1", 3);
         let c = Value::Null;
-        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]));
-        assert_eq!(m.copies, vec![Ok(true), Ok(true), Ok(true)]);
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]), &Rule::NEVER);
+        assert_eq!(m.copies, vec![Ok(Fate::Lacks), Ok(Fate::Lacks), Ok(Fate::Lacks)]);
         let want = BTreeMap::from([("a1".into(), 1), ("a2".into(), 2), ("b1".into(), 3)]);
         let (a2, b2, c2) = (written(&a, A, &m), written(&b, B, &m), written(&c, C, &m));
         for (v, p) in [(&a2, A), (&b2, B), (&c2, C)] {
@@ -365,11 +640,11 @@ mod tests {
             assert_eq!(ops(&d), BTreeMap::from([(A, 2), (B, 1)]), "no edits of the relay's own");
         }
         // Merged again: nothing lacks anything, nothing is written.
-        let m = merge(&inputs(&[("a", A, &a2), ("b", B, &b2), ("c", C, &c2)]));
-        assert_eq!(m.copies, vec![Ok(false), Ok(false), Ok(false)]);
+        let m = merge(&inputs(&[("a", A, &a2), ("b", B, &b2), ("c", C, &c2)]), &Rule::NEVER);
+        assert_eq!(m.copies, vec![Ok(Fate::Has), Ok(Fate::Has), Ok(Fate::Has)]);
         assert!(m.updates.is_empty());
         // Importing the merge twice changes nothing.
-        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]));
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]), &Rule::NEVER);
         let once = written(&a, A, &m);
         assert_eq!(written(&once, A, &m), once);
     }
@@ -382,11 +657,11 @@ mod tests {
         let mut junk = a.clone();
         junk["snap"] = json!(B64.encode([0xffu8; 64]));
         let c = set(&Value::Null, C, "y", 2);
-        let m = merge(&inputs(&[("a", A, &junk), ("b", A, &junk), ("c", C, &c)]));
+        let m = merge(&inputs(&[("a", A, &junk), ("b", A, &junk), ("c", C, &c)]), &Rule::NEVER);
         for r in &m.copies[..2] {
             assert!(matches!(r, Err(Error::Unmergeable { why, .. }) if why.contains("peer id")), "{r:?}");
         }
-        assert_eq!(m.copies[2], Ok(false), "the third merges with nothing to take");
+        assert_eq!(m.copies[2], Ok(Fate::Has), "the third merges with nothing to take");
     }
 
     /// The same peer's ids used for different changes on two copies (a
@@ -399,10 +674,10 @@ mod tests {
         let c = set(&Value::Null, C, "y", 3);
         // Peer ids as the relay sees them differ (b's core claims B), but
         // b's history holds A's ids for other changes.
-        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]));
-        assert_eq!(m.copies[0], Ok(true));
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]), &Rule::NEVER);
+        assert_eq!(m.copies[0], Ok(Fate::Lacks));
         assert!(matches!(&m.copies[1], Err(Error::Unmergeable { doc, .. }) if doc == "b"), "{:?}", m.copies[1]);
-        assert_eq!(m.copies[2], Ok(true));
+        assert_eq!(m.copies[2], Ok(Fate::Lacks));
         let d = syncstore::load("t", &written(&c, C, &m), C).unwrap();
         assert_eq!(keys(&d), BTreeMap::from([("x".into(), 1), ("y".into(), 3)]), "nothing of b's");
     }
@@ -414,7 +689,7 @@ mod tests {
     fn a_racing_copy_that_refuses_the_merge_is_not_written() {
         let a = set(&Value::Null, A, "x", 1);
         let b = set(&Value::Null, B, "y", 2);
-        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]));
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]), &Rule::NEVER);
         // b, re-read, now holds A's ids for another change.
         let b_now = set(&b, A, "z", 9);
         let r = syncstore::apply("t", &b_now, B, &mut |d: &LoroDoc| import("b", d, &m.updates));
@@ -447,15 +722,174 @@ mod tests {
         }
         let c = set(&Value::Null, C, "y", 2);
         for v in &bad {
-            let m = merge(&inputs(&[("c", C, &c), ("b", B, v)]));
+            let m = merge(&inputs(&[("c", C, &c), ("b", B, v)]), &Rule::NEVER);
             match &m.copies[1] {
                 Err(Error::Corrupt { .. } | Error::Unreadable { .. } | Error::ReadOnly { .. } | Error::OtherLib { .. } | Error::Unmergeable { .. }) => {
-                    assert_eq!(m.copies[0], Ok(false), "c alone: nothing to write")
+                    assert_eq!(m.copies[0], Ok(Fate::Has), "c alone: nothing to write")
                 }
                 // A flip the checksums miss and the library reads: merged.
                 Ok(_) => {}
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// What the relay writes to copy `v` of `peer` for `m`: the merge's
+    /// snapshot over it, or its changes imported.
+    fn after(v: &Value, peer: u64, m: &Merged, fate: &Result<Fate, Error>) -> Value {
+        match fate {
+            Ok(Fate::Replace { .. }) => syncstore::envelope("t", v, peer, &m.snapshot).unwrap(),
+            Ok(Fate::Lacks) => written(v, peer, m),
+            Ok(Fate::Has) => v.clone(),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    /// `n` more edits of one key: history, not state.
+    fn churn(on: &Value, peer: u64, n: i64) -> Value {
+        syncstore::apply("t", on, peer, &mut |d: &LoroDoc| {
+            for i in 0..n {
+                d.get_map("t").insert("churn", i).map_err(|e| Error::Invalid(e.to_string()))?;
+                d.commit();
+            }
+            Ok(())
+        })
+        .map(|e| match e {
+            Edit::Write(v, ()) => v,
+            Edit::Keep(()) => on.clone(),
+        })
+        .unwrap()
+    }
+
+    fn shallow(v: &Value, peer: u64) -> bool {
+        syncstore::load("t", v, peer).unwrap().is_shallow()
+    }
+
+    /// Past the size, the merge is trimmed and every copy written over with
+    /// it: smaller, the same content and ops per peer (no edit of the
+    /// relay's own). Merged again: nothing to trim, nothing to write. A
+    /// copy trimmed still takes an edit, and stays trimmed.
+    #[test]
+    fn a_merge_past_the_size_is_trimmed_and_every_copy_written_over() {
+        // b has all of a, and one edit more: the merge has one head.
+        let a = churn(&set(&Value::Null, A, "a", 1), A, 2000);
+        let b = set(&a, B, "b", 2);
+        let c = Value::Null;
+        let untrimmed = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]), &Rule::NEVER);
+        assert!(untrimmed.trimmed.is_none());
+        let rule = Rule { at: 1, force: false };
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]), &rule);
+        let Some(Ok((before, after_))) = m.trimmed else { panic!("not trimmed: {:?}", m.trimmed) };
+        assert!(after_ * 4 < before, "{after_} against {before}");
+        assert_eq!(m.copies, vec![Ok(Fate::Replace { behind: false }); 3], "c, absent, isn't behind");
+        assert!(m.updates.is_empty() && m.replayed.is_empty());
+        let (a2, b2, c2) = (after(&a, A, &m, &m.copies[0]), after(&b, B, &m, &m.copies[1]), after(&c, C, &m, &m.copies[2]));
+        let want = BTreeMap::from([("a".into(), 1), ("b".into(), 2), ("churn".into(), 1999)]);
+        for (v, p) in [(&a2, A), (&b2, B), (&c2, C)] {
+            let d = syncstore::load("t", v, p).unwrap();
+            assert!(d.is_shallow());
+            assert_eq!(keys(&d), want);
+            assert_eq!(ops(&d), BTreeMap::from([(A, 2001), (B, 1)]), "no edits of the relay's own");
+            assert!(doc::size_of(v) * 4 < doc::size_of(&a));
+        }
+        let m = merge(&inputs(&[("a", A, &a2), ("b", B, &b2), ("c", C, &c2)]), &rule);
+        assert!(m.trimmed.is_none(), "nothing new to trim");
+        assert_eq!(m.copies, vec![Ok(Fate::Has); 3]);
+        // bgr edits a trimmed copy: it stays trimmed, and merges as usual.
+        let b3 = set(&b2, B, "b", 3);
+        assert!(shallow(&b3, B));
+        let m = merge(&inputs(&[("a", A, &a2), ("b", B, &b3)]), &Rule::NEVER);
+        assert_eq!(m.copies, vec![Ok(Fate::Lacks), Ok(Fate::Has)]);
+        assert!(shallow(&written(&a2, A, &m), A));
+    }
+
+    /// Two copies with nothing in common but their history's start: the
+    /// trim would be at their common ancestor and drop nothing, so it
+    /// isn't made; they merge as usual.
+    #[test]
+    fn a_trim_that_drops_nothing_is_not_made() {
+        let a = churn(&Value::Null, A, 500);
+        let b = churn(&Value::Null, B, 500);
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]), &Rule { at: 1, force: true });
+        assert!(m.trimmed.is_none());
+        assert_eq!(m.copies, vec![Ok(Fate::Lacks); 2]);
+    }
+
+    /// A copy trimmed, and one left behind that trim which then comes
+    /// back: whichever order they come in, the merge starts from the
+    /// trimmed one, the one behind is written over with it, and its edits
+    /// are replayed where nobody else changed the key since its last sync
+    /// (the rest lost to the newer values). Merged again: nothing to do.
+    #[test]
+    fn a_copy_behind_the_trim_is_written_over_and_its_edits_replayed() {
+        let base = set(&set(&set(&Value::Null, A, "shared", 0), A, "mine", 0), A, "gone", 0);
+        let m = merge(&inputs(&[("a", A, &base), ("b", B, &Value::Null)]), &Rule::NEVER);
+        let b = written(&Value::Null, B, &m);
+        // b away: it edits a key nobody else does, one a also edits, and
+        // removes one; a edits, and trims.
+        let b = set(&set(&b, B, "mine", 1), B, "shared", 1);
+        let b = syncstore::apply("t", &b, B, &mut |d: &LoroDoc| d.get_map("t").delete("gone").map_err(|e| Error::Invalid(e.to_string()))).unwrap();
+        let Edit::Write(b, ()) = b else { panic!() };
+        let a = set(&set(&base, A, "shared", 2), A, "new", 2);
+        let m = merge(&inputs(&[("a", A, &a)]), &Rule { at: usize::MAX, force: true });
+        assert!(matches!(m.trimmed, Some(Ok(_))), "{:?}", m.trimmed.map(|t| t.map(|_| ())));
+        let a = after(&a, A, &m, &m.copies[0]);
+        assert!(shallow(&a, A));
+        let want = BTreeMap::from([("mine".into(), 1), ("shared".into(), 2), ("new".into(), 2)]);
+        for order in [[("a", A, &a), ("b", B, &b)], [("b", B, &b), ("a", A, &a)]] {
+            let m = merge(&inputs(&order), &Rule::NEVER);
+            let (ia, ib) = if order[0].0 == "a" { (0, 1) } else { (1, 0) };
+            assert_eq!(m.copies[ib], Ok(Fate::Replace { behind: true }), "{:?}", m.copies);
+            assert_eq!(m.copies[ia], Ok(Fate::Lacks), "the replay is new to a too");
+            assert_eq!(m.replayed, vec![(ib, Replayed { kept: 2, lost: 1 })]);
+            let (a2, b2) = (after(&a, A, &m, &m.copies[ia]), after(&b, B, &m, &m.copies[ib]));
+            let (da, db) = (syncstore::load("t", &a2, A).unwrap(), syncstore::load("t", &b2, B).unwrap());
+            assert_eq!(keys(&da), want);
+            assert_eq!(keys(&db), want);
+            assert_eq!(ops(&da), ops(&db));
+            let again = merge(&inputs(&[("a", A, &a2), ("b", B, &b2)]), &Rule::NEVER);
+            assert_eq!(again.copies, vec![Ok(Fate::Has); 2]);
+            assert!(again.replayed.is_empty());
+        }
+    }
+
+    /// A trimmed copy's changes imported into a copy behind its trim (the
+    /// relay's write-back when that copy fell behind after it was read)
+    /// would wait for history it lacks: refused, nothing written. The merge
+    /// itself calls that copy behind and writes over it instead.
+    #[test]
+    fn an_import_that_would_leave_changes_waiting_is_refused() {
+        let a = set(&Value::Null, A, "x", 0);
+        let behind = a.clone();
+        let a = set(&set(&a, A, "x", 1), A, "x", 2);
+        let m = merge(&inputs(&[("a", A, &a)]), &Rule { at: usize::MAX, force: true });
+        let a = set(&after(&a, A, &m, &m.copies[0]), A, "y", 3);
+        assert!(shallow(&a, A));
+        let updates = syncstore::load("t", &a, A).unwrap().export(ExportMode::all_updates()).unwrap();
+        let r = syncstore::apply("t", &behind, B, &mut |d: &LoroDoc| import("t", d, &updates));
+        assert!(matches!(&r, Err(Error::Unmergeable { why, .. }) if why.contains("history the other copies lack")), "{:?}", r.as_ref().map(|_| ()));
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &behind)]), &Rule::NEVER);
+        assert_eq!(m.copies, vec![Ok(Fate::Has), Ok(Fate::Replace { behind: true })]);
+    }
+
+    /// Only what may pass without a change to the copies runs the round
+    /// again after `RETRY`; a refusal waits for the next wake.
+    #[test]
+    fn only_transient_problems_are_retried() {
+        let m = Machine::named("b");
+        assert!(transient(&Error::MayNotHaveBeenSaved { what: "x".into() }));
+        assert!(transient(&Error::Busy));
+        assert!(transient(&Error::Client(hc::Error::Protocol("eof".into()))));
+        for e in [
+            Error::Refused("over 1 MiB".into()),
+            Error::Unmergeable { doc: "x".into(), why: "y".into() },
+            Error::Corrupt { doc: "x".into(), why: "y".into() },
+            Error::ReadOnly { doc: "x".into(), v: 2 },
+            Error::OtherLib { doc: "x".into(), lib: "y".into() },
+            Error::Unreadable { doc: "x".into() },
+            Error::DidNotHappen { machine: m, silent: false },
+        ] {
+            assert!(!transient(&e), "{e:?}");
         }
     }
 }
