@@ -182,27 +182,51 @@ impl CanvasView {
     }
 
     /// Exchange the view's own fields with the other split's.
+    ///
+    /// `PaneState` is taken apart below with every field named and no `..`,
+    /// so adding a field to it is a compile error here until it is swapped.
+    /// (The test `swap_pane_exchanges_every_pane_field` checks the swaps
+    /// pair the right fields.)
     pub(super) fn swap_pane(&mut self) {
         let Some(mut s) = self.split.take() else { return };
-        let o = &mut s.other;
-        std::mem::swap(&mut self.camera, &mut o.camera);
-        std::mem::swap(&mut self.flight, &mut o.flight);
-        std::mem::swap(&mut self.project, &mut o.project);
-        std::mem::swap(&mut self.project_set_at, &mut o.project_set_at);
-        std::mem::swap(&mut self.show_sidebar, &mut o.show_sidebar);
-        std::mem::swap(&mut self.show_minimap, &mut o.show_minimap);
-        std::mem::swap(&mut self.maximized, &mut o.maximized);
-        std::mem::swap(&mut self.minimap_xf, &mut o.minimap_xf);
-        std::mem::swap(&mut self.last_viewport, &mut o.last_viewport);
-        std::mem::swap(&mut self.regions, &mut o.regions);
-        std::mem::swap(&mut self.selected, &mut o.selected);
-        std::mem::swap(&mut self.selected_regions, &mut o.selected_regions);
-        std::mem::swap(&mut self.glides, &mut o.glides);
-        std::mem::swap(&mut self.view_saved, &mut o.view_saved);
-        std::mem::swap(&mut self.camera_pending, &mut o.camera_pending);
-        std::mem::swap(&mut self.pane_origin, &mut o.pane_origin);
-        std::mem::swap(&mut self.fleet.hud_rect, &mut o.hud_rect);
-        std::mem::swap(&mut self.board.open, &mut o.board_open);
+        let PaneState {
+            camera,
+            flight,
+            project,
+            project_set_at,
+            show_sidebar,
+            show_minimap,
+            maximized,
+            minimap_xf,
+            last_viewport,
+            regions,
+            selected,
+            selected_regions,
+            glides,
+            view_saved,
+            camera_pending,
+            pane_origin,
+            hud_rect,
+            board_open,
+        } = &mut s.other;
+        std::mem::swap(&mut self.camera, camera);
+        std::mem::swap(&mut self.flight, flight);
+        std::mem::swap(&mut self.project, project);
+        std::mem::swap(&mut self.project_set_at, project_set_at);
+        std::mem::swap(&mut self.show_sidebar, show_sidebar);
+        std::mem::swap(&mut self.show_minimap, show_minimap);
+        std::mem::swap(&mut self.maximized, maximized);
+        std::mem::swap(&mut self.minimap_xf, minimap_xf);
+        std::mem::swap(&mut self.last_viewport, last_viewport);
+        std::mem::swap(&mut self.regions, regions);
+        std::mem::swap(&mut self.selected, selected);
+        std::mem::swap(&mut self.selected_regions, selected_regions);
+        std::mem::swap(&mut self.glides, glides);
+        std::mem::swap(&mut self.view_saved, view_saved);
+        std::mem::swap(&mut self.camera_pending, camera_pending);
+        std::mem::swap(&mut self.pane_origin, pane_origin);
+        std::mem::swap(&mut self.fleet.hud_rect, hud_rect);
+        std::mem::swap(&mut self.board.open, board_open);
         s.second_active = !s.second_active;
         self.split = Some(s);
     }
