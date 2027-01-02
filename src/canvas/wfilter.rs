@@ -46,7 +46,7 @@ pub struct Filter {
 pub fn keys(kind: &str) -> &'static str {
     match kind {
         "fleet" => "name, host:, state:live|needs|failed|ok|idle",
-        "desk" => "title, urgency:, from:, state:",
+        "desk" => "title, kind:decision|fyi|reminder, urgency:, from:, state: (snoozed: state:snoozed)",
         "deploys" => "target, env:, owner:, state:deploying|flagged|idle, observed:, kind: (deployments shown)",
         _ => "name",
     }

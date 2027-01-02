@@ -468,11 +468,11 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, pi
     Laid { count: shown.len(), needs: kpis.needs, items, content, summary, kpis: Some(kpis), clusters, empty }
 }
 
-/// A decision card's colour: faint when sent back or decided (answered,
+/// A decision card's colour: faint when sent back, snoozed or decided (answered,
 /// withdrawn: only one placed on its own is drawn then), else its
 /// urgency's.
 fn decision_tone(it: &battleground_source::Item) -> Tone {
-    if it.state == "sent_back" || !it.is_active() { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) }
+    if it.state == "sent_back" || !it.is_active() || it.snoozed() { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) }
 }
 
 /// The size of a card that can be placed on its own (a decision, a deploy
@@ -501,7 +501,9 @@ fn lay_desk(name: &str, m: &Model, f: &Filter, placed: &HashSet<NodeRef>, pins: 
                     None => Some(vec![it.title.clone()]),
                     Some("urgency") => Some(vec![it.urgency.clone()]),
                     Some("from") => Some(vec![it.filer.clone(), it.origin.clone(), it.acting_for.clone()]),
-                    Some("state") => Some(vec![it.state.clone()]),
+                    Some("kind") => Some(vec![it.kind.clone()]),
+                    // A snoozed item also matches `state:snoozed`.
+                    Some("state") => Some(if it.snoozed() { vec![it.state.clone(), "snoozed".into()] } else { vec![it.state.clone()] }),
                     Some(_) => None,
                 },
                 &[],
@@ -524,10 +526,16 @@ fn lay_desk(name: &str, m: &Model, f: &Filter, placed: &HashSet<NodeRef>, pins: 
     let rows = flow.len().div_ceil(cols).max(1);
     let used = flow.len().clamp(1, cols);
     let content = size(width.unwrap_or(2. * PAD + used as f32 * ITEM_W + (used - 1) as f32 * GAP).max(560.), row_top + rows as f32 * (ITEM_H + GAP) - GAP + PAD);
-    let to_answer = items_in.iter().filter(|i| i.needs_answer()).count();
+    // For you: in your queue now (a decision to answer, an FYI or a reminder to
+    // look at); a snoozed one is not, whatever `attention` the source sends.
+    let to_answer = items_in.iter().filter(|i| i.wants_owner()).count();
+    let snoozed = items_in.iter().filter(|i| i.snoozed()).count();
     let mut summary = vec![(format!("{} open", items_in.len()), super::fleetviz::pal::dim())];
     if to_answer > 0 {
         summary.push((format!("{to_answer} for you"), super::fleetviz::pal::fail()));
+    }
+    if snoozed > 0 {
+        summary.push((format!("{snoozed} snoozed"), super::fleetviz::pal::faint()));
     }
     let empty = items_in.is_empty().then(|| if f.is_empty() { "Nothing is waiting on you.".to_string() } else { "No decision matches the filter.".to_string() });
     Laid { count: items_in.len(), needs: to_answer, items, content, summary, kpis: None, clusters: Vec::new(), empty }
@@ -1610,6 +1618,22 @@ mod tests {
         let gone = lay_desk("desk", &m, &f, &HashSet::new(), &pins(&[("item/not-there", 10., 10.)]), Some(900.));
         assert_eq!(gone.items.len(), flow.items.len());
         assert!(gone.items.iter().all(|it| !it.pinned));
+    }
+
+    #[test]
+    fn snoozed_items_are_not_for_you_and_kinds_filter() {
+        use battleground_source::fakedesk::{DeskActor, desk_items, desk_model};
+        let m = desk_model(desk_items(), DeskActor::Person);
+        let laid = lay_desk("desk", &m, &Filter::parse(""), &HashSet::new(), &Pins::new(), Some(900.));
+        let words: Vec<&str> = laid.summary.iter().map(|(t, _)| t.as_str()).collect();
+        // Seven open; for you: three decisions, the FYI and the reminder (not the
+        // sent-back one, not the snoozed one, though its source flags it).
+        assert_eq!((laid.count, laid.needs), (7, 5), "{words:?}");
+        assert_eq!(words, ["7 open", "5 for you", "1 snoozed"]);
+        assert_eq!(laid.items.last().map(|it| (it.addr.path.as_str(), it.tone)), Some(("item/01JD8T6J3N", Tone::TextFaint)), "snoozed: last, faint");
+        let only = |f: &str| lay_desk("desk", &m, &Filter::parse(f), &HashSet::new(), &Pins::new(), Some(900.)).items.into_iter().map(|it| it.addr.path).collect::<Vec<_>>();
+        assert_eq!(only("kind:fyi|reminder"), ["item/01JD8R2F9M", "item/01JD8S4H1K"]);
+        assert_eq!(only("state:snoozed"), ["item/01JD8T6J3N"]);
     }
 
     #[test]

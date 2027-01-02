@@ -34,10 +34,20 @@ on topic `queue`, with `Item` records and `item` pushes.
 5. **Answers are held for 5 s with Undo**, as in the web inbox: the
    `answer` action is sent only when the hold runs out. agent-desk answers a
    socket action at once, so the hold is the app's.
-6. **⌘J**: an item waiting on your answer needs you. Urgent ones, ones that
-   block an orchestrator and ones with a deadline (the item's `attention`)
-   queue with blocked terminals; the rest after, oldest first. They stay in
-   ⌘J until answered: there is no "seen" for an item.
+. **Kinds and snoozes** (agent-desk's attention queue). An item's `kind`
+   is `decision` (none sent: a decision), `fyi` or `reminder`. An FYI or a
+   reminder has no options, recommendation or deadline; `question` holds
+   its note, and over the socket it takes only `close_stale` and
+   `decide_yourself` (marking it done is on the page). It needs you in ⌘J
+   like a decision, but is not "to answer" (`Item::wants_owner` vs
+   `needs_answer`). An item with `deferred_until` ahead is **snoozed**: it
+   is not yours and raises no attention until then, whatever `attention`
+   the source still sends; it sorts last and is dimmed. `deferred_at` says
+   when it was last pushed back. Snooze, move to the end and done are not
+   offered over the socket; `o` opens the item's page for them.
+8. **The page**: an item's `url` when the source sends one (an `http(s)`
+   one), else `http(s)://HOST[:port]/items/<id>` made from the source's
+   `ws(s)://HOST[:port]/…` URL (`Item::page_url`).
 
 ## Config
 
@@ -63,7 +73,7 @@ A wrong, revoked or empty token is refused even when a login is present
 | `bgr send desk:item/<id> "text"` | `enqueue_job` `{"message"}`, which agent-desk treats as `reply`: the item returns to its owner. `--wait`: then until decided or sent back again |
 | `bgr action desk:item/<id> answer --arg form=accept_recommendation` | any action the item lists; `answer` forms: `accept_recommendation`, `choose_option` (`--arg option=<label>`), `own_words` (`--arg text=…`), `send_back` (`--arg question=…`), `close_stale`, `decide_yourself` |
 | `bgr open desk:item/<id>` | the app flies to the card |
-| `bgr source list` | open items, how many are yours to answer, how many need attention |
+| `bgr source list` | open items, how many are yours to answer, how many are snoozed, how many need attention (a snoozed one never does) |
 
 Agents file items with agent-desk's MCP tool `desk_file`; `bgr` has no
 verb for filing.
@@ -76,10 +86,14 @@ one **card** per active item, urgent first then oldest, three to a row.
 Cards are ordinary boxed nodes (header, minimize, maximize); one the user
 moved keeps its place until the app restarts. Nothing is stored.
 
-A card shows the urgency, "blocks its orchestrator", the deadline counting
-down (red under 5 min; paused while sent back), the filer and age, the
+A card shows an FYI or Reminder chip (decisions have none), the urgency,
+"blocks its orchestrator", the deadline counting
+down (red under 5 min; paused while sent back), the filer and age,
+"snoozed until <local time>" or "pushed back <age> ago", the
 question, the options (the recommended one marked), why it is recommended,
-what it blocks, and the last two messages of a send-back. Then the answers:
+what it blocks, and the last two messages of a send-back. An FYI or a
+reminder shows its note as text instead, and no options. A snoozed card is
+dimmed. Then the answers:
 
 | Button | Key | Sends (after the 5 s hold) |
 |---|---|---|
@@ -90,9 +104,12 @@ what it blocks, and the last two messages of a send-back. Then the answers:
 | Stale | `s` | `close_stale` |
 | Agent decides | `d` | `decide_yourself` |
 | Undo (while held) | `u` | nothing: the hold is dropped |
+| Open in browser | `o` | nothing: opens the item's page on the agent-desk web app (every card) |
 
 The keys work on the focused card. A sent-back item shows only Stale and
-Agent decides (agent-desk takes no other form then). A second answer on
+Agent decides (agent-desk takes no other form then). So does an FYI or a
+reminder; on one, `a`, `w`, `r` and `1`–`9` say so in the status bar and send
+nothing. A second answer on
 the same item replaces the hold; one on another item sends the held one at
 once. An item that leaves the canvas while held (answered on the web,
 withdrawn) drops the hold, and the status bar says it was not sent. The
