@@ -752,8 +752,8 @@ impl<'a> Harness<'a> {
     /// `layout_write` it asks): each field where the canvas differs from
     /// the documents, in the order it writes them. `pos` is a move (see
     /// [`Self::move_target`]); then `min`, `min-workers`, `lock-workers`,
-    /// `font`, `grid` for a terminal; `size`, `pin` (a pinned card's
-    /// offset) and the others for a card.
+    /// `font`, `grid` for a terminal; for a card `min`, `size`, `font`, and
+    /// for a pinned one `pin` (its offset from the terminal) first of them.
     pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
         self.read(|v| {
             let i = Self::index(v, name);

@@ -127,6 +127,7 @@ fn the_splits_scene(cx: &mut TestAppContext) {
     let s = split(&mut h);
     assert!(!s.first.sidebar && s.second.sidebar, "first {:?} second {:?}", s.first, s.second);
     assert_eq!(views(&mut h, "split").last().map(|v| v["sidebar"].as_bool()), Some(Some(true)), "the second split's panels are written in `split`: unchanged");
+    assert_eq!(views(&mut h, "sidebar").last(), Some(&serde_json::json!(false)), "the first split's own sidebar write: hidden");
 
     // Step 7: the report of the stacked split.
     assert_eq!((s.first.project.as_str(), s.second.project.as_str()), ("alpha", "Inbox"));

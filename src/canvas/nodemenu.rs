@@ -336,13 +336,24 @@ impl CanvasView {
         });
     }
 
+    /// Whether node `ni` is already where a move into `target` would put it
+    /// (a project's or the Inbox's loose canvas counts as "no workspace").
+    fn already_in_region(&self, ni: usize, target: &RegionKey) -> bool {
+        let current = self.nodes[ni].region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
+        let loose = target.is_home() || Some(target) == self.project.as_ref();
+        current.as_ref() == Some(target) || (current.is_none() && loose)
+    }
+
     /// Move a node into a workspace (`RegionKey::home` of its machine: out
     /// of every workspace), at a free spot inside it. Written like a drag
     /// into it: the target's entry first, then the source's is dropped.
     pub(super) fn move_node_to_region(&mut self, node_id: usize, target: RegionKey, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
             #[cfg(test)]
-            if let Some(Key::Node(r)) = self.node_index(node_id).and_then(|i| self.nodes[i].key.clone()) {
+            if let Some(ni) = self.node_index(node_id)
+                && let Some(Key::Node(r)) = self.nodes[ni].key.clone()
+                && !self.already_in_region(ni, &target)
+            {
                 self.unsent.push(super::writes::Unsent::MoveToWorkspace { node: r, target });
             }
             self.status = super::sync::STILL_READING.into();
@@ -362,9 +373,7 @@ impl CanvasView {
         } else {
             self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone()).unwrap_or_else(|| target.to_string())
         };
-        let current = self.nodes[ni].region.clone().filter(|g| !g.is_home() && Some(g) != self.project.as_ref());
-        let loose = target.is_home() || Some(&target) == self.project.as_ref();
-        if current.as_ref() == Some(&target) || (current.is_none() && loose) {
+        if self.already_in_region(ni, &target) {
             self.status = format!("Already in {}", remote::clean(&name));
             return;
         }

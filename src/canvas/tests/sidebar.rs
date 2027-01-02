@@ -7,7 +7,7 @@
 //! `sidefold`, `sidefold2`, `sideorder`, `sideorder2`, `projects`,
 //! `projects2`, `rings`, `machine`), ported (item 5.7 of docs/plan.md).
 //! The view has no `State` here, so a write the user makes is not sent: it is
-//! kept (`Harness::unsent`) and asserted as data, and the core's answer is
+//! kept (`Harness::take_unsent`) and asserted as data, and the core's answer is
 //! a change to the documents (`add_project`, `rename_region`, ...). The
 //! `…2` scenes (the next start against the same core) start a `Scene` from
 //! the `bg-view` fields the first one wrote (`written_view`). Each test
@@ -209,13 +209,15 @@ fn the_rings_scene(cx: &mut TestAppContext) {
     for (name, cpu, mem, disk) in fake {
         let m = if name == "local" { Machine::Local } else { Machine::named(name) };
         assert!(h.read(|v| v.machine_meter(&m).is_some()), "{name} has rings");
-        let (c, mm, d) = h.read(|v| {
-            let st = &v.board.stats[&m];
-            (st.cpu_now(), st.mem.map(|(u, t)| u as f64 / t as f64), st.disk.map(|(u, t)| u as f64 / t as f64))
-        });
+        // What the rings are drawn from, as the app works it out: the newest CPU
+        // sample, memory and disk as fractions of their totals, a disk ring only with a disk.
+        let [c, mm, d] = h.read(|v| v.meter_fractions(&m)).expect("rings");
         assert!((c.unwrap_or_default() as f64 - cpu as f64).abs() < 0.01, "{name}: cpu {c:?}");
-        assert!((mm.unwrap_or_default() - mem).abs() < 0.01, "{name}: memory {mm:?}");
+        assert!((mm.unwrap_or_default() as f64 - mem).abs() < 0.01, "{name}: memory {mm:?}");
         assert_eq!(d.is_some(), disk.is_some(), "{name}: a disk ring only with a disk");
+        if let (Some(d), Some(want)) = (d, disk) {
+            assert!((d as f64 - want).abs() < 0.01, "{name}: disk {d}");
+        }
     }
     // Only a CPU sample (memory not read yet) is enough for the rings; an entry
     // with nothing in it is not.
@@ -404,17 +406,32 @@ fn the_projects_scenes(cx: &mut TestAppContext) {
     let shell = h.id("shell");
     h.update(|v, _| v.open_project_menu(shell));
     assert!(h.read(|v| v.node_menu.is_some()));
+    let want: Vec<(String, String)> = vec![("Inbox".into(), String::new()), ("alpha".into(), "✓".into())];
+    assert_eq!(h.read(|v| v.menu_titles()), Some((want, 1)), "the projects, the cursor on the one the node is in");
     h.keys("escape");
+    // (Without a `State` the menu has no Move rows: they need one.)
+    let main = h.read(|v| v.menu_titles()).expect("the menu");
+    assert_eq!((main.0.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), main.1), (vec!["Rename…", "Text size", "Close"], 0), "the node's own menu again");
     assert!(h.read(|v| v.node_menu.is_some()), "back to the node's menu");
     h.keys("escape");
     assert!(h.read(|v| v.node_menu.is_none()));
 
     // projects2: the next start reads the project and the cameras back;
     // the Inbox has the camera it had.
+    let saved_inbox = view_of(&mut h, "cameras").unwrap()["inbox"].clone();
     let view = h.written_view();
     let mut h = Harness::new(cx, scene().view(view));
     assert_eq!(report(&mut h).0, "alpha");
     assert_eq!(h.read(|v| (v.camera.pos.x, v.camera.pos.y, v.camera.zoom)), (-700., -300., 0.6));
     h.update(|v, cx| v.switch_project(None, cx));
     assert_eq!(report(&mut h).0, "Inbox");
+    // (The camera the switch restored: a flight to the focus starts from it.)
+    let c = report(&mut h).1;
+    let c = (c.0 as f64, c.1 as f64, c.2 as f64);
+    assert!(
+        (c.0 - saved_inbox["x"].as_f64().unwrap()).abs() < 0.01
+            && (c.1 - saved_inbox["y"].as_f64().unwrap()).abs() < 0.01
+            && (c.2 - saved_inbox["zoom"].as_f64().unwrap()).abs() < 0.01,
+        "the Inbox has the camera it was left with ({saved_inbox}): {c:?}"
+    );
 }
