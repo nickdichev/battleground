@@ -1105,6 +1105,16 @@ fn regions_create_list_set_move() {
     assert_eq!(node(&a).map(|n| (n["x"].clone(), n["y"].clone())), Some((json!(200.0), json!(100.0))), "{r:#}");
     assert_eq!(node(&b).map(|n| n["x"].clone()), Some(Value::Null), "automatic placement");
     assert!(node(&a).unwrap()["label"].as_str().unwrap().starts_with("a · "));
+    assert_eq!(node(&a).unwrap()["min"], Value::Null, "absent: the first-layout default");
+
+    // --minimized: saved on the entry it is placed with; refused (usage) without one.
+    c.bgr(&["region", "create", "mini"]);
+    let m = c.spawn(&["--name", "m", "--region", "mini", "--minimized", "--", &tool_str("cat")]);
+    let r = c.json(&["region", "list"]).as_array().unwrap().iter().find(|r| r["name"] == "mini").unwrap().clone();
+    let mn = r["nodes"].as_array().unwrap().iter().find(|n| n["what"] == m.as_str()).cloned();
+    assert_eq!(mn.as_ref().map(|n| n["min"].clone()), Some(json!(true)), "{r:#}");
+    assert_eq!(mn.map(|n| n["x"].clone()), Some(Value::Null), "still placed automatically");
+    assert_eq!(c.run(&["spawn", "--name", "m2", "--minimized", "--", &tool_str("cat")]).status.code(), Some(2));
 
     c.bgr(&["region", "set", &rid, "--name", "run 43", "--unmeta", "run", "--rect", "0,0,800,600"]);
     let r = c.json(&["region", "list"]).as_array().unwrap().iter().find(|r| r["id"] == rid.as_str()).unwrap().clone();

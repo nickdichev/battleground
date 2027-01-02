@@ -89,6 +89,7 @@ Canvas
   bgr region create "run 42"                 in your project (--project inbox: not)
   bgr region list; bgr region move t7 "run 42"
   bgr spawn --region "run 42" ...            a worker inside a region (and its project)
+  bgr spawn --region "run 42" --minimized    ... shown as just its header (region list: "min")
   Moving into "home" or a region of another project takes you out of yours.
   bgr card add "waiting on CI" -c red        a card pinned to you
 
