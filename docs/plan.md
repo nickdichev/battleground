@@ -187,6 +187,10 @@ Left as they are by decision: mail trust; unknown source kinds and protocol
 refusal (the design note is corrected instead); pixel goldens; a
 compatibility promise for `bgr`'s JSON.
 
+**Interim, to remove:** mail nudges a `done` foreground Claude with no `if` (scan
+entry 22) until herdr-core's `send --if` accepts `done`; then `foreground_send_if`
+in `crates/state/src/state.rs` can go back to one `if` for both states.
+
 ## How it would be run
 
 One orchestrator session dispatches each item to a worker in its own

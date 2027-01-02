@@ -155,7 +155,7 @@ agent (`bgr spawn`: hooks, inject, the nudge naming the sender, whatever runs
 in the foreground). A terminal whose root command is not an agent (a shell
 node) but whose **foreground program** is one (herdr-core's `foreground`:
 its `argv[0]`, else its process name; `harness::for_foreground_program`)
-follows the owner's rule, "type only a fixed nudge, only at an idle
+follows the owner's rule, "type only a fixed nudge, only at an idle (or done)
 interactive Claude" (`state::mail_way`):
 
 - It has no hooks (they need a launch through `bgr` or the app), and
@@ -163,7 +163,12 @@ interactive Claude" (`state::mail_way`):
   recipient without inject, and the recipient is `inbox_only`.
 - With `--via auto`, one fixed line is typed, and only while herdr-core's
   own status says `app: claude-code` and `state: idle` (the send goes with
-  hc's `if: idle`, from the same foreground pid). The line names no sender
+  hc's `if: idle`, from the same foreground pid) or `done` (a turn ended and
+  nobody has looked yet: the terminal is read again right before sending and,
+  if still `done`, the line goes with **no `if`**, because hc's `--if` takes
+  only `idle` or `working`; hc itself refuses a blocked program without
+  `--force`, which Battleground never passes. Interim until herdr-core accepts
+  `done`: scan entry 22). The line names no sender
   and has no other sender-chosen text, and it is inert at a shell prompt:
   byte for byte
   ``: '[Battleground] New mail from someone. Run bgr mail read and act on it.'``
@@ -439,7 +444,7 @@ values, `card.session`.
 1. **The harness is picked from the program's file name.** A wrapper script
    not named `claude` is `generic`: no hooks, no mail typing, no resume. A
    shell that later runs `claude` has no hooks and no resume; mail types only
-   the fixed nudge into it, only while hc says it is an idle `claude-code`
+   the fixed nudge into it, only while hc says it is an idle or done `claude-code`
    ([Mail](#mail)). `bgr mail send` warns about a recipient nothing will
    tell (`inbox_only`).
 2. **A user `--settings` that can't be merged turns Battleground's hooks
