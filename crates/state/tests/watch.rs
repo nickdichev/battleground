@@ -226,6 +226,42 @@ fn a_new_local_core_is_not_served_the_old_cores_documents() {
     until(T, "the old core's cards are gone", || card_texts(&w, &Machine::Local).is_empty());
 }
 
+/// The local core is replaced under the same socket, and the new core's
+/// `bg-cards` happens to be at the version this client cached from the old
+/// one (2). A write before anything has re-read (a `once` client has no
+/// resync) is built from the new core's copy: the gate sees the new local
+/// core id (from the reconnect's hello) and forgets the old core first.
+/// Without that, the write at the cached version lands, carrying the old
+/// core's cards over the new core's.
+#[test]
+fn a_write_after_a_new_local_core_is_built_from_the_new_cores_copy() {
+    let hc = need_hc!();
+    let root = Root::new("wcorew");
+    let a = Core::new(&root, &hc, "a");
+    let ca = a.client();
+    let card = |s: &State, text: &str| within(T, s.add_card(&Machine::Local, NewCard { text: text.into(), ..NewCard::default() })).unwrap();
+    let s = within(T, State::once(ca.clone(), Options::default())).unwrap();
+    card(&s, "old core's");
+    card(&s, "old core's too");
+    let (cached, _) = raw(&ca, &Machine::Local, "bg-cards");
+
+    let new = new_identity(&a);
+    // The connection went with the core; the client dials again, which starts the new one.
+    until(Duration::from_secs(40), "on the new core", || ca.is_connected() && ca.core().is_some_and(|c| c.id == new));
+    // Another client brings the new core's `bg-cards` to the same version.
+    let other = within(T, State::once(ca.clone(), Options::default())).unwrap();
+    for i in 1..=cached {
+        card(&other, &format!("new core's {i}"));
+    }
+    assert_eq!(raw(&ca, &Machine::Local, "bg-cards").0, cached);
+
+    card(&s, "after");
+    let (_, v) = raw(&ca, &Machine::Local, "bg-cards");
+    let mut texts: Vec<&str> = v["cards"].as_object().into_iter().flatten().filter_map(|(_, c)| c["text"].as_str()).collect();
+    texts.sort();
+    assert_eq!(texts, ["after", "new core's 1", "new core's 2"], "{v}");
+}
+
 /// Rule: nothing is cleaned up because it is missing from a listing, and a
 /// listing that times out is no listing at all. b freezes (hc's listing
 /// waits ~3 s for it) and the watch's listings are given 1 s: each times

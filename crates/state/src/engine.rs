@@ -204,11 +204,21 @@ impl Inner {
     }
 
     /// Refresh what this client knows of a machine from hcclient (polled
-    /// every 500 ms there).
+    /// every 500 ms there). The local core's id comes from the hello, so
+    /// after a reconnect to another core under the same socket, the old
+    /// core is forgotten before any read or write (through [`Self::gate`])
+    /// goes to the new one: no write is built from the old core's copy.
     pub fn refresh_machine(&self, m: &Machine) {
-        if let Machine::Named(n) = m {
-            let info = self.client.machine(n);
-            self.lock().set_machine(n, info);
+        match m {
+            Machine::Named(n) => {
+                let info = self.client.machine(n);
+                self.lock().set_machine(n, info);
+            }
+            Machine::Local => {
+                if let Some(core) = self.client.core() {
+                    self.lock().set_local(&core.id);
+                }
+            }
         }
     }
 
