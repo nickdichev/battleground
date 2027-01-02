@@ -1606,26 +1606,34 @@ fn step_in_opens_a_terminal_from_the_spawn_spec() {
     use battleground_source::fake::{FakeFleet, FakeState, demo_model};
     let hc = need_hc!();
     let c = Core::new("stepin", hc);
-    let fake = FakeFleet::serve("127.0.0.1:0", FakeState::new(demo_model())).unwrap();
+    let state = FakeState::new(demo_model());
+    let fake = FakeFleet::serve("127.0.0.1:0", state.clone()).unwrap();
     let cfg = c.dir.join("config/battleground/config.kdl");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
     text.push_str(&format!("source \"portal\" url=\"{}\"\n", fake.url()));
     std::fs::write(&cfg, text).unwrap();
-    // The spec names the agent's interactive launcher; here, a stand-in on PATH.
-    c.script("agent-portal-review-database-interactive", "echo \"stepped in $*\"; exec cat");
+    // The spec names the agent's interactive launcher. The fake sends a stand-in's absolute path
+    // in this test's temp dir instead (scan bug 29): a bare name would be looked up on the
+    // terminal's PATH, and on a computer that has the real launcher it would start a real agent.
+    // The stand-in leaves a marker file before it prints.
+    let marker = c.dir.join("stepped-in");
+    let launcher = c.script("step-in-stand-in", &format!("echo ran > '{}'; echo \"stepped in $*\"; exec cat", marker.display()));
+    let launcher = launcher.to_str().unwrap();
+    state.set_step_in_program(launcher);
     // The spec's host isn't a machine of this core: not opened, the argv shown.
     let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
     assert_eq!(out.status.code(), Some(1));
     let e = err(&out);
-    assert!(e.contains("isn't one of hc's machines") && e.contains("agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829") && e.contains("--allow-local"), "{e}");
+    assert!(e.contains("isn't one of hc's machines") && e.contains(&format!("{launcher} --resume 5e55b2c3d4e5f6071829")) && e.contains("--allow-local"), "{e}");
     // Asked for: here, and said.
     let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open", "--allow-local"]);
     let e = err(&out);
-    assert!(e.contains("on this computer") && e.contains("opening on this computer: agent-portal-review-database-interactive"), "{e}");
+    assert!(e.contains("on this computer") && e.contains(&format!("opening on this computer: {launcher}")), "{e}");
     let v: Value = serde_json::from_str(&ok(out, &["action"])).unwrap();
     let id = v["id"].as_str().unwrap().to_string();
     assert_eq!(v["node"], "portal:run/b2c3d4e5f6071829");
     wait_for("the launcher's output", || c.bgr(&["read", &id]).contains("stepped in --resume 5e55b2c3d4e5f6071829"));
+    assert!(marker.exists(), "the stand-in did not run");
     let t = c.info(&id);
     assert_eq!(t["role"], "step-in");
     c.bgr(&["kill", &id]);

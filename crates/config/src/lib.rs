@@ -303,7 +303,7 @@ agent "claude"
 // console's Fleet feed, with its token read from an environment variable:
 // source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 // A program speaking the same frames on stdio:
-// source "fake" command="bg-fake-fleet --stdio --play"
+// source "fake" command="bg-fake-source --stdio --play"
 // agent-desk's decision queue (topic "queue"). No token: through Tailscale
 // Serve the app is you, and answers; with a token it is that agent.
 // source "desk" url="wss://<agent-desk host>/desk/socket/websocket" topic="queue"
@@ -707,7 +707,7 @@ host "box" target="me@box" port=2222
         let (c, problems) = parse(
             r#"
 source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
-source "fake" command="bg-fake-fleet --stdio --play"
+source "fake" command="bg-fake-source --stdio --play"
 source "desk" url="wss://desk.example/desk/socket/websocket" topic="queue"
 source "deploy" url="wss://deploy.example/deploy/socket/websocket" topic="deploys" token-env="DC_KEY" token-in="header"
 source "agentdesk" url="wss://desk.example/desk/socket/websocket" topic="queue" token-file="~/.config/agent-desk/tokens/x" token-in="query"
@@ -726,7 +726,7 @@ source "agentdesk" url="wss://desk.example/desk/socket/websocket" topic="queue" 
                 token_header: false
             }
         );
-        assert_eq!(c.sources[1].command, ["bg-fake-fleet", "--stdio", "--play"]);
+        assert_eq!(c.sources[1].command, ["bg-fake-source", "--stdio", "--play"]);
         assert_eq!((c.sources[0].topic(), c.sources[2].topic(), c.sources[3].topic()), ("fleet", "queue", "deploys"));
         assert!(c.sources[3].token_header);
         let d = &c.sources[4];

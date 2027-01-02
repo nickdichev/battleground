@@ -25,7 +25,8 @@ libc.workspace = true
 
 [dev-dependencies]
 battleground-testkit.workspace = true
-battleground-source.workspace = true
+# With `fake`: the source tests and goldens serve the fake in-process.
+battleground-source = { workspace = true, features = ["fake"] }
 proptest.workspace = true
 insta.workspace = true
 

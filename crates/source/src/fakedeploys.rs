@@ -1,5 +1,5 @@
 //! The fake's Deploys side: deploy-control's deploys (topic `deploys`,
-//! Deploy source protocol v1), for tests, `bg-fake-fleet --deploys` and the
+//! Deploy source protocol v1), for tests, `bg-fake-source --deploys` and the
 //! `deploys` screenshot scene. It answers as deploy-control does (D1 + D2)
 //! for an operator: the snapshot on join, pushes after every change, `read`,
 //! and the actions each node lists (`request_staging`, `promotion_prepare`,

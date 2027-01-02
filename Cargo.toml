@@ -29,6 +29,8 @@ gpui.workspace = true
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [dev-dependencies]
+# With `fake`: the headless tests use the fake's demo models.
+battleground-source = { workspace = true, features = ["fake"] }
 # The headless app tests (src/canvas/harness.rs): TestAppContext, #[gpui::test], simulated keys.
 gpui = { workspace = true, features = ["test-support"] }
 # The frame goldens (src/terminal/golden.rs).
@@ -41,7 +43,7 @@ workspace = true
 [features]
 # Dev-only: BG_SHOT_DIR=dir BG_SHOT_SCENE=name cargo run --features screenshot
 # runs a named scene (`scene_step` in src/canvas.rs) and saves rendered frames as PNGs (no screen-recording permission needed).
-screenshot = ["gpui/test-support", "gpui_platform/test-support"]
+screenshot = ["gpui/test-support", "gpui_platform/test-support", "battleground-source/fake"]
 
 [workspace]
 members = [".", "crates/testkit", "crates/cli", "crates/config", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source"]

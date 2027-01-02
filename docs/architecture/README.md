@@ -70,7 +70,7 @@ flowchart TB
 | `battleground-hcclient` | `crates/hcclient` | lib | hc's framed JSON-RPC, attach, subscribe, machines |
 | `battleground-transport` | `crates/transport` | lib | Starts `hc connect` and guarantees it is cleaned up |
 | `battleground-harness` | `crates/harness` | lib | Launch, hooks, mail policy and resume per agent program |
-| `battleground-source` | `crates/source` | lib + `bg-fake-fleet` | Source client, models, text views, fakes |
+| `battleground-source` | `crates/source` | lib + `bg-fake-source` (`fake` feature) | Source client, models, text views; fakes, recordings (`fake` feature) |
 | `battleground-config` | `crates/config` | lib | `config.kdl` and color schemes |
 
 `bgr` does not depend on gpui or libghostty, which is why it builds on Linux

@@ -90,6 +90,20 @@
               meta.mainProgram = "bgr";
             }
           );
+          # The fake source (Fleet, desk, deploys), the recording replayer and the
+          # recorder: crates/source's `fake` feature, which bgr and the app leave
+          # out. For demos, tests and recordings (docs/testing.md); `nix run
+          # .#bg-fake-source -- --desk --play`. It reuses bgr's compiled
+          # dependencies (the feature adds none).
+          bg-fake-source = craneLib.buildPackage (
+            common
+            // {
+              pname = "bg-fake-source";
+              cargoArtifacts = bgr.cargoArtifacts;
+              cargoExtraArgs = "--locked -p battleground-source --features fake --bin bg-fake-source";
+              meta.mainProgram = "bg-fake-source";
+            }
+          );
           # What building the app needs beyond `common`: Zig and the macOS SDK for
           # libghostty and gpui. The app's package and its checks use it.
           appArgs = {
@@ -249,7 +263,7 @@
         in
         {
           packages = {
-            inherit bgr herdr-core;
+            inherit bgr bg-fake-source herdr-core;
             default = bgr;
           }
           // lib.optionalAttrs pkgs.stdenv.isDarwin {
