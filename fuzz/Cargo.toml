@@ -1,0 +1,42 @@
+# Fuzz targets for the frame readers (plan 5.3). Not part of the workspace:
+# `cargo build`, `cargo test --workspace`, clippy and the Nix build never see
+# it. How to run: docs/testing.md, "Property tests and fuzzing".
+[package]
+name = "battleground-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace root, so the repository's workspace does not adopt it.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+battleground-harness = { path = "../crates/harness" }
+battleground-source = { path = "../crates/source" }
+# hcclient's `frame` module is private; the target includes its file.
+futures-lite = "2"
+
+[[bin]]
+name = "hc_frame"
+path = "fuzz_targets/hc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "source_frame"
+path = "fuzz_targets/source_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "osc7577"
+path = "fuzz_targets/osc7577.rs"
+test = false
+doc = false
+bench = false

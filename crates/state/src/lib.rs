@@ -122,6 +122,9 @@ pub mod launch;
 pub mod ops;
 pub mod rank;
 pub mod resume;
+
+#[cfg(test)]
+mod proptests;
 mod state;
 mod watch;
 

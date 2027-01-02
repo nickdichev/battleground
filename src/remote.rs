@@ -212,6 +212,77 @@ impl PtyBackend for HcPty {
 mod tests {
     use super::*;
     use battleground_config::Host;
+    use proptest::prelude::*;
+
+    /// The characters that must never reach a terminal: Unicode general
+    /// categories Cc, Cf, Zl and Zp, written out from the Unicode character
+    /// database and not from `invisible`, so a gap in the cleaner shows.
+    /// (Copied in `crates/state/src/proptests.rs` and `crates/cli/src/out.rs`.)
+    const HOSTILE: &[std::ops::RangeInclusive<char>] = &[
+        '\u{0}'..='\u{1f}',
+        '\u{7f}'..='\u{9f}',
+        '\u{ad}'..='\u{ad}',
+        '\u{600}'..='\u{605}',
+        '\u{61c}'..='\u{61c}',
+        '\u{6dd}'..='\u{6dd}',
+        '\u{70f}'..='\u{70f}',
+        '\u{890}'..='\u{891}',
+        '\u{8e2}'..='\u{8e2}',
+        '\u{180e}'..='\u{180e}',
+        '\u{200b}'..='\u{200f}',
+        '\u{2028}'..='\u{202e}',
+        '\u{2060}'..='\u{2064}',
+        '\u{2066}'..='\u{206f}',
+        '\u{feff}'..='\u{feff}',
+        '\u{fff9}'..='\u{fffb}',
+        '\u{110bd}'..='\u{110bd}',
+        '\u{110cd}'..='\u{110cd}',
+        '\u{13430}'..='\u{1343f}',
+        '\u{1bca0}'..='\u{1bca3}',
+        '\u{1d173}'..='\u{1d17a}',
+        '\u{e0001}'..='\u{e0001}',
+        '\u{e0020}'..='\u{e007f}',
+    ];
+
+    fn hostile(c: char) -> bool {
+        HOSTILE.iter().any(|r| r.contains(&c))
+    }
+
+    /// Text from the whole scalar range, with the hostile characters drawn
+    /// as often as any other.
+    fn hostile_text() -> impl Strategy<Value = String> {
+        let ch = prop_oneof![
+            4 => proptest::char::any(),
+            4 => proptest::char::ranges(std::borrow::Cow::Borrowed(HOSTILE)),
+            2 => proptest::char::range('a', 'z'),
+            1 => Just('\n'),
+            1 => Just('\t'),
+        ];
+        proptest::collection::vec(ch, 0..40).prop_map(|v| v.into_iter().collect())
+    }
+
+    proptest! {
+        /// Text from another machine (a host name, a reason) is printed only
+        /// through `clean`: it removes only what is hostile, keeps the rest
+        /// in order, and cleaning again changes nothing.
+        #[test]
+        fn clean_keeps_everything_else_and_is_idempotent(s in hostile_text()) {
+            let c = clean(&s);
+            prop_assert_eq!(clean(&c), c.clone());
+            let plain = |t: &str| t.chars().filter(|&ch| !hostile(ch)).collect::<String>();
+            prop_assert_eq!(plain(&c), plain(&s));
+            prop_assert!(!c.chars().any(|ch| ch.is_control() || battleground_state::invisible(ch)));
+        }
+
+        /// Scan bug 20: nothing that moves the cursor, recolors the screen or
+        /// reorders text comes out. Fails today (tag characters, U+2060-2064,
+        /// U+00AD, U+180E pass).
+        #[test]
+        #[ignore = "scan bug 20: clean lets Cf characters through (tag characters, U+2060-2064, U+00AD, U+180E, ...)"]
+        fn clean_leaves_nothing_hostile(s in hostile_text()) {
+            prop_assert!(!clean(&s).chars().any(hostile));
+        }
+    }
 
     #[test]
     fn config_hosts_become_hc_machines() {

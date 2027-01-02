@@ -44,6 +44,9 @@ pub mod text;
 pub mod viz;
 pub mod wire;
 
+#[cfg(test)]
+mod proptests;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

@@ -18,6 +18,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 battleground-testkit.workspace = true
+proptest.workspace = true
 libc.workspace = true
 
 [lints]

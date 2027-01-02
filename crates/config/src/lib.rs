@@ -599,6 +599,9 @@ pub(crate) fn as_f32(v: &KdlValue) -> Option<f32> {
 }
 
 #[cfg(test)]
+mod proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
