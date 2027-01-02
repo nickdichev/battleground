@@ -15,7 +15,8 @@
 //! default for the test's thread, so the owner's config and the test that
 //! switches schemes don't change the output. Other colors print as `#rrggbb`.
 //! The scrollback limit a terminal reads from the owner's config does not
-//! affect them either: no golden keeps more than seven lines in scrollback.
+//! affect them either while it is at least seven lines: `recording_shell`
+//! keeps seven in scrollback (`scrollback` keeps five), no golden more.
 //!
 //! The recordings in `recordings/` are raw output from a clean `bash`
 //! (`--norc --noprofile`, prompt `$ `, `env -i`, `HOME=/nonexistent`) in a

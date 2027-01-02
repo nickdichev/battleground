@@ -473,7 +473,9 @@ end of the file, which merges cleanly:
   own thread then sees the built-in default scheme (the frame goldens do).
   The scrollback limit a terminal reads from the owner's config
   (`terminal scrollback=`, 10,000 lines by default) does not affect the
-  frame goldens: none of them keeps more than seven lines in scrollback.
+  frame goldens while it is at least seven lines: `recording_shell` keeps
+  seven lines in scrollback (`scrollback` keeps five), and no golden keeps
+  more.
 - **Never update a golden to get past a failure.** A changed `.snap` is
   accepted only when the change is meant; say in the pull request why it
   changed.
