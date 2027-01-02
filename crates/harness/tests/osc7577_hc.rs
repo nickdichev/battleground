@@ -108,7 +108,9 @@ fn helper() {
     }
     let root = std::env::var(ROOT).unwrap_or_else(|_| std::process::id().to_string());
     let script = r#""$0" --exact helper --test-threads=1; s=$?; exit $s"#;
-    let ok = Command::new("sh").args(["-c", script]).arg(exe).env(HELPER, "hook").env(ROOT, root).status().unwrap().success();
+    // Its output goes to this terminal (not piped): the test reads it off the screen.
+    let child = Command::new("sh").args(["-c", script]).arg(exe).env(HELPER, "hook").env(ROOT, root).spawn().unwrap();
+    let ok = testkit::wait_output_as(child, "the hook helper").status.success();
     // Past EXIT_GRACE_MS, so the core has seen the hook's shell exit.
     std::thread::sleep(Duration::from_secs(4));
     println!("HELPER-{}", if ok { "READY" } else { "FAILED" });
@@ -230,5 +232,5 @@ fn a_frame_is_not_sent_into_a_nested_terminal() {
 
 /// SIGTERM, which herdr-core treats as loss (the resume command is kept).
 fn sigterm(pid: u32) -> i32 {
-    Command::new("kill").args(["-TERM", &pid.to_string()]).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+    testkit::output(Command::new(testkit::tool("kill")).args(["-TERM", &pid.to_string()])).status.code().unwrap_or(1)
 }
