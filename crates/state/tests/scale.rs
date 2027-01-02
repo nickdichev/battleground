@@ -18,9 +18,10 @@
 //! The time budgets are about seven times what this Mac measured at 200
 //! terminals (numbers in `docs/testing.md`), with a floor of half a second
 //! to two seconds per step for the small run: a machine at load 20 passes. Only
-//! start, label, place and the burst at 200 are tight enough to fail when a
-//! step gets ten times slower; the other steps, and every step at 10 and 50,
-//! catch a hang or a blow-up, not a 10x slope (`docs/testing.md` has the
+//! start, place and the burst at 200 are tight enough to fail when a step gets
+//! ten times slower, and label at 200 only while it takes over 1.05 s; the
+//! other steps, and every step at 10 and 50, catch a hang or a blow-up, not a
+//! 10x slope (`docs/testing.md` has the
 //! numbers). Memory does not swell with load: its budgets are about twice the
 //! measured. `BG_TEST_BUDGET` multiplies all of them (`testkit::budget`).
 
@@ -60,10 +61,17 @@ fn timed<R>(what: &str, max: Duration, step: impl FnOnce() -> R) -> R {
 
 /// Free ptys, when the system says how many it allows (macOS).
 fn free_ptys() -> Option<usize> {
-    // No `sysctl` (Linux without procps), or no such name: no answer, no check.
-    let sysctl = battleground_testkit::find_on_path("sysctl")?;
+    // `/usr/sbin`, where macOS keeps it, is often not on an agent's `PATH`.
+    let found = battleground_testkit::find_on_path("sysctl").or_else(|| ["/usr/sbin/sysctl", "/sbin/sysctl"].into_iter().map(std::path::PathBuf::from).find(|p| p.is_file()));
+    let Some(sysctl) = found else {
+        eprintln!("scale: no `sysctl` (Linux without procps): the free ptys are not checked");
+        return None;
+    };
     let out = battleground_testkit::output(std::process::Command::new(sysctl).args(["-n", "kern.tty.ptmx_max"]));
-    let max: usize = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let Ok(max) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>() else {
+        eprintln!("scale: `sysctl` has no kern.tty.ptmx_max (not macOS): the free ptys are not checked");
+        return None;
+    };
     let used = std::fs::read_dir("/dev").ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("ttys")).count();
     Some(max.saturating_sub(used))
 }
