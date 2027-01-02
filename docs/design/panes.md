@@ -79,8 +79,10 @@ existing ones, and the keys for three panes are the owner's call (question 2).
 
 - After ⌘⇧W the keyboard goes to the closed pane's sibling, which grows into its space: today's
   behavior with two.
-- ⌘D in a pane shorter than 2 × `MIN_SPLIT` (480 px, `splits.rs:28`) that way is refused with a
-  status line: a narrower pane is not usable. That is the only limit on N; the window sets it.
+- When the window is already split, ⌘D in a pane shorter than 2 × `MIN_SPLIT` (480 px,
+  `splits.rs:28`) that way is refused with a status line: a narrower pane is not usable. That is
+  the only limit on N; the window sets it. The first ⌘D is not refused: as today, a window under
+  480 px splits in halves (`clamp_ratio`, `splits.rs:156`), so two panes do not change.
 - The palette's "Go to the other split" becomes "Go to the next pane", wrapping, since one entry
   must reach every pane; the help line "First · second split" becomes "Previous · next pane".
 - No side-menu or node-menu row, as today: splitting acts on the window, which neither menu is for.
