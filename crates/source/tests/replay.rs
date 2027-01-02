@@ -141,9 +141,10 @@ fn the_fakes_deploys_recording_replays() {
     assert!(!m.promotions.is_empty() && !m.requests.is_empty());
 }
 
-/// Every committed recording is already scrubbed (scrubbing it again
-/// changes nothing), says in its header what made it and when, and holds no
-/// frame the recorder must never send.
+/// Every committed recording is already scrubbed (scrubbing it again, with
+/// this computer's user, home and host names as words to remove too,
+/// changes nothing and stops on nothing), says in its header what made it
+/// and when, and holds no frame the recorder must never send.
 #[test]
 fn every_committed_recording_is_scrubbed_and_says_where_it_came_from() {
     let mut n = 0;
@@ -158,7 +159,7 @@ fn every_committed_recording_is_scrubbed_and_says_where_it_came_from() {
             assert!(rec.get(key).is_some_and(|v| !v.is_empty()), "{}: no `{key}` in the header", path.display());
         }
         assert_eq!(rec.get("time-base"), Some(TIME_BASE.to_string().as_str()), "{}", path.display());
-        let (again, _) = recording::scrub(&rec, TIME_BASE as f64, &Known::none()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let (again, _) = recording::scrub(&rec, TIME_BASE as f64, &Known::of_this_computer(&[])).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(again, rec, "{}: scrubbing it again changed it", path.display());
         assert_eq!(again.to_text(), std::fs::read_to_string(&path).unwrap(), "{}: not as the recorder writes it", path.display());
         for l in rec.lines.iter().filter(|l| l.dir == Dir::Sent) {
