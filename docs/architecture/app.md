@@ -109,11 +109,16 @@ flowchart LR
    its current state: its `dirty` flag stays set until `frame()` runs.
 5. On the next frame `render_node` calls `frame()`. If the session is dirty,
    `build_frame` walks libghostty's render state into a `TermFrame`: text
-   segments, color runs, background spans, cursor, images, and no libghostty
-   handles.
+   segments, runs (color and attributes: bold, italic, faint, underline
+   style, strikethrough, invisible), background spans, cursor, images, and
+   no libghostty handles.
 6. The frame moves into a gpui paint closure that calls
-   `terminal::paint_frame`. Below a 6 px on-screen font it paints one colored
-   block per word instead of glyphs.
+   `terminal::paint_frame`. Bold and italic pick the face, faint dims the
+   text color, invisible text is shaped but not drawn; gpui draws single and
+   curly underlines and strikethrough, and `paint_frame` draws double, dotted
+   and dashed underlines as bars itself (`run_style`, `underline_bars`).
+   Below a 6 px on-screen font it paints one colored block per word instead
+   of glyphs.
 
    Sessions live in `CanvasView::terminals` (`src/canvas/sessions.rs`), keyed
    by node id; `remove_node` drops a node's session with it, and attaching

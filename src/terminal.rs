@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::Result;
-use gpui::{App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
+use gpui::{App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
 use libghostty_vt::{
     Terminal,
     color::Rgb as RgbColor,
@@ -226,8 +226,61 @@ pub struct Segment {
     /// Column just past the segment (wide glyphs cover two columns).
     pub end_col: u16,
     pub text: String,
-    /// (byte length, color, bold) runs covering `text`.
-    pub runs: Vec<(usize, Hsla, bool)>,
+    /// Runs covering `text`, one per change of color or attributes.
+    pub runs: Vec<Run>,
+}
+
+/// A stretch of a segment's text drawn the same way.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Run {
+    /// Length in bytes of `Segment::text`.
+    pub len: usize,
+    /// Text color, after inverse and selection.
+    pub color: Hsla,
+    pub attrs: Attrs,
+}
+
+/// The SGR attributes a run is drawn with (beyond its colors).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Attrs {
+    pub bold: bool,
+    pub italic: bool,
+    /// Drawn with a dimmed text color.
+    pub faint: bool,
+    pub underline: Underline,
+    pub strikethrough: bool,
+    /// Not drawn (still selectable and copied, since selection reads the
+    /// terminal, not the frame).
+    pub invisible: bool,
+}
+
+/// An underline's style (SGR 4 and 4:N).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Underline {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl Attrs {
+    fn of(style: &libghostty_vt::style::Style) -> Self {
+        use libghostty_vt::style::Underline as U;
+        let underline = match style.underline {
+            U::None => Underline::None,
+            U::Single => Underline::Single,
+            U::Double => Underline::Double,
+            U::Curly => Underline::Curly,
+            U::Dotted => Underline::Dotted,
+            U::Dashed => Underline::Dashed,
+            // A style added to Ghostty later: underline it anyway.
+            _ => Underline::Single,
+        };
+        Attrs { bold: style.bold, italic: style.italic, faint: style.faint, underline, strikethrough: style.strikethrough, invisible: style.invisible }
+    }
 }
 
 impl FrameLine {
@@ -828,7 +881,7 @@ impl TerminalSession {
                 let wide = cell.raw_cell().and_then(|c| c.wide()).unwrap_or(CellWide::Narrow);
                 let mut fg = cell.fg_color()?.unwrap_or(default_fg);
                 let mut bg = cell.bg_color()?;
-                let mut bold = false;
+                let mut attrs = Attrs::default();
                 if cell.has_styling()? {
                     let style = cell.style()?;
                     if style.inverse {
@@ -836,7 +889,7 @@ impl TerminalSession {
                         fg = bg.unwrap_or(default_bg);
                         bg = Some(old_fg);
                     }
-                    bold = style.bold;
+                    attrs = Attrs::of(&style);
                 }
                 let mut bg = bg.map(hsla);
                 let selected = cell.is_selected()?;
@@ -876,8 +929,8 @@ impl TerminalSession {
                 let seg = line.segments.last_mut().unwrap();
                 let color = if selected { crate::theme::c(crate::theme::t().selection_fg) } else { hsla(fg) };
                 match seg.runs.last_mut() {
-                    Some((len, c, b)) if *c == color && *b == bold => *len += grapheme.len(),
-                    _ => seg.runs.push((grapheme.len(), color, bold)),
+                    Some(run) if run.color == color && run.attrs == attrs => run.len += grapheme.len(),
+                    _ => seg.runs.push(Run { len: grapheme.len(), color, attrs }),
                 }
                 seg.text.push_str(&grapheme);
                 seg.end_col = col + if wide == CellWide::Wide { 2 } else { 1 };
@@ -948,26 +1001,30 @@ pub fn paint_frame(frame: &TermFrame, bounds: Bounds<Pixels>, zoom: f32, focused
             }
         }
     } else {
-        let bold = base.clone().bold();
+        let thick = text_line_thickness(line_h);
         for (i, line) in frame.lines.iter().enumerate() {
             for seg in &line.segments {
-                if seg.text.trim_end().is_empty() {
+                if draws_nothing(seg) {
                     continue;
                 }
-                let runs: Vec<TextRun> = seg
-                    .runs
-                    .iter()
-                    .map(|&(len, color, is_bold)| TextRun {
-                        len,
-                        font: if is_bold { bold.clone() } else { base.clone() },
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    })
-                    .collect();
+                let (runs, by_hand): (Vec<TextRun>, Vec<Option<Underline>>) = seg.runs.iter().map(|r| run_style(r, &base, thick)).unzip();
+                let at = cell_origin(seg.col, i);
                 let shaped = window.text_system().shape_line(seg.text.clone().into(), font_size, &runs, Some(cell_w));
-                let _ = shaped.paint(cell_origin(seg.col, i), line_h, TextAlign::Left, None, window, cx);
+                let _ = shaped.paint(at, line_h, TextAlign::Left, None, window, cx);
+                // The underlines gpui cannot draw, under the cells of their run.
+                let y = at.y + gpui::underline_y_offset(line_h, shaped.ascent, shaped.descent);
+                let mut start = 0;
+                for (run, kind) in runs.iter().zip(by_hand) {
+                    let end = start + run.len;
+                    if let Some(kind) = kind {
+                        let x0 = shaped.x_for_index(start);
+                        let x1 = if end >= seg.text.len() { cell_w * seg.end_col.saturating_sub(seg.col) as f32 } else { shaped.x_for_index(end) };
+                        for bar in underline_bars(kind, at.x + x0, x1 - x0, y, thick) {
+                            window.paint_quad(fill(bar, run.color));
+                        }
+                    }
+                    start = end;
+                }
             }
         }
     }
@@ -1011,20 +1068,88 @@ pub fn paint_frame(frame: &TermFrame, bounds: Bounds<Pixels>, zoom: f32, focused
     }
 }
 
+/// Thickness of an underline or strikethrough in a terminal's text.
+fn text_line_thickness(line_h: Pixels) -> Pixels {
+    (line_h / 14.).max(px(1.))
+}
+
+/// True when a segment paints no glyph and no line: only blanks, and no
+/// visible underline or strikethrough under them.
+fn draws_nothing(seg: &Segment) -> bool {
+    seg.text.trim_end().is_empty() && seg.runs.iter().all(|r| r.attrs.invisible || (r.attrs.underline == Underline::None && !r.attrs.strikethrough))
+}
+
+/// A run's text color: dimmed when faint, transparent when invisible.
+fn ink(run: &Run) -> Hsla {
+    if run.attrs.invisible {
+        gpui::transparent_black()
+    } else if run.attrs.faint {
+        run.color.opacity(0.5)
+    } else {
+        run.color
+    }
+}
+
+/// How a run is painted: the text run gpui shapes (its face, color, a
+/// single or curly underline and a strikethrough), and the underline gpui
+/// cannot draw (double, dotted, dashed), which `paint_frame` draws itself
+/// with [`underline_bars`]. Lines take the text color; invisible text has
+/// neither glyphs nor lines.
+fn run_style(run: &Run, base: &Font, thick: Pixels) -> (TextRun, Option<Underline>) {
+    let Attrs { bold, italic, faint: _, underline, strikethrough, invisible } = run.attrs;
+    let mut font = base.clone();
+    if bold {
+        font = font.bold();
+    }
+    if italic {
+        font = font.italic();
+    }
+    let gpui_line = |wavy| Some(UnderlineStyle { thickness: thick, color: None, wavy });
+    let (under, by_hand) = match underline {
+        _ if invisible => (None, None),
+        Underline::None => (None, None),
+        Underline::Single => (gpui_line(false), None),
+        Underline::Curly => (gpui_line(true), None),
+        Underline::Double | Underline::Dotted | Underline::Dashed => (None, Some(underline)),
+    };
+    let strike = (strikethrough && !invisible).then_some(StrikethroughStyle { thickness: thick, color: None });
+    (TextRun { len: run.len, font, color: ink(run), background_color: None, underline: under, strikethrough: strike }, by_hand)
+}
+
+/// The bars of a double, dotted or dashed underline `width` long from `x`,
+/// the first bar's top at `y` (gpui's underline position). Other kinds have
+/// no bars.
+fn underline_bars(kind: Underline, x: Pixels, width: Pixels, y: Pixels, thick: Pixels) -> Vec<Bounds<Pixels>> {
+    let bar = |x, w| Bounds::new(point(x, y), size(w, thick));
+    let (on, period) = match kind {
+        Underline::Double => return vec![bar(x, width), Bounds::new(point(x, y + thick * 2.), size(width, thick))],
+        Underline::Dotted => (thick, thick * 2.),
+        Underline::Dashed => (thick * 3., thick * 5.),
+        Underline::None | Underline::Single | Underline::Curly => return Vec::new(),
+    };
+    let mut bars = Vec::new();
+    let mut at = px(0.);
+    while at < width {
+        bars.push(bar(x + at, on.min(width - at)));
+        at += period;
+    }
+    bars
+}
+
 /// One block per color run, trimmed to its non-blank extent.
 fn paint_blocks(seg: &Segment, origin: gpui::Point<Pixels>, cell_w: Pixels, line_h: Pixels, window: &mut Window) {
     let h = line_h * 0.55;
     let y = origin.y + (line_h - h) / 2.;
     let mut byte = 0usize;
     let mut col = 0usize;
-    for &(len, color, _) in &seg.runs {
-        let text = &seg.text[byte..byte + len];
-        byte += len;
+    for run in &seg.runs {
+        let text = &seg.text[byte..byte + run.len];
+        byte += run.len;
         let n = text.chars().count();
         let first = text.chars().position(|c| !c.is_whitespace());
         let last = text.chars().rev().position(|c| !c.is_whitespace()).map(|p| n - p);
         if let (Some(a), Some(b)) = (first, last) {
-            window.paint_quad(fill(Bounds::new(point(origin.x + cell_w * (col + a) as f32, y), size(cell_w * (b - a) as f32, h)), color.opacity(0.7)));
+            window.paint_quad(fill(Bounds::new(point(origin.x + cell_w * (col + a) as f32, y), size(cell_w * (b - a) as f32, h)), ink(run).opacity(0.7)));
         }
         col += n;
     }
@@ -1190,7 +1315,7 @@ mod tests {
         s.feed(b"\x1b[31mRED\x1b[0m\r\n");
         let frame = s.frame();
         let red_line = frame.lines.iter().find(|l| l.text().trim() == "RED").expect("RED line");
-        let (_, color, _) = red_line.segments[0].runs[0];
+        let color = red_line.segments[0].runs[0].color;
         // The scheme's red, on the scheme's background.
         let t = crate::theme::t();
         assert_eq!(color, crate::theme::c(t.ansi[1]));
@@ -1209,8 +1334,8 @@ mod tests {
         let frame = s.frame();
         assert_eq!(frame.background, crate::theme::c(t.background));
         let runs = &frame.lines[0].segments[0].runs;
-        assert_eq!(runs[0].1, crate::theme::c(t.ansi[4]));
-        assert_eq!(runs.last().unwrap().1, crate::theme::c(t.foreground));
+        assert_eq!(runs[0].color, crate::theme::c(t.ansi[4]));
+        assert_eq!(runs.last().unwrap().color, crate::theme::c(t.foreground));
     }
 
     #[test]
@@ -1337,6 +1462,76 @@ mod tests {
         s.resize(100, 30);
         assert_eq!(s.grid_size(), (100, 30));
         assert_eq!(s.frame().lines.len(), 30);
+    }
+    fn run(attrs: Attrs) -> Run {
+        Run { len: 3, color: gpui::red(), attrs }
+    }
+
+    /// Item 3.4: each attribute becomes the face, color, line or hand-drawn
+    /// underline `paint_frame` paints; a plain run paints as before.
+    #[test]
+    fn a_run_paints_with_its_attributes() {
+        let base = font("Mono");
+        let thick = px(2.);
+        let style = |attrs| run_style(&run(attrs), &base, thick);
+
+        let (plain, by_hand) = style(Attrs::default());
+        assert_eq!(plain, TextRun { len: 3, font: base.clone(), color: gpui::red(), background_color: None, underline: None, strikethrough: None });
+        assert_eq!(by_hand, None);
+
+        let (t, _) = style(Attrs { bold: true, italic: true, ..Default::default() });
+        assert_eq!(t.font, base.clone().bold().italic());
+
+        let (t, _) = style(Attrs { faint: true, ..Default::default() });
+        assert_eq!(t.color, gpui::red().opacity(0.5));
+
+        let single = Some(UnderlineStyle { thickness: thick, color: None, wavy: false });
+        assert_eq!(style(Attrs { underline: Underline::Single, ..Default::default() }).0.underline, single);
+        let curly = Some(UnderlineStyle { thickness: thick, color: None, wavy: true });
+        assert_eq!(style(Attrs { underline: Underline::Curly, ..Default::default() }).0.underline, curly);
+        for kind in [Underline::Double, Underline::Dotted, Underline::Dashed] {
+            let (t, by_hand) = style(Attrs { underline: kind, ..Default::default() });
+            assert_eq!((t.underline, by_hand), (None, Some(kind)), "{kind:?} is drawn by hand");
+        }
+
+        let (t, _) = style(Attrs { strikethrough: true, ..Default::default() });
+        assert_eq!(t.strikethrough, Some(StrikethroughStyle { thickness: thick, color: None }));
+
+        // Invisible: no glyphs (transparent) and no lines, whatever else is set.
+        let (t, by_hand) = style(Attrs { invisible: true, strikethrough: true, underline: Underline::Double, ..Default::default() });
+        assert_eq!((t.color.a, t.underline, t.strikethrough, by_hand), (0., None, None, None));
+        assert_eq!(style(Attrs { invisible: true, underline: Underline::Single, ..Default::default() }).0.underline, None);
+    }
+
+    #[test]
+    fn hand_drawn_underlines_stay_inside_their_run() {
+        let (x, width, y, thick) = (px(10.), px(40.), px(15.), px(2.));
+        let bars = |kind| underline_bars(kind, x, width, y, thick);
+        for kind in [Underline::None, Underline::Single, Underline::Curly] {
+            assert!(bars(kind).is_empty(), "{kind:?} is gpui's");
+        }
+        let double = bars(Underline::Double);
+        assert_eq!(double, vec![Bounds::new(point(x, y), size(width, thick)), Bounds::new(point(x, y + thick * 2.), size(width, thick))]);
+        for (kind, count) in [(Underline::Dotted, 10), (Underline::Dashed, 4)] {
+            let b = bars(kind);
+            assert_eq!(b.len(), count, "{kind:?}");
+            assert_eq!(b[0].origin, point(x, y));
+            assert!(b.iter().all(|b| b.origin.x >= x && b.origin.x + b.size.width <= x + width && b.origin.y == y), "{kind:?}: {b:?}");
+        }
+        // A run shorter than one dash gets a cut dash.
+        assert_eq!(underline_bars(Underline::Dashed, x, px(4.), y, thick), vec![Bounds::new(point(x, y), size(px(4.), thick))]);
+    }
+
+    #[test]
+    fn blanks_are_skipped_unless_a_line_shows_under_them() {
+        let seg = |attrs| Segment { col: 0, end_col: 3, text: "   ".into(), runs: vec![run(attrs)] };
+        assert!(draws_nothing(&seg(Attrs::default())));
+        assert!(draws_nothing(&seg(Attrs { bold: true, italic: true, faint: true, ..Default::default() })));
+        assert!(!draws_nothing(&seg(Attrs { underline: Underline::Dotted, ..Default::default() })));
+        assert!(!draws_nothing(&seg(Attrs { strikethrough: true, ..Default::default() })));
+        assert!(draws_nothing(&seg(Attrs { invisible: true, strikethrough: true, ..Default::default() })));
+        let text = Segment { col: 0, end_col: 3, text: "ab ".into(), runs: vec![run(Attrs { invisible: true, ..Default::default() })] };
+        assert!(!draws_nothing(&text), "shaped (transparent), like any text");
     }
 }
 
