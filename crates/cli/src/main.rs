@@ -1348,12 +1348,16 @@ fn list_every_machine(c: &Ctx, role: Option<String>, all: bool, human: bool) -> 
     let mut down: Vec<(String, String)> = Vec::new();
     for m in block(c.client.machines()).map_err(CallError::read)? {
         let why = match &m.link {
-            Link::Connected if m.compat != Compat::Ok => Some(format!("herdr-core {:?} is older than {}; `hc machine update {}`", clean(&m.version), hc::MIN_VERSION, clean(&m.name))),
+            Link::Connected if m.compat != Compat::Ok => {
+                Some(format!("herdr-core {:?} is older than {}; `hc machine update {}`", clean(&m.version), hc::MIN_VERSION, clean(&m.name)))
+            }
             Link::Connected if unlisted.contains(&Machine::named(&m.name)) => Some("answered too slowly to be listed (hc waits about 3 s)".to_string()),
             Link::Connected => None,
             Link::Connecting => Some("still connecting".to_string()),
             Link::NeedsLogin { .. } => Some(format!("needs a login: `hc machine login {}`", clean(&m.name))),
-            Link::Unreachable { why, .. } => Some(format!("unreachable{}", why.as_deref().filter(|w| !w.trim().is_empty()).map(|w| format!(": {}", ctx::one_line(w))).unwrap_or_default())),
+            Link::Unreachable { why, .. } => {
+                Some(format!("unreachable{}", why.as_deref().filter(|w| !w.trim().is_empty()).map(|w| format!(": {}", ctx::one_line(w))).unwrap_or_default()))
+            }
             Link::Silent { .. } => Some("not answering".to_string()),
             Link::Other(s) => Some(format!("link state {}", ctx::one_line(s))),
         };
