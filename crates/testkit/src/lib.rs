@@ -281,13 +281,27 @@ pub fn output(cmd: &mut Command) -> Output {
 /// [`output`] with a deadline of your choosing.
 pub fn output_within(cmd: &mut Command, d: Duration) -> Output {
     let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
-    wait_output_within(child, d, &format!("{:?}", cmd.get_program()))
+    wait_output_within(child, d, &describe(cmd))
+}
+
+/// The program and arguments of `cmd`, for a failure message.
+pub fn describe(cmd: &Command) -> String {
+    let mut s = format!("{:?}", cmd.get_program());
+    for a in cmd.get_args() {
+        s.push_str(&format!(" {a:?}"));
+    }
+    s
 }
 
 /// `child.wait_with_output()` with the [`DEADLINE`]. Its stdout and stderr
 /// must be piped (or not: then they come back empty).
 pub fn wait_output(child: Child) -> Output {
     wait_output_within(child, DEADLINE, "a child")
+}
+
+/// [`wait_output`] with a name for the failure (what the child was).
+pub fn wait_output_as(child: Child, what: &str) -> Output {
+    wait_output_within(child, DEADLINE, what)
 }
 
 /// [`wait_output`] with a deadline of your choosing and a name for the failure.
@@ -564,12 +578,23 @@ impl Core {
     }
 }
 
+/// Run `f` for a `Drop`: a panic in it (a missing tool, a deadline) is printed
+/// and swallowed, because one inside a drop during a failing test is a double
+/// panic, which aborts the whole test binary and leaves cores running.
+fn best_effort(what: &str, f: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        eprintln!("testkit: {what} failed (see above); going on");
+    }
+}
+
 impl Drop for Core {
     fn drop(&mut self) {
-        self.thaw();
+        best_effort("thawing a core's links", || self.thaw());
         let _ = std::fs::write(self.dir.join("down"), "");
         let _ = std::fs::write(self.dir.join("nohc"), "");
-        let _ = self.hc(&["server", "stop"]);
+        best_effort("stopping a core", || {
+            self.hc(&["server", "stop"]);
+        });
     }
 }
 
@@ -578,12 +603,14 @@ pub struct Frozen(Vec<i32>);
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        for &pid in &self.0 {
-            if is_link(pid) {
-                // SAFETY: continues a link process this test stopped.
-                unsafe { libc::kill(pid, libc::SIGCONT) };
+        best_effort("thawing frozen links", || {
+            for &pid in &self.0 {
+                if is_link(pid) {
+                    // SAFETY: continues a link process this test stopped.
+                    unsafe { libc::kill(pid, libc::SIGCONT) };
+                }
             }
-        }
+        });
     }
 }
 
@@ -655,6 +682,14 @@ p.wait()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_in_a_drop_step_is_swallowed() {
+        let mut after = false;
+        best_effort("a step", || panic!("the tool is missing"));
+        best_effort("another", || after = true);
+        assert!(after);
+    }
 
     #[test]
     fn require_hc_is_on_only_when_non_empty_and_not_zero() {

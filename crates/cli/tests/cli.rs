@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use battleground_testkit::{Root, skip, tool_str, wait_output};
+use battleground_testkit::{Root, skip, tool_str, wait_output, wait_output_as};
 use serde_json::{Value, json};
 
 /// The directory of `PATH` with `hc` and `herdr-core`, or skip the test.
@@ -477,7 +477,7 @@ impl<'a> Waits<'a> {
     }
 
     fn ended_as(&self, child: std::process::Child) -> String {
-        let out = child.wait_with_output().unwrap();
+        let out = wait_output_as(child, "bgr wait");
         assert!(out.status.success(), "{}", err(&out));
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["attention"]["state"].as_str().unwrap().to_string()
     }
@@ -784,7 +784,7 @@ fn the_fixed_nudge_runs_nothing_at_a_shell_prompt() {
             .spawn()
             .unwrap();
         std::io::Write::write_all(&mut child.stdin.take().unwrap(), format!("{line}\necho read-past-it\n").as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = wait_output_as(child, &format!("{} (a shell fed a line)", shell.display()));
         let said = format!("{}: {}{}", shell.display(), String::from_utf8_lossy(&out.stdout), err(&out));
         assert!(!ran.exists(), "ran: {}\n{said}", std::fs::read_to_string(&ran).unwrap_or_default());
         assert_eq!(listing(), before, "{said}");
@@ -958,7 +958,7 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
         .unwrap();
     std::thread::sleep(Duration::from_secs(1));
     std::fs::write(c.dir.join("end-turn"), "").unwrap();
-    let out = send.wait_with_output().unwrap();
+    let out = wait_output_as(send, "bgr mail send ag4 --via inject");
     assert!(out.status.success(), "{}", err(&out));
     let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(sent[0]["delivery"], "typed", "{sent:#}");
@@ -1271,7 +1271,7 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
     std::fs::remove_file(&hold).unwrap();
     std::thread::sleep(Duration::from_secs(1));
     b.cut();
-    let out = child.wait_with_output().unwrap();
+    let out = wait_output_as(child, "bgr --host b kill");
     assert_eq!(out.status.code(), Some(75), "{}", err(&out));
     assert!(err(&out).contains("may or may not have happened"), "{}", err(&out));
     assert_eq!(err(&out).trim().lines().count(), 1, "{}", err(&out));
@@ -1415,7 +1415,7 @@ fn a_turn_that_starts_during_a_send_is_not_typed_into() {
     std::fs::write(b.dir.join("go"), "").unwrap();
     wait_for("the turn began", || b.dir.join("switched").exists() && b.attention(&t)["state"] == "working");
     std::fs::remove_file(&hold).unwrap();
-    let out = send.wait_with_output().unwrap();
+    let out = wait_output_as(send, "bgr --host b mail send ag --via inject");
     assert!(out.status.success(), "{}", err(&out));
     let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
@@ -1470,7 +1470,7 @@ fn a_hook_out_of_time_still_prints_the_mail_and_keeps_it_unread() {
     let mut child = cmd.spawn().unwrap();
     use std::io::Write;
     child.stdin.take().unwrap().write_all(json!({"hook_event_name": "PostToolUse", "tool_name": "Bash"}).to_string().as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = wait_output_as(child, "bgr hook claude (held)");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("do not lose me"), "printed before the budget ran out: {stdout:?} {}", err(&out));
@@ -1651,7 +1651,7 @@ fn a_hook_with_a_closed_stdout_is_not_killed_by_sigpipe() {
         c.isolate(&mut cmd).env("HC_TERMINAL_ID", &t).args(["hook", "claude"]).stdin(Stdio::piped()).stdout(closed_pipe()).stderr(Stdio::piped());
         let mut child = cmd.spawn().unwrap();
         child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-        child.wait_with_output().unwrap()
+        wait_output_as(child, "bgr hook claude (closed stdout)")
     };
     let out = run(json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}));
     assert_eq!(out.status.code(), Some(0), "nothing to print: {}", err(&out));
