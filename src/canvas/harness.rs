@@ -21,16 +21,19 @@
 //! - **Sources** are `battleground_source::StaticSource`s, started as a
 //!   configured source is.
 //!
-//! What it doesn't do yet: document writes. With no `State`, a write the
+//! What it doesn't do: send document writes. With no `State`, a write the
 //! user makes (a move, a resize, a project) is refused with "still
-//! reading"; [`Harness::unsaved`] tells what `save_layout` would write.
+//! reading". [`Harness::unsaved`] and [`Harness::move_target`] tell what
+//! `save_layout` would write (through the same `layout_write`), and
+//! [`Harness::new_workspaces`] the workspaces it would make (`unsent`, a
+//! list only the tests keep). Other writes are not recorded yet.
 
 use std::sync::Arc;
 
 use battleground_hcclient::{Addr, Machine, TerminalInfo};
 use battleground_source::{Source, StaticSource};
 use battleground_state::canvas::{Layout, NodeView, NodeWhat, RegionView};
-use battleground_state::{Access, Canvas, NodeRef, RegionKey, doc::Rect};
+use battleground_state::{Access, Canvas, CardChange, LayoutChange, NodeRef, RegionKey, doc::Rect};
 use gpui::{Context, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 
 use super::{CanvasView, HEADER_H, NodeKind};
@@ -403,6 +406,13 @@ impl<'a> Harness<'a> {
         });
     }
 
+    /// Finish the camera's flight and every glide now (an arrangement, a
+    /// fit: each node is saved as it lands), as if their time were up.
+    pub fn settle(&mut self) {
+        self.land();
+        self.update(|v, _| v.finish_glides());
+    }
+
     /// The node index of the terminal named `name`.
     fn index(v: &CanvasView, name: &str) -> usize {
         v.nodes.iter().position(|n| v.term_name(n).as_deref() == Some(name)).unwrap_or_else(|| panic!("no terminal named {name:?} on the canvas"))
@@ -493,30 +503,74 @@ impl<'a> Harness<'a> {
         })
     }
 
-    /// What `save_layout` would write for the named terminal: each field
-    /// where the canvas differs from the documents.
+    /// What `save_layout` would write for the named terminal (the same
+    /// `layout_write` it asks): each field where the canvas differs from
+    /// the documents, in the order it writes them. `pos` is a move (see
+    /// [`Self::move_target`]); then `min`, `min-workers`, `lock-workers`,
+    /// `font`, `grid` for a terminal; `size`, `pin` (a pinned card's
+    /// offset) and the others for a card.
     pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
         self.read(|v| {
             let i = Self::index(v, name);
-            let n = &v.nodes[i];
+            let Some(key) = v.nodes[i].key.clone() else { return Vec::new() };
+            let w = v.layout_write(i, &key);
             let mut out = Vec::new();
-            let moved = if n.auto { n.pos != n.auto_at } else { n.saved.pos != Some(n.pos) };
-            if moved {
+            if w.moved {
                 out.push("pos");
             }
-            if let NodeKind::Terminal { session } = n.kind
-                && v.maximized.as_ref().is_none_or(|m| m.node != n.id)
-                && v.terminals.get(session).is_some_and(|t| n.saved.grid != Some(t.grid_size()))
-            {
-                out.push("grid");
-            }
-            if n.minimized != n.saved.minimized {
-                out.push("min");
-            }
-            if n.font != n.saved.font {
-                out.push("font");
-            }
+            out.extend(w.layout.iter().map(|c| match c {
+                LayoutChange::Min(_) => "min",
+                LayoutChange::MinWorkers(_) => "min-workers",
+                LayoutChange::LockWorkers(_) => "lock-workers",
+                LayoutChange::Font(_) => "font",
+                LayoutChange::Size { .. } => "grid",
+                _ => "other",
+            }));
+            out.extend(w.card.iter().flat_map(|(_, ch)| ch.iter()).map(|c| match c {
+                CardChange::Min(_) => "min",
+                CardChange::Size { .. } => "size",
+                CardChange::Font(_) => "font",
+                CardChange::PinOffset { .. } => "pin",
+                _ => "other",
+            }));
             out
+        })
+    }
+
+    /// Where `save_layout` would move the named terminal, if it moved: the
+    /// workspace under its middle (its name), else `home` (its machine's
+    /// canvas), read from the documents as the real write reads them.
+    pub fn move_target(&mut self, name: &str) -> Option<String> {
+        self.read(|v| {
+            let i = Self::index(v, name);
+            let key = v.nodes[i].key.clone()?;
+            if !v.layout_write(i, &key).moved {
+                return None;
+            }
+            let (target, _, label) = v.drop_target_of(i, v.fixed_canvas.as_ref()?);
+            Some(if target.is_home() { "home".into() } else { label.unwrap_or_else(|| target.id.clone()) })
+        })
+    }
+
+    /// The workspaces the view would have made (and could not: no
+    /// `State`), in order: each one's name and the terminals it would be
+    /// made around, by name.
+    pub fn new_workspaces(&mut self) -> Vec<(String, Vec<String>)> {
+        self.read(|v| {
+            v.unsent
+                .iter()
+                .map(|u| match u {
+                    super::writes::Unsent::Workspace { name, members, .. } => {
+                        let names = members
+                            .iter()
+                            .filter_map(|r| v.node_by_key(&super::Key::Node(r.clone())))
+                            .filter_map(|id| v.node_index(id))
+                            .filter_map(|i| v.term_name(&v.nodes[i]))
+                            .collect();
+                        (name.clone(), names)
+                    }
+                })
+                .collect()
         })
     }
 

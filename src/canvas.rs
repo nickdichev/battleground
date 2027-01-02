@@ -470,6 +470,10 @@ pub struct CanvasView {
     /// `State`'s (which needs a core).
     #[cfg(test)]
     fixed_canvas: Option<battleground_state::Canvas>,
+    /// The headless tests' writes not sent (no `State`), for them to
+    /// assert on.
+    #[cfg(test)]
+    unsent: Vec<writes::Unsent>,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -678,6 +682,8 @@ impl CanvasView {
             window_px: (0., 0.),
             #[cfg(test)]
             fixed_canvas: None,
+            #[cfg(test)]
+            unsent: Vec::new(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]

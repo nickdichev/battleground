@@ -101,6 +101,18 @@ impl Drop for Busy {
     }
 }
 
+/// A write the headless tests' view made and could not send (it has no
+/// `State`), kept in `unsent` for them to assert on (`Harness::unsent`).
+/// Only the writes a ported scene needs are kept so far; another kind
+/// goes here when a test needs it (docs/testing.md, "The scenes").
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Unsent {
+    /// A new workspace (`new_workspace`): its name and rect (x, y, w, h),
+    /// and the nodes it would be made around.
+    Workspace { name: String, rect: (f64, f64, f64, f64), members: Vec<battleground_state::NodeRef> },
+}
+
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {
     format!("n:{}", r.key())
 }

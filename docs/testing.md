@@ -277,8 +277,12 @@ another computer's write would, and the view reads them again.
 `h.source_nodes()`, `h.has_focus()`; `h.sent(name)` is what a terminal
 would have sent its program since the last call (keys, pastes, query
 replies); `h.feed(name, bytes)` is output from its program;
-`h.unsaved(name)` is what `save_layout` would write for it. Anything else:
-`h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
+`h.unsaved(name)` is what `save_layout` would write for it (`pos`, `min`,
+`min-workers`, `lock-workers`, `font`, `grid`; a card's `size`, `pin`),
+asked of the same `layout_write` the real write uses, and
+`h.move_target(name)` the workspace a move would go into (or `home`);
+`h.new_workspaces()` is the workspaces the view would have made, each with
+the terminals it would be made around. Anything else: `h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
 private fields can be read.
 
 **What stands in for the core, and what that leaves out.**
@@ -287,18 +291,24 @@ private fields can be read.
   `sync_from_state` in place of a `State`'s), so the canvas is built by the
   same `sync_canvas` a real read goes through. There is no `State`: **a
   write the user makes is not sent** (the status says the canvas is still
-  being read). Assert on `h.unsaved` or on the view instead.
+  being read). Assert on `h.unsaved`, `h.move_target`, `h.new_workspaces`
+  or the view instead. A new workspace is the only other write recorded
+  (`unsent`, a list only the tests keep, `writes::Unsent`): a test that
+  needs another adds its kind there, at the point where the write finds
+  no `State`.
 - Terminals are `TerminalSession::offline`, attached by `attach_offline`
   through the real attach's `show_session`. They are not in `links` (no
   herdr-core terminal behind them), so what looks for an attached terminal
   there does not see them: a new terminal taking the focus
   (`try_focus_new`), offered files, `bgr`-side typing holds.
 - Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing.
-- Camera flights are timed by the wall clock: `h.land()` ends one at once
-  (`fit_all` does). gpui's timers run on the test executor's clock, which
+- Camera flights and glides (an arrangement, a fit) are timed by the wall
+  clock: `h.land()` ends a flight at once (`fit_all` does), `h.settle()`
+  ends both, each gliding node left to save where it landed. gpui's timers run on the test executor's clock, which
   only moves when a test moves it (`h.cx.executor().advance_clock(d)`).
-- Settings are the defaults in every app test (`first_read` in
-  `src/settings.rs`), never the user's `config.kdl`.
+- Settings are the defaults in every app test, never the user's
+  `config.kdl`: under `cfg(test)` `src/settings.rs` neither reads it at
+  start nor sees it change (`file_stamp`, `read_file`).
 
 **Porting a screenshot scene** (plan item 5.7): follow
 `src/canvas/tests/nav.rs`, the `nav` scene ported. What the scene made
