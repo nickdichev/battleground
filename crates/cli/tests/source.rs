@@ -192,7 +192,7 @@ fn step_in_returns_a_spawn_spec() {
 #[test]
 #[should_panic(expected = "BG_REQUIRE_HC")]
 fn a_skip_under_require_is_a_failure() {
-    skip(hc_required(Some("1".as_ref())), "bg-fake-fleet isn't built");
+    skip(hc_required(Some("1".as_ref())), "bg-fake-source isn't built");
 }
 
 #[test]
@@ -203,8 +203,9 @@ fn require_hc_is_off_when_empty_or_zero() {
 
 #[test]
 fn a_command_source() {
-    // bg-fake-fleet sits beside bgr once the workspace is built.
-    let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-fleet");
+    // bg-fake-source sits beside bgr once the workspace's tests are built (it needs the source
+    // crate's `fake` feature, which `cargo test --workspace` turns on).
+    let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-source");
     if !fake.is_file() {
         skip(hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), &format!("{} isn't built", fake.display()));
         return;

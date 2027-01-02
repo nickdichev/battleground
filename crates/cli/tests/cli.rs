@@ -16,8 +16,15 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use battleground_testkit::{Root, skip, tool_str, wait_output, wait_output_as};
+use battleground_testkit::{Root, budget, budget_below, skip, tool_str, wait_output, wait_output_as};
 use serde_json::{Value, json};
+
+/// The hook's own budget (`BUDGET` in `crates/cli/src/hook.rs`): it gives up and returns at 4 s.
+const HOOK_BUDGET: Duration = Duration::from_secs(4);
+/// `LIVE` and `HELLO` in `crates/cli/src/ctx.rs`: how long `bgr` waits on a line or a core.
+const CTX_WAIT: Duration = Duration::from_secs(5);
+/// herdr-core's own timeout on a call it forwards.
+const HC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The directory of `PATH` with `hc` and `herdr-core`, or skip the test.
 macro_rules! need_hc {
@@ -728,6 +735,39 @@ fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
     assert_eq!(c.info(&sh)["unread"], 4);
 }
 
+/// Interim (scan 31, PR #100): a Claude in a shell whose hc status is `done`
+/// gets the same fixed nudge (sent with no `if`, as the pinned hc's `--if`
+/// cannot say `done`); one that is `working` or `blocked` gets nothing. The
+/// stand-in is `cat` with the status printed before it, as in the idle test.
+#[test]
+fn mail_nudges_a_done_claude_in_a_shell_but_not_a_working_or_blocked_one() {
+    let hc = need_hc!();
+    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgdone", hc, &battleground_testkit::system_tool("cat").display().to_string());
+    let on_screen = |s: &str| c.bgr(&["read", &sh]).contains(s);
+    let send = |body: &str| -> (Option<bool>, Option<bool>) {
+        let out = c.run_as(&from, &["mail", "send", "sh", body, "--via", "auto"]);
+        assert!(out.status.success(), "{}", err(&out));
+        let s = serde_json::from_slice::<Value>(&out.stdout).unwrap()[0].clone();
+        (s["nudged"].as_bool(), s["inbox_only"].as_bool())
+    };
+    let status_state = || serde_json::from_slice::<Value>(&c.hc(&["get", &sh, "--json"]).stdout).ok().and_then(|t| t["status"]["state"].as_str().map(String::from));
+    let nudge = ": '[Battleground] New mail from someone. Run bgr mail read and act on it.'";
+    for state in ["working", "blocked"] {
+        c.bgr(&["type", "-e", &sh, &format!("printf '\\033]7501;state={state}:app=claude-code\\007'; {}", stand_in.display())]);
+        wait_for(state, || fg_argv0(&c, &sh).as_deref() == stand_in.to_str() && status_state().as_deref() == Some(state));
+        assert_eq!(send(state), (Some(false), Some(true)), "a {state} Claude was nudged");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!on_screen(nudge), "typed into a {state} Claude");
+        assert!(c.hc(&["keys", &sh, "ctrl+d"]).status.success());
+        wait_for("the shell in the foreground", || fg_argv0(&c, &sh).is_some_and(|a| Some(a.as_str()) != stand_in.to_str()));
+    }
+    c.bgr(&["type", "-e", &sh, &format!("printf '\\033]7501;state=done:app=claude-code\\007'; {}", stand_in.display())]);
+    wait_for("a done claude-code", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str() && status_state().as_deref() == Some("done"));
+    assert_eq!(send("done"), (Some(true), Some(false)));
+    wait_for("nudged", || on_screen(nudge));
+    assert!(!c.dir.join("PWNED_BY_NAME").exists());
+}
+
 /// Plan 3.2, the re-review of #60: the fixed line typed into a Claude in a
 /// shell can land at the shell's prompt (the user quit Claude while hc
 /// waited, or a status printed before a `claude -p` made hc type into it).
@@ -881,9 +921,14 @@ fn nothing_is_typed_into_a_blocked_agent() {
 /// only after the program goes quiet, so a block that starts in that wait
 /// is past `send_mail`'s check. An agent working with hooks that run gets
 /// the message from its next hook instead, whichever of its hook and its
-/// own status (OSC 7501) is newer; one whose own status says idle is typed
-/// into only if hc still sees idle when it types. One without our hooks
-/// that works is typed into once its turn ends.
+/// own status (OSC 7501) is newer (this test and the next); one whose own
+/// status says idle is typed into only if hc still sees idle when it types
+/// (`nothing_is_typed_into_a_dialog_no_status_shows`). One without our
+/// hooks that works is typed into once its turn ends
+/// (`a_plain_agent_is_typed_into_once_its_turn_ends`).
+///
+/// The stand-ins work until the test says so (a file), not for a fixed
+/// time: a fixed spinner could end before a loaded machine's test saw it.
 #[test]
 fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     let hc = need_hc!();
@@ -891,16 +936,18 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     let bgr = env!("CARGO_BIN_EXE_bgr");
     let d = c.dir.display();
 
-    // Working by its hook, a spinner for 3 s, then a question by its hook
-    // (an ExitPlanMode: an Enter approves the plan), read from the keyboard.
+    // Working by its hook, a spinner until `spin-end`, then a question by
+    // its hook (an ExitPlanMode: an Enter approves the plan), read from the
+    // keyboard.
     let hooked = c.script(
         "claude",
-        &format!("'{bgr}' status working\ni=0; while [ $i -lt 30 ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve the plan?'\necho; echo 'Approve the plan?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-hooked'\nexec cat"),
+        &format!("'{bgr}' status working\ni=0; while [ ! -e '{d}/spin-end' ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve the plan?'\necho; echo 'Approve the plan?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-hooked'\nexec cat"),
     );
     let ag = c.spawn(&["--name", "ag", "--", hooked.to_str().unwrap()]);
     wait_for("the spinner", || c.bgr(&["read", "ag"]).contains("spin") && c.attention(&ag)["state"] == "working");
     let sent = c.json(&["mail", "send", "ag", "approve-me", "--via", "inject"]);
     assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
+    std::fs::write(c.dir.join("spin-end"), "").unwrap();
     wait_for("the dialog", || c.bgr(&["read", "ag"]).contains("Approve the plan?") && c.attention(&ag)["state"] == "blocked");
     std::thread::sleep(Duration::from_secs(4));
     assert!(!c.dir.join("dialog-hooked").exists(), "typed into the dialog: {:?}", std::fs::read_to_string(c.dir.join("dialog-hooked")));
@@ -909,12 +956,19 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     let (stdout, _, _) = hook(&c, &ag, &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
     assert!(stdout.contains("approve-me"), "{stdout}");
     assert_eq!(c.info(&ag)["unread"], 0);
+}
 
-    // The same, but its own status says working 0.3 s after its hook did,
-    // so that status is the newer: still held.
+/// R1, as above, but its own status says working 0.3 s after its hook did,
+/// so that status is the newer: still held.
+#[test]
+fn nothing_is_typed_into_a_dialog_when_its_own_status_is_newer_than_its_hook() {
+    let hc = need_hc!();
+    let c = Core::new("dialog3", hc);
+    let bgr = env!("CARGO_BIN_EXE_bgr");
+    let d = c.dir.display();
     let newer = c.script(
         "newer-agent",
-        &format!("'{bgr}' status working\nsleep 0.3\nprintf '\\033]7501;state=working:app=x\\007'\ni=0; while [ $i -lt 30 ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve it?'\necho; echo 'Approve it?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-newer'\nexec cat"),
+        &format!("'{bgr}' status working\nsleep 0.3\nprintf '\\033]7501;state=working:app=x\\007'\ni=0; while [ ! -e '{d}/spin-end' ]; do printf 'spin %s\\r' $i; sleep 0.1; i=$((i+1)); done\n'{bgr}' status blocked --kind question -m 'Approve it?'\necho; echo 'Approve it?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-newer'\nexec cat"),
     );
     let dir = c.dir.join("newer");
     std::fs::create_dir_all(&dir).unwrap();
@@ -925,6 +979,7 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     });
     let sent = c.json(&["mail", "send", "ag3", "approve-me-too", "--via", "inject"]);
     assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
+    std::fs::write(c.dir.join("spin-end"), "").unwrap();
     wait_for("the dialog", || c.bgr(&["read", "ag3"]).contains("Approve it?") && c.attention(&ag3)["state"] == "blocked");
     std::thread::sleep(Duration::from_secs(4));
     assert!(!c.dir.join("dialog-newer").exists(), "typed into the dialog: {:?}", std::fs::read_to_string(c.dir.join("dialog-newer")));
@@ -932,14 +987,19 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     let (stdout, _, _) = hook(&c, &ag3, &json!({"hook_event_name": "PostToolUse", "tool_name": "ExitPlanMode"}));
     assert!(stdout.contains("approve-me-too"), "{stdout}");
     assert_eq!(c.info(&ag3)["unread"], 0);
+}
 
-    // Without our hooks, working by its own status, and its turn ends
-    // while hc waits for quiet (here 1 s after the send): typed then, into
-    // its prompt (`if: working` would find it idle and type nothing, for
-    // good). What came before the prompt is drained, so the prompt reads
-    // only what came after. It starts idle, as Claude does, and works only
-    // past hc's startup age (~5 s: hc doesn't type into a younger program
-    // whose output hasn't settled).
+/// R1: without our hooks, working by its own status, and its turn ends
+/// while hc waits for quiet: typed then, into its prompt (`if: working`
+/// would find it idle and type nothing, for good). What came before the
+/// prompt is drained, so the prompt reads only what came after. It starts
+/// idle, as Claude does, and works only past hc's startup age (~5 s: hc
+/// doesn't type into a younger program whose output hasn't settled).
+#[test]
+fn a_plain_agent_is_typed_into_once_its_turn_ends() {
+    let hc = need_hc!();
+    let c = Core::new("dialog4", hc);
+    let d = c.dir.display();
     let plain = c.script(
         "plain-agent",
         &format!("printf '\\033]7501;state=idle:app=x\\007'; echo started; sleep 6\nprintf '\\033]7501;state=working:app=x\\007'\ni=0; while [ ! -e '{d}/end-turn' ]; do printf 'work %s\\r' $i; sleep 0.1; i=$((i+1)); done\nstty -icanon min 0 time 1; cat > '{d}/drained-plain'; stty icanon\nprintf '\\033]7501;state=idle:app=x\\007'\necho; echo 'Your turn:'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/prompt-plain'\nexec cat"),
@@ -949,14 +1009,21 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     std::os::unix::fs::symlink(&plain, dir.join("claude")).unwrap();
     let ag4 = c.spawn(&["--name", "ag4", "--", dir.join("claude").to_str().unwrap()]);
     wait_for("the work", || c.bgr(&["read", "ag4"]).contains("work") && c.attention(&ag4)["state"] == "working");
+    // Held before its re-read, so the send is known to have listed it working.
+    let hold = c.dir.join("hold");
+    std::fs::write(&hold, "").unwrap();
     let send = c
         .isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr")))
+        .env("BGR_TEST_HOLD", &hold)
         .args(["mail", "send", "ag4", "after-the-turn", "--via", "inject"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    wait_for("the send held before its re-read", || hold.with_extension("at").exists());
+    std::fs::remove_file(&hold).unwrap();
+    // Time for the re-read and the request to reach hc (two local calls), then the turn ends.
+    std::thread::sleep(budget(Duration::from_secs(1)));
     std::fs::write(c.dir.join("end-turn"), "").unwrap();
     let out = wait_output_as(send, "bgr mail send ag4 --via inject");
     assert!(out.status.success(), "{}", err(&out));
@@ -965,12 +1032,26 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     wait_for("the prompt read it", || std::fs::read_to_string(c.dir.join("prompt-plain")).is_ok_and(|l| l.contains("after-the-turn")));
     assert_eq!(std::fs::read_to_string(c.dir.join("drained-plain")).unwrap(), "", "typed before its turn ended");
     assert_eq!(c.info(&ag4)["unread"], 0);
+}
 
-    // Idle by its own status while it draws (so hc waits for quiet), then
-    // working, with a dialog no status shows: hc refuses at type time.
+/// R1: idle by its own status while it draws (so hc waits for quiet), then
+/// working, with a dialog no status shows: hc refuses at type time.
+///
+/// The flake seen at load average 24: the stand-in used to draw for a fixed
+/// 2 s, and the send had to reach hc's wait (spawn, the test's polls, bgr's
+/// listing and re-read) inside it; a late send found it working with no
+/// condition to type on and typed into the dialog (or the test never saw
+/// the ticks). Now it draws until the test says so: after the send is held
+/// before its re-read (it listed it idle) and released, and the re-read and
+/// the request to hc have had `BG_TEST_BUDGET` times 2 s.
+#[test]
+fn nothing_is_typed_into_a_dialog_no_status_shows() {
+    let hc = need_hc!();
+    let c = Core::new("dialog2", hc);
+    let d = c.dir.display();
     let osc = c.script(
         "osc-agent",
-        &format!("printf '\\033]7501;state=idle:app=x\\007'\ni=0; while [ $i -lt 20 ]; do printf 'tick %s\\r' $i; sleep 0.1; i=$((i+1)); done\nprintf '\\033]7501;state=working:app=x\\007'\necho; echo 'Continue?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-osc'\nexec cat"),
+        &format!("printf '\\033]7501;state=idle:app=x\\007'\ni=0; while [ ! -e '{d}/ticks-end' ]; do printf 'tick %s\\r' $i; sleep 0.1; i=$((i+1)); done\nprintf '\\033]7501;state=working:app=x\\007'\necho; echo 'Continue?'\nIFS= read -r line; printf '%s' \"$line\" > '{d}/dialog-osc'\nexec cat"),
     );
     // Named `claude` (by its path), so mail is typed into it.
     let dir = c.dir.join("osc");
@@ -978,7 +1059,23 @@ fn nothing_is_typed_into_a_dialog_that_opens_while_hc_waits() {
     std::os::unix::fs::symlink(&osc, dir.join("claude")).unwrap();
     let ag2 = c.spawn(&["--name", "ag2", "--", dir.join("claude").to_str().unwrap()]);
     wait_for("the ticks", || c.bgr(&["read", "ag2"]).contains("tick") && c.attention(&ag2)["state"] == "idle");
-    let sent = c.json(&["mail", "send", "ag2", "continue-me", "--via", "inject"]);
+    let hold = c.dir.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let send = c
+        .isolate(&mut Command::new(env!("CARGO_BIN_EXE_bgr")))
+        .env("BGR_TEST_HOLD", &hold)
+        .args(["mail", "send", "ag2", "continue-me", "--via", "inject"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("the send held before its re-read", || hold.with_extension("at").exists());
+    std::fs::remove_file(&hold).unwrap();
+    std::thread::sleep(budget(Duration::from_secs(2)));
+    std::fs::write(c.dir.join("ticks-end"), "").unwrap();
+    let out = wait_output_as(send, "bgr mail send ag2 --via inject");
+    assert!(out.status.success(), "{}", err(&out));
+    let sent: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(sent[0]["delivery"], "inbox", "{sent:#}");
     wait_for("the second dialog", || c.bgr(&["read", "ag2"]).contains("Continue?"));
     std::thread::sleep(Duration::from_secs(1));
@@ -1285,7 +1382,7 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
         let took = started.elapsed();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
         assert!(err(&out).contains("b is not answering") && err(&out).contains("hc machine ls"), "{args:?}: {}", err(&out));
-        assert!(took < Duration::from_secs(8), "{args:?} took {took:?}");
+        assert!(took < budget_below(Duration::from_secs(8), HC_CALL_TIMEOUT), "{args:?} took {took:?}");
     }
     b.thaw();
 
@@ -1300,25 +1397,58 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
     assert_eq!(e.trim().lines().count(), 1, "{e}");
 }
 
-/// R2: a machine that always answers, but after hc's ~3 s wait, is listed
-/// by hc as connected with no terminals. `--host b list` and everything
-/// that looks a terminal up by name says so (exit 1), never `[]`; by id it
-/// still works. Answering within the wait, it lists.
-#[test]
-fn a_machine_too_slow_to_be_listed_is_said_so() {
-    let hc = need_hc!();
+/// Two cores: b joined to a as machine `b` through a line that delays every
+/// chunk by the seconds written in the returned file (none yet: no delay),
+/// and `rb` spawned on b (its id, `b/t1`). `None`: no python3 (skipped).
+fn slow_machine(tag: &str, hc: PathBuf) -> Option<(Core, Core, PathBuf, String)> {
     let Some(python) = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("python3")).find(|p| p.is_file()) else {
         skip("no python3 on PATH");
-        return;
+        return None;
     };
-    let b = Core::new("slowb", hc.clone());
-    let a = Core::new("slow", hc);
+    let b = Core::new(&format!("{tag}b"), hc.clone());
+    let a = Core::new(tag, hc);
     let delay = a.dir.join("delay");
     let out = a.hc(&["machine", "add", "--via", b.slow_via(&python, &delay).to_str().unwrap(), "--name", "b"]);
     assert!(out.status.success(), "machine add: {}", err(&out));
     wait_for("b connected", || a.machine_state("b") == "connected");
     let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
+    // `(b, a, ..)`: the caller binds `(_b, a, ..)`, and bindings drop last-declared first, so a (the
+    // one that knows b) drops first and b after it, as in the old single test.
+    Some((b, a, delay, t))
+}
 
+/// R2: a machine that always answers, but after hc's ~3 s wait, is listed
+/// by hc as connected with no terminals; everything that looks a terminal
+/// up by name says so (exit 1), never `[]`, and by id it still works. This
+/// is the fast part: answering within the wait, b lists, and a
+/// machine-qualified id names b without `--host`. Past the wait, each
+/// `bgr` call takes 5 to 25 s, so those parts are in the slow set
+/// (`slow::a_machine_too_slow_to_be_listed_is_said_so` and the two after
+/// it), except a parent's wait, next.
+#[test]
+fn a_machine_that_answers_within_hcs_wait_is_listed() {
+    let hc = need_hc!();
+    let Some((_b, a, delay, t)) = slow_machine("slowok", hc) else { return };
+    // 1 s a round trip: within hc's wait.
+    std::fs::write(&delay, "0.5").unwrap();
+    assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
+    std::fs::write(&delay, "0").unwrap();
+    let out = a.run(&["--host", "b", "mail", "send", &t, "by id", "--via", "inbox"]);
+    assert!(out.status.success(), "{}", err(&out));
+    // `b/t1` names b without --host too (N-g).
+    let sent = serde_json::from_str::<Value>(&a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"])).unwrap();
+    // A machine-qualified id is an id, not a typed name: the address is the bare id, as on main.
+    assert_eq!(sent[0]["address"], t.rsplit('/').next().unwrap(), "{sent:#}");
+    assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(2));
+}
+
+/// R2: a local parent, done by its hook, whose worker is on a machine too
+/// slow to be listed (3.5 s a round trip), isn't taken as done: its worker
+/// there can't be seen.
+#[test]
+fn a_parent_whose_worker_is_on_a_machine_too_slow_to_be_listed_is_not_done() {
+    let hc = need_hc!();
+    let Some((_b, a, delay, _t)) = slow_machine("slowpar", hc) else { return };
     // A local parent, done by its hook, whose worker on b works.
     let orch = a.spawn(&["--name", "orch", "--", &tool_str("cat")]);
     let spawned = ok(a.run_as(&orch, &["--host", "b", "spawn", "--name", "w", "--", &tool_str("cat")]), &["spawn w"]);
@@ -1326,40 +1456,67 @@ fn a_machine_too_slow_to_be_listed_is_said_so() {
     a.bgr(&["--host", "b", "status", "working", "--on", &w]);
     a.bgr(&["status", "done", "--on", "orch"]);
     assert_eq!(a.attention("orch")["state"], "waiting", "{:#}", a.attention("orch"));
-
-    // 1 s a round trip: within hc's wait.
-    std::fs::write(&delay, "0.5").unwrap();
-    assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
-
-    // 3.5 s a round trip: past it (and within bgr's 5 s probe).
     std::fs::write(&delay, "1.75").unwrap();
-    for args in [&["--host", "b", "list"][..], &["--host", "b", "read", "rb"], &["--host", "b", "mail", "send", "rb", "hi", "--via", "inbox"]] {
-        let out = a.run(args);
-        let e = err(&out);
-        assert_eq!(out.status.code(), Some(1), "{args:?}: {e} {}", String::from_utf8_lossy(&out.stdout));
-        assert!(out.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
-        assert!(e.contains("b answered too slowly to be listed") && e.contains("--host b read t1"), "{args:?}: {e}");
-        assert_eq!(e.trim().lines().count(), 1, "{e}");
-    }
-    // By id: works, and a wait says why it can't tell.
-    let out = a.run(&["--host", "b", "mail", "send", &t, "by id", "--via", "inbox"]);
-    assert!(out.status.success(), "{}", err(&out));
-    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["delivery"], "inbox");
-    let out = a.run(&["--host", "b", "wait", &t, "--until", "idle", "--timeout", "1"]);
-    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
-    assert!(err(&out).contains("b answered too slowly to be listed"), "{}", err(&out));
-    // Its local parent isn't taken as done: its worker there can't be seen.
     let out = a.run(&["wait", "orch", "--until", "done", "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(1), "{} {}", err(&out), String::from_utf8_lossy(&out.stdout));
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
     let e = err(&out);
     assert!(e.contains(&format!("b answered too slowly to be listed, so a child of {orch} there can't be seen; {orch} itself is done")), "{e}");
     std::fs::write(&delay, "0").unwrap();
-    // `b/t1` names b without --host too (N-g).
-    let sent = serde_json::from_str::<Value>(&a.bgr(&["mail", "send", &t, "no host", "--via", "inbox"])).unwrap();
-    // A machine-qualified id is an id, not a typed name: the address is the bare id, as on main.
-    assert_eq!(sent[0]["address"], t.rsplit('/').next().unwrap(), "{sent:#}");
-    assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(2));
+}
+
+/// The slow set: `#[ignore = "slow: …"]` in a module named `slow`
+/// (docs/testing.md, "Speed"; `just slow` runs them).
+mod slow {
+    use super::*;
+
+    /// R2, by name: on a machine too slow to be listed (3.5 s a round trip,
+    /// past hc's wait and within bgr's 5 s probe), `--host b list`, `read`
+    /// and `mail send` by name each say so in one line, exit 1.
+    #[test]
+    #[ignore = "slow: about 28 s, three calls that each wait out hc's 3 s listing wait and a 2 s probe on a 3.5 s line"]
+    fn a_machine_too_slow_to_be_listed_is_said_so() {
+        let hc = need_hc!();
+        let Some((_b, a, delay, _t)) = slow_machine("slow", hc) else { return };
+        std::fs::write(&delay, "1.75").unwrap();
+        for args in [&["--host", "b", "list"][..], &["--host", "b", "read", "rb"], &["--host", "b", "mail", "send", "rb", "hi", "--via", "inbox"]] {
+            let out = a.run(args);
+            let e = err(&out);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {e} {}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+            assert!(e.contains("b answered too slowly to be listed") && e.contains("--host b read t1"), "{args:?}: {e}");
+            assert_eq!(e.trim().lines().count(), 1, "{e}");
+        }
+        std::fs::write(&delay, "0").unwrap();
+    }
+
+    /// R2, by id: on a machine too slow to be listed, mail by id works.
+    #[test]
+    #[ignore = "slow: about 29 s, one send by id takes 24 s on a 3.5 s line (hc's listing wait, the probe, then reads and a write)"]
+    fn mail_by_id_to_a_machine_too_slow_to_be_listed_works() {
+        let hc = need_hc!();
+        let Some((_b, a, delay, t)) = slow_machine("slowid", hc) else { return };
+        std::fs::write(&delay, "1.75").unwrap();
+        let out = a.run(&["--host", "b", "mail", "send", &t, "by id", "--via", "inbox"]);
+        assert!(out.status.success(), "{}", err(&out));
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()[0]["delivery"], "inbox");
+        std::fs::write(&delay, "0").unwrap();
+        assert_eq!(a.json(&["--host", "b", "mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(1));
+    }
+
+    /// R2, by id: a wait on a terminal of a machine too slow to be listed
+    /// says why it can't tell.
+    #[test]
+    #[ignore = "slow: about 26 s, one `wait --timeout 1` takes 21 s on a 3.5 s line (its reads come before the timeout)"]
+    fn a_wait_on_a_machine_too_slow_to_be_listed_says_why() {
+        let hc = need_hc!();
+        let Some((_b, a, delay, t)) = slow_machine("slowwait", hc) else { return };
+        std::fs::write(&delay, "1.75").unwrap();
+        let out = a.run(&["--host", "b", "wait", &t, "--until", "idle", "--timeout", "1"]);
+        assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+        assert!(err(&out).contains("b answered too slowly to be listed"), "{}", err(&out));
+        std::fs::write(&delay, "0").unwrap();
+    }
 }
 
 /// B3: mail is held on the record read again just before typing, not only
@@ -1446,11 +1603,11 @@ fn a_hook_does_not_wait_for_a_silent_machine() {
     let (stdout, stderr, took) = hook(&a, &t, &post);
     eprintln!("PostToolUse: {warm:?} with b up, {took:?} with b frozen");
     assert!(stdout.contains("while b sleeps"), "{stdout} {stderr}");
-    assert!(took < Duration::from_secs(1), "the hook took {took:?} with b frozen: {stderr}");
+    assert!(took < budget_below(Duration::from_secs(1), HOOK_BUDGET), "the hook took {took:?} with b frozen: {stderr}");
     assert_eq!(a.json(&["mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(0));
     let started = Instant::now();
     a.bgr_as(&t, &["status", "done", "-m", "ok"]);
-    assert!(started.elapsed() < Duration::from_secs(1), "bgr status took {:?}", started.elapsed());
+    assert!(started.elapsed() < budget_below(Duration::from_secs(1), CTX_WAIT), "bgr status took {:?}", started.elapsed());
     b.thaw();
 }
 
@@ -1495,7 +1652,7 @@ fn a_hook_does_not_start_a_stopped_core() {
     let (_, stderr, took) = hook(&c, &t, &json!({"hook_event_name": "SessionEnd", "reason": "other"}));
     std::thread::sleep(Duration::from_millis(500));
     assert!(std::os::unix::net::UnixStream::connect(&sock).is_err(), "the hook started the core ({stderr})");
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(took < budget_below(Duration::from_secs(1), HOOK_BUDGET), "{took:?}");
 }
 
 /// A worker (spawned from another terminal) is told to act on Battleground
@@ -1565,7 +1722,7 @@ fn untrusted_strings_and_a_missing_core() {
     assert_eq!(out.status.code(), Some(1));
     let e = err(&out);
     assert!(e.contains("herdr-core isn't installed") && e.trim().lines().count() == 1, "{e}");
-    assert!(started.elapsed() < Duration::from_secs(5), "fast: {:?}", started.elapsed());
+    assert!(started.elapsed() < budget_below(Duration::from_secs(5), CTX_WAIT), "fast: {:?}", started.elapsed());
 }
 
 #[test]
@@ -1573,26 +1730,34 @@ fn step_in_opens_a_terminal_from_the_spawn_spec() {
     use battleground_source::fake::{FakeFleet, FakeState, demo_model};
     let hc = need_hc!();
     let c = Core::new("stepin", hc);
-    let fake = FakeFleet::serve("127.0.0.1:0", FakeState::new(demo_model())).unwrap();
+    let state = FakeState::new(demo_model());
+    let fake = FakeFleet::serve("127.0.0.1:0", state.clone()).unwrap();
     let cfg = c.dir.join("config/battleground/config.kdl");
     let mut text = std::fs::read_to_string(&cfg).unwrap();
     text.push_str(&format!("source \"portal\" url=\"{}\"\n", fake.url()));
     std::fs::write(&cfg, text).unwrap();
-    // The spec names the agent's interactive launcher; here, a stand-in on PATH.
-    c.script("agent-portal-review-database-interactive", "echo \"stepped in $*\"; exec cat");
+    // The spec names the agent's interactive launcher. The fake sends a stand-in's absolute path
+    // in this test's temp dir instead (scan bug 29): a bare name would be looked up on the
+    // terminal's PATH, and on a computer that has the real launcher it would start a real agent.
+    // The stand-in leaves a marker file before it prints.
+    let marker = c.dir.join("stepped-in");
+    let launcher = c.script("step-in-stand-in", &format!("echo ran > '{}'; echo \"stepped in $*\"; exec cat", marker.display()));
+    let launcher = launcher.to_str().unwrap();
+    state.set_step_in_program(launcher);
     // The spec's host isn't a machine of this core: not opened, the argv shown.
     let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
     assert_eq!(out.status.code(), Some(1));
     let e = err(&out);
-    assert!(e.contains("isn't one of hc's machines") && e.contains("agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829") && e.contains("--allow-local"), "{e}");
+    assert!(e.contains("isn't one of hc's machines") && e.contains(&format!("{launcher} --resume 5e55b2c3d4e5f6071829")) && e.contains("--allow-local"), "{e}");
     // Asked for: here, and said.
     let out = c.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open", "--allow-local"]);
     let e = err(&out);
-    assert!(e.contains("on this computer") && e.contains("opening on this computer: agent-portal-review-database-interactive"), "{e}");
+    assert!(e.contains("on this computer") && e.contains(&format!("opening on this computer: {launcher}")), "{e}");
     let v: Value = serde_json::from_str(&ok(out, &["action"])).unwrap();
     let id = v["id"].as_str().unwrap().to_string();
     assert_eq!(v["node"], "portal:run/b2c3d4e5f6071829");
     wait_for("the launcher's output", || c.bgr(&["read", &id]).contains("stepped in --resume 5e55b2c3d4e5f6071829"));
+    assert!(marker.exists(), "the stand-in did not run");
     let t = c.info(&id);
     assert_eq!(t["role"], "step-in");
     c.bgr(&["kill", &id]);

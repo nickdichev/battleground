@@ -51,6 +51,10 @@ pub enum Cmd {
     AddWidget,
     /// Ask for the focused widget's filter (the current one filled in).
     AskWidgetFilter,
+    /// The focused widget's pins taken out (or those of the widget the focused item is in).
+    ResetWidgetLayout,
+    /// The focused item's pin taken out: back to its slot.
+    UnpinItem,
     /// The filter typed for a widget (only from that ask line).
     FilterWidget,
     Settings,
@@ -110,6 +114,8 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::GoToWidget, "Go to widget (a source's agent or fleet)", "", Some("Widget name")),
     e(Cmd::AddWidget, "Add widget to this canvas…", "", None),
     e(Cmd::AskWidgetFilter, "Filter focused widget", "", None),
+    e(Cmd::ResetWidgetLayout, "Reset focused widget's layout (unpin its items)", "", None),
+    e(Cmd::UnpinItem, "Put focused item back in its widget slot", "", None),
     e(Cmd::Settings, "Settings: sources, the fleet HUD and appearance", "⌘,", None),
     e(Cmd::ColorScheme, "Color scheme…", "", None),
     e(Cmd::AskAgent, "Ask agent…", "", None),
@@ -595,6 +601,14 @@ impl CanvasView {
             Cmd::AskWidgetFilter => match focused {
                 Some(id) => self.ask_widget_filter(id),
                 None => self.status = "Focus a widget (its header) or something in one first".into(),
+            },
+            Cmd::ResetWidgetLayout => match focused {
+                Some(id) => self.reset_widget_layout(id),
+                None => self.status = "Focus a widget (its header) or something in one first".into(),
+            },
+            Cmd::UnpinItem => match focused {
+                Some(id) => self.unpin_item(id),
+                None => self.status = "Focus something pinned in a widget first".into(),
             },
             Cmd::Settings => self.toggle_settings(),
             Cmd::ColorScheme => {

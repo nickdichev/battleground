@@ -1,8 +1,9 @@
 # Plan: widgets as containers
 
 Checked against `main` at `089aad9`. **Status: proposed, waiting for the
-owner's approval.** Nothing here has been started. The design and its
-reasons are in
+owner's approval.** Steps 1 (the frame is the node), 2 (`items` in the
+state crate) and 3 (pins in the app) are built; step 4 has not been
+started. The design and its reasons are in
 [design/sources.md, "Widgets as containers"](../design/sources.md#widgets-as-containers);
 this is the order of work.
 
@@ -31,10 +32,10 @@ that item keeps its place.
 | A pin whose thing is not listed | Kept, not drawn |
 | Runs | Never saved, as now |
 
-## Decisions still open
+## Decisions that were open
 
-Each has a proposal. The step that needs it is named; the owner can
-answer any time before that step starts.
+The owner answered the first three as proposed (2027-01-02), and step 3
+built them so. The last is still open.
 
 | Question | Proposal | Needed by |
 |---|---|---|
@@ -59,7 +60,7 @@ answer any time before that step starts.
 
 Each step is one pull request from its own worktree, in this order.
 
-### 1. The frame is the node
+### 1. The frame is the node (built)
 
 No format change. No behavior the documents can see.
 
@@ -69,7 +70,9 @@ No format change. No behavior the documents can see.
   `Grip`. `node_at` does not hit a widget's body, so a click there pans,
   starts the wand or starts a lasso, as it does today.
 - `Drag::Resize` on a widget reflows it while dragging (what
-  `resize_widget_to` does) and `save_layout` writes `Extent` on mouse-up.
+  `resize_widget_to` does) and mouse-up writes `Extent` (`save_widget_size`),
+  only if the corner moved. The size asked for lives in the drag
+  (`Resize { asked }`), not in `Node::user_sized`.
   `Drag::WidgetResize`, `widget_grip_at`, `save_widget_extent` and
   `fleet.resizing` are deleted.
 - `select_in_lasso` and the wand test a widget by its strip, not its
@@ -80,12 +83,14 @@ No format change. No behavior the documents can see.
 - Anything that reads a widget node's height as `LABEL_H` (the sidebar,
   ⌘K "Go to widget", `free_widget_spot`, the camera flight) is checked.
 
-Tests: unit tests for the strip-or-frame rule as a pure function. Scene
-`widgets` updated: two widgets arranged in a row do not overlap; a
-workspace with a widget dropped in grows to the frame; a resize from the
-corner keeps the selection.
+Tests: unit tests for the strip-or-frame rule as a pure function. Harness
+tests (`src/canvas/tests/widgets.rs`): two widgets arranged in a row or a
+column do not overlap; a workspace with a widget dropped in grows to the
+frame; a resize from the corner keeps the selection; a click on the
+corner writes nothing; a resize dropped midway leaves the next move a
+move; a node drawn over the corner wins the click.
 
-### 2. `items` in the state crate
+### 2. `items` in the state crate (built)
 
 After nothing; can run beside step 1.
 
@@ -102,9 +107,17 @@ Tests: unit tests beside the other layout changes (twice-applied, the
 cap, a malformed pin, fields of a newer client kept). In
 `crates/state/tests/local.rs`: a pin survives `place` to another region.
 
-### 3. Pins in the app
+### 3. Pins in the app (built)
 
-After 1 and 2.
+After 1 and 2. Built as below, with one change: the gestures are proved
+by harness tests (`src/canvas/tests/pins.rs`), not a `widget-pins`
+scene. The harness pins an agent, a decision and a deploy card, opens
+the canvas again from documents holding those pins, drags the widget,
+lassoes three items and arranges them in a row, and resets; the round
+trip of the pins through a real core is already `crates/state/tests/local.rs`.
+`drop_rule` takes where the item landed as `Landed` (inside its frame,
+on another widget of its source, elsewhere) rather than a bool, so an
+item dropped on a sibling widget goes back to its slot.
 
 - One pure function decides a drop, with the table from the design note
   as its unit tests:

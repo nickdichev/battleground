@@ -349,7 +349,7 @@ impl CanvasView {
                 out.extend(self.nodes.get(*index).map(|n| n.id));
                 out.extend(followers.iter().map(|f| f.0));
             }
-            Some(Drag::Resize { index }) => out.extend(self.nodes.get(*index).map(|n| n.id)),
+            Some(Drag::Resize { index, .. }) => out.extend(self.nodes.get(*index).map(|n| n.id)),
             Some(Drag::Group { nodes, .. } | Drag::Region { nodes, .. }) => out.extend(nodes.iter().copied()),
             _ => {}
         }
@@ -928,8 +928,21 @@ impl CanvasView {
         self.status = line;
         self.stop_quitting();
         match node.and_then(|id| self.node_index(id)) {
-            Some(i) => self.nodes[i].hold_until = None,
-            None => self.release_holds(),
+            Some(i) => {
+                self.nodes[i].hold_until = None;
+                // A widget's: what was written to it (its frame, filter,
+                // pins) is no longer shown over the documents.
+                if let Some(w) = self.widget_of_node(self.nodes[i].id).map(|w| w.addr.clone()) {
+                    self.fleet.cfg_pending.remove(&battleground_state::NodeRef::source(w.source.as_str(), w.path.as_str()));
+                    for n in self.nodes.iter_mut().filter(|n| n.in_widget.as_ref() == Some(&w)) {
+                        n.hold_until = None;
+                    }
+                }
+            }
+            None => {
+                self.release_holds();
+                self.fleet.cfg_pending.clear();
+            }
         }
         self.canvas_dirty = true;
     }

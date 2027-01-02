@@ -5,10 +5,20 @@ edition.workspace = true
 publish.workspace = true
 description = "Sources: programs that own a namespace of nodes (the agent console's Fleet feed), over Phoenix v2 frames"
 
+[features]
+# The fake source server (`fake`, `fakedesk`, `fakedeploys`), the recorder and
+# replayer (`recording`) and `bg-fake-source`: for tests, demos and screenshot
+# scenes. Off by default, so a shipped `bgr` and the app leave them out; a
+# crate that needs them turns it on in its own manifest (dev-dependencies, or
+# the app's `screenshot` feature).
+fake = []
+
 [[bin]]
-# A fake Fleet Channel source (websocket or stdio), for demos and tests.
-name = "bg-fake-fleet"
-path = "src/bin/fake_fleet.rs"
+# A fake source (Fleet, desk or deploys; websocket or stdio), a recording
+# replayed, or a recorder: for demos and tests. Built only with `fake`.
+name = "bg-fake-source"
+path = "src/bin/fake_source.rs"
+required-features = ["fake"]
 
 [dependencies]
 # Source entries and name rules.
@@ -30,6 +40,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
+# Itself with `fake`: its integration tests and unit tests use the fake server.
+battleground-source = { workspace = true, features = ["fake"] }
 proptest.workspace = true
 # Certificates for the TLS tests (a CA of the test's own, never the system's).
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

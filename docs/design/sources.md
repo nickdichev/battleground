@@ -359,9 +359,10 @@ runs don't raise new attention while it is down.
 ## Widgets
 
 **Built** (2026-12-31; code in `src/canvas/widgets.rs` and `wfilter.rs`).
-This replaces "one block per source". A proposal to change how widgets
-and their items move is in
-[Widgets as containers](#widgets-as-containers).
+This replaces "one block per source". Steps 1 to 3 of
+[Widgets as containers](#widgets-as-containers), the proposal that makes
+a widget and its items move like the rest of the canvas, are built and
+described here; step 4 is not.
 
 - **A widget is an entry** `s/<source>/widget/<id>` (8 of `[a-z0-9]`) in
   a region document on this computer's core. The older `s/<source>/fleet`
@@ -373,6 +374,17 @@ and their items move is in
   and `filter` (≤ 200 chars), next to the usual `x`/`y`. `place` copies
   them, so they survive a move. `LayoutChange::Extent` and
   `LayoutChange::Filter` write them.
+- **The widget's node is its whole frame** (2027-01-01, step 1 of
+  [Widgets as containers](#widgets-as-containers)). It behaves like a
+  workspace: its header strip is what you grab, ⇧-click, lasso and wand;
+  its body is canvas (a click there pans, starts the wand or a lasso; a
+  lasso inside takes the items, not the widget); its corner is
+  `Zone::Grip`, resized by `Drag::Resize` like a terminal or a card, the
+  contents reflowing as it goes, and `save_layout` writes `Extent` on
+  mouse-up (the height as asked, so the frame shrinks back with its
+  contents). So arrange, selection bounds, workspace fitting and ⌘K "Go
+  to widget" all see the frame. Clicking the strip brings the widget's
+  items to the front with it. The rule is `widgets::part_at`.
 - **Reflow:** the width is the user's (drag the corner). What is inside is
   laid out again to fit: fleet clusters take as many columns as fit and
   wrap, desk cards fill columns, and deployments wrap under one another
@@ -391,88 +403,119 @@ and their items move is in
     target's row rather than the targets
 - **Items are nodes per widget**, placed from the widget's corner each
   frame (`Node::in_widget`), so a thing in two widgets has two nodes. ⌘J
-  queues it once, preferring the node on the canvas on screen. Dragging
-  an agent out of a fleet widget places it on its own, as before. Other
-  items go back to their slot.
+  queues it once, preferring the node on the canvas on screen.
+- **An item sits in its slot until you move it** (2027-01-02, step 3 of
+  [Widgets as containers](#widgets-as-containers)). Dropped somewhere
+  else inside its widget's frame, an agent, a decision or a deploy card
+  (a target's or a deployment's) is **pinned** there: `LayoutChange::ItemAt`
+  on the widget's entry, keyed by its path, an offset from the widget's
+  corner (an agent: its middle). A pinned item leaves the flow and the
+  rest close the gap (the flow does not route around pins, so a pin may
+  sit over a slot); a pinned agent is left out of its cluster's box; the
+  frame is never shorter than the flow and every pin drawn, and a
+  narrower frame draws its pins inside it (the saved offset is kept). A
+  pin whose thing is not listed (filtered out, gone, the source down) is
+  kept and not drawn. What a drop writes is one pure function,
+  `widgets::drop_rule` (the table in
+  [What `fleet_save` does](#what-fleet_save-does)): an agent dragged out
+  of its frame is placed on its own, as before (and its pin, if any, taken
+  out); a decision or a deploy card dragged out goes back to its slot, and
+  the status line says so (until step 4); dropped on another widget of
+  its source, any item goes back. A click is not a drop. Runs are never
+  pinned or saved.
+- **A group follows the same rule, node by node.** An item whose widget is
+  selected too (or is in a selected workspace) rides with it: the
+  selection's movers and an arrangement leave it out (`riding_items`).
+  Arranging items (grid, row, column) pins each where it lands, one write
+  of several `ItemAt` per widget (`save_layouts` gathers them), as does
+  dropping several at once. A pin is shown at once (`cfg_pending`) and
+  held (`hold_until`) until its write lands; a first pin saves a
+  stand-in widget, as a first move, resize or filter does; a refused
+  write lets the documents win.
+- **⋯ → Reset layout** on a widget (shown when it keeps a pin) clears its
+  pins (`ItemsCleared`); **⋯ → Back to its slot** on a pinned item clears
+  that one (`ItemAt` with no place). ⌘K has both for the focused widget
+  or item: "Reset focused widget's layout" and "Put focused item back in
+  its widget slot".
 - **Sidebar WIDGETS** lists only the widgets (and loose agents) on the
   canvas on screen, with how many things each one shows and how many need
   you. Right-click a row, or use its ⋯, for the widget's menu. ⌘K → "Go to
   widget" still searches every canvas.
 - **Verbs:** ⌘K → "Add widget to this canvas…" (a list: the source, then a filter), and
   ⌘K → "Filter focused widget". On the header's ⋯: Filter…, Add another
-  here, Move to project, Remove widget. A source keeps at least one widget:
+  here, Reset layout (with pins), Move to project, Remove widget. A source keeps at least one widget:
   turn the source off in Settings to hide it everywhere. Settings → "Add
   to this canvas" also adds one.
 
 ## Widgets as containers
 
-**Proposed** (2027-01-01). **Built so far:** step 2 of
-[the plan](../plans/widget-containers.md), the `items` pins in the state
-crate (`Entry::items`, `LayoutChange::ItemAt` and `ItemsCleared`,
-`Layout::items`; see [state-layer.md](../architecture/state-layer.md)).
-Nothing else here is built: the app does not read or write pins yet. The owner's complaint:
-everything in a widget feels outside the node, pane and terminal system.
-It can't be grabbed, lassoed or reorganized like the rest of the canvas.
+**Proposed** (2027-01-01). **Built so far:** steps 1 to 3 of
+[the plan](../plans/widget-containers.md), all described in
+[Widgets](#widgets): step 1, the frame is the node; step 2, the `items`
+pins in the state crate (`Entry::items`, `LayoutChange::ItemAt` and
+`ItemsCleared`, `Layout::items`; see
+[state-layer.md](../architecture/state-layer.md)); step 3, pins in the
+app (`drop_rule`, the flows, the group rule, the two menu verbs). **Not
+built:** step 4, decisions and deploy targets placed on their own outside
+a widget (decision 4). The owner's complaint: everything in a widget
+feels outside the node, pane and terminal system. It can't be grabbed,
+lassoed or reorganized like the rest of the canvas.
 
-### What is wrong today
+### What was wrong
 
-- **A widget's node is only its header strip** (`frame.width × LABEL_H`).
-  The frame is `Inst.size`, a table of its own that arrange, selection
-  bounds and workspace fitting never read. So an arranged widget overlaps
-  its neighbours, and a workspace grows to hold the strip, not the frame.
-- **Resize is a second mechanism**: `widget_grip_at` and
-  `Drag::WidgetResize`, tried only when the click hit no node, and it
-  clears the selection. Terminals and cards use `Zone::Grip` and
-  `Drag::Resize`.
-- **Items can't keep a position.** `size_fleet_nodes` puts each one back
-  at `header + slot` every frame; only a drag in progress holds it away.
-- **A drop has rules per kind**, all inside `fleet_save`: a dragged agent
-  is detached and placed on its own, a decision or a deploy card snaps
-  back without a word, a run is never saved. A lasso does select items,
-  but dragging that selection then detaches the agents one at a time and
-  leaves the rest where they were.
+- ~~A widget's node is only its header strip; resize is a second
+  mechanism.~~ Fixed by step 1: the node is the frame, the corner is
+  `Drag::Resize` (see Widgets).
+- ~~Items can't keep a position.~~ Fixed by step 3: an item dropped inside
+  its frame is pinned there.
+- ~~A drop has rules per kind, all inside `fleet_save`.~~ Fixed by step 3:
+  one pure function, `drop_rule`, decides; `fleet_save` makes the write it
+  names. ~~Dragging a lasso's selection detaches the agents one at a time
+  and leaves the rest where they were.~~ Each item follows the same rule,
+  and an item whose widget moves too rides with it.
 
 ### Decisions
 
-1. **The widget's node is its frame.** `Node::size` is the whole frame;
+1. **Built (step 1).** **The widget's node is its frame.** `Node::size` is the whole frame;
    `Inst.size`, `widget_rect`'s second table, `widget_grip_at`,
    `Drag::WidgetResize` and `fleet.resizing` go. The corner is
    `Zone::Grip`, the drag is `Drag::Resize`, and the save is
    `save_layout` writing `LayoutChange::Extent`. The content still
    reflows to the width, and the height still never drops below what the
    flow needs.
-2. **A widget behaves like a workspace, not like a card.** Its header
+2. **Built (steps 1 and 3).** **A widget behaves like a workspace, not like a card.** Its header
    strip is what you grab, ⇧-click and lasso to select it. Its body is
    canvas: a click there pans or starts the wand, and a lasso inside it
    takes the items, not the widget. This is the rule workspaces have
    (`select_in_lasso`, `region_handle_at`), so `node_at` skips a
-   widget's body. A selected or dragged widget carries its items, as it
-   does now: their places are offsets from its corner.
-3. **An item is automatic until you move it.** The widget's flow
+   widget's body. A selected or dragged widget carries its items, pinned
+   or not: their places are offsets from its corner.
+3. **Built (step 3).** **An item is automatic until you move it.** The widget's flow
    (`lay_fleet`, `lay_desk`, `lay_deploys`) proposes a slot. Dropping an
    item somewhere else **inside the frame pins it there**, for every
    kind. The pin is an offset from the widget's corner (an agent: its
-   centre, as its own entry already is). This is `Node::auto` and
-   `auto_at`, which terminals already use, in place of "always the slot".
+   centre, as its own entry already is).
 4. **Dropped outside the frame, an item is placed on its own**, as an
    agent is today (`s/<source>/<path>` in the region it lands in), and
    the widgets of its source stop showing it. Dropped back on a widget of
-   its source, that entry is removed. Step 4 extends this from agents to
-   decisions and deploy targets; until then those two go back to their
-   slot, and the status line says so.
-5. **A group follows the same rule, node by node**, with one exception:
+   its source, that entry is removed. **Built for agents** (as before,
+   and a pinned agent's pin is taken out); step 4, not built, extends it
+   to decisions and deploy targets. Until then those go back to their
+   slot, and the status line says so (`Why::NotLooseYet`).
+5. **Built (step 3).** **A group follows the same rule, node by node**, with one exception:
    an item whose widget is moving too is carried, not dropped.
-   `selection_movers` leaves such items out. Arranging a selection of
-   items (grid, row, column) pins each where it lands, in one write.
-6. **⋯ → Reset layout** on a widget clears its pins. ⋯ → "Back to its
+   `selection_movers` (and an arrangement's targets) leave such items
+   out. Arranging a selection of items (grid, row, column) pins each
+   where it lands, in one write per widget.
+6. **Built (step 3).** **⋯ → Reset layout** on a widget clears its pins. ⋯ → "Back to its
    slot" on a pinned item clears one.
-7. **Runs stay unsaved**, a thing in two widgets stays two nodes, and the
+7. **Built (step 3).** **Runs stay unsaved**, a thing in two widgets stays two nodes, and the
    filter, the stand-in on the Inbox and ⌘J do not change. A first pin
    saves a stand-in, as a first move, resize or filter does.
 
 ### The document change
 
-A widget's entry gains `items`, an object keyed by the item's path in
+**Built (step 2).** A widget's entry gains `items`, an object keyed by the item's path in
 its source:
 
 ```json
@@ -497,44 +540,66 @@ its source:
 - This is a wire format. It lives only in this computer's documents, as
   every source entry does.
 
-### What `fleet_save` becomes
+### What `fleet_save` does
+
+**Built (step 3)** but for the row marked step 4. `widgets::drop_rule(what,
+in_widget, landed, loose, widget_moving)` decides, with this table as its
+unit tests; `fleet_save` makes the one write it names. Where an item
+landed is its middle: inside its own widget's frame, on another widget of
+its source, or elsewhere (`Landed`; for a loose item, "its frame" is any
+widget of its source).
 
 | Dropped | Where | Write |
 |---|---|---|
-| A widget | anywhere | its entry's place (as now) |
+| A widget | anywhere | its entry's place (as before) |
 | An item in a widget | inside its frame | `ItemAt` on the widget's entry |
-| An item in a widget | outside it | its own entry; `ItemAt(None)` on the widget's |
+| An agent in a widget | outside it | its own entry; `ItemAt(None)` on the widget's, if it was pinned |
+| A decision or deploy card in a widget | outside it | nothing: back to its slot, said on the status line (**step 4**: its own entry) |
+| An item in a widget | on another widget of its source | nothing: back to its slot |
 | A loose item | on a widget of its source | its entry removed |
-| A loose item | elsewhere | its entry's place (as now) |
+| A loose item | elsewhere | its entry's place (as before) |
 | An item whose widget moved with it | — | nothing |
 | A run | anywhere | nothing |
 
+An item that did not move (a click) writes nothing.
+
 ### Order of work
 
-1. **The frame is the node.** No format change. Updates the `widgets`
-   scene. This alone fixes arrange, bounds, workspace fitting and resize.
-2. **`items` in `crates/state`**: the two operations, `Entry::parse`,
-   unit tests in `ops.rs`.
-3. **Pins in the app**: the table above for agents, decisions and deploy
-   cards inside a frame; the two menu verbs; the group rule. A new scene,
-   `widget-pins`.
-4. **Loose decisions and deploy targets** (decision 4). Separate, because
-   the app must learn to draw them outside a widget.
+1. **The frame is the node.** Built. No format change. Updates the
+   `widgets` scene. This alone fixes arrange, bounds, workspace fitting
+   and resize.
+2. **`items` in `crates/state`**: built. The two operations,
+   `Entry::parse`, unit tests in `ops.rs`.
+3. **Pins in the app**: built. The table above for agents, decisions and
+   deploy cards inside a frame; the two menu verbs; the group rule.
+   Proved by harness tests (`src/canvas/tests/pins.rs`) rather than the
+   `widget-pins` scene the plan named: the harness pins all three kinds,
+   rebuilds from documents holding the pins, drags the widget, lassoes
+   and arranges, and resets. The round trip through a real core is
+   `crates/state/tests/local.rs`.
+4. **Loose decisions and deploy targets** (decision 4). Not built.
+   Separate, because the app must learn to draw them outside a widget.
 
-### Not decided, and risks
+### Decided, and risks
+
+The owner answered the open questions as proposed (2027-01-02); step 3
+built them so:
 
 - **The flow does not avoid pins.** A pinned item leaves the flow, so the
   others close the gap, and a pin can sit on top of a slot. Making the
-  flow route around pins is possible later; it is not needed for step 3.
-- **Pins and the frame's height.** Proposed: the frame also never drops
-  below its lowest pin, so a pin can't end up outside the frame it
-  belongs to. A narrower frame clamps pins to its width when drawn (the
+  flow route around pins is possible later.
+- **Pins and the frame's height.** The frame never drops below the flow
+  and every pin drawn, so a pin can't end up outside the frame it belongs
+  to. A narrower frame draws pins inside its width (`pin_drawn`; the
   saved offset is kept).
 - **Fleet cluster boxes** are drawn around where agents are
-  (`layout_fleet_boxes`), so one pinned agent stretches its cluster's
-  box. Proposed: a pinned agent is left out of its cluster's box.
-- **Draw order.** Clicking a widget's header brings its node to the
-  front; its items must come with it, or they are drawn under the frame.
+  (`layout_fleet_boxes`). A pinned agent is left out of its cluster's box
+  (and its counts).
+- **Draw order.** Built in step 1: clicking a widget's header brings its
+  items to the front with it.
+- **An arrangement that reaches past the frame** follows the drop rule
+  for each item: one whose middle lands outside is placed on its own (an
+  agent) or goes back (the rest). The frame does not widen for pins.
 - **The smaller option, not taken:** items always flow and only step 1
   is done. It fixes the widget as a box but not "reorganize them".
 
@@ -673,7 +738,7 @@ nodes), which is the beads card idea of the Plugin System note.
 - `crates/source`: records, addresses, the frame codec, the client engine
   (websocket and command), a `Source` trait with the client and an
   in-memory `StaticSource` (tests, the screenshot scene), and
-  `bg-fake-fleet`, a fake console (websocket or stdio) that answers as the
+  `bg-fake-source`, a fake console (websocket or stdio) that answers as the
   protocol says and can play runs in a loop.
 - `bgr source list`, `bgr read|wait|send` on source nodes, `bgr action`
   (with `--open`), config `source` entries, `bgr guide` lines. `bgr send` to
@@ -702,9 +767,9 @@ field, which hc reports as `Change::View`).
 
 ```sh
 # A fake console on :4000 that plays runs (token "tok"):
-devenv shell -- cargo run -p battleground-source --bin bg-fake-fleet -- --token tok --play
+devenv shell -- cargo run -p battleground-source --features fake --bin bg-fake-source -- --token tok --play
 # Or the mockups' nine agents with a busy week, playing forever:
-#   ... bg-fake-fleet -- --token tok --fleet --play   (--no-history: an older console)
+#   ... bg-fake-source -- --token tok --fleet --play   (--no-history: an older console)
 # Another shell: point bgr (./target/debug/bgr) at it, or put the line in
 # ~/.config/battleground/config.kdl.
 printf 'source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"\n' > /tmp/bg-fleet.kdl

@@ -8,7 +8,10 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 
 - **Green and stable**: 349 tests passed, 0 failed, 3 ignored, in 3 min 48 s
   for `cargo test --workspace`. The five slowest binaries passed a second
-  time with near-identical times.
+  time with near-identical times. (On 2027-01-01, after items 5.8 and 5.9: 801
+  tests and 3 doctests; `just test` runs 782 and the doctests in about a
+  minute under nextest, skipping the 7 of the slow set and 12 ignored for a
+  bug or run by hand. [Speed](#speed).)
 - **Strong where the product is riskiest for agents**: `bgr` end to end, the
   mail and typing rules, machines that freeze, slow down or vanish. These
   tests use real herdr-core processes in temp directories.
@@ -26,8 +29,8 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
   only in `cargo test` / `just test`, where every one of them passes silently
   when `hc` is not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`;
   the dev shell and `just test` set `1`). Under `BG_REQUIRE_HC`, `cargo test -p battleground-cli`
-  alone also fails on a target directory without `bg-fake-fleet`; build it with
-  `cargo build -p battleground-source --bin bg-fake-fleet`, or test with `--workspace`.
+  alone also fails on a target directory without `bg-fake-source`; build it with
+  `cargo build -p battleground-source --features fake --bin bg-fake-source`, or test with `--workspace`.
 
 ## Three layers
 
@@ -49,36 +52,45 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    through 30 scripted scenes and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
-| Test binary | Tests | Time | Needs |
-|---|---|---|---|
-| `crates/testkit` unit, `tests/core.rs` | 15, 2 | 0.3 s, 0.4 s | `sh`; hc and `ps` for `core.rs` |
-| App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
-| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored | 2.5 s | nothing (gpui's test platform) |
-| `crates/cli` unit | 9 | 0.0 s | |
-| `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
-| `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
-| `crates/cli/tests/golden.rs` (item 5.2) | 19 | 75 s | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-fleet` for 1; `--help`, usage, config and hook need nothing |
-| `crates/config` unit | 17 | 0.1 s | |
-| `crates/harness` unit | 22 | 0.0 s | |
-| `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
-| `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
-| `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
-| `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
-| `crates/source` unit | 25 | 0.0 s | |
-| `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
-| `crates/state` unit | 55 | 0.0 s | |
-| `crates/state/tests/local.rs` | 17 | 15.7 s | hc |
-| `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
-| `crates/state/tests/frozen.rs` | 4 | 41.7 s | hc, three cores |
-| `crates/state/tests/faults.rs` (5.10) | 13 + 3 ignored (scan bugs 26, 28, 30) | 36 s (the leak check's own test waits out its 10 s) | hc; hcclient's `failpoints` feature (its dev-dependency) |
-| `crates/state/tests/scale.rs` (5.10) | 1 + 2 ignored (slow: 50, 200 terminals) | 0.7 s (the slow two about 10 s) | hc; ptys |
-| `crates/transport` unit, `tests/connect.rs` | 9, 10 | 3.4 s, 2.5 s | `/bin/sh`; hc for 1 |
+Counted and timed on 2027-01-01 (after item 5.9) with `cargo test
+--workspace`; "slowest" is the binary's slowest test under nextest. A test
+marked slow is in the [slow set](#the-slow-set).
 
-Cargo runs test binaries one after another, so the wall time is about the
-sum of each binary's slowest test. The slow ones are slow by design: they
-wait out herdr-core's own timers (its 3 s listing wait, 2 s exit grace) or
-add real delay to a line. The slowest is
-`a_machine_too_slow_to_be_listed_is_said_so` at 93 s.
+| Test binary | Tests | Time (slowest) | Needs |
+|---|---|---|---|
+| `crates/testkit` unit, `tests/core.rs` | 17, 2 | 0.3 s, 0.4 s | `sh`; hc and `ps` for `core.rs` |
+| App unit tests (`src/**`) | 168 + 3 ignored (the frame benchmark, a recording replay, scan bug 20) | 3.2 s for the binary (2.6 s) | nothing (terminals are `TerminalSession::offline`) |
+| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored (scan bug 27) | (in the same binary) | nothing (gpui's test platform) |
+| `crates/cli` unit | 17 + 1 ignored (scan bug 20) | 0.0 s | |
+| `crates/cli/tests/cli.rs` | 38 + 3 slow | 24.7 s (21.5 s) | hc; python3 for 8 (3 of them slow) |
+| `crates/cli/tests/source.rs` | 22 | 21.7 s (20.5 s) | the fake source |
+| `crates/cli/tests/golden.rs` (item 5.2) | 19 | 50.8 s (50.6 s) | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-source` for 1; `--help`, usage, config and hook need nothing |
+| `crates/config` unit | 36 | 0.2 s | |
+| `crates/harness` unit | 39 | 0.4 s | |
+| `crates/harness/tests/osc7577_hc.rs` | 4 | 14.4 s | hc, python3 |
+| `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
+| `crates/hcclient/tests/client.rs` | 17 + 1 slow | 17.6 s (16.6 s) | hc |
+| `crates/hcclient/tests/hc_facts.rs` | 21 | 6.9 s | hc |
+| `crates/source` unit | 81 | 0.1 s | |
+| `crates/source/tests/client.rs`, `tls.rs` | 29, 5 | 11.7 s, 2.0 s | the fake source; its own CA |
+| `crates/source/tests/replay.rs` (item 5.8) | 7 + 2 ignored | 1.8 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
+| `crates/state` unit | 110 + 2 ignored (scan bugs 19, 20) | 0.7 s | |
+| `crates/state/tests/local.rs` | 16 | 15.7 s | hc |
+| `crates/state/tests/remote.rs` | 4 | 3.9 s | hc, two cores |
+| `crates/state/tests/frozen.rs` | 2 + 2 slow | 9.5 s | hc, three cores |
+| `crates/state/tests/faults.rs` (5.10) | 13 + 3 ignored (scan bugs 26, 28, 30) | 35.8 s (10.7 s: the leak check's own test waits out its 10 s; the tests take turns) | hc; hcclient's `failpoints` feature (its dev-dependency) |
+| `crates/state/tests/scale.rs` (5.10) | 2 + 1 slow (10 and 50 terminals by default, 200 slow) | 0.8 s | hc; ptys |
+| `crates/transport` unit, `tests/connect.rs` | 11, 10 | 3.4 s, 2.1 s | `/bin/sh`; hc for 1 |
+| Doctests (`hcclient`, `source`, `state`) | 3 | 0.0 s | `cargo test --doc` only: nextest does not run them |
+
+`cargo test` runs test binaries one after another, so its wall time is about
+the sum of each binary's slowest test: 230 s now, 333 s before 5.9.
+nextest (`just test`) runs every test as a process of its own, 16 at a time:
+about 60 s ([Speed](#speed)). The slow ones are slow by design: they wait
+out herdr-core's own timers (its 3 s listing wait, 2 s exit grace) or add
+real delay to a line. The slowest in the default run is `golden`'s
+`a_source_that_is_down_or_refuses_its_token` at 51 s; until 5.9 it was
+`a_machine_too_slow_to_be_listed_is_said_so` at 93 s, now split.
 
 ## Running
 
@@ -88,23 +100,290 @@ isolates itself from the real core.
 | Purpose | Command |
 |---|---|
 | Fast loop, no core | `cargo test --workspace --lib --bins` (unit tests only, a few seconds) |
-| Everything, a skip failing | `just test` (`BG_REQUIRE_HC=1 cargo test --workspace`; arguments replace `--workspace`) |
+| Everything, a skip failing | `just test` (`cargo nextest run --workspace`, then `cargo test --doc --workspace`, with `BG_REQUIRE_HC=1`; arguments replace `--workspace`, and then the doctests are left out). [Speed](#speed) |
+| The slow set | `just slow` (`cargo nextest run --profile slow --run-ignored only -E 'test(/(^\|::)slow::/)'`) |
+| Benchmarks | `just bench` (`bench_frame`, then the `BG_STRESS` run; `just bench 0` skips the latter) |
 | What Nix checks | `just check` (below) |
 | One crate | `cargo test -p battleground-state` |
 | One integration file | `cargo test -p battleground-cli --test cli` |
 | One test | `cargo test -p battleground-cli --test cli mail_addressing` |
-| Everything | `cargo test --workspace` (about 4 minutes) |
-| Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
+| Everything, one binary after another | `cargo test --workspace` (about 4 minutes; 230 s measured) |
+| Ignored tests | `cargo test -p battleground-state --test faults -- --ignored` (the slow set and the tests ignored for a scan bug alike) |
 | Frame goldens | `cargo test -p battleground golden` |
+| Source recordings replayed | `cargo test -p battleground-source --test replay` |
 | `bgr` goldens | `cargo test -p battleground-cli --test golden` |
 | Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden` (frame) or `-p battleground-cli --test golden` (`bgr`), then read the `.snap` diff (or `cargo insta review`, if installed) |
-| Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
-| Scale test, slow sizes (50, 200) | `cargo test -p battleground-state --test scale -- --ignored --nocapture --test-threads=1` |
-| On a slow or loaded machine | `BG_TEST_BUDGET=3 cargo test …` (multiplies the scale and fault tests' budgets) |
+| Frame benchmark | `cargo test --release -p battleground bench_frame -- --ignored --nocapture` (or `just bench 0`) |
+| Scale test, the slow size (200) | `cargo test -p battleground-state --test scale -- --ignored --nocapture --test-threads=1` |
+| On a slow or loaded machine | `BG_TEST_BUDGET=3 just test` (multiplies every deadline and "must be fast" limit: [Speed](#speed)); with nextest's longer leash too: `BG_TEST_BUDGET=3 just test --workspace --profile slow` |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
 The usual loop: unit tests, then the one integration file for the crate you
 changed, then everything before a pull request.
+
+## Speed
+
+Plan item 5.9: nextest, a slow set, one multiplier for every time limit, and
+`just bench`. Measured on this Mac (10 cores) on 2027-01-01, herdr-core
+0.1.23, at load average 2 to 6 unless said.
+
+### nextest
+
+`just test` runs [cargo nextest](https://nexte.st) (`cargo-nextest` is in the
+dev shell, `devenv.nix`) with `.config/nextest.toml`, then the doctests with
+`cargo test --doc --workspace`, because nextest does not run doctests (three
+today, in hcclient, source and state; with arguments, `just test -p …`, the
+doctests are left out). Each test is a process of its own and the binaries
+run side by side, 16 tests at a time: most tests wait on herdr-core's
+timers, not the CPU (the run took 86 s at 10, one per core, 59 s at 16, 57 s
+at 24). `cargo test` runs the binaries one after another, so it takes about
+the sum of each binary's slowest test.
+
+- **A hung test is killed.** A test still running at 30 s is reported `SLOW`;
+  at 150 s (five periods) nextest kills it and it fails. The kit's deadline
+  for one child (120 s, `testkit::DEADLINE`) usually fires first, with what
+  the child printed. The slow profile (`--profile slow`, `just slow`) waits
+  60 s and kills at 300 s. Neither is scaled by `BG_TEST_BUDGET`: on a
+  loaded machine add `--profile slow`.
+  **A kill leaves the test's cores behind.** nextest ends the test process
+  with SIGTERM, so no `Drop` runs, and the test's herdr-core servers, the
+  `herdr-core hold` and the python relay of the joined-core tests were
+  started through launchd (parent pid 1), outside nextest's process group:
+  they keep running, and so do the `/tmp/bgt-*` directories. Ctrl-C under
+  `cargo test` has always left the same. None of it can reach the owner's
+  real core (each test's socket, state and session are under its own temp
+  dir).
+  **Find the leftovers by the test directories, not by `ps`.** List the
+  `/tmp/bgt-*` directories (a short `$TMPDIR` or `BG_TEST_TMP` moves them
+  to that directory) and, inside each, the socket
+  (`find /tmp/bgt-XXXX -name 'hc.sock'`). Do not use `ps … | grep
+  /tmp/bgt-` to find them: it matches any process whose arguments merely
+  mention that path (an agent's own terminal on the owner's real core, for
+  one), and it never lists the servers, whose command line is `herdr-core
+  --hc-launchd /tmp/hc-launchd-…/ready`, the same as the real core's.
+  **Stop each core by its socket**, for a directory no running test is
+  using (check that no `cargo`/`nextest` is running):
+
+  ```sh
+  D=/tmp/bgt-XXXXXX            # one directory you listed
+  unset HC_TERMINAL_SOCKET HC_TERMINAL_ID HC_SCOPE XDG_RUNTIME_DIR
+  for s in $(find "$D" -name hc.sock); do HC_SOCKET=$s hc server stop; done
+  rm -rf "$D"
+  ```
+
+  `HC_SOCKET` beats everything else `hc` reads, so the stop can only reach
+  the core that socket belongs to. A directory with no socket in it has no
+  core to stop: `rm -rf` it. If a `herdr-core hold --socket "$D/…"` or a
+  relay is still in `ps -axo pid,command` afterwards, read its whole command
+  line: only when it names your `$D` (and nothing else) stop that one pid by
+  number (`kill <pid>`), never by name. **Never `pkill` or `kill` by a pattern**
+  (`herdr-core`, `hold`, `python`, even `/tmp/bgt-`): a pattern cannot tell
+  a test's process from the owner's real core or a terminal of an agent
+  that mentions the path, and killing those loses work.
+- **Nothing that ran before stopped running.** Before 5.9 `cargo test
+  --workspace` ran 725 tests and 3 doctests, with 13 ignored; nextest ran the
+  same 725 with the same 13 skipped, binary for binary. Now there are 801 (745 when 5.9 was written; 5.8 and the
+  mail work added the rest): the 93 s test became five (two in the slow set)
+  and the dialog test four, so `just test` runs 782 and the 3 doctests, and
+  skips 19 (the 7 of the slow set and 12 ignored for a scan bug or run by hand). The counts per binary
+  are in the table under [Three layers](#three-layers).
+- **A skip still fails.** `just test` and `just slow` set `BG_REQUIRE_HC=1`
+  (the dev shell does too), so a test that cannot find `hc`, `python3` or
+  `script` fails under nextest as under cargo (checked with `hc` taken off
+  `PATH` on `state/tests/remote.rs`: each test failed, "BG_REQUIRE_HC is
+  set, but: herdr-core isn't on PATH"). Without it nextest hides a skip's `skipped:`
+  line, as cargo hides a passing test's output; `--success-output immediate`
+  shows them.
+- **Safe as separate processes, side by side.** Every core a test starts
+  lives in a `mkdtemp` dir of the test's own, with its own socket and state,
+  so the session name never meets another's; cores talk over unix sockets,
+  and the fake source binds `127.0.0.1:0`, so no port is shared. The locks
+  some files take (`faults.rs` and `scale.rs` `SERIAL`, transport's
+  `ONE_AT_A_TIME`, `theme::switching_lock`) only keep tests of one process
+  apart, and under nextest a process holds one test; "no child of this
+  process", the fault tests' leak check, is then exact. Sixteen tests with
+  up to three cores each is under 50 cores and well under the 511 ptys macOS
+  allows. The scale test runs alone (`threads-required`): its budgets are
+  wall times, and at 200 terminals it takes 200 ptys. The whole suite passed
+  three times in a row at 16 at a time (58-59 s each), three times at 10
+  (86 s each, load 3 to 13) and once at 24.
+- **Start order.** The two longest tests (the golden tests below), then the
+  binaries holding the other long ones (`cli`, `golden`, `source`, `local`,
+  `osc7577_hc`, hcclient's `client`) start first (`priority`), so the 51 s
+  test is not the last to start.
+- **Without nextest** (a cached dev shell from before 5.9), `just test` says
+  so and runs `cargo test`, which runs everything, doctests included, and
+  `just slow` runs `cargo test -- --ignored slow::` (both tried: green, 236 s
+  and 128 s).
+- **The flake checks** are unchanged: the `test` check stays `cargo test
+  --lib --bins` (crane's `cargoTest`). nextest would not make the herdr-core
+  tests runnable in a Nix build: what stops them is a build's missing
+  terminal, store paths and multi-call coreutils (see [The flake
+  checks](#the-flake-checks)), not the runner, and process-per-test changes
+  none of that.
+
+### The slow set
+
+A test that takes over 25 s on this Mac is `#[ignore = "slow: <why>"]` and
+sits in a module named `slow` in its file, so the filter `slow::` finds the
+whole set with either runner and nothing ignored for a bug comes with it:
+
+```sh
+just slow                                     # nextest, the slow profile
+cargo test --workspace -- --ignored slow::   # without nextest
+```
+
+| Test | Time | What it waits for |
+|---|---|---|
+| `cli` `slow::a_machine_too_slow_to_be_listed_is_said_so` | 28 s | three calls, each past hc's 3 s listing wait and a 2 s probe, on a 3.5 s line |
+| `cli` `slow::mail_by_id_to_a_machine_too_slow_to_be_listed_works` | 28 s | one send by id: 24 s of reads and a write on that line |
+| `cli` `slow::a_wait_on_a_machine_too_slow_to_be_listed_says_why` | 23 s | one `wait --timeout 1`: 21 s of reads before its timeout counts |
+| `frozen` `slow::a_machine_frozen_during_a_resync_keeps_its_entries` | 42 s | a resync held up by two frozen machines, then 15 s that the entry stays |
+| `frozen` `slow::machines_frozen_at_watch_start_keep_their_entries` | 38 s | the watch's first resync with two machines frozen |
+| hcclient `client` `slow::the_cap_lands_before_hcs_own_timeout` | 47 s | past hc's own 30 s call timeout (ignored since 5.5) |
+| `scale` `slow::two_hundred_terminals_against_one_core_within_budget` | 7 s | 200 live terminals and ptys |
+
+`just slow` took 58 s. The mail and wait tests are under 25 s alone but
+over it in a loaded run, and they are the long part of what was one test.
+Over 25 s and not in the set: `golden` `a_source_that_is_down_or_refuses_its_token`
+(51 s) and `terminals_from_spawn_to_kill` (39 s). `golden.rs` was outside
+5.9's scope (item 5.8 had it in flight); they bound the default run. Run
+`just slow` before a pull request that touches what these cover.
+
+**The 93 s test**, `a_machine_too_slow_to_be_listed_is_said_so`, waited on
+no single timeout: every `bgr` call over a line that takes 3.5 s a round
+trip pays hc's 3 s listing wait, the 2 s probe, then a round trip per read
+and write (a send by id 24 s, a `wait --timeout 1` 21 s), one after
+another. It is five tests now, on one setup (`slow_machine`), with every
+assertion kept: `a_machine_that_answers_within_hcs_wait_is_listed` (5 s) and
+`a_parent_whose_worker_is_on_a_machine_too_slow_to_be_listed_is_not_done`
+(12 s) in the default run, the three `slow::` ones above.
+
+### The multiplier
+
+`BG_TEST_BUDGET` (a number, default 1; below 1 or not a number counts as 1;
+above 1000 counts as 1000) multiplies every deadline and "must be fast" limit
+that means *patience*, so one variable lets a slow or loaded machine pass. It
+never shortens anything.
+
+**Two kinds of limit.** Of the 36 lines outside the kit that called `budget()`
+or `budget_kib()`, 24 are patience: waiting longer for something that will
+come (a deadline, a leak check, a perf ceiling of the scale tests, a sleep
+until a thing has happened), where a bigger number only makes the test more
+forgiving. 12 *race a product timer*: the limit says "this happens before
+timer X", and scaled past X the test passes whether the product is right or
+not. They go through `testkit::budget_below(d, timer)`: `d` times the
+multiplier, never above 95% of `timer`, never below `d`, with the timer named
+as a constant in the test file. They are the table below. Before adding a
+"must be fast" limit, ask what the next timer in the product above it is; if
+there is one, it is `budget_below`.
+
+**Patience limits with a ceiling.** `cli.rs` about 1026 and 1074 (the dialog
+tests' scaled sleeps) pass hc's quiet-wait cap at a multiplier of about 30 or
+more; the test then fails, it is not vacuous. `process.rs` about 692 becomes
+vacuous at 150 or more, because its fixture sleeps 300 s. `faults.rs` about
+162 passes a literal 30 s to `rig.state(..)`: it stands for the pending
+expiry and is not scaled.
+
+**Not scaled past a timer** (`budget_below`: at any multiplier the limit stays
+under the timer it races; 13 calls: `frozen_with_calls` takes its deadline from its caller now, and two of its three callers race a timer):
+
+| Limit | Test | Stays under | What it tells apart |
+|---|---|---|---|
+| 12 s | `frozen` `a_pending_write_to_a_frozen_line_expires_on_time` | 20 s: hcclient's verdict (`BUSY_CAP`) | expired on `pending_expiry` (3 s) from hcclient's verdict |
+| 28 s | hcclient `slow::the_cap_lands_before_hcs_own_timeout` | 30 s: hc's own call timeout | b shown silent before hc answers its calls `unavailable` |
+| probe + 3 s | hcclient `local_answers_dont_hide_a_frozen_line` | 20 s: `BUSY_CAP` | silent well before the cap |
+| 4 s, twice | hcclient, a drop noticed (banner; poll) | 5 s: the probe and ping timeout | noticed by the line's own signal, not the probe |
+| 3 s | hcclient `hello_has_its_own_timeout` | 10 s: the default `hello_timeout` | the 300 ms option is used |
+| 8 s | `hc_facts` `terminal_list_and_a_machine_that_does_not_answer` | 30 s: hc's call timeout | a listing waits about 3 s, not a call timeout |
+| 15 s | `faults` `converges` | 30 s: the `pending_expiry` given to `State` | the retry writes; it does not wait for the write to expire |
+| 8 s | cli, `b is not answering` (three calls) | 30 s: hc's call timeout | says so fast (`ctx.rs` `LIVE` is 5 s) |
+| 1 s, twice | cli, a hook with b frozen; a hook on a stopped core | 4 s: the hook's `BUDGET` | it answers, not the hook's own give-up |
+| 1 s | cli, `bgr status` with b frozen | 5 s: `ctx.rs` `LIVE` | it does not wait on the frozen line |
+| 5 s | cli, "no hc" | 5 s: `ctx.rs` `HELLO` | already at the timer, so not scaled at all |
+
+Not scaled past a timer also means the timer's own value is in the test file
+as a constant with its source named, so a change to the timer shows up in a
+search.
+
+- The kit: `within`, `until` and the deadline of every child (`output`,
+  `wait_output`, 120 s), so every `wait_for`, `expect` and `T` built on them.
+- Each file's own waits: `expect`, `output_until` and `next_signal` in the
+  hcclient tests, `expect` in the state tests, the hand-rolled loops in
+  `frozen.rs`, `hc_facts.rs` and the transport unit tests, and the
+  positive waits in `osc7577_hc.rs`.
+- The "must be fast" assertions: cli's `b is not answering` within 8 s, a
+  hook and `bgr status` within 1 s with b frozen, a hook on a stopped core
+  within 1 s, "no hc" within 5 s; hcclient's drop noticed within 4 s (twice),
+  a bad `hc` refused within 3 s, a silence within its deadline
+  (`frozen_with_calls`), a listing within 8 s (`hc_facts`); a pending write
+  expired within 12 s (`frozen`); a FIFO not blocking within 2 s (harness);
+  and the scale and fault budgets (5.10).
+
+Not scaled, on purpose: waits that prove something did *not* happen (the
+4 s and 1 s sleeps in the dialog tests, `frozen`'s `stays`, the 10 s in
+`osc7577_hc.rs` after which no resume may have run), lower bounds (a listing
+takes at least 2 s, a slow line at least three probes), observation windows
+(events queued over 2 s), and herdr-core's own timers a test waits out (its
+~5 s startup age, its 3 s listing wait).
+
+**The flake at load 24.** `nothing_is_typed_into_a_dialog_that_opens_while_hc_waits`
+failed once in a run at load average about 24 and passed four times alone.
+Its last part used a stand-in that drew, idle by its own status, for a fixed
+2 s before opening a dialog no status shows; the send had to reach hc's wait
+for quiet, typing only while idle, inside those 2 s (the spawn, the test's
+polls, `bgr`'s listing and its re-read). Late, `bgr` read it as working, asked
+hc to type with no condition, and the Enter went into the dialog; or the test
+never saw the ticks at all. A test assumption, not a product bug: an agent
+working by its own status without our hooks is typed into once it is quiet,
+by design (the plain case). Now each stand-in works until the test writes a
+file, and the send is held before its re-read (`BGR_TEST_HOLD`, so it has
+listed the agent idle); after it is released, the re-read and the request to
+hc get `BG_TEST_BUDGET` times 2 s before the dialog opens. hc says nothing
+when it has the request, so that last wait stays a timed one. The test is
+four now, one per stand-in (7 s each instead of 35 s); they passed three
+times in a row at load 11 to 23 (24 busy `yes` processes).
+
+### Benchmarks
+
+`just bench` runs `bench_frame` (a release build: libghostty's parse, then
+`build_frame` of a 200 x 60 screen of colored text), then `BG_STRESS=24` (24
+offline terminals fed colored lines every 16 ms, in the release app with
+the screenshot feature, against a temp core of its own; a window opens for
+about 25 s), and prints a header (date, commit, load) and the numbers.
+`just bench 0` runs `bench_frame` only. Compare runs on an idle machine;
+no check gates on them.
+
+Today's numbers (2027-01-01, this Mac, the window on screen and active; two
+runs a minute apart, at load average 4.9 and 7.6). The stress columns are
+frames per second, then `render()` and terminal paint at their medians; the
+frame interval's median was 16.7 ms at every position on screen.
+
+| Measure | Run 1 (load 4.9) | Run 2 (load 7.6) |
+|---|---|---|
+| `vt_write` (6 MB of colored text) | 333 MB/s | 384 MB/s |
+| `build_frame` 200 x 60 | 483 µs a frame | 461 µs a frame |
+| `stress-fit-all` | 46.2 fps, 4.81 ms, 0.38 ms | 44.2 fps, 5.96 ms, 0.44 ms |
+| `stress-zoom-1x` | 46.0 fps, 1.18 ms, 3.28 ms | 42.6 fps, 1.50 ms, 4.28 ms |
+| `stress-zoom-0.5x` | 47.6 fps, 1.80 ms, 5.13 ms | 50.8 fps, 1.70 ms, 5.08 ms |
+| `stress-away` (every terminal off screen) | 0.6 fps: no frames asked for (item 4.5) | 0.8 fps |
+
+The first run took 109 s (the release builds), the second 25 s. The spread
+between them (up to 15 %) is what a loaded machine does; look for changes
+larger than that, or run both sides on an idle machine.
+
+### How long things take
+
+| What | Before 5.9 | After |
+|---|---|---|
+| `cargo test --workspace` (`BG_REQUIRE_HC=1`) | 333 s (at load 5) | 230 s (at load 2) |
+| nextest, the default run | 117 s (10 at a time, the 93 s test included) | 86 s at 10 at a time (three runs, load 3 to 13), 59 s at 16 |
+| `just test` (nextest and the doctests) | the `cargo test` above | 63 s (nextest 58-59 s in three runs, load 2 to 5) |
+| `just slow` | | 58 s |
+| `just check` | about 2 min warm, 16 min cold (2026-12-31) | 14 min (847 s), every dependency build redone (not in this Mac's store for the current `Cargo.lock`); green, 524 unit tests |
+| `just bench` | | 109 s cold, 25 s warm |
+
+Per binary: the table under [Three layers](#three-layers).
 
 ## Property tests and fuzzing
 
@@ -121,7 +400,7 @@ each). What they check:
 | `source` frames and `NodeAddr` | Round trip; any text is a frame or a reason; a reserved prefix is never a source |
 | `harness` OSC 7577 | Encode then `decode` is the identity; a wrong token or a clock 61 s off is refused; **any single changed byte** is refused |
 | `state` labels, keys, ids | Every label round-trips; any text parses to an answer; any key writes back as it was read |
-| `state` documents | Any JSON parses, inside the numeric clamps; inputs just under, at and over `MAX_NODES`, `MAX_CARDS`, `MAX_MAIL` (the newest are kept), `MAX_REGIONS` (the oldest), `MAX_LABEL`, `MAX_FILTER` and `MAX_ITEMS` (widget pins) are cut there and nowhere else |
+| `state` documents | Any JSON parses, inside the numeric clamps; inputs just under, at and over `MAX_NODES`, `MAX_CARDS`, `MAX_MAIL` (the newest are kept), `MAX_REGIONS` (the oldest), `MAX_LABEL` and `MAX_FILTER` are cut there and nowhere else. `MAX_ITEMS` (widget pins) has no such property: the operations property below edits past it (190 to 230 pins) and checks only that a repeat changes nothing; the cut itself is two unit tests (`doc.rs`, `ops.rs`) |
 | `state` cleaners (and `remote::clean`, `out::clean_text`) | Checked against a table of Unicode Cc, Cf, Zl and Zp written in the test, over the whole scalar range: cleaning removes only those, keeps everything else in order, and twice is once. *That no such character survives fails today (scan bug 20) and is `#[ignore]`d* |
 | `state` operations | Every operation (`node_items` too) applied to its own result changes nothing and returns what it returned the first time; a node operation touches only its node and keeps unknown fields; a move (put, drop, repeats, repair) never leaves a node in no region and ends with it in exactly one; a deleted region's nodes land in `home` |
 | `state` attention | Any world (parent loops included, and label times of 0, `u64::MAX` and far past and future) gets a consistent answer; a declared need is counted; a terminal that is not live asks for nothing |
@@ -222,9 +501,11 @@ What a tenfold slowdown does, from these numbers:
   (the `State::once` list) to 3,000 times (the event stream) under their
   budgets, and the app sees them all in microseconds (it has them before
   the step starts). They catch a hang or a blow-up.
-- **Passed at 50:** label 0.20-0.26 s against 3 s, place 0.31 s against 3.5
-  s, the burst 0.10 s against 1.1 s, and the rest. Start (0.40 s against 4
-  s) is on the edge: ten times over is its budget.
+- **Passed at 50, with two on the edge:** label 0.20-0.26 s against 3 s,
+  the burst 0.10 s against 1.1 s, and the rest pass ten times over. Start
+  (0.40 s against 4 s) and place (0.31-0.354 s against 3.5 s) are on the
+  edge: ten times 0.40 s is start's budget, and ten times 0.354 s (3.54 s)
+  fails place's.
 - **At 10** the floors dominate everything: the default run catches a hang
   or a blow-up, not a slope.
 
@@ -235,8 +516,8 @@ not swell with load; its budgets are about twice what was measured.
 multiplies every time and memory budget of these tests (`testkit::budget`,
 `testkit::budget_kib`). Set it for a slow or loaded machine
 (`BG_TEST_BUDGET=3 cargo test …`); a value below 1 or not a number counts as
-1. Item 5.9 sets it for its slow runs. Older "must be fast" limits elsewhere
-don't read it yet (5.9).
+1. Since item 5.9 it also scales every deadline and "must be fast" limit in
+the other tests ([The multiplier](#the-multiplier)).
 
 ### Faults (`faults.rs`)
 
@@ -312,6 +593,320 @@ engine treats it as it treats `ConnectionLost` (both are
 the cli tests checks that a call whose line is cut while it is out
 (`BGR_TEST_HOLD`) is exit 75. The app's side of the lifecycle scenes
 (quitting with writes in flight) waits for phase 6.
+
+## Source recordings
+
+A **recording** is what a source sent a client during one session, kept as
+a small text file and replayed to the real client over the command
+transport (item 5.8). It checks the client (the engine, the model, the
+parsing of every record) against what a service really sends, where the
+fake can only check it against the fake's own reading of the service's
+documents. The code is `crates/source/src/recording.rs`; the files are in
+`crates/source/tests/recordings/`; the tests are
+`crates/source/tests/replay.rs`. All of it, and `bg-fake-source`, is behind
+the source crate's `fake` feature, which a shipped `bgr` and the app leave
+out.
+
+**The format**, one item per line:
+
+```text
+# bg-source-recording 1
+# topic: queue
+# from: the fake: bg-fake-source --desk --play
+# made-by: bg-fake-source --record --for 22 --keep-text
+# recorded: 2027-01-02
+# scrubbed: 2027-01-02, scrub rules 3
+# text: kept (a recording of the fake, --keep-text)
+# time-base: 1800000000
+# tried-against-real: not yet
+> ["1","1","queue","phx_join",{}]
+< ["1","1","queue","phx_reply",{"response":{"items":[…]},"status":"ok"}]
+< [null,null,"queue","item",{"item":{…}}]
+```
+
+- The first line is the magic line. Then the header, `# key: value`:
+  `topic` (the channel joined), `from` (what was recorded, in words),
+  `made-by` (the command), `recorded` and `scrubbed` (UTC dates, and the
+  version of the scrub rules: `recording::SCRUB_RULES`, 3 today), `text`
+  (how the text was written: `replaced (only the keep-list's fields are as
+  sent)`, or `kept (a recording of the fake, --keep-text)`), `time-base`,
+  and `tried-against-real`.
+- `>` is a frame the client sent, `<` one the source sent: the Phoenix v2
+  frame (`[join_ref, ref, topic, event, payload]`) exactly as the command
+  transport carries it, one JSON array per line, in the order it went, with
+  object keys sorted (the same bytes whatever serde_json features a build
+  has). Heartbeats are left out.
+- Times (`at`, `deadline`, `since`, `until`, `time`, `timestamp`, `ts`,
+  `expires`, and any key ending in `_at`, when it holds unix seconds) are
+  moved so the session starts at `time-base` (1800000000), a fixed value so a
+  re-recorded file differs only where the service did. The replayer moves
+  them to its own clock, so a week of history stays a week old and a deadline
+  stays ahead.
+
+**Replaying**: `bg-fake-source --replay FILE` is a command source:
+`source "desk" command="bg-fake-source --replay FILE" topic="queue"`. It
+writes the recorded `<` frames in order; each recorded `>` frame waits for
+the client's frame with the same topic and event, and the replies after it
+carry the client's refs. After the last frame it keeps the line open and
+answers what the client asks: a `read` with `replayed N frames` (the tests'
+barrier: the line keeps the order, so every push has reached the model when
+the read returns), anything else with the error `not in the recording`. The
+tests start the client from a config line with `battleground_source::start`,
+as `bgr` and the app do, and then check the model: no record failed to parse
+(`parse_failures` is 0), every record the source sent is in the model, and
+what each recording must show.
+
+**Recording**: `bg-fake-source --record FILE --source NAME [--for SECS]
+[--from TEXT] [--name WORD]… [--keep-text]` connects to the configured
+source NAME from the config `bgr` reads (`BG_CONFIG`, else
+`~/.config/battleground/config.kdl`), with its `url`, `topic`,
+`token-env`/`token-file` and `token-in`, exactly as `bgr` would. It joins
+the topic (for `fleet` it also asks for `history`, as the client does),
+records for `--for` seconds (20), and sends nothing else: never an
+`action`, never a `read`. On a websocket it sends a heartbeat every 30 s.
+The frames stay in memory until they are scrubbed; a recording the
+scrubber stops on is not written. It refuses to start, with a message and
+before connecting, when the source's token is shorter than 12 characters
+(`recording::MIN_TOKEN`: the scrubber looks for the token in what it
+writes, and a shorter one would match ordinary text and stop every
+recording), and when `--keep-text` is given for a source that is not the
+fake (below). `crates/source/tests/recordings/record-fakes.sh` re-makes the
+fake's three recordings: each fake runs as a command source
+(`bg-fake-source … --play --stdio`) and is recorded with `--keep-text`.
+
+### Scrubbing
+
+`recording::scrub`, rules version 3. **The model is default-deny.** A
+recording exists to replay the protocol's structure to the client; it does
+not need the real words. So every string value the source sent is replaced
+by a placeholder, unless it is one of a fixed set of words the client
+branches on, at its exact place in the protocol's messages (the
+keep-list). What is written as it is must then pass the checks. An error names the line, the path of keys and the rule, never the
+value (never a key that is itself the problem, and a replaced key by its
+placeholder); what it prints from the source is cleaned of control
+characters first.
+
+**What is replaced** (the default, `TextMode::Replaced`; the only mode for
+a real source):
+
+- Every string value becomes a placeholder: `person-N` under a person's key
+  (`author`, `by`, `filer`, `owner`, `queue_owner`, `acting_for`,
+  `askers`, `requested_by`, `requested_by_id`, `user`, `username`,
+  `login`, `email`, `person`, `actor`, any `*_by`; a role such as `agent`,
+  `operator` or `deploy_control` is kept), `host-N` under a machine's
+  (`host`, `hostname`, `machine`, `origin`), else `text-N`. The same text
+  gets the same placeholder everywhere in the recording (a person's name in
+  any case), so equal values stay equal: an item's `recommended` still
+  names one of its options, a deployment's `target` still names its
+  target's `name`.
+- Record ids keep their kind: `agent/o11y-triage` becomes `agent/text-3`,
+  and a run's `agent: "o11y-triage"` becomes `text-3`, so references
+  between records still match (the kinds: `agent`, `run`, `item`, `target`,
+  `deployment`, `promotion`, `request`; `request/candidate/<uuid>` keeps
+  both words and replaces the uuid as the request's `record_id` is). So
+  **every id is pseudonymized**, random ones (run ids, ULIDs, uuids, commit
+  shas) as well as those that could identify something (agent names,
+  target names, hosts, people).
+- A key the protocol does not have becomes `key-N`, and everything under it
+  is replaced (its keys too): a person's or machine's name used as a map
+  key, a field a newer service added. The protocol's keys are the fields of
+  the client's models, listed per source kind in `recording.rs`
+  (`COMMON_KEYS`, `FLEET_KEYS`, `DESK_KEYS`, `DEPLOYS_KEYS`).
+- An event the protocol does not have becomes `event-N`, and its payload is
+  replaced whole. A topic other than the one joined and `phoenix` becomes
+  `topic-N` (`run:<id>` keeps `run:`). A ref that is not digits is
+  replaced.
+- Numbers, booleans, null and empty strings are kept. Times are moved to
+  `time-base`, `pid` and `ppid` become 0, and a value under a secret's key
+  (`token`, `access_token`, `refresh_token`, `id_token`, `api_key`,
+  `apikey`, `x_api_key`, `key`, `password`, `passwd`, `pwd`, `passphrase`,
+  `secret`, `client_secret`, `authorization`, `cookie`, `set_cookie`,
+  `private_key`, `sig`, `signature`, `jwt`; keys compared in lower case
+  with `-`, `.` and camelCase turned into `_`) becomes `<scrubbed>`.
+
+**What is kept** (`recording::KEEP`, the one place that says it). Each
+entry is a field at its exact place in the protocol's messages, for one
+source kind, with the fixed set of values the client's models (and the
+app) match on, and where in the code they come from. A record's field is
+kept in the join's reply (`phx_reply`, `response.<list>[].<field>`) and in
+its push (event `<event>`, `<event>.<field>`); `[]` is an array's elements.
+
+| Kind (topic) | Record (reply list / push) | Field | Values kept | From |
+|---|---|---|---|---|
+| every kind | the reply itself (`phx_reply`) | `status` | `ok`, `error` | `client.rs`: `ok` takes the reply, else it is an error |
+| fleet (`fleet`) | `runs` / `run` | `outcome` | `running`, `succeeded`, `success`, `ok`, `failed`, `error`, `timeout`, `timed_out`, `interrupted`, `cancelled`, `canceled` | `viz::class`, `Run::is_running` |
+| fleet | `agents` / `agent` | `last_run.outcome` | as `outcome` | as `outcome` |
+| fleet | `runs` / `run` | `trigger_kind` | `operator`, `timer`, `webhook` | `Run::trigger_kind`; the app's `operator` (`fleetviz.rs`) |
+| fleet | `runs` / `run` | `attention.reason` | `failed`, `interrupted` | `AttentionInfo` |
+| fleet | `runs` / `run` | `subjects[].kind` | `pr`, `pull_request` | `viz::subject_label` |
+| fleet | `agents` / `agent` | `actions[]` | `run_now`, `enqueue_job`, `step_in` | `ActionReply::job_id`; the app's `ask.rs`, `fleet.rs`, `fleetviz.rs`; `bgr`'s `main.rs` |
+| fleet | `agents` / `agent` | `trigger.kind` | `timer`, `webhook`, `manual` | `viz::trigger_label`, `viz::compute` |
+| fleet | `events` / `event` | `kind` | `init`, `turn`, `tool`, `tool_done`, `result`, `error` | `Event`, `Trace::fold` |
+| desk (`queue`) | `items` / `item` | `state` | `open`, `sent_back`, `answered`, `expired`, `withdrawn`, `closed` | `Item::state`, `is_active`, `needs_answer` |
+| desk | `items` / `item` | `urgency` | `low`, `normal`, `urgent` | `Item::urgency`, `urgency_rank` |
+| desk | `items` / `item` | `actions[]` | `answer`, `reply`, `enqueue_job`, `withdraw` | `Item::actions`, `needs_answer` |
+| desk | `items` / `item` | `attention.reason` | `urgent`, `blocks_orchestrator`, `deadline` | `Item::attention`, as `fakedesk::attention_for` sets it |
+| desk | `items` / `item` | `messages[].kind` | `question`, `reply` | `ItemMessage`; the app's `desk.rs` |
+| deploys (`deploys`) | `targets` / `target` | `environment` | `production`, `staging` | `Target::environment`, `is_production` |
+| deploys | `targets` / `target` | `actions[]` | `request_staging`, `release_start`, `promotion_prepare` | the app's target card (`src/canvas/deploys.rs`) |
+| deploys | `targets` / `target` | `observed.state` | `coherent`, `mixed`, `unknown` | `Observed::state`; the app's `target_tone` |
+| deploys | `targets` / `target` | `last_deployment.state` | as a deployment's `state` | as a deployment's `state` |
+| deploys | `targets` / `target` | `last_deployment.kind` | as `deployment_kind` | as `deployment_kind` |
+| deploys | `targets`, `deployments`, `promotions`, `requests` / `target`, `deployment`, `promotion`, `request` | `attention.reason` | `awaiting_approval`, `needs_operator`, `failed`, `refused` | the app's `deploy_attention`, `deploy_pressing` |
+| deploys | `deployments` / `deployment` | `state` | `queued`, `running`, `cancelling`, `reconciling`, `needs_operator`, `succeeded`, `failed`, `cancelled`, `restored`, `needs_revalidation` | `Deployment::state`, `DEPLOYMENT_FINAL`; the app's `deployment_tone` |
+| deploys | `deployments` / `deployment` | `deployment_kind` | `staging`, `promote`, `hotfix`, `redeploy`, `restore` | `Deployment::deployment_kind` |
+| deploys | `deployments` / `deployment` | `steps[].state` | `dispatched`, `running`, `succeeded`, `failed`, `skipped`, `uncertain`, `needs_operator` | `Deployment::current_step`; the app's `step_color` |
+| deploys | `deployments` / `deployment` | `steps[].category` | `execution`, `bookkeeping` | `Step::category`, `Deployment::progress` |
+| deploys | `deployments` / `deployment` | `actions[]` | `cancel` | the app's deployment card |
+| deploys | `promotions` / `promotion` | `state` | `open`, `approved`, `consumed`, `stale`, `declined`, `expired` | `Promotion::state`, `is_active`, `text::promotion_status` |
+| deploys | `promotions` / `promotion` | `promotion_action` | `promote`, `hotfix` | `Promotion::promotion_action` |
+| deploys | `promotions` / `promotion` | `actions[]` | `ship` | the app's target card |
+| deploys | `requests` / `request` | `state` | `requested`, `admitted`, `prepared`, `refused` | `Request::state`, `is_decided`; the app's `prepared` |
+| deploys | `requests` / `request` | `request_kind` | `staging`, `candidate`, `promotion` | `Request::request_kind` |
+
+A value outside its entry's set, and the same key anywhere else (an
+item's `links[].state`, `form.status`, `options[].kind`, a push's own
+`status`), becomes a placeholder: there is no pattern that lets an unknown
+word through, so a name, a customer, a short secret or a token split by a
+dot is never written from a kept field. A kept value still passes the
+checks below. A test (`every_keep_list_entry_keeps_only_its_values_at_its_places`)
+puts each value, and an unknown word, at each place. Another
+(`a_recording_with_its_text_replaced_replays_to_the_same_shape`) replays
+each of the fake's recordings with its text replaced and checks that the
+model has as many records of each kind, in the same states, outcomes and
+kinds: the sets are enough for that. Words the fakes send that no code
+matches on (a step's `planned`, an output's `kind`, a run's `subjects`
+strings) become placeholders and change nothing the client does. What
+replaced text does change: anything the client shows (titles, questions,
+names, those words), and `viz::class`'s reading of a `failure_reason` (a
+timeout told by its words). A real service's value outside a set is lost
+to the replay, not leaked: if the client needs it, it goes in the set,
+with where the client matches on it.
+
+**Keeping the text**: `--keep-text` (`TextMode::Kept`) writes the text as
+it came, for **the fake's own recordings only**, so the committed three stay
+readable and their tests can assert the fake's titles. The recorder knows
+what it connected to: `--keep-text` works only for a command source that
+runs the fake exactly as `record-fakes.sh` does, `bg-fake-source
+[--desk | --deploys] [--play] --stdio`, with no other argument
+(`recording::is_the_fake`). For anything else, a URL included (even on
+`127.0.0.1`: a real service can be reached through a local port), it
+refuses before connecting, and `finish` refuses again what `record` did not
+mark as the fake (tests: `keep_text_is_refused_for_anything_but_the_fake`,
+and the live one in `replay.rs`). In this mode the person, machine and
+secret rules run as they did before (rules 1 to 5 in `scrub`'s doc): people
+and machines become `person-N` and `host-N` and are replaced in free text
+too, paths become `/home/user` or `/tmp/scrubbed`, local ports `:0`,
+`<name>.<tailnet>.ts.net` `host.example.ts.net`, e-mail addresses
+`person@example.com`, and a key named like a secret (containing `token`,
+`secret`, `passw`, `passphrase`, `pwd`, `credential`, `auth`, `cookie`,
+`bearer`, `apikey`, `privatekey`, `signature`, `signing` or `jwt`, or with
+`key`, `sig` or `pass` as a whole part) that holds text stops the
+recording; so do two keys that would become one.
+
+**The checks on what is kept.** Every text written as it is (in the default
+mode: the kept values, the protocol's keys, the topic and event; with
+`--keep-text`: every value and key) is checked on its **canonical forms**
+first: round after round (at most 8, until nothing changes) it is
+percent-decoded (`%2F`, and `%252F` over two rounds), its JSON escapes are
+undone (`\"token\":\"…\"` in a text that quotes a request body), its
+invisible and control characters are taken out (zero-width spaces,
+direction marks), and its lines are joined (a run of white space holding a
+line break removed). The rules run on every intermediate form, each split
+into fragments of the characters a token can hold (`A-Za-z0-9+/=_-`):
+
+- a well-known token prefix (`ghp_`, `gho_`, `github_pat_`, `glpat-`,
+  `sk-`, `xoxb-`, `AKIA`, `tskey-`, `dca_`, `eyJ` for a JWT, …) at the
+  start of a fragment or after a `=`, `/`, `+`, `-` or `_` inside it;
+- `Bearer ` or `Basic ` before a credential; a PEM block (`-----BEGIN`); a
+  URL with a user or password in it;
+- a `name=value` or `name: value` (a URL's query parameter, `"name":
+  "value"` written in a text) whose name is named like a secret, whatever
+  its value unless it is a number (`max_tokens=5` passes);
+- outside the id fields (with `--keep-text`; listed one by one: `id`,
+  `sha`, `commit`, `commit_sha`, `source_sha`, `release`, `digest`, `ref`,
+  `version`, `record_id`, `item_id`, `run_id`, `job_id`, `agent_id`,
+  `target_id`, `deployment_id`, `promotion_id`, `request_id`,
+  `candidate_id`, `session_id`): a fragment of 20 or more with a digit, an
+  upper- and a lower-case letter; a run of 32 or more hex digits; a run of
+  24 or more letters and digits with both in it.
+
+Each stops the recording. **The endpoint's own token** stops it too: the
+recorder connects with that token and hands it to the
+scrubber (it stays in memory; the error says only "the endpoint's own token
+appears in message N"). It is looked for as it is, percent-encoded and in
+hex, each in any case, and in base64 (standard and URL-safe, also inside a
+longer base64 text such as `Basic` credentials), in each field and then in
+every canonical form of **the whole line** as it would be written (and of
+the header), once more with its white space taken out: no key exempts from
+it, an id field included. A token shorter than 12 characters is refused at
+the start (above), so this check never runs on one that would match
+ordinary text.
+
+Scrubbing a scrubbed recording, in the mode its header names, changes
+nothing (in a recording whose `scrubbed` header names the current rules
+the placeholders already there are kept, and a new one is never one of
+them; in a fresh recording a text shaped like a placeholder,
+`text-15551234567`, is the source's and is replaced like any other:
+`finish` writes that header only after its scrub); a test checks that of every committed file, with a fixed set of
+made-up words of a computer to remove too (so it gives the same answer on
+every computer, whatever the user and host are called), and that each
+one's header is complete and names the current rules, that only a
+recording of the fake keeps its text, and that its `>` frames are only
+`phx_join` and `history`.
+
+**What can still go wrong.**
+
+- A number: numbers are kept everywhere, under every key, replaced or not
+  (a count, a cost, an amount, a phone number sent as a number under an
+  unknown key, `{"key-1": 4155550123}`, a number under a secret-named key,
+  `{"db_pass": 12345678}`).
+- A kept field tells which of its fixed words the session had (a state,
+  an urgency): that is the point of keeping it.
+- The shape of the session: how many records, of which kinds and states,
+  at what times, is the point of a recording and stays.
+- With `--keep-text` (the fake only), everything the checks cannot see: a
+  short secret, one written as prose, one under an id field without a
+  token prefix, a prefixed token split by a space, and any free text. That is why
+  the mode is refused for a real source.
+
+So **the owner still reads a real recording before committing it**. With
+the text replaced that is short work: the kept words, the numbers, and
+that no real name or word is left.
+
+### Per source
+
+| Source | Recording of the fake | Tried against real |
+|---|---|---|
+| Fleet (`topic` `fleet`) | `fleet-fake.rec`: the demo roster, a week of history, the live run ending, a whole run played (8 events) and the next begun | the client was used against the real console (`docs/fleet-demo.md`); no recording. Not in part 2 |
+| Desk (`queue`) | `desk-fake.rec`: the four demo items, one sent back and replied to, and one filed during the session | **not yet** (5.8 part 2) |
+| Deploys (`deploys`) | `deploys-fake.rec`: four targets, deployments, a promotion, requests; the staging deployment moving a step | **not yet** (5.8 part 2) |
+
+### Part 2: recording the real desk and deploys (not done)
+
+This needs the owner's access to the services; an agent does not do it on
+its own. For each of desk and deploys, on a computer whose config already
+names the source (the names below are the config's; use yours):
+
+1. `cargo build -p battleground-source --features fake --bin bg-fake-source`
+   (or `nix build .#bg-fake-source`).
+2. `target/debug/bg-fake-source --record crates/source/tests/recordings/desk-real.rec --source desk --for 60 --from "the real agent-desk"`
+   (and `deploys-real.rec`, `--source deploy`, `--from "the real deploy-control"`).
+   No `--keep-text`: it is refused for a real source. It reads the
+   source's token the way `bgr` does and never prints it. If the scrubber
+   stops, it says where (the line and the keys) and which rule, never the
+   value: decide whether it is a secret, and change the rules in
+   `recording.rs` (with a unit test) rather than the file.
+3. Read the file: the kept words, the numbers, and that nothing real is
+   left. If the replay misses a value the client needs (a placeholder
+   where a state was), add it to its entry's set in `KEEP`, with where the
+   client matches on it, and record again. Set its header's `tried-against-real` to the
+   date.
+4. In `crates/source/tests/replay.rs`, remove the `#[ignore]` on
+   `the_real_desks_recording_replays` (or `the_real_deploys_recording_replays`)
+   and add what the recording must show, by its placeholders; run it three
+   times. Update the table above and the "Tried against the real service"
+   row in `docs/architecture/sources.md`.
 
 ## The flake checks
 
@@ -531,7 +1126,7 @@ space-separated), `h.type_text("ls")` (key, then text input, as the
 platform sends it), `h.click(name)`, `h.click_header(name, modifiers)`,
 `h.click_world(x, y, modifiers)`, and `h.drag_world(&[(x, y), …],
 modifiers)`, a left-button drag through world points (from the empty
-canvas the wand, with `Modifiers::alt()` a lasso; from a header a move). `h.hover_world(x, y, modifiers)` moves the pointer with no button (⌘ over a link). A
+canvas the wand, with `Modifiers::alt()` a lasso; from a header a move); `h.press_world` and `h.release_world` are its two halves, for a step done with the button still held. `h.hover_world(x, y, modifiers)` moves the pointer with no button (⌘ over a link). A
 click or drag must land on the canvas part of the window: call
 `h.fit_all()` first when it may not. An open palette's rows and ask line:
 `titles()` and `ask_line()` on `v.palette`. `h.update(|v, cx| …)`
@@ -645,7 +1240,7 @@ check the real thing end to end. This is every scene and its fate.
 | `ask`, `desk` | sources | Ported in PR #97 (https://github.com/nickdichev/battleground/pull/97) (`tests/sources.rs`, `the_ask_scene`, `the_desk_scene`), arms and the scenes' fakes in `fleet.rs` deleted. `ask`: the list, the ask line, the request the source gets and the run that opens for its job id (and the camera flight to it), with the answer's rows; what it does not reach is the fake's own playing of the run (the source is a `StaticSource` with a recording action). `desk`: the cards, the flight from the sidebar's row, ⌘J's order (urgent first, then the oldest), the hold (5 s on the test executor's clock), Undo, a number key, own words. ⌘J is called as `jump_to_next_attention` (the key needs a core) |
 | `fleet`, `fleetviz`, `fleetlive`, `deploys` | sources | Stay PNG generators for the docs (`docs/fleet/`, `docs/fleet/viz/`, `docs/fleet/live/`, `docs/deploys/`) |
 | `fleetvizlive` | sources | Stays a scene: it shows a real console, which a test cannot have |
-| `widgets`, `widgets2`, `prefs` | dashboard | Ported in PR #98 (https://github.com/nickdichev/battleground/pull/98) (PR 6): `tests/dashboard.rs`, `the_widgets_scene` (which holds `widgets2`: a `Scene` of the entries and `bg-view` fields it wrote) and `the_prefs_scene` (the file given to `settings.rs`, read by the watch on the test's clock). **`widgets` stays, cut down to its last step**: a machine's menu (New terminal here, Start agent here…) offers them only when connected to herdr-core. Dropped: the project made first (the sidebar's test) and the zoomed picture of the agent placed |
+| `widgets`, `widgets2`, `prefs` | dashboard | Ported in PR #98 (https://github.com/nickdichev/battleground/pull/98) (PR 6): `tests/dashboard.rs`, `the_widgets_scene` (which holds `widgets2`: a `Scene` of the entries and `bg-view` fields it wrote) and `the_prefs_scene` (the file given to `settings.rs`, read by the watch on the test's clock). **`widgets` stays, cut down to its last step**: a machine's menu (New terminal here, Start agent here…) offers them only when connected to herdr-core. Dropped: the project made first (the sidebar's test) and the zoomed picture of the agent placed. The frame-as-node steps PR #76 (https://github.com/nickdichev/battleground/pull/76) added to the scene (16, 23 to 27) are `tests/widgets.rs`: the selection kept after a corner resize, arranged widgets not overlapping by their frames, a workspace holding a dropped widget's whole frame |
 | `themes`, `textsize` | looks | Ported in PR #97 (https://github.com/nickdichev/battleground/pull/97) (`tests/looks.rs`). `themes`: each scheme shown as the cursor moves over it (the terminal's frame takes its background), Esc puts the first back, Enter writes `theme` to `bg-view`; it is not ported: the scene's content (a workspace, the 16 colors printed, a `need-user` declared through the core, cards) and Settings. `textsize`: ⌘= four times (grid refits, box kept, font and grid to be saved), the menu's text size rows, maximized and smaller, restored, ⌘0; not ported: the saved entry read back from the core (`unsaved` says what would be written). The scheme is the process's: the test puts the default back when it ends |
 | `glyphs` | looks | Stays a scene: it is a look at real fonts (Nerd Font, emoji, CJK widths), which the no-op text system doesn't have; cell widths are the frame goldens' (5.4) |
 | `links` | io | Ported in PR #97 (https://github.com/nickdichev/battleground/pull/97) (`tests/io.rs`, `the_links_scene`): the scene set the hover by hand; the test moves the pointer with ⌘ over a link fed to an offline terminal (`hover_world`), and clicks it (the opened URL is the test platform's) |
@@ -760,7 +1355,11 @@ run after a write is sent):
 - **Run tools by name.** `testkit::tool("cat")`, not `"/bin/cat"`.
 - **Time and memory budgets go through `testkit::budget` and
   `testkit::budget_kib`**, so `BG_TEST_BUDGET` can loosen them for a slow
-  run.
+  run: every "must be fast" assertion, and every deadline a file keeps
+  itself (the kit's `within`, `until` and child deadlines already do). Not a
+  wait that proves something did *not* happen, nor a lower bound.
+- **A test over 25 s goes in the slow set**: `#[ignore = "slow: <why>"]`, in
+  a module named `slow` ([The slow set](#the-slow-set)); or split it.
 - **Poll with a deadline; do not sleep to wait for something to happen**
   (`wait_for`, `until`, `within`, `expect`). A fixed sleep is right only to
   prove that something did *not* happen.
@@ -781,7 +1380,7 @@ run after a write is sent):
   accepted only when the change is meant; say in the pull request why it
   changed.
 - **A skipped test is not a passed test.** `need_hc!()` prints `skipped:` and
-  returns, and Rust hides the output of passing tests. With `BG_REQUIRE_HC`
+  returns, and Rust (and nextest) hide the output of passing tests. With `BG_REQUIRE_HC`
   on (non-empty and not `0`; the dev shell sets `1`) a missing `hc`, `python3` or `script` fails the
   test instead; without it, say in your report that the test skipped.
 
@@ -800,8 +1399,9 @@ is compiled out of release builds.
 ## What is deliberately not tested
 
 Real ssh, a real remote machine, the real Claude Code, and the
-real fleet, desk and deploy services. "Remote" always means two cores on one
-computer.
+real fleet, desk and deploy services ([Source recordings](#source-recordings)
+replay what a service sent; recordings of the real desk and deploys are
+plan 5.8 part 2). "Remote" always means two cores on one computer.
 
 ## What is missing
 
@@ -816,7 +1416,7 @@ computer.
 | Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
 | `bgr`'s output | Goldens (item 5.2) hold every command's output whole; what they cannot reach is listed under "Goldens for `bgr`" below |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
-| Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine; `BG_TEST_BUDGET` (5.10) scales the scale and fault tests' budgets, not these yet (5.9) |
+| Timing limits | The "must finish under 1 s" assertions and every deadline read `BG_TEST_BUDGET` (5.9), but it is off by default: a loaded machine without it can still fail one ([The multiplier](#the-multiplier)). One timed wait is left where hc gives no event (the dialog test's 2 s before the dialog opens) |
 | The hc version | Tests depend on 0.1.23's timings. `hc_facts.rs` (item 5.5) prints the version and asserts each row of the Facts table in `docs/design/state.md`; its failure says which fact and which version, and `the_hc_version_is_the_one_the_table_names` fails when the version is not the one the table names. They run only in a local `just test`, not in Nixbot |
 
 ## The plan
@@ -996,9 +1596,16 @@ Not reached, and why:
   told to send (`FakeState::set_step_in_program`), and its marker file is
   asserted; the nudge's `claude` is an absolute link; the `browse` calls are
   refused before anything is started.
-- `a_machine_too_slow_to_be_listed_is_said_so`'s lines ("... answered too
-  slowly to be listed"): the delaying line needs `python3`, and the test is
-  slow (see `cli.rs`, which asserts them).
+- `slow::a_machine_too_slow_to_be_listed_is_said_so`'s lines ("... answered too
+  slowly to be listed"): the delaying line needs `python3`, and the tests are
+  slow (see `cli.rs`, which asserts them, mostly in its slow set).
+- `bgr list --every-machine` and a source with `token-file=`: only their
+  `--help` and the guide are snapshotted (`help__list`, `config`, `guide`);
+  no scenario runs them. `--every-machine` needs a second machine
+  (`host_b` has one, but does not list it), and a `token-file=` source is
+  tested in `cli/tests/source.rs` (`a_desk_source_with_a_token_file`), not
+  as a golden. Left for the next change to `golden.rs` (out of item 5.9's
+  scope).
 - `spawn` of the real Claude, and a real Claude's status (see "What is
   deliberately not tested").
 
@@ -1139,9 +1746,18 @@ and `config::parse`) can come later, built in CI and run by hand.
   cannot produce on demand: a malformed reply, an unknown event, a late
   reply.
 - For sources: a recorded session from each real service, replayed over the
-  command transport as a test.
+  command transport as a test. The machinery, and recordings of the fake, are
+  **done** (5.8 part 1, [Source recordings](#source-recordings)); the
+  recordings of the real desk and deploys are part 2.
 
 ### 8. Speed (half a day)
+
+**Done (item 5.9)**: see [Speed](#speed) for what was built. What differs
+from this sketch: nextest at 16 tests at a time, not one binary per core
+(the wall time is the total over the slots, about 60 s, not the slowest
+test); the 93 s test became five, two of them fast; the slow set's
+threshold is 25 s; the multiplier is `BG_TEST_BUDGET` (5.10's), in the kit.
+The sketch, as written:
 
 - `cargo nextest` runs test binaries in parallel, so wall time becomes about
   the slowest test (93 s) instead of the sum (228 s), and it kills hung
@@ -1153,7 +1769,8 @@ and `config::parse`) can come later, built in CI and run by hand.
 
 ### 9. Benchmarks (half a day)
 
-`bench_frame` and `BG_STRESS` exist. Add a `just bench` recipe and record
+**Done (item 5.9)**: `just bench`, numbers in [Benchmarks](#benchmarks).
+The sketch: `bench_frame` and `BG_STRESS` exist. Add a `just bench` recipe and record
 its numbers in the pull request when `src/terminal.rs` or the paint path
 changes. No CI gate: shared runners are too noisy.
 
@@ -1166,4 +1783,4 @@ changes. No CI gate: shared runners are too noisy.
 | scenes compile | macOS | `cargo check -p battleground --features screenshot` | yes |
 | linux | Linux | `nix build .#bgr`; tests for the non-gpui crates | yes |
 | package | macOS | `nix build .#battleground` | on main only |
-| slow and ignored | macOS, nightly | `cargo nextest run --workspace --run-ignored all` | no |
+| slow | macOS, nightly | `just slow` (the slow set only: `--run-ignored all` would also run the tests ignored for a scan bug, which fail) | no |

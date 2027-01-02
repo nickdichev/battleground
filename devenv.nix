@@ -27,6 +27,8 @@
     # libghostty-vt 1.1.0 (vendored build via libghostty-rs) needs Zig 0.17.
     pkgs.zig_0_17
     pkgs.python3
+    # `just test` and `just slow` (.config/nextest.toml): each test its own process, binaries side by side.
+    pkgs.cargo-nextest
     # The pinned herdr-core (`hc` and `herdr-core`), the same package as the flake's.
     (pkgs.callPackage ./nix/herdr-core.nix { })
     # Issue tracker; `/herdr-orchestrator` reads its epics. Local embedded database in .beads/.
