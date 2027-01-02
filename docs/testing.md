@@ -52,7 +52,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
 | `crates/testkit` unit, `tests/core.rs` | 15, 2 | 0.3 s, 0.4 s | `sh`; hc and `ps` for `core.rs` |
-| App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
+| App unit tests (`src/**`) | 168 + 3 ignored | 3.2 s for the binary | nothing (terminals are `TerminalSession::offline`) |
 | App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored | 2.5 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
@@ -123,7 +123,7 @@ each). What they check:
 | `source` frames and `NodeAddr` | Round trip; any text is a frame or a reason; a reserved prefix is never a source |
 | `harness` OSC 7577 | Encode then `decode` is the identity; a wrong token or a clock 61 s off is refused; **any single changed byte** is refused |
 | `state` labels, keys, ids | Every label round-trips; any text parses to an answer; any key writes back as it was read |
-| `state` documents | Any JSON parses, inside the numeric clamps; inputs just under, at and over `MAX_NODES`, `MAX_CARDS`, `MAX_MAIL` (the newest are kept), `MAX_REGIONS` (the oldest), `MAX_LABEL`, `MAX_FILTER` and `MAX_ITEMS` (widget pins) are cut there and nowhere else |
+| `state` documents | Any JSON parses, inside the numeric clamps; inputs just under, at and over `MAX_NODES`, `MAX_CARDS`, `MAX_MAIL` (the newest are kept), `MAX_REGIONS` (the oldest), `MAX_LABEL` and `MAX_FILTER` are cut there and nowhere else. `MAX_ITEMS` (widget pins) has no such property: the operations property below edits past it (190 to 230 pins) and checks only that a repeat changes nothing; the cut itself is two unit tests (`doc.rs`, `ops.rs`) |
 | `state` cleaners (and `remote::clean`, `out::clean_text`) | Checked against a table of Unicode Cc, Cf, Zl and Zp written in the test, over the whole scalar range: cleaning removes only those, keeps everything else in order, and twice is once. *That no such character survives fails today (scan bug 20) and is `#[ignore]`d* |
 | `state` operations | Every operation (`node_items` too) applied to its own result changes nothing and returns what it returned the first time; a node operation touches only its node and keeps unknown fields; a move (put, drop, repeats, repair) never leaves a node in no region and ends with it in exactly one; a deleted region's nodes land in `home` |
 | `state` attention | Any world (parent loops included, and label times of 0, `u64::MAX` and far past and future) gets a consistent answer; a declared need is counted; a terminal that is not live asks for nothing |
@@ -224,9 +224,11 @@ What a tenfold slowdown does, from these numbers:
   (the `State::once` list) to 3,000 times (the event stream) under their
   budgets, and the app sees them all in microseconds (it has them before
   the step starts). They catch a hang or a blow-up.
-- **Passed at 50:** label 0.20-0.26 s against 3 s, place 0.31 s against 3.5
-  s, the burst 0.10 s against 1.1 s, and the rest. Start (0.40 s against 4
-  s) is on the edge: ten times over is its budget.
+- **Passed at 50, with two on the edge:** label 0.20-0.26 s against 3 s,
+  the burst 0.10 s against 1.1 s, and the rest pass ten times over. Start
+  (0.40 s against 4 s) and place (0.31-0.354 s against 3.5 s) are on the
+  edge: ten times 0.40 s is start's budget, and ten times 0.354 s (3.54 s)
+  fails place's.
 - **At 10** the floors dominate everything: the default run catches a hang
   or a blow-up, not a slope.
 
@@ -1316,6 +1318,13 @@ Not reached, and why:
 - `a_machine_too_slow_to_be_listed_is_said_so`'s lines ("... answered too
   slowly to be listed"): the delaying line needs `python3`, and the test is
   slow (see `cli.rs`, which asserts them).
+- `bgr list --every-machine` and a source with `token-file=`: only their
+  `--help` and the guide are snapshotted (`help__list`, `config`, `guide`);
+  no scenario runs them. `--every-machine` needs a second machine
+  (`host_b` has one, but does not list it), and a `token-file=` source is
+  tested in `cli/tests/source.rs` (`a_desk_source_with_a_token_file`), not
+  as a golden. Left for the next change to `golden.rs` (out of item 5.9's
+  scope).
 - `spawn` of the real Claude, and a real Claude's status (see "What is
   deliberately not tested").
 

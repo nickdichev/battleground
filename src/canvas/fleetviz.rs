@@ -2,7 +2,7 @@
 //! mockups in `docs/design/fleet-node-mockups/`): agents as dots, chips or
 //! cards by zoom; the regions with their clusters and KPI row; the run
 //! node; the docked HUD and the failure toasts. Everything here reads the
-//! [`FleetViz`] computed once per change (`fleet.rs`) and paints; strips
+//! [`FleetViz`](viz::FleetViz) computed once per change (`fleet.rs`) and paints; strips
 //! and heat grids are quads in a `canvas`, not elements.
 
 use battleground_source::viz::{self, AgentViz, Bar, Cell, Class, State};
