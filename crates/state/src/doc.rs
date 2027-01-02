@@ -12,6 +12,13 @@ use serde_json::{Map, Value};
 /// The schema version this client writes.
 pub const V: u64 = 1;
 
+/// The `v` the old region documents (`bg-regions`, `bg-r-<id>`) are
+/// frozen at once the app has imported them into `bg-sync` (S5 of
+/// docs/plans/sync-engine.md): a client that still writes them (older
+/// than S5) then fails loudly ([`crate::Error::ReadOnly`]) instead of
+/// writing where nobody reads.
+pub const FROZEN: u64 = 2;
+
 /// Numbers are clamped when used.
 pub const MAX_POS: f64 = 1e7;
 pub const MAX_SIZE: f64 = 1e6;
@@ -34,6 +41,8 @@ pub enum Kind {
     Mail,
     Restore,
     View,
+    /// `bg-sync`: the replicated canvas (`syncstore`).
+    Sync,
 }
 
 impl Kind {
@@ -45,6 +54,7 @@ impl Kind {
             Kind::Mail => "mail",
             Kind::Restore => "restore",
             Kind::View => "view",
+            Kind::Sync => "sync",
         }
     }
 
@@ -55,6 +65,7 @@ impl Kind {
             "bg-cards" => Kind::Cards,
             "bg-restore" => Kind::Restore,
             "bg-view" => Kind::View,
+            "bg-sync" => Kind::Sync,
             n if n.starts_with("bg-r-") => Kind::Region,
             n if n.starts_with("bg-mail-") => Kind::Mail,
             _ => return None,
@@ -465,6 +476,7 @@ mod tests {
         assert_eq!(Value::Object(m), json!({"bg": "cards", "v": 1, "x": 1}));
         assert_eq!(Kind::of_name("bg-r-home"), Some(Kind::Region));
         assert_eq!(Kind::of_name("bg-mail-t7"), Some(Kind::Mail));
+        assert_eq!(Kind::of_name("bg-sync"), Some(Kind::Sync));
         assert_eq!(Kind::of_name("other"), None);
     }
 

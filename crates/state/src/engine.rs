@@ -8,12 +8,14 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{self as hc, Addr, Client, Machine, TerminalInfo};
+use loro::LoroDoc;
 use serde_json::Value;
 
 use crate::attention::Attention;
 use crate::doc::{self, Envelope, Kind};
 use crate::keys::{Cores, NodeRef, Reach};
 use crate::ops::{Cur, Edit};
+use crate::syncstore;
 use crate::{Change, Error, LayoutChange, Options};
 
 /// A document as last read or written.
@@ -29,6 +31,10 @@ pub(crate) struct Queued {
     pub changes: Vec<LayoutChange>,
     pub since: Option<Instant>,
 }
+
+/// What [`crate::import::sync_model`] keeps a parse by: the copy's version,
+/// and the versions of each machine's old documents read.
+pub(crate) type SyncKey = (u64, BTreeMap<Machine, BTreeMap<String, u64>>);
 
 #[derive(Default)]
 pub(crate) struct Shared {
@@ -60,6 +66,15 @@ pub(crate) struct Shared {
     /// although the listing was slow: hc waits ~3 s for each machine, then
     /// lists a slower one as connected with none ([`crate::State::unlisted`]).
     pub unlisted: BTreeSet<Machine>,
+    /// Why the relay left each copy of `bg-sync` out of its last round, or
+    /// couldn't write it ([`crate::relay`]). Empty when it doesn't run.
+    pub relay: BTreeMap<Machine, Error>,
+    /// This core's `bg-sync` as last parsed for the canvas, by its version
+    /// and the old documents read, whose import is applied in memory
+    /// (`None`: it doesn't load): [`crate::import::sync_model`].
+    pub sync_model: Option<(SyncKey, Option<std::sync::Arc<crate::syncmodel::Model>>)>,
+    /// The app's import's last failure, if its last try failed ([`crate::import`]).
+    pub import: Option<Error>,
 }
 
 pub(crate) struct Inner {
@@ -68,9 +83,14 @@ pub(crate) struct Inner {
     pub watch: bool,
     pub st: Mutex<Shared>,
     pub tx: Option<async_channel::Sender<Change>>,
+    /// Wakes the relay thread (`bg-state-relay`): a copy of `bg-sync`
+    /// changed, or a machine came back. `None`: this client doesn't relay.
+    pub relay: Option<async_channel::Sender<()>>,
     pub writes: AtomicUsize,
     /// Test hook (`Options::lose_replies`).
     pub lose: AtomicUsize,
+    /// Test hook (`Options::drop_writes`).
+    pub drop: AtomicUsize,
     pub conflicts: AtomicU64,
     pub closed: AtomicBool,
 }
@@ -111,6 +131,14 @@ impl Inner {
     pub fn emit(&self, c: Change) {
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(c);
+        }
+    }
+
+    /// Wake the relay, if this client runs one.
+    pub fn wake_relay(&self) {
+        if let Some(r) = &self.relay {
+            // Full: a wake-up is already waiting, and a round reads every copy.
+            let _ = r.try_send(());
         }
     }
 
@@ -207,13 +235,6 @@ impl Inner {
         }
     }
 
-    /// Check a document an operation will write, before its first write:
-    /// connected, not read-only, not unreadable.
-    pub async fn precheck(&self, m: &Machine, name: &str) -> Result<(), Error> {
-        let c = self.get(m, name).await?;
-        Self::check_envelope(Kind::of_name(name).unwrap_or(Kind::Region), name, &c.value)
-    }
-
     /// The test hook: stop as if the process died here.
     fn halt(&self) -> Result<(), Error> {
         match self.o.halt_after_writes {
@@ -225,6 +246,9 @@ impl Inner {
     async fn set(&self, m: &Machine, name: &str, v: &Value, version: u64) -> Outcome {
         if let Err(e) = self.halt() {
             return Outcome::Refused(e);
+        }
+        if self.drop.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Outcome::Unknown;
         }
         let d = self.timeout_for(doc::size_of(v));
         match within(d, self.client.doc_set(m, name, v, version)).await {
@@ -264,7 +288,14 @@ impl Inner {
     /// within `conflict_budget`; an unknown outcome waits for the line
     /// (or not at all, after a timeout with the line still up), reads and
     /// applies again, until `pending_expiry`.
-    pub async fn update<R>(&self, m: &Machine, name: &str, mut f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
+    pub async fn update<R>(&self, m: &Machine, name: &str, f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
+        self.update_from(m, name, None, f).await
+    }
+
+    /// [`Self::update`] whose first attempt applies to `first` (a copy read
+    /// earlier, so the first write is at its version) instead of the
+    /// cached copy. Every later attempt reads again, as usual.
+    pub async fn update_from<R>(&self, m: &Machine, name: &str, mut first: Option<Cached>, mut f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
         let kind = Kind::of_name(name).unwrap_or(Kind::Region);
         self.gate(m, name)?;
         let started = Instant::now();
@@ -272,7 +303,11 @@ impl Inner {
         let mut unknown_since: Option<Instant> = None;
         let mut fresh = false;
         loop {
-            let read = if fresh { self.read(m, name).await } else { self.get(m, name).await };
+            let read = match first.take() {
+                Some(c) => Ok(c),
+                None if fresh => self.read(m, name).await,
+                None => self.get(m, name).await,
+            };
             let cur = match read {
                 Ok(c) => c,
                 // While the outcome is unknown, a refused read is the line
@@ -289,8 +324,26 @@ impl Inner {
                 }
                 Err(e) => return Err(e),
             };
-            Self::check_envelope(kind, name, &cur.value)?;
-            let (new, r) = match f(Cur::new(cur.version, &cur.value))? {
+            // After an unknown outcome the first write may have landed, so
+            // a refusal now is not "nothing was sent": on `bg-sync`, any
+            // refusal, whether of the copy (another library, bad bytes, a
+            // newer `v`) or of the operation (the caller's closure: a region
+            // deleted since, a name taken since). The closure sees the copy
+            // as it is after our write may have gone in, so it can't tell
+            // whether that write did: every operation on `bg-sync` is
+            // idempotent, so one that went in comes back `Keep`, and an
+            // error means the copy changed under it. Errors that depend only
+            // on the input come on the first attempt, before anything is
+            // sent. The older documents' case is in docs/scan-2026-12-31.md.
+            let unsure = |e: Error| {
+                if kind == Kind::Sync && unknown_since.is_some() && !matches!(e, Error::MayNotHaveBeenSaved { .. }) {
+                    Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") }
+                } else {
+                    e
+                }
+            };
+            Self::check_envelope(kind, name, &cur.value).map_err(unsure)?;
+            let (new, r) = match f(Cur::new(cur.version, &cur.value)).map_err(unsure)? {
                 Edit::Keep(r) => return Ok(r),
                 Edit::Write(v, r) => (v, r),
             };
@@ -331,6 +384,36 @@ impl Inner {
                 Outcome::Refused(e) => return Err(e),
             }
         }
+    }
+
+    /// The Loro peer id for edits on `m`'s `bg-sync`: from that core's id
+    /// (not this client's core: a write forwarded to `box` edits as
+    /// `box`).
+    pub fn sync_peer(&self, m: &Machine) -> Result<u64, Error> {
+        let core = self.lock().cores.core_of(m).map(String::from);
+        core.as_deref().and_then(syncstore::peer_of).ok_or_else(|| Error::Unreadable { doc: format!("{} (its core id isn't known)", syncstore::what(m)) })
+    }
+
+    /// Load-apply-save on `m`'s `bg-sync`, inside [`Self::update`]: read,
+    /// load the snapshot as the core's peer, run `f`, save a snapshot,
+    /// write at the version read. A lost race starts again from a fresh
+    /// read, and so does an unknown outcome: there `f` runs on what is
+    /// stored now and, being idempotent, changes nothing when its edit
+    /// went in (decided by content, not by the version vector, which one
+    /// peer id per core makes ambiguous: docs/design/sync.md §5). Each
+    /// attempt loads a fresh `LoroDoc` and drops it, so nothing from a lost
+    /// attempt survives.
+    pub async fn update_sync<R>(&self, m: &Machine, f: impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+        self.update_sync_from(m, None, f).await
+    }
+
+    /// [`Self::update_sync`] whose first attempt applies to `first` (the
+    /// relay writes each copy at the version it merged).
+    pub async fn update_sync_from<R>(&self, m: &Machine, first: Option<Cached>, mut f: impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+        self.gate(m, syncstore::NAME)?;
+        let peer = self.sync_peer(m)?;
+        let what = syncstore::what(m);
+        self.update_from(m, syncstore::NAME, first, |cur| syncstore::apply(&what, cur.value, peer, &mut f)).await
     }
 
     /// Write `value` at exactly `version` (a delete's `null`), with the same

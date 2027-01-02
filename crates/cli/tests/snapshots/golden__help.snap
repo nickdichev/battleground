@@ -22,6 +22,7 @@ Commands:
   region      Regions on the canvas
   card        Cards on the canvas
   mail        Messages between terminals
+  sync        The replicated canvas document (`bg-sync`) on each machine
   kill        End a terminal and forget it
   status      Report this terminal's state (for hooks and scripts)
   need-user   I need the user, even while my workers run or I keep working. Counted at once; ends when my next turn begins
@@ -32,7 +33,7 @@ Commands:
   hook        Handle an agent hook: reads the hook's JSON on stdin and reports the state. Never fails, so it can't break the agent
   wait        Wait until a terminal is blocked or done, or a turn of it that ran while waiting ends (prints its info), until a source's run finishes / agent has no live run, or until an item is decided or changes state (sent back: reply to it)
   seen        Mark a terminal as seen (a counted done becomes idle)
-  whoami      Print this terminal's info as JSON, with where the canvas shows it: `region` (null: in none) and `project` (null: the Inbox), read from every machine's regions
+  whoami      Print this terminal's info as JSON, with where the canvas shows it: `region` (null: in none) and `project` (null: the Inbox), read from this machine's copy of the canvas every machine shares
   guide       How agents work with Battleground: workers, waiting, mail
   help        Print this message or the help of the given subcommand(s)
 

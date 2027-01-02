@@ -59,6 +59,24 @@ stdout:
 [
   {
     "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
     "color": "#ff0000",
     "created_by": null,
     "home": false,
@@ -101,6 +119,24 @@ $ bgr region list --all
 exit: 0
 stdout:
 [
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
   {
     "access": "write",
     "color": "#ff0000",
@@ -181,6 +217,24 @@ stdout:
 [
   {
     "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
     "color": "#00ff00",
     "created_by": null,
     "home": false,
@@ -213,6 +267,7 @@ stdout:
         "key": "t/<core-id>/t1",
         "kind": "terminal",
         "label": "a · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t1",
         "x": 30.0,
@@ -266,6 +321,7 @@ stdout:
         "key": "t/<core-id>/t1",
         "kind": "terminal",
         "label": "a · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t1",
         "x": null,
@@ -327,6 +383,7 @@ stdout:
         "key": "t/<core-id>/t1",
         "kind": "terminal",
         "label": "a · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t1",
         "x": null,
@@ -355,6 +412,7 @@ stdout:
         "key": "t/<core-id>/t2",
         "kind": "terminal",
         "label": "in-second · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t2",
         "x": 1.0,
@@ -762,6 +820,7 @@ stdout:
         "key": "t/<core-id>/t1",
         "kind": "terminal",
         "label": "a · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t1",
         "x": null,
@@ -790,6 +849,7 @@ stdout:
         "key": "t/<core-id>/t2",
         "kind": "terminal",
         "label": "in-second · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t2",
         "x": 1.0,
@@ -845,6 +905,7 @@ stdout:
         "key": "t/<core-id>/t3",
         "kind": "terminal",
         "label": "in-project · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t3",
         "x": null,
@@ -957,6 +1018,7 @@ stdout:
         "key": "t/<core-id>/t1",
         "kind": "terminal",
         "label": "a · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t1",
         "x": null,
@@ -985,6 +1047,7 @@ stdout:
         "key": "t/<core-id>/t2",
         "kind": "terminal",
         "label": "in-second · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t2",
         "x": 1.0,
@@ -1040,6 +1103,7 @@ stdout:
         "key": "t/<core-id>/t3",
         "kind": "terminal",
         "label": "in-project · core-canvas",
+        "min": null,
         "placed": <ms>,
         "what": "t3",
         "x": null,

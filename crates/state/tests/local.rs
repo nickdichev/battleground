@@ -34,7 +34,8 @@ fn two_clients_see_each_others_changes() {
     expect(&e2, T, "region seen", |c| matches!(c, Change::Regions { .. }));
     until(T, "s2 shows it", || s2.canvas().region(&r).is_some_and(|g| g.name == "run 42"));
     within(T, s2.update_region(&r, RegionChange::Name("renamed".into()))).unwrap();
-    expect(&e1, T, "rename seen", |c| matches!(c, Change::Region { key } if *key == r));
+    // Every canvas write is to this core's `bg-sync`: told as a change of its regions.
+    expect(&e1, T, "rename seen", |c| matches!(c, Change::Regions { machine } if machine.is_local()));
     until(T, "s1 sees the rename", || s1.canvas().region(&r).is_some_and(|g| g.name == "renamed"));
     // Names are unique per core.
     assert_eq!(within(T, s1.create_region(&Machine::Local, new_region("renamed", 0.0))), Err(Error::NameTaken));
@@ -145,11 +146,11 @@ fn writes_that_may_have_happened_are_applied_once() {
     assert_eq!(within(T, s.cards(&Machine::Local, false)).unwrap()[0].data.text, "once\n[ ] one");
 }
 
-/// A move writes the target, then removes the source. Stopped between the
-/// two writes, a second client shows the node once (in the target) and its
-/// repair removes the source's entry.
+/// A move is one write of the node's placement in `bg-sync`: stopped
+/// before it, nothing moved; once it is written, the node is in the target
+/// and nowhere else. Nothing needs repair.
 #[test]
-fn a_crash_after_each_write_of_a_move() {
+fn a_move_is_one_write() {
     let hc = need_hc!();
     let root = Root::new("crashmove");
     let a = Core::new(&root, &hc, "a");
@@ -160,32 +161,26 @@ fn a_crash_after_each_write_of_a_move() {
     within(T, setup.refresh()).unwrap();
     let n = setup.node_of(&term).unwrap();
     within(T, setup.place(&n, &s, Some((10.0, 10.0)))).unwrap();
-
-    // Dies after step 2 (one write).
-    let dying = within(T, State::once(a.client(), Options { halt_after_writes: Some(1), ..Options::default() })).unwrap();
-    assert_eq!(within(T, dying.place(&n, &t, Some((2100.0, 50.0)))), Err(Error::Halted));
-    let key = n.key();
-    let (_, sv) = raw(setup.client(), &Machine::Local, &s.doc());
-    let (_, tv) = raw(setup.client(), &Machine::Local, &t.doc());
-    assert!(sv["nodes"].get(&key).is_some() && tv["nodes"].get(&key).is_some(), "both entries");
-
-    // A watching client carries on: the node shows once, in T; S's entry goes.
     let (w, _e) = within(T, State::watch(a.client(), Options::default())).unwrap();
-    assert_eq!(shown_in(&w, &n).as_deref(), Some(t.id.as_str()));
+
+    // Dies before its write: nothing moved.
+    let dead = within(T, State::once(a.client(), Options { halt_after_writes: Some(0), ..Options::default() })).unwrap();
+    assert_eq!(within(T, dead.place(&n, &t, Some((2100.0, 50.0)))), Err(Error::Halted));
+    assert_eq!(shown_in(&w, &n).as_deref(), Some(s.id.as_str()));
+    // One write is all of it.
+    let one = within(T, State::once(a.client(), Options { halt_after_writes: Some(1), ..Options::default() })).unwrap();
+    within(T, one.place(&n, &t, Some((2100.0, 50.0)))).unwrap();
+    until(T, "moved", || shown_in(&w, &n).as_deref() == Some(t.id.as_str()));
     let count = w.canvas().regions.iter().flat_map(|r| &r.nodes).filter(|v| v.r == n).count();
     assert_eq!(count, 1);
-    until(T, "repair dropped the source entry", || raw(setup.client(), &Machine::Local, &s.doc()).1["nodes"].get(&key).is_none());
-
-    // Dies before step 2 (no write): nothing moved.
-    let dead = within(T, State::once(a.client(), Options { halt_after_writes: Some(0), ..Options::default() })).unwrap();
-    assert_eq!(within(T, dead.place(&n, &s, None)), Err(Error::Halted));
-    assert_eq!(shown_in(&w, &n).as_deref(), Some(t.id.as_str()));
+    assert_eq!(w.canvas().node(&n).unwrap().pos, Some((2100.0, 50.0)));
 }
 
-/// A delete is: nodes into home, `null` the region, unlist it. Stopped
-/// after each write, deleting again finishes, and nothing is lost.
+/// A delete is one write (the region's `deleted`): stopped before it,
+/// nothing changed; once written, the region is gone and its nodes are in
+/// the Inbox where they were, and deleting again changes nothing.
 #[test]
-fn a_crash_after_each_write_of_a_delete() {
+fn a_delete_is_one_write() {
     let hc = need_hc!();
     let root = Root::new("crashdel");
     let a = Core::new(&root, &hc, "a");
@@ -193,39 +188,29 @@ fn a_crash_after_each_write_of_a_delete() {
     let term = cat(w.client(), Machine::Local, "d1");
     until(T, "watched", || w.node_of(&term).is_some() && w.terminals().iter().any(|t| t.addr == term));
     let n = w.node_of(&term).unwrap();
-    for halt in [1, 2] {
-        let r = within(T, w.create_region(&Machine::Local, new_region(&format!("doomed{halt}"), 500.0))).unwrap();
-        within(T, w.place(&n, &r, Some((600.0, 70.0)))).unwrap();
-        until(T, "placed", || shown_in(&w, &n).as_deref() == Some(r.id.as_str()));
-        let dying = within(T, State::once(w.client().clone().into(), Options { halt_after_writes: Some(halt), ..Options::default() })).unwrap();
-        assert_eq!(within(T, dying.delete_region(&r)), Err(Error::Halted));
-        match halt {
-            // After step 1: listed, and empty (home's entry is newer).
-            1 => {
-                until(T, "still listed, empty", || w.canvas().region(&r).is_some_and(|g| g.nodes.is_empty()));
-                assert_eq!(shown_in(&w, &n).as_deref(), Some("home"));
-            }
-            // After step 2: null, still in the index, not drawn.
-            _ => {
-                let (_, ix) = raw(w.client(), &Machine::Local, "bg-regions");
-                assert!(ix["regions"].get(&r.id).is_some());
-                until(T, "not drawn", || w.canvas().region(&r).is_none());
-            }
-        }
-        assert_eq!(w.canvas().node(&n).unwrap().pos, Some((600.0, 70.0)));
-        // Deleting again finishes.
-        let again = within(T, State::once(w.client().clone().into(), Options::default())).unwrap();
-        within(T, again.delete_region(&r)).unwrap();
-        let (_, ix) = raw(w.client(), &Machine::Local, "bg-regions");
-        assert!(ix["regions"].get(&r.id).is_none(), "unlisted");
-        assert_eq!(raw(w.client(), &Machine::Local, &r.doc()).1, Value::Null);
-        assert_eq!(within(T, again.update_region(&r, RegionChange::Name("x".into()))), Err(Error::RegionDeleted));
-    }
+    let r = within(T, w.create_region(&Machine::Local, new_region("doomed", 500.0))).unwrap();
+    within(T, w.place(&n, &r, Some((600.0, 70.0)))).unwrap();
+    until(T, "placed", || shown_in(&w, &n).as_deref() == Some(r.id.as_str()));
+
+    let dead = within(T, State::once(a.client(), Options { halt_after_writes: Some(0), ..Options::default() })).unwrap();
+    assert_eq!(within(T, dead.delete_region(&r)), Err(Error::Halted));
+    assert!(w.canvas().region(&r).is_some());
+    let one = within(T, State::once(a.client(), Options { halt_after_writes: Some(1), ..Options::default() })).unwrap();
+    within(T, one.delete_region(&r)).unwrap();
+    until(T, "gone", || w.canvas().region(&r).is_none());
+    assert_eq!((shown_in(&w, &n).as_deref(), w.canvas().node(&n).unwrap().pos), (Some("home"), Some((600.0, 70.0))));
+    let again = within(T, State::once(a.client(), Options { halt_after_writes: Some(0), ..Options::default() })).unwrap();
+    within(T, again.delete_region(&r)).unwrap();
+    assert_eq!(within(T, again.update_region(&r, RegionChange::Name("x".into()))), Err(Error::RegionDeleted));
+    assert_eq!(within(T, again.place(&n, &r, None)), Err(Error::RegionDeleted));
 }
 
-/// Fields and entries this client doesn't know survive every operation;
-/// a newer `v` is read-only; an unreadable document is shown, never
-/// written; one bad entry doesn't brick a document.
+/// Old region documents an older client left, with unknown fields and
+/// kinds, broken entries and absurd numbers, a newer schema and one not
+/// ours: read through `bg-sync` as far as they can be, never written (only
+/// the app freezes them); a write carries what can be imported into
+/// `bg-sync` and keeps an unknown kind's label. An unreadable `bg-cards`
+/// is shown, never written.
 #[test]
 fn hostile_newer_and_unreadable_documents() {
     let hc = need_hc!();
@@ -243,7 +228,7 @@ fn hostile_newer_and_unreadable_documents() {
         "bg-r-hhhhhhhh",
         json!({"bg": "region", "v": 1, "name": "\u{1b}[31mevil", "rect": {"x": 1e300, "y": 0, "w": -5, "h": 1e300},
         "future": {"keep": true}, "nodes": {
-            "unit/9": {"x": 5, "y": 5, "shape": "hex"},
+            "unit/9": {"x": 5, "y": 5, "shape": "hex", "label": "u9"},
             "t/zz/t1": {"x": "nope", "y": 1, "placed": 3},
             "c/zz/x": {"x": 1, "y": 1, "placed": 1},
             tkey.clone(): {"x": 1, "y": 2, "placed": 7, "glow": "blue"}}}),
@@ -257,53 +242,44 @@ fn hostile_newer_and_unreadable_documents() {
         json!({"bg": "regions", "v": 1, "regions": {"hhhhhhhh": {"ms": 1}, "vvvvvvvv": {"ms": 2}, "uuuuuuuu": {"ms": 3}, "NOT-AN-ID": {"ms": 4}, "zzzzzzzz": "junk"}, "extra": 1}),
     );
     put_raw(&c, &here, "bg-cards", json!({"bg": "something-else", "v": 1, "cards": {}}));
+    let old: Vec<(u64, Value)> = ["bg-regions", "bg-r-hhhhhhhh", "bg-r-vvvvvvvv", "bg-r-uuuuuuuu"].iter().map(|d| raw(&c, &here, d)).collect();
 
     let (s, _e) = within(T, State::watch(c.clone(), Options::default())).unwrap();
     let canvas = s.canvas();
-    let h = canvas.region(&RegionKey::new(here.clone(), "hhhhhhhh")).unwrap();
+    let hk = RegionKey::new(here.clone(), "hhhhhhhh");
+    let h = canvas.region(&hk).unwrap();
     assert_eq!(h.access, Access::Write);
     assert_eq!((h.rect.x, h.rect.w), (1e7, 1.0), "clamped when used");
     assert!(h.nodes.iter().any(|n| n.what == NodeWhat::Placeholder(Why::UnknownKind)));
-    assert_eq!(canvas.region(&RegionKey::new(here.clone(), "vvvvvvvv")).unwrap().access, Access::ReadOnly(Why::Newer));
-    assert_eq!(canvas.region(&RegionKey::new(here.clone(), "uuuuuuuu")).unwrap().access, Access::ReadOnly(Why::Unreadable));
-
-    // Read-only and unreadable: refused, nothing written.
-    let newer = RegionKey::new(here.clone(), "vvvvvvvv");
-    let (v0, _) = raw(&c, &here, &newer.doc());
-    assert!(matches!(within(T, s.update_region(&newer, RegionChange::Name("x".into()))), Err(Error::ReadOnly { v: 9, .. })));
+    assert!(canvas.region(&RegionKey::new(here.clone(), "vvvvvvvv")).is_none(), "a newer schema isn't imported");
+    assert!(canvas.region(&RegionKey::new(here.clone(), "uuuuuuuu")).is_none(), "nor one not ours");
     let n = s.node_of(&term).unwrap();
-    assert!(matches!(within(T, s.place(&n, &newer, None)), Err(Error::ReadOnly { .. })));
-    assert_eq!(raw(&c, &here, &newer.doc()).0, v0);
+    assert_eq!(shown_in(&s, &n).as_deref(), Some("hhhhhhhh"));
+    let newer = RegionKey::new(here.clone(), "vvvvvvvv");
+    assert!(matches!(within(T, s.place(&n, &newer, None)), Err(Error::NotFound { .. })));
     let (cv, _) = raw(&c, &here, "bg-cards");
     assert!(matches!(within(T, s.add_card(&here, NewCard { text: "x".into(), ..NewCard::default() })), Err(Error::Unreadable { .. })));
     assert_eq!(raw(&c, &here, "bg-cards").0, cv);
 
-    // Every operation on the hostile region keeps what it doesn't own.
-    let hk = RegionKey::new(here.clone(), "hhhhhhhh");
-    let keeps = |what: &str| {
-        let (_, v) = raw(&c, &here, "bg-r-hhhhhhhh");
-        assert_eq!(v["future"], json!({"keep": true}), "{what}");
-        assert_eq!(v["nodes"]["unit/9"], json!({"x": 5, "y": 5, "shape": "hex"}), "{what}");
-        assert_eq!(v["nodes"]["t/zz/t1"], json!({"x": "nope", "y": 1, "placed": 3}), "{what}");
-    };
+    // Writes go to bg-sync, carrying the import.
     within(T, s.update_region(&hk, RegionChange::Name("fine".into()))).unwrap();
-    keeps("rename");
     within(T, s.update_region(&hk, RegionChange::Meta("k".into(), Some("v".into())))).unwrap();
-    keeps("meta");
     s.set_layout(&n, LayoutChange::Size { cols: 100, rows: 30 });
     within(T, s.flush()).unwrap();
-    keeps("layout");
-    assert_eq!(raw(&c, &here, "bg-r-hhhhhhhh").1["nodes"][&tkey]["glow"], "blue", "the node's own unknown field");
-    // A move out copies the entry whole.
     within(T, s.place(&n, &home(), Some((5.0, 5.0)))).unwrap();
-    keeps("move out");
-    assert_eq!(raw(&c, &here, "bg-r-home").1["nodes"][&tkey]["glow"], "blue");
-    // The index keeps its own extras through a create.
     within(T, s.create_region(&here, new_region("new", 0.0))).unwrap();
-    assert_eq!(raw(&c, &here, "bg-regions").1["extra"], 1);
-    // A delete moves the unknown kind into home, whole.
+    let m = sync_model(&c);
+    assert!(m.regions["hhhhhhhh"].live() && !m.regions.contains_key("vvvvvvvv") && !m.regions.contains_key("uuuuuuuu"));
+    assert!(m.imported[&core].partial, "what couldn't be imported is recorded");
+    // The unknown kind: a placeholder with its label, where it was.
+    let u = s.canvas().node(&NodeRef::parse("unit/9")).cloned().unwrap();
+    assert_eq!((u.region.map(|r| r.id), u.label.as_deref()), (Some("hhhhhhhh".to_string()), Some("u9")));
+    // A delete: the unknown kind shows in the Inbox where it was.
     within(T, s.delete_region(&hk)).unwrap();
-    assert_eq!(raw(&c, &here, "bg-r-home").1["nodes"]["unit/9"]["shape"], "hex");
+    until(T, "unknown kind in the Inbox", || s.canvas().node(&NodeRef::parse("unit/9")).is_some_and(|u| u.region == Some(home())));
+    // The old documents were never written.
+    let now: Vec<(u64, Value)> = ["bg-regions", "bg-r-hhhhhhhh", "bg-r-vvvvvvvv", "bg-r-uuuuuuuu"].iter().map(|d| raw(&c, &here, d)).collect();
+    assert_eq!(now, old);
 }
 
 #[test]
@@ -342,9 +318,10 @@ fn mail_between_terminals() {
     // A free card the watching client removes loses its entry.
     let card = within(T, w.add_card(&Machine::Local, NewCard { text: "x".into(), region: Some((home(), Some((9.0, 9.0)))), ..NewCard::default() })).unwrap();
     let cn = w.card_node(&card).unwrap();
-    assert!(raw(w.client(), &Machine::Local, "bg-r-home").1["nodes"].get(cn.key()).is_some());
+    let ca = a.client();
+    assert!(placed_in(&ca, &home(), &cn));
     within(T, w.remove_card(&card)).unwrap();
-    until(T, "card entry removed", || raw(w.client(), &Machine::Local, "bg-r-home").1["nodes"].get(cn.key()).is_none());
+    until(T, "card entry removed", || !sync_model(&ca).place.contains_key(&cn.key()));
 
     // A removed terminal: its mailbox is null, its entries go (watch cleans up).
     let n = w.node_of(&w2).unwrap();
@@ -357,7 +334,7 @@ fn mail_between_terminals() {
         let (v, val) = raw(w.client(), &Machine::Local, &format!("bg-mail-{}", w2.id));
         v > 1 && val.is_null()
     });
-    until(T, "entry removed", || raw(w.client(), &Machine::Local, "bg-r-home").1["nodes"].get(n.key()).is_none());
+    until(T, "entry removed", || !sync_model(&ca).place.contains_key(&n.key()));
     let after = within(T, bgr.send_mail(&Machine::Local, None, &Address::Terminal(w2.id.clone()), "late", Delivery::Inbox));
     assert!(matches!(after, Err(Error::NotFound { .. })), "{after:?}");
 }
@@ -464,10 +441,12 @@ fn source_nodes_are_entries() {
     let w = within(T, s.create_region(&Machine::Local, new_region("ops", 1000.0))).unwrap();
     within(T, s.place(&agent, &w, Some((1100.0, 50.0)))).unwrap();
     assert_eq!((shown_in(&s, &agent), s.canvas().node(&agent).unwrap().pos), (Some(w.id.clone()), Some((1100.0, 50.0))));
-    assert_eq!(raw(s.client(), &Machine::Local, &w.doc()).1["nodes"]["s/portal/agent/o11y-triage"]["x"], json!(100.0));
+    let ca = a.client();
+    let place = || sync_model(&ca).place.get(agent.key().as_str()).cloned().flatten();
+    assert_eq!(place().map(|p| (p.r, p.pos)), Some((Some(w.id.clone()), Some((100.0, 50.0)))), "relative to its workspace");
     within(T, s.place(&agent, &dash, Some((900.0, 60.0)))).unwrap();
     assert_eq!(s.canvas().project_of_node(&agent), Some(dash.clone()));
-    assert!(raw(s.client(), &Machine::Local, &w.doc()).1["nodes"].get("s/portal/agent/o11y-triage").is_none(), "the move dropped the old entry");
+    assert_eq!(place().and_then(|p| p.r), Some(dash.id.clone()), "one placement, moved");
     // Back to the block: its entry removed.
     within(T, s.remove_entry(&agent, &dash)).unwrap();
     until(T, "unplaced again", || s.canvas().node(&agent).is_none());

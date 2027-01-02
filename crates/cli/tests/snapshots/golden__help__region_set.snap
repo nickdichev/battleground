@@ -4,7 +4,7 @@ source: crates/cli/tests/golden.rs
 $ bgr region set --help
 exit: 0
 stdout:
-Change a region
+Change a project or workspace (the Inbox has no name, color, frame or meta; a project's frame and a region's meta.kind don't change)
 
 Usage: bgr region set [OPTIONS] <REGION>
 

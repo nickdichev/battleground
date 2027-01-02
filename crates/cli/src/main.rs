@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, State as HState, Status as HStatus};
 use battleground_hcclient::{self as hc, Addr, AttachOptions, Compat, Link, Machine, Parent, Spec};
-use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
+use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, LayoutChange, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -59,6 +59,7 @@ struct Cli {
 enum Cmd {
     /// Start a terminal (an agent, by default the config's `agent`, `claude`).
     /// Prints {"id": "t7"}.
+    #[command(group = clap::ArgGroup::new("place").args(["region", "at"]).multiple(true))]
     Spawn {
         /// Role tag, e.g. orchestrator or worker.
         #[arg(long)]
@@ -94,6 +95,10 @@ enum Cmd {
         /// Canvas position, X,Y (absolute). Without --region: in no region.
         #[arg(long)]
         at: Option<String>,
+        /// Start it minimized: just its header on the canvas. Needs --region
+        /// or --at, because it is saved in the entry they write.
+        #[arg(long, requires = "place")]
+        minimized: bool,
         /// Extra environment variable, KEY=VALUE (repeatable).
         #[arg(long = "env")]
         env: Vec<String>,
@@ -249,6 +254,9 @@ enum Cmd {
     /// Messages between terminals.
     #[command(subcommand)]
     Mail(MailCmd),
+    /// The replicated canvas document (`bg-sync`) on each machine.
+    #[command(subcommand)]
+    Sync(SyncCmd),
     /// End a terminal and forget it.
     Kill { target: String },
     /// Report this terminal's state (for hooks and scripts).
@@ -355,7 +363,7 @@ enum Cmd {
     Seen { target: String },
     /// Print this terminal's info as JSON, with where the canvas shows it:
     /// `region` (null: in none) and `project` (null: the Inbox), read from
-    /// every machine's regions.
+    /// this machine's copy of the canvas every machine shares.
     Whoami,
     /// How agents work with Battleground: workers, waiting, mail.
     Guide,
@@ -363,7 +371,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum RegionCmd {
-    /// Make a region. Prints {"id": ..., "name": ..., "project": ...}.
+    /// Make a workspace (a project with --meta kind=project), in the canvas
+    /// every machine shares. Prints {"id": ..., "name": ..., "project": ...}.
     Create {
         name: String,
         /// #rrggbb.
@@ -381,15 +390,17 @@ enum RegionCmd {
         #[arg(long)]
         project: Option<String>,
     },
-    /// List regions and their members as JSON (home included), each with
-    /// the project it is in (null: the Inbox). Members this machine can't
-    /// reach are placeholders with their label.
+    /// List projects and workspaces (every machine has them all) and this
+    /// machine's Inbox ("home") as JSON, with their members, each with the
+    /// project it is in (null: the Inbox). Members this machine can't reach
+    /// are placeholders with their label.
     List {
-        /// Every machine's regions, not only this one's.
+        /// Every machine's Inbox too (one with a node in it).
         #[arg(long)]
         all: bool,
     },
-    /// Change a region.
+    /// Change a project or workspace (the Inbox has no name, color, frame
+    /// or meta; a project's frame and a region's meta.kind don't change).
     Set {
         /// Region name or id.
         region: String,
@@ -417,10 +428,10 @@ enum RegionCmd {
         #[arg(long)]
         at: Option<String>,
     },
-    /// Remove a node's entry from a region (for a member this machine can't
-    /// reach): it shows where its other entries say, else in no region.
+    /// Take a node out of a region (for a member this machine can't
+    /// reach): it shows in no region.
     Remove { node: String, from: String },
-    /// Delete a region; its nodes stay where they are, in no region.
+    /// Delete a region; its nodes stay where they are, in the Inbox.
     Delete { region: String },
 }
 
@@ -504,6 +515,21 @@ enum SourceCmd {
     List {
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Read-only: each machine's copy of `bg-sync` (this one, then every
+    /// machine this one added): its size (bytes, and as base64), herdr-core
+    /// version, schema `v`, library `lib`, `peer` id, and, from the copies'
+    /// version vectors, what each lacks compared with the others (ops per
+    /// peer). A copy that can't be read or decoded says why (`state`,
+    /// `error`); that is still exit 0. JSON unless --human.
+    Status {
+        /// One line per machine instead of JSON.
+        #[arg(long, short = 'H')]
+        human: bool,
     },
 }
 
@@ -815,7 +841,9 @@ fn run(cli: Cli) -> Result<()> {
         | Cmd::Mail(MailCmd::Read { .. })
         | Cmd::Type { .. }
         | Cmd::Read { .. }
-        | Cmd::Kill { .. } => ctx::Start::Bare,
+        | Cmd::Kill { .. }
+        // Machines, not terminals: no listing (hc waits ~3 s for a slow one).
+        | Cmd::Sync(_) => ctx::Start::Bare,
         _ => ctx::Start::Listed,
     };
     // `list --every-machine` is about all machines: `--host` (or BG_HOST)
@@ -823,7 +851,7 @@ fn run(cli: Cli) -> Result<()> {
     let every = matches!(cli.cmd, Cmd::List { every_machine: true, .. });
     let c = Ctx::open(if every { None } else { cli.host.as_deref() }, PENDING, start)?;
     match cli.cmd {
-        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, trust_mail, command } => {
+        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, minimized, env, no_parent, die_with_parent, trust_mail, command } => {
             let prompt = match prompt_file.as_deref() {
                 Some("-") => Some(read_body("-".into())?),
                 Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read {path}"))?),
@@ -852,7 +880,7 @@ fn run(cli: Cli) -> Result<()> {
                 project,
             };
             let (addr, typed) = spawn(&c, s)?;
-            let placed = place_new(&c, &addr, region.as_deref(), at);
+            let placed = place_new(&c, &addr, region.as_deref(), at, minimized);
             let typed = typed.map_or(Ok(()), |p| type_prompt_in(&c, &addr, &p));
             print_json(&json!({ "id": out::addr(&addr) }));
             placed.with_context(|| format!("{addr} started, but placing it failed"))?;
@@ -963,6 +991,15 @@ fn run(cli: Cli) -> Result<()> {
             print_terminal(&c, &a)
         }
         Cmd::Region(cmd) => region_cmd(&c, cmd),
+        Cmd::Sync(SyncCmd::Status { human }) => {
+            let copies = block(c.state.sync_status());
+            if human {
+                print!("{}", out::sync_lines(&copies));
+            } else {
+                print_json(&out::sync_json(&copies));
+            }
+            Ok(())
+        }
         Cmd::Card(cmd) => card_cmd(&c, cmd),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
             let (on, to) = mail_target(&c, &to)?;
@@ -1120,7 +1157,7 @@ fn run(cli: Cli) -> Result<()> {
             let t = c.get(&me)?;
             let unread = block(c.state.read_mail(&me, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0);
             let mut v = out::terminal_json(&t, &c.state.attention_of(&t, now_ms()), unread);
-            block(c.state.load_all());
+            block(c.state.load_all_checked())?;
             let canvas = c.state.canvas();
             let node = c.state.node_of(&me);
             let region = node.as_ref().and_then(|n| canvas.node(n)).and_then(|n| n.region.clone());
@@ -1314,7 +1351,10 @@ fn wait_ready(c: &Ctx, a: &Addr) {
 
 /// `--region R [--at X,Y]`: a real entry in R; `--at` alone: in no region,
 /// at that point (the machine's `home`). Neither: the app places it.
-fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) -> Result<()> {
+/// `minimized`: `min: true` on the entry just written, which the app draws
+/// as just the header. (Nothing placed, nothing saved: clap refuses
+/// `--minimized` without `--region` or `--at`.)
+fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>, minimized: bool) -> Result<()> {
     if region.is_none() && at.is_none() {
         return Ok(());
     }
@@ -1324,7 +1364,12 @@ fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) ->
         Some(r) => block(c.state.find_region(&c.machine, r))?,
         None => RegionKey::home(a.machine.clone()),
     };
-    Ok(block(c.state.place(&n, &into, at))?)
+    block(c.state.place(&n, &into, at))?;
+    if minimized {
+        c.state.set_layout(&n, LayoutChange::Min(true));
+        block(c.state.flush())?;
+    }
+    Ok(())
 }
 
 /// `bgr list --every-machine`: the terminals of this machine and of every
@@ -1459,7 +1504,7 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
         }
         RegionCmd::List { all } => {
             let rs = if all {
-                block(c.state.load_all());
+                block(c.state.load_all_checked())?;
                 c.state.canvas().regions
             } else {
                 block(c.state.regions(&c.machine))?
@@ -1534,7 +1579,7 @@ fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<(String, Value
     if asked.is_empty() || asked.eq_ignore_ascii_case("inbox") {
         return Ok(None);
     }
-    block(c.state.load_all());
+    block(c.state.load_all_checked())?;
     let canvas = c.state.canvas();
     if asked == "self" {
         let me = need_me()?;

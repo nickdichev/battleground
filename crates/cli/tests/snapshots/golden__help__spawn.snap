@@ -23,6 +23,7 @@ Options:
       --size <SIZE>                Terminal size, COLSxROWS [default: 100x30]
       --region <REGION>            Put it in this region (name or id, on the same machine)
       --at <AT>                    Canvas position, X,Y (absolute). Without --region: in no region
+      --minimized                  Start it minimized: just its header on the canvas. Needs --region or --at, because it is saved in the entry they write
       --env <ENV>                  Extra environment variable, KEY=VALUE (repeatable)
       --no-parent                  No parent: it isn't this terminal's worker
       --die-with-parent            End it when this terminal's program ends (a helper, such as a dev server)

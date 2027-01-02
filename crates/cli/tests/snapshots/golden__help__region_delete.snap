@@ -4,7 +4,7 @@ source: crates/cli/tests/golden.rs
 $ bgr region delete --help
 exit: 0
 stdout:
-Delete a region; its nodes stay where they are, in no region
+Delete a region; its nodes stay where they are, in the Inbox
 
 Usage: bgr region delete [OPTIONS] <REGION>
 

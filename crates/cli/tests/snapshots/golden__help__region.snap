@@ -9,12 +9,12 @@ Regions on the canvas
 Usage: bgr region [OPTIONS] <COMMAND>
 
 Commands:
-  create  Make a region. Prints {"id": ..., "name": ..., "project": ...}
-  list    List regions and their members as JSON (home included), each with the project it is in (null: the Inbox). Members this machine can't reach are placeholders with their label
-  set     Change a region
+  create  Make a workspace (a project with --meta kind=project), in the canvas every machine shares. Prints {"id": ..., "name": ..., "project": ...}
+  list    List projects and workspaces (every machine has them all) and this machine's Inbox ("home") as JSON, with their members, each with the project it is in (null: the Inbox). Members this machine can't reach are placeholders with their label
+  set     Change a project or workspace (the Inbox has no name, color, frame or meta; a project's frame and a region's meta.kind don't change)
   move    Move a node into a region ("home": out of every region)
-  remove  Remove a node's entry from a region (for a member this machine can't reach): it shows where its other entries say, else in no region
-  delete  Delete a region; its nodes stay where they are, in no region
+  remove  Take a node out of a region (for a member this machine can't reach): it shows in no region
+  delete  Delete a region; its nodes stay where they are, in the Inbox
   help    Print this message or the help of the given subcommand(s)
 
 Options:

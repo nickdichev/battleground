@@ -80,17 +80,55 @@ Mail
   the line can reach a program that is not a Claude, which reads it as input.
 
 Canvas
-  The canvas is split into projects (one canvas each); everything in no
-  project is the Inbox. `bgr whoami` says where you are: "region" and
-  "project" (null: the Inbox), wherever the project is stored. On a
-  machine that can't read the project's core, "project" comes from a label
-  the app keeps on your terminal ("elsewhere": true); region create and
-  your workers use it too.
+  The canvas is split into projects (one canvas each) holding workspaces;
+  everything in no project is the Inbox. Every machine keeps a copy of the
+  whole canvas, and the app carries changes between the copies: `bgr` reads
+  and writes this machine's copy, so it works while the app's computer is
+  away, and what you change shows there when it is back.
+  `bgr whoami` says where you are: "region" and "project" (null: the
+  Inbox). When this machine's copy doesn't have your project yet (the app
+  hasn't carried it here), "project" comes from a label the app keeps on
+  your terminal ("elsewhere": true); region create and your workers use it too.
   bgr region create "run 42"                 in your project (--project inbox: not)
   bgr region list; bgr region move t7 "run 42"
   bgr spawn --region "run 42" ...            a worker inside a region (and its project)
+  bgr spawn --region "run 42" --minimized    ... shown as just its header (region list: "min")
   Moving into "home" or a region of another project takes you out of yours.
+  In `region list`, whoami and region create: a project's or workspace's
+  "machine" is null (every machine has it); an Inbox's is the machine whose
+  Inbox it is. `region list` lists every project and workspace and this
+  machine's Inbox; --all adds each other machine's Inbox that has a node in
+  it. Two machines apart can make the same name: a name two regions share
+  is refused ("more than one region has that name", with their ids, oldest
+  first): use an id. Refused, nothing changed (exit 1): `region set home`
+  (the Inbox has no name, color, frame or meta), --rect on a project, and
+  --meta kind=... (a region's kind doesn't change).
+  --host (or BG_HOST) no longer says where a project or workspace is read or
+  written: every copy holds every project and workspace (they have no
+  machine), so `region list --host b` and `region create` use this
+  machine's copy, plus b's Inbox; a change reaches b through the app's
+  relay. If this machine's copy can't be read, the command fails (exit 1,
+  as for any unreadable core), never a stale list.
   bgr card add "waiting on CI" -c red        a card pinned to you
+  bgr sync status                            read-only: each machine's copy of the replicated canvas
+                                             (`bg-sync`, what the canvas is read from and written to): JSON {"lib",
+                                             "copies": [{"machine" (null: this one), "host", "core",
+                                             "state", "error", "version", "v", "lib", "peer", "bytes",
+                                             "base64", "ops", "lacks", "dropped"}], "peers": {peer:
+                                             {"machine", "host"}}}; "state" is ok, absent, read-only,
+                                             other-lib, corrupt, unreadable (not our document, or its
+                                             core id is unknown), unmergeable (the app's relay leaves
+                                             it out: its core's peer id is another's too, or its
+                                             history can't be merged), behind (behind the trim of the
+                                             others' history: the app's relay writes the trimmed copy
+                                             over it after replaying its edits to keys nobody else
+                                             changed since), apart (trimmed apart from the others, and
+                                             another copy's trim is more recent: the relay writes that
+                                             copy over it and its edits since its last sync are
+                                             dropped), unreachable or error; "dropped" is null, or
+                                             {"at" (ms), "ops"}: the last time the relay wrote over
+                                             this copy and dropped that many of its ops; "ops" and
+                                             "lacks" are ops per peer id (16 hex). -H: one line each
 
 Declared agents and other sources
   Nodes a source owns are <source>:<kind>/<id>; the same verbs work on them.

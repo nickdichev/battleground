@@ -5,7 +5,8 @@
 
 use battleground_harness::Source;
 use battleground_hcclient::{Addr, Machine, TerminalInfo, id_shaped};
-use battleground_state::{Access, Attention, Canvas, CardView, Mail, NodeView, NodeWhat, RegionKey, RegionView, WaitingOn, Why, clean, invisible};
+use battleground_state::syncstore::{self, SyncCopy};
+use battleground_state::{self as state, Access, Attention, Canvas, CardView, Mail, NodeView, NodeWhat, RegionKey, RegionView, WaitingOn, Why, clean, invisible};
 use serde_json::{Value, json};
 
 /// Multi-line untrusted text: control characters out, but newline and tab.
@@ -200,6 +201,9 @@ pub fn node_json(n: &NodeView) -> Value {
         "x": n.pos.map(|p| p.0),
         "y": n.pos.map(|p| p.1),
         "placed": n.placed,
+        // `null`: the app's first-layout default (minimized when its parent
+        // minimizes its workers).
+        "min": n.layout.min,
     })
 }
 
@@ -238,6 +242,185 @@ pub fn region_json(r: &RegionView, canvas: &Canvas) -> Value {
         "created_by": r.created_by.as_deref().map(clean),
         "nodes": r.nodes.iter().map(node_json).collect::<Vec<_>>(),
     })
+}
+
+/// What `bgr sync status` calls a copy's condition.
+fn sync_state(c: &SyncCopy) -> &'static str {
+    use state::Error as E;
+    match &c.read {
+        Err(E::DidNotHappen { .. }) => "unreachable",
+        Err(E::Unreadable { .. }) => "unreadable",
+        Err(_) => "error",
+        Ok(i) => match &i.problem {
+            None if c.merge.is_some() => "unmergeable",
+            None if c.apart => "apart",
+            None if c.behind => "behind",
+            None if i.absent => "absent",
+            None => "ok",
+            Some(E::ReadOnly { .. }) => "read-only",
+            Some(E::OtherLib { .. }) => "other-lib",
+            Some(E::Corrupt { .. }) => "corrupt",
+            Some(E::Unreadable { .. }) => "unreadable",
+            Some(_) => "error",
+        },
+    }
+}
+
+fn sync_error(c: &SyncCopy) -> Option<String> {
+    match &c.read {
+        Err(e) => Some(clean(&e.to_string())),
+        Ok(i) => i.problem.as_ref().or(c.merge.as_ref()).map(|e| clean(&e.to_string())),
+    }
+}
+
+fn ops_json(ops: &std::collections::BTreeMap<u64, u64>) -> Value {
+    Value::Object(ops.iter().map(|(p, n)| (syncstore::peer_hex(*p), json!(n))).collect())
+}
+
+/// What each copy lacks, in the order of `copies`.
+fn sync_lacks(copies: &[SyncCopy]) -> Vec<Option<std::collections::BTreeMap<u64, u64>>> {
+    let ops: Vec<_> = copies.iter().map(|c| c.read.as_ref().ok().and_then(|i| i.ops.as_ref())).collect();
+    syncstore::lacks(&ops)
+}
+
+/// `bgr sync status` as JSON: `{"lib", "copies": [...], "peers": {...}}`
+/// (the shape is in guide.md).
+pub fn sync_json(copies: &[SyncCopy]) -> Value {
+    let lacks = sync_lacks(copies);
+    let list: Vec<Value> = copies
+        .iter()
+        .zip(&lacks)
+        .map(|(c, lacks)| {
+            let i = c.read.as_ref().ok();
+            json!({
+                "machine": machine_name(&c.machine),
+                "host": clean(&c.host),
+                "core": c.core.as_deref().map(clean),
+                "state": sync_state(c),
+                "error": sync_error(c),
+                "version": i.map(|i| i.version),
+                "v": i.and_then(|i| i.v),
+                "lib": i.and_then(|i| i.lib.clone()),
+                "peer": i.and_then(|i| i.peer.clone()),
+                "bytes": i.and_then(|i| i.bytes),
+                "base64": i.and_then(|i| i.base64),
+                "ops": i.and_then(|i| i.ops.as_ref()).map(ops_json),
+                "lacks": lacks.as_ref().map(ops_json),
+                "dropped": i.and_then(|i| i.dropped).map(|d| json!({"at": d.at, "ops": d.ops})),
+            })
+        })
+        .collect();
+    let peers: serde_json::Map<String, Value> =
+        copies.iter().filter_map(|c| c.peer.map(|p| (syncstore::peer_hex(p), json!({"machine": machine_name(&c.machine), "host": clean(&c.host)})))).collect();
+    json!({"lib": syncstore::LIB, "copies": list, "peers": peers})
+}
+
+/// `bgr sync status --human`: one line per machine.
+pub fn sync_lines(copies: &[SyncCopy]) -> String {
+    let lacks = sync_lacks(copies);
+    let who = |p: &u64| copies.iter().find(|c| c.peer == Some(*p)).map(|c| machine_name(&c.machine).unwrap_or_else(|| "local".into())).unwrap_or_else(|| syncstore::peer_hex(*p));
+    let mut s = String::new();
+    for (c, lacks) in copies.iter().zip(&lacks) {
+        let name = machine_name(&c.machine).unwrap_or_else(|| "local".into());
+        let mut l = format!("{name} ({}): {}", clean(&c.host), sync_state(c));
+        if let Ok(i) = &c.read {
+            if !i.absent {
+                l.push_str(&format!(", version {}", i.version));
+                if let Some(v) = i.v {
+                    l.push_str(&format!(", v{v}"));
+                }
+                l.push_str(&format!(", {}", i.lib.as_deref().unwrap_or("no lib")));
+                if let Some(p) = &i.peer {
+                    l.push_str(&format!(", peer {p}"));
+                }
+                if let (Some(b), Some(b64)) = (i.bytes, i.base64) {
+                    l.push_str(&format!(", {b} bytes ({b64} as base64)"));
+                }
+            }
+            if let Some(ops) = &i.ops {
+                let n = ops.values().sum::<u64>();
+                l.push_str(&format!(", {n} op{}", if n == 1 { "" } else { "s" }));
+            }
+            if let Some(d) = i.dropped {
+                l.push_str(&format!(", {} op{} dropped by the relay at {} ms", d.ops, if d.ops == 1 { "" } else { "s" }, d.at));
+            }
+        }
+        match lacks {
+            Some(m) if m.is_empty() => l.push_str(", lacks nothing"),
+            Some(m) => l.push_str(&format!(", lacks {}", m.iter().map(|(p, n)| format!("{n} op{} of {}", if *n == 1 { "" } else { "s" }, who(p))).collect::<Vec<_>>().join(", "))),
+            None => {}
+        }
+        if let Some(e) = sync_error(c) {
+            l.push_str(&format!(": {e}"));
+        }
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    /// A copy the relay would leave out (`SyncCopy::merge`) whose read is
+    /// fine otherwise: `unmergeable`, with the reason.
+    #[test]
+    fn an_unmergeable_copy_is_said_so() {
+        let info = syncstore::Info {
+            version: 3,
+            absent: false,
+            v: Some(1),
+            lib: Some(syncstore::LIB.into()),
+            peer: Some(syncstore::peer_hex(7)),
+            bytes: Some(30),
+            base64: Some(40),
+            ops: Some([(7, 2)].into()),
+            problem: None,
+            dropped: None,
+        };
+        let why = state::Error::Unmergeable { doc: "bg-sync on b".into(), why: "its core's peer id 0000000000000007 is also the one of bg-sync on this machine".into() };
+        let copy = |m: Machine, merge: Option<state::Error>| SyncCopy {
+            machine: m,
+            host: "h".into(),
+            core: None,
+            peer: Some(7),
+            read: Ok(info.clone()),
+            merge,
+            behind: false,
+            apart: false,
+        };
+        let copies = [copy(Machine::Local, None), copy(Machine::named("b"), Some(why))];
+        let j = sync_json(&copies);
+        assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("ok"), Value::Null));
+        assert_eq!(j["copies"][1]["state"].as_str(), Some("unmergeable"));
+        assert!(j["copies"][1]["error"].as_str().is_some_and(|e| e.contains("can't be merged") && e.contains("peer id")), "{j:#}");
+        let h = sync_lines(&copies);
+        assert!(h.lines().nth(1).is_some_and(|l| l.starts_with("b (h): unmergeable") && l.contains("can't be merged")), "{h}");
+        // Behind the trim: said so, with no error (the relay handles it).
+        let mut behind = copies[1].clone();
+        behind.merge = None;
+        behind.behind = true;
+        let j = sync_json(std::slice::from_ref(&behind));
+        assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("behind"), Value::Null));
+        assert!(sync_lines(&[behind]).starts_with("b (h): behind,"));
+        // Trimmed apart, losing to a more recent trim: said so, no error.
+        let mut apart = copies[1].clone();
+        apart.merge = None;
+        apart.apart = true;
+        let j = sync_json(std::slice::from_ref(&apart));
+        assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone(), j["copies"][0]["dropped"].clone()), (Some("apart"), Value::Null, Value::Null));
+        assert!(sync_lines(&[apart]).starts_with("b (h): apart,"));
+        // Written over since, its edits dropped: back to ok, the drop noted.
+        let mut was = copies[0].clone();
+        if let Ok(i) = &mut was.read {
+            i.dropped = Some(syncstore::Dropped { at: 1_800_000_000_000, ops: 3 });
+        }
+        let j = sync_json(std::slice::from_ref(&was));
+        assert_eq!(j["copies"][0]["state"].as_str(), Some("ok"));
+        assert_eq!(j["copies"][0]["dropped"], json!({"at": 1_800_000_000_000u64, "ops": 3}));
+        assert!(sync_lines(&[was]).contains(", 3 ops dropped by the relay at 1800000000000 ms"));
+    }
 }
 
 #[cfg(test)]

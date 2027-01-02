@@ -259,7 +259,8 @@ impl CanvasView {
     fn start_watch(&mut self, c: Arc<Client>, cx: &mut Context<Self>) {
         let c2 = c.clone();
         // Layout is flushed by the app (`flush_layout_soon`), so quitting knows of every write.
-        let o = st::Options { debounce: writes::NEVER, ..Default::default() };
+        // The app is the one client that relays `bg-sync` between machines.
+        let o = st::Options { debounce: writes::NEVER, relay: true, ..Default::default() };
         self.run(cx, async move { State::watch(c2, o).await }, move |v, r, cx| match r {
             Ok((state, events)) => v.watching(state, events, cx),
             Err(e) => {
