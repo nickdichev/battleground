@@ -61,6 +61,8 @@ enum Item {
     EditCard,
     /// A terminal's text size: the list of steps.
     TextSize,
+    /// A terminal's box and its program's size put right again.
+    Refit,
     /// One step of it (the menu stays open to step again).
     Text(super::windows::TextStep),
     Move,
@@ -493,6 +495,9 @@ impl CanvasView {
                     let pt = n.font.unwrap_or(crate::terminal::base_font_size());
                     out.push(row(Item::TextSize, "Text size", &format!("{pt:.0} pt ▸")));
                 }
+                if self.session_of(ni).is_some() {
+                    out.push(row(Item::Refit, "Refit (redraw at its size)", ""));
+                }
                 if let (Some(_), NodeKind::Card { todo, .. }) = (&n.card, &n.kind) {
                     out.push(row(Item::EditCard, if *todo { "Add item" } else { "Edit text" }, ""));
                 }
@@ -610,6 +615,10 @@ impl CanvasView {
                 self.edit_card(node, if todo { super::cardedit::Editing::NewItem } else { super::cardedit::Editing::Body }, cx);
             }
             Item::TextSize => self.menu_view(View::Text),
+            Item::Refit => {
+                self.node_menu = None;
+                self.refit_terminal(node, cx);
+            }
             Item::Text(step) => self.step_text_size(node, step),
             Item::Move => self.menu_view(View::Move),
             Item::MoveProject => self.menu_view(View::Project),

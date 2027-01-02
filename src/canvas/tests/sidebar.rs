@@ -413,7 +413,11 @@ fn the_projects_scenes(cx: &mut TestAppContext) {
     h.keys("escape");
     // (Without a `State` the menu has no Move rows: they need one.)
     let main = h.read(|v| v.menu_titles()).expect("the menu");
-    assert_eq!((main.0.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), main.1), (vec!["Rename…", "Text size", "Close"], 0), "the node's own menu again");
+    assert_eq!(
+        (main.0.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), main.1),
+        (vec!["Rename…", "Text size", "Refit (redraw at its size)", "Close"], 0),
+        "the node's own menu again"
+    );
     assert!(h.read(|v| v.node_menu.is_some()), "back to the node's menu");
     h.keys("escape");
     assert!(h.read(|v| v.node_menu.is_none()));

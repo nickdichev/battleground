@@ -802,6 +802,52 @@ impl CanvasView {
         (((w - pad) / cw).floor().max(10.) as u16, ((h - pad) / ch).floor().max(3.) as u16)
     }
 
+    /// Measure the cell again (the font, its size or line height may have
+    /// changed) and give every terminal's box its grid at the new size.
+    /// Painting always uses the settings in use now, so a box sized from an
+    /// old cell would cut off its last rows or leave a gap below them.
+    pub(super) fn remeasure_cells(&mut self, cx: &App) {
+        let cell = terminal_cell_size(cx);
+        if cell == self.cell {
+            return;
+        }
+        self.cell = cell;
+        for ni in 0..self.nodes.len() {
+            let Some(s) = self.session_of(ni) else { continue };
+            let (cols, rows) = self.terminals[s].grid_size();
+            let (cw, ch) = self.cell_of(ni);
+            self.terminals[s].resize_cells(cols, rows, cw, ch);
+            if self.maximized.as_ref().is_none_or(|m| m.node != self.nodes[ni].id) {
+                self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
+            }
+        }
+        self.fit_maximized();
+        self.canvas_dirty = true;
+    }
+
+    /// Repair a terminal whose picture went wrong (its prompt cut off, its
+    /// program drawing for another size): the cell measured again, its box
+    /// fitted to its grid, the program told its size again so it redraws
+    /// everything, and the view back at the bottom.
+    pub(super) fn refit_terminal(&mut self, id: usize, cx: &App) {
+        self.remeasure_cells(cx);
+        let Some(ni) = self.node_index(id) else { return };
+        let Some(s) = self.session_of(ni) else {
+            self.status = "Only a terminal can be refitted".into();
+            return;
+        };
+        if self.maximized.as_ref().is_some_and(|m| m.node == id) {
+            self.fit_maximized();
+        } else {
+            let (cols, rows) = self.terminals[s].grid_size();
+            self.nodes[ni].size = self.grid_node_size(ni, cols, rows);
+        }
+        self.terminals[s].refit();
+        let (cols, rows) = self.terminals[s].grid_size();
+        self.status = format!("Refitted at {cols}×{rows}: its program redraws");
+        self.canvas_dirty = true;
+    }
+
     /// Add an offline terminal (`TerminalSession::offline`) to the canvas as
     /// a terminal node. Returns its session key (`id`).
     fn add_offline_terminal(&mut self, id: usize, title: String, pos: Point<f32>, (cols, rows): (u16, u16)) -> Option<usize> {
@@ -1708,6 +1754,7 @@ impl CanvasView {
                     .then(|| (cx.entity(), self.focus.clone()));
                 let app_mouse = t.wants_mouse(&Modifiers::default());
                 div()
+                    .debug_selector(|| "terminal-body".into())
                     .flex_1()
                     .w_full()
                     .relative()
@@ -1912,36 +1959,54 @@ impl CanvasView {
                     .children(badge.map(|b| Chip::new(b, if down.is_some() { theme::c(theme::t().err) } else { theme::c(theme::t().text_faint) }, Look::Plain).zoom(z).build()))
                     .children(controls),
             )
-            .children(lost.filter(|_| !minimized).map(|bytes| {
-                div()
-                    .flex_none()
-                    .px(px(10. * z))
-                    .py(px(2. * z))
-                    .bg(theme::c(theme::t().warn).opacity(0.14))
-                    .text_color(rgb(theme::t().warn))
-                    .text_scaled(TextSize::Small, z)
-                    .cursor_pointer()
-                    .child(format!("⚠ the last {bytes} typed bytes may not have arrived · check before going on · click to dismiss"))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |v, _: &MouseDownEvent, _, cx| {
-                            if let Some(a) = &node_addr {
-                                v.lost_keys.remove(a);
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-            }))
-            .children(down.filter(|_| !minimized).map(|w| {
-                div().flex_none().px(px(10. * z)).py(px(2. * z)).bg(theme::c(theme::t().err).opacity(0.1)).text_color(rgb(theme::t().err)).text_scaled(TextSize::Small, z).child(
-                    match w {
-                        "not answering" => "Not answering: typing is off until it answers again".to_string(),
-                        w => format!("{}: typing is off", capitalized(w)),
-                    },
+            // The warning strips lie over the top of the body, not above it:
+            // taking height from a terminal's box would push its last rows (an
+            // agent's prompt) out of sight, since its grid doesn't shrink.
+            .when(!minimized, |d| {
+                let lost = lost.map(|bytes| {
+                    div()
+                        .px(px(10. * z))
+                        .py(px(2. * z))
+                        .bg(theme::c(theme::t().surface).blend(theme::c(theme::t().warn).opacity(0.14)))
+                        .text_color(rgb(theme::t().warn))
+                        .text_scaled(TextSize::Small, z)
+                        .cursor_pointer()
+                        .child(format!("⚠ the last {bytes} typed bytes may not have arrived · check before going on · click to dismiss"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                if let Some(a) = &node_addr {
+                                    v.lost_keys.remove(a);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                });
+                let down_strip = down.map(|w| {
+                    div()
+                        .px(px(10. * z))
+                        .py(px(2. * z))
+                        .bg(theme::c(theme::t().surface).blend(theme::c(theme::t().err).opacity(0.1)))
+                        .text_color(rgb(theme::t().err))
+                        .text_scaled(TextSize::Small, z)
+                        .child(match w {
+                            "not answering" => "Not answering: typing is off until it answers again".to_string(),
+                            w => format!("{}: typing is off", capitalized(w)),
+                        })
+                });
+                let strips = (lost.is_some() || down_strip.is_some()).then(|| div().absolute().top_0().left_0().right_0().flex().flex_col().children(lost).children(down_strip));
+                d.child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .relative()
+                        .child(if down.is_some() { div().flex_1().w_full().flex().flex_col().opacity(0.4).child(body).into_any_element() } else { body })
+                        .children(strips),
                 )
-            }))
-            .when(!minimized, |d| d.child(if down.is_some() { div().flex_1().w_full().flex().flex_col().opacity(0.4).child(body).into_any_element() } else { body }))
+            })
             .into_any_element()
     }
 }

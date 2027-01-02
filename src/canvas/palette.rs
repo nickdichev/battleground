@@ -41,6 +41,8 @@ pub enum Cmd {
     DeleteCards,
     ShowKeys,
     RenameNode,
+    /// The focused terminal's box and its program's size put right again.
+    RefitTerminal,
     MoveNode,
     SwitchProject,
     NewProject,
@@ -105,6 +107,7 @@ pub const ENTRIES: &[Entry] = &[
     e(Cmd::MinimizeWorkers, "Minimize / show focused node's workers", "⌘⇧M", None),
     e(Cmd::ArrangeTidy, "Arrange selection or workers in a grid", "⌘L G", None),
     e(Cmd::RenameNode, "Rename focused terminal", "", Some("New name (empty clears it)")),
+    e(Cmd::RefitTerminal, "Refit focused terminal (redraw it at its size)", "", None),
     e(Cmd::MoveNode, "Move focused node to workspace", "", None),
     e(Cmd::ArchiveCards, "Archive selected or focused cards", "⌘W", None),
     e(Cmd::DeleteCards, "Delete selected or focused cards for good", "", None),
@@ -581,6 +584,10 @@ impl CanvasView {
             Cmd::ShowKeys => self.show_help = true,
             Cmd::RenameNode => match focused {
                 Some(id) => self.rename_terminal(id, text, cx),
+                None => self.status = "Focus a terminal first".into(),
+            },
+            Cmd::RefitTerminal => match focused {
+                Some(id) => self.refit_terminal(id, cx),
                 None => self.status = "Focus a terminal first".into(),
             },
             Cmd::MoveNode => match focused {
