@@ -83,8 +83,9 @@ drawing → every other pane, then the one with the keyboard last (so, as today,
 behind belongs to it). **A new per-pane field goes in `PaneState` and its `new`, one place.**
 
 **Should 6.4 show a third pane?** (a) 6.4 makes the model N-capable and the UI still opens at most
-two; (b) 6.4 also lets ⌘D split again. **Recommend (a):** every step can then be proven
-behavior-neutral by the existing tests, and what the keys do with three panes is the owner's call
+two; (b) 6.4 also lets ⌘D split again. **Recommend (a):** each later step is then checked by
+step 1's tests and the existing ones, to the extent step 1 says they prove (not the real core's
+writes), and what the keys do with three panes is the owner's call
 (question 2). Turning N on is one small pull request afterwards.
 
 ## 3. Saved state and wire formats
@@ -130,11 +131,23 @@ accept that. Either way, when `tree`'s root `dir` or `ratio` disagrees with `spl
 Each is one pull request with no behavior change for two panes; each runs `just lint` and
 `cargo test -p battleground`, and `just shot splits` must print the same `splits race:` line.
 
-1. **Pin today's routing in tests** (`src/canvas/tests/panes.rs`): scroll and pinch over the other
-   pane move its camera and not the keyboard; a file drop there moves the keyboard; output in a
-   terminal seen only in the other pane asks for a frame; a camera timer started in one pane saves
-   that pane after the keyboard moves; a project deleted while shown in both panes; glides in the
-   other pane survive a sync; closing pane 1 writes the top-level keys.
+1. **Teach the harness the view writes, then pin today's routing.** Today the harness has no
+   `State` (`src/canvas/harness.rs:24-31`), so `save_camera_soon` and `write_camera` return at
+   once (`hosts.rs:366`, `:396`), `on_quit` writes nothing, `create_project` stops before the
+   callback that picks its pane (`projects.rs:317-323`, `:332-339`), and there is no scroll, pinch
+   or file-drop helper. So, first, in `harness.rs` and the write paths under `cfg(test)`: record
+   camera and quit writes as `Unsent::View`, as `save_split` and `save_prefs` already do; start
+   the one-second camera timer and let a test advance the clock to fire it; answer
+   `create_project` as the core would; add scroll, pinch and drop helpers (gpui's
+   `simulate_event`). Then the tests (`src/canvas/tests/panes.rs`): scroll and pinch over the
+   other pane move its camera and not the keyboard; a file drop there moves the keyboard; output
+   in a terminal seen only in the other pane asks for a frame; a camera timer started in one pane
+   saves that pane after the keyboard moves; a project made in one pane opens there after the
+   keyboard moves; a project deleted while shown in both panes; glides in the other pane survive
+   a sync; closing pane 1 writes the top-level keys; quit writes each moved pane's camera.
+   **What this proves:** which pane each route acts on, and which `bg-view` key it would write.
+   **Not:** that the core accepts the write, or quit's timing under gpui's quit timeout; those
+   stay with `just shot splits` and use.
 2. **Hold `PaneState` for real:** `CanvasView.pane: PaneState`, `Split::other: PaneState`,
    `hud_rect` and `board.open` moved in, `swap_pane` is one swap. Mechanical (about 600 uses of
    `self.camera`, `self.regions`, …; can go file by file). Rewrite rule 7 of
