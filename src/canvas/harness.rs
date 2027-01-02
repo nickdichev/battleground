@@ -781,11 +781,11 @@ impl<'a> Harness<'a> {
         });
         for (c, ch) in &writes {
             match ch {
-                Some(ch) => {
-                    if let Ok(Edit::Write(doc, ())) = card_set(Cur::new(1, &self.cards), c.n, ch, 1) {
-                        self.cards = doc;
-                    }
-                }
+                Some(ch) => match card_set(Cur::new(1, &self.cards), c.n, ch, 1) {
+                    Ok(Edit::Write(doc, ())) => self.cards = doc,
+                    Ok(_) => {}
+                    Err(e) => panic!("the core would refuse card {}: {e:?}", c.n),
+                },
                 None => {
                     if let Some(m) = self.cards["cards"].as_object_mut() {
                         m.remove(&c.n.to_string());

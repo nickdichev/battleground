@@ -311,13 +311,13 @@ impl CanvasView {
             self.status = "Only terminals have names".into();
             return;
         };
+        let name: String = name.trim().chars().take(64).collect();
         let Some(c) = self.hc.clone() else {
             #[cfg(test)]
-            self.unsent.push(super::writes::Unsent::RenameTerminal { addr: a, name: name.trim().chars().take(64).collect() });
+            self.unsent.push(super::writes::Unsent::RenameTerminal { addr: a, name });
             self.status = "Not connected to herdr-core yet".into();
             return;
         };
-        let name: String = name.trim().chars().take(64).collect();
         let labels = std::collections::BTreeMap::from([("bg.name".to_string(), name.clone())]);
         let a2 = a.clone();
         let lanes = [super::writes::terminal_lane(&a)];

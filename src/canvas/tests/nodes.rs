@@ -362,11 +362,16 @@ fn the_cards2_scene(cx: &mut TestAppContext) {
     assert_eq!(h.read(|v| v.palette.as_ref().and_then(|p| p.ask_line().map(|(q, _)| q))), Some("Items, separated by ;"));
     h.keys("enter");
     let unsent = h.take_unsent();
-    assert_eq!(unsent, vec![Unsent::NewCard { color: "blue".into(), text: String::new(), pinned_to: None }]);
-    // The core makes it, and the view starts typing into it.
+    assert_eq!(unsent, vec![Unsent::NewCard { color: "blue".into(), text: String::new(), pinned_to: None, then: Some(Editing::NewItem) }]);
+    // The core makes it, and the view starts typing into it, in the mode
+    // the app chose (recorded with the write).
+    let then = match &unsent[..] {
+        [Unsent::NewCard { then: Some(e), .. }] => *e,
+        _ => panic!("the todo opens in a mode: {unsent:?}"),
+    };
     let c = h.made_card(todo("").at(-200., 300.));
     h.update(|v, cx| {
-        v.edit_when_made(c.clone(), Editing::NewItem);
+        v.edit_when_made(c.clone(), then);
         v.start_pending_edit(cx);
     });
     let id = h.read(|v| v.nodes.iter().find(|n| n.card.as_ref() == Some(&c)).expect("the card").id);
@@ -414,11 +419,13 @@ fn the_cards2_scene(cx: &mut TestAppContext) {
     palette(&mut h, "blocked", "Create blocked card on focused node");
     h.keys("enter");
     let unsent = h.take_unsent();
-    let [Unsent::NewCard { color, text, pinned_to: Some(a) }] = &unsent[..] else { panic!("one pinned red card: {unsent:?}") };
+    let [Unsent::NewCard { color, text, pinned_to: Some(a), then }] = &unsent[..] else { panic!("one pinned red card: {unsent:?}") };
     assert_eq!((color.as_str(), text.as_str(), a.id.as_str()), ("red", crate::canvas::hosts::BLOCKED_STAND_IN, "t-t"));
+    assert_eq!(*then, Some(Editing::Body), "a blocked card opens on its text");
+    let then = then.expect("a mode");
     let red = h.made_card(blocked(crate::canvas::hosts::BLOCKED_STAND_IN).pinned_to("t", 424., -76.));
     h.update(|v, cx| {
-        v.edit_when_made(red.clone(), Editing::Body);
+        v.edit_when_made(red.clone(), then);
         v.start_pending_edit(cx);
     });
     assert_eq!(h.read(|v| v.card_edit.as_ref().map(|e| (e.what, e.text.clone()))), Some((Editing::Body, String::new())));
@@ -444,7 +451,12 @@ fn the_cards2_scene(cx: &mut TestAppContext) {
     assert_eq!(spans.len(), 2, "the terminal and the todo");
     let (x0, x1) = spans.iter().fold((f32::MAX, f32::MIN), |(a, b), &(l, r, _)| (a.min(l), b.max(r)));
     let ymid = spans.iter().map(|s| s.2).sum::<f32>() / spans.len() as f32;
-    let stroke: Vec<(f32, f32)> = (0..=30).map(|k| k as f32 / 30.).map(|t| (x0 - 40. + (x1 - x0 + 80.) * t, ymid + (t * 9.).sin() * 120.)).collect();
+    let mut stroke: Vec<(f32, f32)> = (0..=30).map(|k| k as f32 / 30.).map(|t| (x0 - 40. + (x1 - x0 + 80.) * t, ymid + (t * 9.).sin() * 120.)).collect();
+    // The stroke also goes through the middle of the pinned card, so the
+    // lasso has it as a candidate and must leave it out.
+    let pinned =
+        h.read(|v| v.nodes.iter().find(|n| n.pin.is_some()).map(|n| (n.pos.x + n.shown_size().width / 2., n.pos.y + n.shown_size().height / 2.))).expect("the pinned card");
+    stroke.insert(15, pinned);
     h.drag_world(&stroke, Modifiers::alt());
     assert!(h.read(|v| v.drag.is_none()), "the stroke is over");
     let picked = h.read(|v| v.nodes.iter().filter(|n| v.selected.contains(&n.id)).map(|n| (v.term_name(n), n.pin.is_some())).collect::<Vec<_>>());
