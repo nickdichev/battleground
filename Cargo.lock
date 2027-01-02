@@ -659,6 +659,7 @@ version = "0.0.1"
 dependencies = [
  "async-channel",
  "async-io",
+ "base64 0.22.1",
  "battleground-harness",
  "battleground-hcclient",
  "battleground-testkit",

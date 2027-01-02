@@ -17,6 +17,7 @@ use crate::engine::{Cached, Inner, Shared, now_ms, within};
 use crate::keys::{self, CardRef, Cores, NodeRef, RegionKey};
 use crate::labels::{self, Decl, Declaration, Hook, Restore};
 use crate::ops::{self, CardChange, Created, RegionChange};
+use crate::syncstore::{self, SyncCopy};
 use crate::{Error, resume};
 
 /// A listing that took this long waited for a machine (hc answers at once
@@ -69,6 +70,10 @@ pub struct Options {
     /// writes as lost (the write went in; the outcome looks unknown).
     #[doc(hidden)]
     pub lose_replies: usize,
+    /// Test hook: drop this many document writes before they are sent,
+    /// and call their outcome unknown (as if the line went first).
+    #[doc(hidden)]
+    pub drop_writes: usize,
 }
 
 impl Default for Options {
@@ -81,6 +86,7 @@ impl Default for Options {
             debounce: Duration::from_millis(300),
             halt_after_writes: None,
             lose_replies: 0,
+            drop_writes: 0,
         }
     }
 }
@@ -501,6 +507,7 @@ impl State {
             tx,
             writes: AtomicUsize::new(0),
             lose: AtomicUsize::new(o.lose_replies),
+            drop: AtomicUsize::new(o.drop_writes),
             conflicts: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         });
@@ -872,6 +879,47 @@ impl State {
     }
 
     // ----- cards -----
+
+    /// Edit `on`'s replicated canvas (`bg-sync`, [`syncstore`]): load its
+    /// snapshot as that core's peer, run `f`, save, write compare-and-swap,
+    /// retried like every write. `f` may run more than once (a lost race,
+    /// an unknown outcome), each time on a fresh copy, and must be
+    /// idempotent: write only keys that don't already hold its values.
+    /// Its `Err` stops the write and is returned.
+    pub async fn sync_update<R>(&self, on: &Machine, f: impl FnMut(&loro::LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+        self.inner.update_sync(on, f).await
+    }
+
+    /// `on`'s replicated canvas, read now, for reading only (edits to it
+    /// are never saved). A newer `v` still loads; another `lib`, bytes that
+    /// don't decode, or a document not ours are errors.
+    pub async fn sync_doc(&self, on: &Machine) -> Result<loro::LoroDoc, Error> {
+        let c = self.inner.read(on, syncstore::NAME).await?;
+        let what = syncstore::what(on);
+        if doc::envelope(Kind::Sync, &c.value) == doc::Envelope::Unreadable {
+            return Err(Error::Unreadable { doc: what });
+        }
+        syncstore::load(&what, &c.value, self.inner.sync_peer(on)?)
+    }
+
+    /// Every machine's `bg-sync` (this one first, then the machines added
+    /// here by name), read now without writing: `bgr sync status`. A
+    /// machine that can't be read has its error in [`SyncCopy::read`].
+    pub async fn sync_status(&self) -> Vec<SyncCopy> {
+        let names: Vec<String> = self.inner.lock().cores.machines().map(|m| m.name.clone()).collect();
+        let mut out = Vec::new();
+        for m in std::iter::once(Machine::Local).chain(names.into_iter().map(Machine::Named)) {
+            let core = self.inner.lock().cores.core_of(&m).map(String::from);
+            let peer = core.as_deref().and_then(syncstore::peer_of);
+            let what = syncstore::what(&m);
+            let read = match peer {
+                None => Err(Error::Unreadable { doc: format!("{what} (its core id isn't known)") }),
+                Some(p) => self.inner.read(&m, syncstore::NAME).await.map(|c| syncstore::Info::of(&what, c.version, &c.value, p)),
+            };
+            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read });
+        }
+        out
+    }
 
     pub async fn cards(&self, on: &Machine, archived: bool) -> Result<Vec<CardView>, Error> {
         let c = if self.inner.watch { self.inner.get(on, keys::CARDS).await? } else { self.inner.read(on, keys::CARDS).await? };

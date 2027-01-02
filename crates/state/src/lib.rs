@@ -127,6 +127,7 @@ pub mod resume;
 mod proptests;
 mod state;
 pub mod syncmodel;
+pub mod syncstore;
 mod watch;
 
 pub use attention::{Attention, Shown, TurnEnd, Until, WaitingOn};
@@ -134,5 +135,8 @@ pub use canvas::{Access, Canvas, CardView, KIND_PROJECT, Layout, META_KIND, META
 pub use error::Error;
 pub use keys::{CardRef, NodeRef, RegionKey};
 pub use labels::Declaration;
+/// The sync library, at the exact release `bg-sync` is written with
+/// ([`syncstore::LIB`]): use this one, never a pin of your own.
+pub use loro;
 pub use ops::{CardChange, RegionChange};
 pub use state::{Address, Change, Delivery, Events, LayoutChange, Mail, MailRead, NewCard, NewRegion, Options, Sent, State, clean, invisible, typing_if};

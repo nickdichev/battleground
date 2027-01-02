@@ -42,7 +42,7 @@ timeout.
    `wait`, `send` and `action` are handled in `source.rs` without a core.
 3. Open the context. Commands about one terminal start **bare** (`status`,
    `need-user`, `waiting`, `on-restart`, `mail read`, `type`, `read`,
-   `kill`); everything else starts **listed**. Bare is for speed.
+   `kill`, and `sync status`, which reads machines, not terminals); everything else starts **listed**. Bare is for speed.
 4. The command's own arm.
 
 On error `main` prints `bgr: <one line>` to stderr and exits with the code
@@ -388,6 +388,7 @@ one line on stderr starting `bgr: `. The terminal object, printed by `list`,
 | `region list` | An array with `id`, `project`, `machine`, `name`, `color`, `rect`, `meta`, `access`, `nodes` |
 | `card add` / `card list` | `{"id": N}` / an array of `{"id", "text", "color", "session", "author", "archived", "min", "machine"}` |
 | `source list --json` | An array of `{"name", "transport", "where", "status", "token", …}` |
+| `sync status` | `{"lib", "copies": [{"machine", "host", "core", "state", "error", "version", "v", "lib", "peer", "bytes", "base64", "ops", "lacks"}], "peers": {"<peer>": {"machine", "host"}}}`. `state`: `ok`, `absent`, `read-only`, `other-lib`, `corrupt`, `unreadable`, `unreachable`, `error`. `ops` and `lacks` map a peer id (16 hex) to a count of ops; `null` when the copy wasn't decoded. Exit 0 whatever the copies say |
 
 Field names with a history that callers may depend on: `attention.signal`
 values, `card.session`.
