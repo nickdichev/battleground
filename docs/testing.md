@@ -70,7 +70,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/state/tests/local.rs` | 17 | 15.7 s | hc |
 | `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
 | `crates/state/tests/frozen.rs` | 4 | 41.7 s | hc, three cores |
-| `crates/state/tests/faults.rs` (5.10) | 12 + 1 ignored (scan bug 25) | 24 s | hc; hcclient's `failpoints` feature (its dev-dependency) |
+| `crates/state/tests/faults.rs` (5.10) | 12 + 1 ignored (scan bug 26) | 24 s | hc; hcclient's `failpoints` feature (its dev-dependency) |
 | `crates/state/tests/scale.rs` (5.10) | 1 + 2 ignored (slow: 50, 200 terminals) | 0.7 s (the slow two about 10 s) | hc; ptys |
 | `crates/transport` unit, `tests/connect.rs` | 9, 10 | 3.4 s, 2.5 s | `/bin/sh`; hc for 1 |
 
@@ -265,7 +265,7 @@ process" only means something while no other test starts children.
 `a_failing_fault_test_leaves_nothing_behind` fails on purpose, with a
 frozen child and a write out, and checks the same. Deleting a region
 (`set_at`, which resolves an unknown outcome by reading the version) has its
-own test. One test is `#[ignore]`d for scan bug 25 (running `bgr card add`
+own test. One test is `#[ignore]`d for scan bug 26 (running `bgr card add`
 again after a 75 makes a second card).
 
 Not here: a remote machine's line lost during a write (`LineLost`). The

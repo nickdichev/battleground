@@ -225,7 +225,7 @@ Every document change goes through `Inner::update(machine, name, f)`:
 This works only because every operation is safe to apply twice, with the
 same inputs: a token made once per call. A second `bgr` run makes a new
 token, so running a command again after a 75 can apply it twice (scan bug
-25).
+26).
 
 Each of these outcomes has a failure point and a test
 (`crates/state/tests/faults.rs`): the `hc connect` child dying or freezing,

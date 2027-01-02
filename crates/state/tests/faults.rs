@@ -264,9 +264,9 @@ fn a_write_that_landed_while_the_line_went_is_75_and_safe_to_repeat() {
 
 /// What `bgr card add` does when told "75: run it again": a new process, so
 /// a new token (`crates/cli/src/main.rs`, `NewCard { .. }` with no token).
-/// When the first write had landed, the card is made twice. Scan bug 25.
+/// When the first write had landed, the card is made twice. Scan bug 26.
 #[test]
-#[ignore = "scan bug 25: after exit 75 `bgr card add` (also `card item add`, `mail send`) run again makes a second card, as each run has a fresh token"]
+#[ignore = "scan bug 26: after exit 75 `bgr card add` (also `card item add`, `mail send`) run again makes a second card, as each run has a fresh token"]
 fn running_bgr_again_after_75_does_not_make_a_second_card() {
     Rig::run("again", |rig| {
         let s = rig.state(Duration::from_secs(2));
