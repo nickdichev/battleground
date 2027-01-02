@@ -12,6 +12,11 @@
 //! ([`crate::Client::arm`]), so tests running side by side can't meet each
 //! other's.
 
+use std::time::Duration;
+
+use async_channel::{Receiver, Sender};
+use futures_lite::future;
+
 /// Where a call meets its fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Point {
@@ -60,6 +65,53 @@ impl Fault {
     }
 }
 
+/// A reconnect held on its way (tests only: [`crate::Client::hold_next_install`]):
+/// the client's supervisor has dialled a new `hc connect` child and had its
+/// hello, and waits before making it the live connection (`install` in
+/// `conn.rs`) until this is released or dropped. It lets a test put
+/// something (a close) in that gap every time, with no sleep standing in for
+/// it.
+pub struct Held {
+    reached: Receiver<()>,
+    release: Sender<()>,
+}
+
+impl Held {
+    /// Whether the supervisor got to the gap within `d`.
+    pub fn reached(&self, d: Duration) -> bool {
+        future::block_on(future::or(async { self.reached.recv().await.is_ok() }, async {
+            async_io::Timer::after(d).await;
+            false
+        }))
+    }
+
+    /// Let the install go on (dropping it does the same).
+    pub fn release(self) {
+        drop(self.release);
+    }
+}
+
+/// The supervisor's side of a [`Held`].
+pub(crate) struct Hold {
+    reached: Sender<()>,
+    release: Receiver<()>,
+}
+
+impl Hold {
+    pub fn new() -> (Hold, Held) {
+        let (reached_tx, reached_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        (Hold { reached: reached_tx, release: release_rx }, Held { reached: reached_rx, release: release_tx })
+    }
+
+    /// Say the gap is reached, then block this thread (the supervisor's)
+    /// until the [`Held`] is released or dropped. Called with no lock held.
+    pub fn wait(self) {
+        let _ = self.reached.try_send(());
+        let _ = future::block_on(self.release.recv());
+    }
+}
+
 /// The faults armed on one client.
 #[derive(Default)]
 pub(crate) struct Armed {
@@ -67,6 +119,8 @@ pub(crate) struct Armed {
     list: Vec<(String, Point, Fault, usize)>,
     /// Faults met so far.
     pub fired: usize,
+    /// The next reconnect waits before its install.
+    pub hold: Option<Hold>,
 }
 
 impl Armed {
@@ -78,6 +132,7 @@ impl Armed {
 
     pub fn disarm(&mut self) {
         self.list.clear();
+        self.hold = None;
     }
 
     /// The fault armed for `method` at `at`, counted as met.
@@ -106,6 +161,17 @@ mod tests {
         a.arm("doc.set", Point::Send, Fault::ChildDies, 1);
         a.disarm();
         assert_eq!(a.take("doc.set", Point::Send), None);
+    }
+
+    #[test]
+    fn a_hold_says_it_was_reached_and_waits_until_released() {
+        let (hold, held) = Hold::new();
+        assert!(!held.reached(Duration::from_millis(10)), "not before the supervisor gets there");
+        let waiter = std::thread::spawn(move || hold.wait());
+        assert!(held.reached(Duration::from_secs(5)));
+        assert!(!waiter.is_finished(), "it waits");
+        held.release();
+        waiter.join().unwrap();
     }
 
     #[test]

@@ -382,3 +382,29 @@ fn a_read_that_fails_after_an_unknown_write_is_75_not_a_plain_failure() {
         assert!(matches!(e, Error::MayNotHaveBeenSaved { .. }), "{e:?}");
     });
 }
+
+/// A client closed (what dropping its last handle does) while it dials
+/// again, after its new `hc connect` child has said hello and before that
+/// child is installed: `shutdown` finds no live connection to close, then
+/// `install` (`crates/hcclient/src/conn.rs`) makes the child live without
+/// looking at `closed`, and nothing closes it after. The child, its
+/// watchdog and its connection thread run until the core stops. The hold
+/// ([`Client::hold_next_install`]) puts the close in that gap every time.
+/// Scan bug 30.
+#[test]
+#[ignore = "scan bug 30: a client dropped while it reconnects keeps its new `hc connect` child (and watchdog and thread) until its core stops, as `install` doesn't check `closed`"]
+fn a_client_dropped_while_it_dials_again_leaves_no_child() {
+    Rig::run("redial", |rig| {
+        let s = rig.state(Duration::from_secs(30));
+        let held = rig.client.hold_next_install();
+        rig.client.arm("doc.set", Point::Send, Fault::PipeClosed, 1);
+        // Nothing sent; the connection is closed and dialled again.
+        let e = within(T, s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap_err();
+        assert!(e.did_not_happen(), "{e:?}");
+        assert!(held.reached(T), "the reconnect got between its child's hello and its install");
+        rig.client.close();
+        held.release();
+        // `Rig::run` drops the clients and fails if a child of theirs is
+        // still there while the core runs.
+    });
+}

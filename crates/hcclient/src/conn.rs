@@ -846,7 +846,18 @@ impl Core {
                     return;
                 }
                 match future::block_on(self.establish()) {
-                    Ok(s) => break self.install(s),
+                    Ok(s) => {
+                        // Tests only: a held reconnect waits here, its new
+                        // child up and not yet installed. The guard is a
+                        // temporary, dropped before the wait.
+                        #[cfg(feature = "failpoints")]
+                        let hold = self.lock().faults.hold.take();
+                        #[cfg(feature = "failpoints")]
+                        if let Some(h) = hold {
+                            h.wait();
+                        }
+                        break self.install(s);
+                    }
                     Err(e @ (Error::CoreTooOld { .. } | Error::Handshake(_))) => {
                         self.fail(e.to_string());
                         return;

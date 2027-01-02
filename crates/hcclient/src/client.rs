@@ -234,6 +234,18 @@ impl Client {
         self.core.lock().faults.arm(method, at, fault, times);
     }
 
+    /// Tests only (the `failpoints` feature): the client's next reconnect
+    /// stops after its new `hc connect` child has said hello and before it
+    /// becomes the live connection, until the returned [`crate::fail::Held`]
+    /// is released or dropped. The first connect ([`Client::connect`]) is not
+    /// a reconnect.
+    #[cfg(feature = "failpoints")]
+    pub fn hold_next_install(&self) -> crate::fail::Held {
+        let (hold, held) = crate::fail::Hold::new();
+        self.core.lock().faults.hold = Some(hold);
+        held
+    }
+
     /// Tests only (the `failpoints` feature): no more faults.
     #[cfg(feature = "failpoints")]
     pub fn disarm(&self) {
