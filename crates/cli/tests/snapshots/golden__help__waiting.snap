@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr waiting --help
+exit: 0
+stdout:
+My turn ends, but I'm not done: I wait on something (run it as the last thing in a turn). Ends when my next turn begins, or after --for
+
+Usage: bgr waiting [OPTIONS] [WHAT]
+
+Arguments:
+  [WHAT]  What on, in a few words ("CI run 123")
+
+Options:
+      --for <DURATION>  How long at most: 90s, 20m, 2h (default and limit: 24h)
+      --host <HOST>     The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --clear           Take it back
+  -h, --help            Print help
+stderr:

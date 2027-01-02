@@ -289,42 +289,6 @@ impl CanvasView {
                 eprintln!("N10: {}", self.scene_report());
                 Some(("end", 500))
             }
-            // The connection fails (`Change::Failed`, as the state tells it):
-            // the canvas stays, dimmed, and typing says why keys aren't sent.
-            ("failed", k) if k < 40 && self.state.is_none() && self.fix_step == 0 => Some(("wait", 500)),
-            ("failed", k) if k < 60 => {
-                if self.fix_step == 0 {
-                    self.fix_step = 1;
-                    eprintln!("failed before: {}", self.scene_report());
-                    self.on_changes(vec![battleground_state::Change::Failed { why: "scripted failure".into() }], cx);
-                }
-                let dimmed = self.regions.iter().filter(|r| matches!(r.access, Access::Dimmed(_))).count();
-                eprintln!(
-                    "failed {k}: state={} hc={} regions={} dimmed={dimmed} nodes={} status={:?}",
-                    self.state.is_some(),
-                    self.hc.is_some(),
-                    self.regions.len(),
-                    self.nodes.len(),
-                    self.status
-                );
-                if self.fix_step == 1
-                    && let Some(i) = self.nodes.iter().position(|n| n.addr.as_ref().is_some_and(|a| a.id == "t1" && a.machine.is_local()))
-                {
-                    self.fix_step = 2;
-                    let id = self.nodes[i].id;
-                    self.set_focused_node(Some(id));
-                    if let NodeKind::Terminal { session } = self.nodes[i].kind {
-                        self.terminals[session].commit_text("echo while-down", None);
-                    }
-                    self.after_input();
-                    eprintln!("failed: typed while down; status={:?}", self.status);
-                }
-                if self.state.is_some() && self.fix_step == 2 {
-                    self.fix_step = 3;
-                    eprintln!("failed after: {}", self.scene_report());
-                }
-                (self.fix_step < 3).then_some(("failed", 500))
-            }
             // ⌘Q while a write to machine b is slow (its line frozen from outside).
             ("quitslow", k) if k < 40 && (self.state.is_none() || !self.machines.get("b").and_then(|r| r.info.as_ref()).is_some_and(|m| m.usable())) => Some(("wait", 500)),
             ("quitslow", _) if self.fix_step == 0 => {

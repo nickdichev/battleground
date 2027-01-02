@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr hook --help
+exit: 0
+stdout:
+Handle an agent hook: reads the hook's JSON on stdin and reports the state. Never fails, so it can't break the agent
+
+Usage: bgr hook [OPTIONS] <HARNESS>
+
+Arguments:
+  <HARNESS>  Agent harness. Supported: claude
+
+Options:
+      --host <HOST>     The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --print-settings  Print the settings JSON that installs the hooks, and exit
+  -h, --help            Print help
+stderr:

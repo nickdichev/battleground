@@ -208,7 +208,7 @@ impl Palette {
         self.agents.is_some() && self.target.is_none()
     }
 
-    fn agent_matches(&self) -> Vec<AskRow> {
+    pub(super) fn agent_matches(&self) -> Vec<AskRow> {
         self.agents.iter().flatten().filter(|r| fuzzy(&self.query, &r.title)).cloned().collect()
     }
 

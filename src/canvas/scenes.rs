@@ -7,11 +7,9 @@
 use super::*;
 
 mod dashboard;
-mod focus;
 mod io;
 mod lifecycle;
 mod looks;
-mod nodes;
 mod panes;
 mod sidebar;
 mod sources;
@@ -32,16 +30,14 @@ impl CanvasView {
     pub fn scene_step(&mut self, scene: &str, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) -> Option<(&'static str, u64)> {
         cx.notify();
         match scene {
-            "fleet" | "ask" | "fleetviz" | "fleetvizlive" | "fleetlive" | "desk" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
-            "widgets" | "widgets2" | "prefs" => self.scenes_dashboard(scene, step, viewport, cx),
+            "fleet" | "fleetviz" | "fleetvizlive" | "fleetlive" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
+            "widgets" => self.scenes_dashboard(scene, step, viewport, cx),
             "sidemenu" | "sidefold" | "projects" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
             "splits" => self.scenes_panes(scene, step, viewport, cx),
-            "newfocus" | "attention" | "attn" | "mail" => self.scenes_focus(scene, step, viewport, cx),
-            "cards" | "cards2" | "cardtext" | "cardtext2" | "flat" | "nodemenu" => self.scenes_nodes(scene, step, viewport, cx),
-            "themes" | "glyphs" | "textsize" => self.scenes_looks(scene, step, viewport, cx),
-            "clipboard" | "offer" | "links" | "browser" => self.scenes_io(scene, step, viewport, cx),
-            "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "failed" | "quitslow" | "placeb"
-            | "restart" | "watch" | "link" => self.scenes_lifecycle(scene, step, viewport, cx),
+            "glyphs" => self.scenes_looks(scene, step, viewport, cx),
+            "clipboard" | "offer" | "browser" => self.scenes_io(scene, step, viewport, cx),
+            "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "quitslow" | "placeb" | "restart"
+            | "watch" | "link" => self.scenes_lifecycle(scene, step, viewport, cx),
             _ => None,
         }
     }
@@ -88,11 +84,6 @@ impl CanvasView {
 
     pub fn status_line(&self) -> String {
         self.status.clone()
-    }
-
-    /// The node (index) of the terminal named `name`.
-    fn node_named(&self, name: &str) -> Option<usize> {
-        self.nodes.iter().position(|n| self.term_name(n).as_deref() == Some(name))
     }
 
     fn scene_report(&self) -> String {

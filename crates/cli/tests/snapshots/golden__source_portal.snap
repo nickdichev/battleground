@@ -1,0 +1,425 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## source list: the token
+
+BG_GOLD_TOKEN=tok $ bgr source list
+exit: 0
+stdout:
+portal     connected   <URL>          3 agents, 1 live runs, 1 need attention  token $BG_GOLD_TOKEN
+
+BG_GOLD_TOKEN=tok $ bgr source list --json
+exit: 0
+stdout:
+[
+  {
+    "agents": 3,
+    "attention": [
+      "portal:run/b2c3d4e5f6071829"
+    ],
+    "last_parse_error": null,
+    "live_runs": 1,
+    "name": "portal",
+    "parse_failures": 0,
+    "runs": 4,
+    "source": {
+      "name": "portal",
+      "protocol": 1
+    },
+    "status": "connected",
+    "token": {
+      "env": "BG_GOLD_TOKEN",
+      "set": true
+    },
+    "transport": "websocket",
+    "where": "<URL>"
+  }
+]
+
+$ bgr source list
+exit: 0
+stdout:
+portal     connected   <URL>          3 agents, 1 live runs, 1 need attention  token $BG_GOLD_TOKEN (not set)
+
+$ bgr source list --json
+exit: 0
+stdout:
+[
+  {
+    "agents": 3,
+    "attention": [
+      "portal:run/b2c3d4e5f6071829"
+    ],
+    "last_parse_error": null,
+    "live_runs": 1,
+    "name": "portal",
+    "parse_failures": 0,
+    "runs": 4,
+    "source": {
+      "name": "portal",
+      "protocol": 1
+    },
+    "status": "connected",
+    "token": {
+      "env": "BG_GOLD_TOKEN",
+      "set": false
+    },
+    "transport": "websocket",
+    "where": "<URL>"
+  }
+]
+
+## read: agents and runs, as text and JSON
+
+BG_GOLD_TOKEN=tok $ bgr read portal:agent/morning-report
+exit: 0
+stdout:
+portal:agent/morning-report  morning-report on netc-man-agents-1
+trigger    timer 07:00
+model      haiku
+slots      1
+riglets    portal-o11y, gh
+outputs    #agents
+actions    run_now, enqueue_job, step_in
+live runs  0
+runs
+  run/a1b2c3d4e5f6  succeeded · 3m05s · $2.28          2025-12-23 12:26:40Z
+
+BG_GOLD_TOKEN=tok $ bgr read portal:agent/morning-report --json
+exit: 0
+stdout:
+{
+  "actions": [
+    "run_now",
+    "enqueue_job",
+    "step_in"
+  ],
+  "host": "netc-man-agents-1",
+  "id": "agent/morning-report",
+  "last_run": {
+    "ended_at": 1766492985,
+    "id": "run/a1b2c3d4e5f60718",
+    "outcome": "succeeded",
+    "started_at": 1766492800
+  },
+  "live_runs": 0,
+  "model": "haiku",
+  "name": "morning-report",
+  "node": "portal:agent/morning-report",
+  "outputs": [
+    {
+      "kind": "slack",
+      "name": "#agents"
+    }
+  ],
+  "riglets": [
+    "portal-o11y",
+    "gh"
+  ],
+  "slots": 1,
+  "trigger": {
+    "kind": "timer",
+    "on_calendar": "07:00"
+  }
+}
+
+BG_GOLD_TOKEN=tok $ bgr read portal:run/b2c3d4e5f6071829
+exit: 0
+stdout:
+portal:run/b2c3d4e5f6071829  portal-review-database · failed · 10m00s · $7.38
+attention  failed: timeout: deadline passed after 600s
+failure    timeout: deadline passed after 600s
+host       netc-man-agents-1
+started    2025-12-23 13:56:40Z
+ended      2025-12-23 14:06:40Z
+turns      4
+cost       $7.38
+model      claude-opus-5-5
+session    5e55b2c3d4e5f6071829
+
+BG_GOLD_TOKEN=tok $ bgr read portal:run/b2c3d4e5f6071829 --json
+exit: 0
+stdout:
+{
+  "agent": "portal-review-database",
+  "attention": {
+    "reason": "failed",
+    "text": "timeout: deadline passed after 600s"
+  },
+  "cost_usd": 7.38,
+  "ended_at": 1766498800,
+  "events": [],
+  "failure_reason": "timeout: deadline passed after 600s",
+  "host": "netc-man-agents-1",
+  "id": "run/b2c3d4e5f6071829",
+  "model": "claude-opus-5-5",
+  "node": "portal:run/b2c3d4e5f6071829",
+  "outcome": "failed",
+  "run_id": "b2c3d4e5f6071829",
+  "session_id": "5e55b2c3d4e5f6071829",
+  "started_at": 1766498200,
+  "subjects": [],
+  "turns": 4
+}
+
+BG_GOLD_TOKEN=tok $ bgr read portal:run/d4e5f60718293a4b -n 3
+exit: 0
+stdout:
+  14:26:24  tool_done Grep done
+  14:26:28  turn      turn 3
+  14:26:32  tool      Bash
+
+BG_GOLD_TOKEN=tok $ bgr read portal:agent/nobody
+exit: 1
+stderr:
+bgr: no agent portal:agent/nobody (agents: morning-report, o11y-triage, portal-review-database)
+
+BG_GOLD_TOKEN=tok $ bgr read portal:run/nope
+exit: 1
+stderr:
+bgr: no run portal:run/nope
+
+BG_GOLD_TOKEN=tok $ bgr read portal:flavor/x
+exit: 1
+stderr:
+bgr: portal:flavor/x: portal has no node kind "flavor" that bgr knows (agent, run, item, target, deployment, promotion, request)
+
+BG_GOLD_TOKEN=tok $ bgr read beads:issue/1
+exit: 1
+stderr:
+bgr: no source "beads" (sources: portal; `bgr source list`)
+
+## wait: a run that has finished, an agent that is idle, one that never finishes
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:run/b2c3d4e5f6071829
+exit: 0
+stdout:
+portal:run/b2c3d4e5f6071829 failed · 10m00s · $7.38 (timeout: deadline passed after 600s)
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:run/b2c3d4e5f6071829 --json
+exit: 0
+stdout:
+{
+  "agent": "portal-review-database",
+  "attention": {
+    "reason": "failed",
+    "text": "timeout: deadline passed after 600s"
+  },
+  "cost_usd": 7.38,
+  "ended_at": 1766498800,
+  "events": [],
+  "failure_reason": "timeout: deadline passed after 600s",
+  "host": "netc-man-agents-1",
+  "id": "run/b2c3d4e5f6071829",
+  "model": "claude-opus-5-5",
+  "node": "portal:run/b2c3d4e5f6071829",
+  "outcome": "failed",
+  "run_id": "b2c3d4e5f6071829",
+  "session_id": "5e55b2c3d4e5f6071829",
+  "started_at": 1766498200,
+  "subjects": [],
+  "turns": 4
+}
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:agent/morning-report
+exit: 0
+stdout:
+portal:agent/morning-report idle; last run run/a1b2c3d4e5f6 succeeded · 3m05s · $2.28
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:agent/morning-report --json
+exit: 0
+stdout:
+{
+  "actions": [
+    "run_now",
+    "enqueue_job",
+    "step_in"
+  ],
+  "host": "netc-man-agents-1",
+  "id": "agent/morning-report",
+  "last_run": {
+    "ended_at": 1766492985,
+    "id": "run/a1b2c3d4e5f60718",
+    "outcome": "succeeded",
+    "started_at": 1766492800
+  },
+  "live_runs": 0,
+  "model": "haiku",
+  "name": "morning-report",
+  "node": "portal:agent/morning-report",
+  "outputs": [
+    {
+      "kind": "slack",
+      "name": "#agents"
+    }
+  ],
+  "riglets": [
+    "portal-o11y",
+    "gh"
+  ],
+  "slots": 1,
+  "trigger": {
+    "kind": "timer",
+    "on_calendar": "07:00"
+  }
+}
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:run/1111111111111111 --timeout 1
+exit: 1
+stderr:
+bgr: timed out; portal:run/1111111111111111 is still running
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:run/nope --timeout 1
+exit: 1
+stderr:
+bgr: no run portal:run/nope: no such run
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:run/b2c3d4e5f6071829 --until done
+exit: 1
+stderr:
+bgr: --until is for terminals; a source node is waited on until it finishes
+
+BG_GOLD_TOKEN=tok $ bgr wait portal:run/b2c3d4e5f6071829 --ok
+exit: 1
+stderr:
+bgr: --ok is for a deployment, a request or a promotion
+
+## wait on a run that ends while it waits
+
+$ bgr wait portal:run/1111111111111111 --timeout 30 --json
+exit: 0
+stdout:
+{
+  "agent": "morning-report",
+  "cost_usd": 0.5166000000000001,
+  "ended_at": 1766600042,
+  "events": [],
+  "host": "netc-man-agents-1",
+  "id": "run/1111111111111111",
+  "model": "claude-opus-5-5",
+  "node": "portal:run/1111111111111111",
+  "outcome": "succeeded",
+  "run_id": "1111111111111111",
+  "session_id": "5e551111111111111111",
+  "started_at": 1766600000,
+  "subjects": [],
+  "turns": 4
+}
+
+## wait on a run the source removes: exit 3
+
+$ bgr wait portal:run/4444444444444444 --timeout 30
+exit: 3
+stderr:
+bgr: portal:run/4444444444444444: run removed (took no job)
+
+## send and action: refused, then accepted
+
+BG_GOLD_TOKEN=tok $ bgr send portal:agent/o11y-triage "look at X"
+exit: 1
+stderr:
+bgr: enqueue_job on portal:agent/o11y-triage refused: control disabled: enqueue_job for o11y-triage not run
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage run_now
+exit: 1
+stderr:
+bgr: run_now on portal:agent/o11y-triage refused: control disabled: run_now for o11y-triage not run
+
+BG_GOLD_TOKEN=tok $ bgr send portal:agent/o11y-triage "look at X"
+exit: 0
+stdout:
+ok
+
+BG_GOLD_TOKEN=tok $ bgr send portal:agent/o11y-triage "and Y" --json
+exit: 0
+stdout:
+{
+  "message": "ok",
+  "status": "accepted"
+}
+
+$ bgr send portal:agent/o11y-triage -   (stdin: "from stdin")
+exit: 0
+stdout:
+ok
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage run_now
+exit: 0
+stdout:
+ok
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage run_now --json
+exit: 0
+stdout:
+{
+  "message": "ok",
+  "status": "accepted"
+}
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage run_now --arg why=test --arg n=1
+exit: 0
+stdout:
+ok
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage run_now --arg novalue
+exit: 1
+stderr:
+bgr: "novalue" isn't KEY=VALUE
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage explode
+exit: 1
+stderr:
+bgr: portal:agent/o11y-triage has no action "explode" (it has: run_now, enqueue_job, step_in)
+
+BG_GOLD_TOKEN=tok $ bgr send portal:run/b2c3d4e5f6071829 hi
+exit: 1
+stderr:
+bgr: portal:run/b2c3d4e5f6071829: send goes to an agent (<source>:agent/<name>) or an item sent back to you (<source>:item/<id>); a run takes no messages
+
+BG_GOLD_TOKEN=tok $ bgr send portal:agent/nobody hi
+exit: 1
+stderr:
+bgr: enqueue_job on portal:agent/nobody: no node agent/nobody
+
+## step_in: the spawn spec, and the reasons --open refuses
+
+BG_GOLD_TOKEN=tok $ bgr action portal:run/b2c3d4e5f6071829 step_in
+exit: 0
+stdout:
+step in to portal-review-database on netc-man-agents-1
+spawn on netc-man-agents-1: agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829
+
+BG_GOLD_TOKEN=tok $ bgr action portal:run/b2c3d4e5f6071829 step_in --json
+exit: 0
+stdout:
+{
+  "message": "step in to portal-review-database on netc-man-agents-1",
+  "spawn": {
+    "argv": [
+      "agent-portal-review-database-interactive",
+      "--resume",
+      "5e55b2c3d4e5f6071829"
+    ],
+    "cwd": "/var/lib/agent-portal-review-database",
+    "host": "netc-man-agents-1",
+    "title": "portal-review-database (step in)"
+  },
+  "status": "accepted"
+}
+
+BG_GOLD_TOKEN=tok $ bgr action portal:agent/o11y-triage run_now --open
+exit: 1
+stderr:
+bgr: --open is for step_in: only a step_in reply's spawn spec is opened (got "run_now")
+
+BG_GOLD_TOKEN=tok $ bgr action t7 step_in
+exit: 1
+stderr:
+bgr: "t7" isn't a source node (<source>:<kind>/<id>; `bgr source list`)
+
+## the actions of a source that sends nothing the fake knows
+
+BG_GOLD_TOKEN=tok $ bgr action portal:run/nope step_in
+exit: 1
+stderr:
+bgr: step_in on portal:run/nope: no node run/nope

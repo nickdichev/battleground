@@ -286,36 +286,7 @@ impl CanvasView {
                     self.fleet.makers.push(("deploy".into(), Arc::new(make)));
                 }
             }
-            Ok("desk") => {
-                // A fake agent-desk in-process, playing (an item filed every
-                // 20 s), reached over a websocket as the owner.
-                use battleground_source::fake::{FakeFleet, FakeState};
-                use battleground_source::fakedesk::{DeskActor, desk_items, play_desk};
-                let state = FakeState::desk(desk_items(), DeskActor::Person);
-                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
-                    play_desk(state, Duration::from_secs(20));
-                    let url = f.url();
-                    self.fleet.fake = Some(f);
-                    self.fleet.sources.push(Arc::new(source::Client::start_on("desk", source::Endpoint::Url { url, token: None, bearer: false }, "queue", None)));
-                }
-            }
-            Ok("ask") => {
-                // The roster fake with ask control on, three agents askable,
-                // quiet (no background runs): the scene plays the ask's run.
-                use battleground_source::fake::{Control, FakeFleet, FakeState, fleet_model};
-                let state = FakeState::new(fleet_model(now_secs() as u64, 20261225));
-                state.set_control(Control::Ask);
-                for a in battleground_source::fake::roster_agents() {
-                    state.set_askable(&a.name, matches!(a.name.as_str(), "o11y-triage" | "pr-review-risk" | "o11y-observer"));
-                }
-                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
-                    let url = f.url();
-                    self.fleet.fake = Some(f);
-                    let make = move || Arc::new(source::Client::start("portal", source::Endpoint::Url { url: url.clone(), token: None, bearer: false })) as Arc<dyn Source>;
-                    self.fleet.makers.push(("portal".into(), Arc::new(make)));
-                }
-            }
-            Ok("fleetviz" | "widgets" | "widgets2") => {
+            Ok("fleetviz" | "widgets") => {
                 // The roster fake, in-process, playing; reached as a real
                 // source over a websocket (history request and all).
                 use battleground_source::fake::{FakeFleet, FakeState, fleet_model, play_fleet};
@@ -373,15 +344,20 @@ impl CanvasView {
 
     /// Save the sources turned off and the HUD's state in `bg-view`.
     pub(super) fn save_fleet_prefs(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else {
-            self.status = super::sync::STILL_READING.into();
-            return;
-        };
         let mut off: Vec<&String> = self.fleet.disabled.iter().collect();
         off.sort();
         let off = Value::from(off.into_iter().map(|s| Value::from(s.as_str())).collect::<Vec<_>>());
         let on: serde_json::Map<String, Value> = self.fleet.hud_on.iter().map(|(k, v)| (k.clone(), Value::from(*v))).collect();
         let hud = json!({"collapsed": self.fleet.hud_collapsed, "on": on});
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            {
+                self.unsent.push(writes::Unsent::View { key: "sources_off", value: off });
+                self.unsent.push(writes::Unsent::View { key: "fleet_hud", value: hud });
+            }
+            self.status = super::sync::STILL_READING.into();
+            return;
+        };
         self.run_write(
             cx,
             "the view",
@@ -983,10 +959,17 @@ impl CanvasView {
         if !widget && addr.kind() != "agent" {
             return true;
         }
-        let Some(s) = self.state.clone() else {
+        let state = self.state.clone();
+        // Where it lands is read from the state's documents (the headless
+        // tests': theirs, and the writes are kept in `unsent`).
+        #[cfg(test)]
+        let fixed = self.fixed_canvas.clone();
+        #[cfg(not(test))]
+        let fixed: Option<Canvas> = None;
+        if state.is_none() && fixed.is_none() {
             self.status = super::sync::STILL_READING.into();
             return true;
-        };
+        }
         let r = NodeRef::source(addr.source.as_str(), addr.path.as_str());
         let n = &self.nodes[ni];
         let id = n.id;
@@ -1008,11 +991,17 @@ impl CanvasView {
                 self.fleet.placed.remove(&r);
                 self.status = format!("{name}: back in the {} fleet", crate::remote::clean(&addr.source));
                 let lanes = [writes::node_lane(&r), writes::region_lane(&from)];
-                self.write_thread("bg-layout", format!("{name} back in its fleet"), &lanes, async move {
-                    if let Err(e) = s.remove_entry(&r, &from).await {
-                        let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
-                    }
-                });
+                match state {
+                    Some(s) => self.write_thread("bg-layout", format!("{name} back in its fleet"), &lanes, async move {
+                        if let Err(e) = s.remove_entry(&r, &from).await {
+                            let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
+                        }
+                    }),
+                    #[cfg(test)]
+                    None => self.unsent.push(writes::Unsent::Unplace { node: r, from }),
+                    #[cfg(not(test))]
+                    None => {}
+                }
                 self.sync_fleet_nodes();
             }
             return true;
@@ -1026,7 +1015,8 @@ impl CanvasView {
         if !moved {
             return true;
         }
-        let target = match s.canvas().drop_target_in(at.x as f64, at.y as f64, self.project.as_ref()) {
+        let canvas = state.as_ref().map(|s| s.canvas()).or(fixed).unwrap_or_default();
+        let target = match canvas.drop_target_in(at.x as f64, at.y as f64, self.project.as_ref()) {
             Some(k) if k.machine.is_local() => k,
             _ => self.project.clone().unwrap_or_else(|| RegionKey::home(Machine::Local)),
         };
@@ -1038,11 +1028,17 @@ impl CanvasView {
         let lanes = vec![writes::node_lane(&r), writes::region_lane(&target), writes::FLUSH_LANE.to_string()];
         let pt = (at.x as f64, at.y as f64);
         let r2 = r.clone();
-        self.write_thread("bg-layout", format!("the place of {name}"), &lanes, async move {
-            if let Err(e) = super::sync::move_to(&s, &r2, &target, pt).await {
-                let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
-            }
-        });
+        match state {
+            Some(s) => self.write_thread("bg-layout", format!("the place of {name}"), &lanes, async move {
+                if let Err(e) = super::sync::move_to(&s, &r2, &target, pt).await {
+                    let _ = tx.send((Some(id), format!("Not moved: {}", crate::remote::clean(&e.to_string())))).await;
+                }
+            }),
+            #[cfg(test)]
+            None => self.unsent.push(writes::Unsent::Place { node: r2, target, at: pt }),
+            #[cfg(not(test))]
+            None => {}
+        }
         self.flush_layout_soon(format!("the place of {name}"), vec![writes::node_lane(&r)]);
         if in_widget {
             self.sync_fleet_nodes();

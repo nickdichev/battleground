@@ -10,7 +10,8 @@
 
 use gpui::{Modifiers, TestAppContext};
 
-use crate::canvas::harness::{Harness, Scene, term};
+use crate::canvas::harness::{Harness, Scene, region_key, term};
+use crate::canvas::writes::Unsent;
 
 type Rect = (f32, f32, f32, f32);
 
@@ -340,6 +341,17 @@ fn the_wand_scene(cx: &mut TestAppContext) {
     assert_eq!((bx, by), (bx0, by0), "grown, not moved");
     assert!(bx + bw >= c.0 + c.2 && by + bh >= c.1 + c.3, "the workspace holds it: {:?} {c:?}", (bx, by, bw, bh));
     assert_eq!(h.move_target("c").as_deref(), Some("box"));
+    // The grown frame is written, the members staying where they are on the canvas.
+    let regions: Vec<_> = h
+        .unsent()
+        .into_iter()
+        .filter_map(|u| match u {
+            Unsent::Region { key, keep_members, rect } => Some((key, keep_members, rect)),
+            _ => None,
+        })
+        .collect();
+    let want = (bx as f64, by as f64, bw as f64, bh as f64);
+    assert!(regions.last().is_some_and(|(k, keep, r)| *k == region_key("box") && *keep && *r == want), "the grown rect is written as a frame: {regions:?} for {want:?}");
 
     // Step 7: a sidebar row's menu, on that terminal.
     let id = h.id("a");

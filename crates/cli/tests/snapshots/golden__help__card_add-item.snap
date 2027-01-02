@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr card add-item --help
+exit: 0
+stdout:
+Add an item to a todo card
+
+Usage: bgr card add-item [OPTIONS] <ID> <TEXT>
+
+Arguments:
+  <ID>    
+  <TEXT>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

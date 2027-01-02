@@ -1,0 +1,21 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr send --help
+exit: 0
+stdout:
+Send a message to a node: a terminal gets mail (`bgr mail send`), a source's agent gets a job (its `enqueue_job` action), an item sent back to its agent gets that agent's reply
+
+Usage: bgr send [OPTIONS] <TARGET> <TEXT>
+
+Arguments:
+  <TARGET>  A terminal (id, name, role:R, tag:T, all), <source>:agent/<name> or <source>:item/<id>
+  <TEXT>    Message text ("-" = stdin)
+
+Options:
+      --host <HOST>        The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --wait               For a source agent: then wait until the run the job started has finished (the run with the reply's job id; without one, a run that began after the send) and print its answer, if it has one; for an item, until it is decided or sent back again. Exit 1 on timeout
+      --timeout <TIMEOUT>  With --wait: give up after this many seconds [default: 600]
+      --json               
+  -h, --help               Print help
+stderr:
