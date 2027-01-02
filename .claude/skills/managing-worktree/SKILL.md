@@ -57,7 +57,7 @@ app, `bgr` or an `hc` core from a worktree:
   in `BG_HOSTS` are machines the core would reach)
 - point `XDG_STATE_HOME` and `XDG_CONFIG_HOME` at a temp dir (with an empty
   `battleground/config.kdl`), set `HC_SOCKET` to `hc.sock` in it and a unique
-  `HC_SESSION`, as `Core::isolate` in `crates/cli/tests/cli.rs` does
+  `HC_SESSION`, as `testkit::isolate` in `crates/testkit` does
 - start the isolated core first and check its socket is under the temp dir
 - `hc server stop` with the same environment when done
 

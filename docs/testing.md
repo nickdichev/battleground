@@ -50,6 +50,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
+| `crates/testkit` unit | 5 | 0.3 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
 | App headless tests (`src/canvas/tests/`, item 5.6) | 20 | 0.4 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
@@ -138,19 +139,43 @@ Found out on 2026-12-31 (item 2.4):
   (the macOS verifier asks the keychain). So `test` skips it on Linux only.
   Cargo stopped at that crate, so the `battleground-state` and
   `battleground-transport` unit tests had not run on Linux before this skip.
-- **`/tmp`.** The helpers make their directories with `mkdtemp` under a
-  hardcoded `/tmp` (`/tmp/bgcli-…` in `cli.rs`, `/tmp/bgst-…` in
-  `state/tests/common/mod.rs`, `/tmp/bghcc-…` in `hcclient/tests/client.rs`,
-  `/tmp/bgtr-…` in `transport/tests/connect.rs`); `osc7577_hc.rs` uses
-  `tempfile` (`$TMPDIR`). A build's `$TMPDIR` on the Mac is
-  `/nix/var/nix/builds/nix-<pid>-<n>`, about 42 bytes, so moving them there
-  would keep socket paths short; it was not done, because it would not make
-  the tests runnable.
+- **`/tmp`.** Before the test kit the helpers made their directories under a
+  hardcoded `/tmp`. `testkit::Root` now uses `$TMPDIR` when it is short
+  (a Nix build's is), else `/tmp`, and a core whose socket path is too long
+  fails with that said. `/tmp` was never the obstacle.
 
-What would let the check run them: tests that find `ps`, `cat`, `script`
-and the rest on `PATH` (from the Nix store in a build), which belongs to the
-shared test kit (plan item 2 below, `docs/plan.md` item 5.1), and a `ps`
-that works for the build user.
+**After the test kit (plan item 5.1), tried 2027-01-01 on the Mac.** The tests
+now find `ps`, `cat`, `script`, `zsh`, `perl`, `sleep`, `true`, `bash` and
+`kill` by name on `PATH` (`testkit::TOOLS`), and put their temp dirs under
+the build's `$TMPDIR` when it is short (else `/tmp`). The `test` check was
+run with all of `cargo test --workspace --exclude battleground`, the tools
+added to `nativeCheckInputs` (`coreutils`, `perl`, `zsh`, `bashInteractive`;
+`darwin.adv_cmds` for `ps` and `darwin.shell_cmds` for `script`, `sleep`,
+`true`, `kill`; on Linux `procps` and `util-linux`), the pinned herdr-core
+and `BG_REQUIRE_HC=1`. On aarch64-darwin (unsandboxed, as the build user) the
+herdr-core tests **start and mostly pass**: 30 of the 32 in `cli/tests/cli.rs`
+passed, so `ps` now works for the build user. Two failed, and cargo stopped
+there, so the other crates' integration tests were not seen in a Nix build (the next try should run with `cargo test --no-fail-fast`, so that one failure does not hide the rest):
+
+- `a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label`: the hook said
+  "resume through OSC 7577 isn't possible here (process N has no terminal)". A
+  build has no controlling terminal; the test runs a python pty wrapper under
+  a core and expects the frame to reach it.
+- `a_machine_too_slow_to_be_listed_is_said_so`: a `--host b` spawn of the
+  `cat` found on `PATH` (a `/nix/store/…-coreutils/bin/cat`) failed with
+  "cannot start … No such file or directory", so a path in the store is not
+  visible to the second core (or its line) as it is to the first; not
+  understood.
+
+Also known, not tried on Linux (no builder here): the two tests that make a
+stand-in `claude` a link to `sleep` or `cat` cannot work with Nix coreutils,
+which is one multi-call binary that does not run under another name
+(`testkit::system_tool` uses `/bin/sleep` where there is one); the transport
+unit test in `src/process.rs` that runs `/bin/ps` is outside the kit; and
+the `the_platform_verifier_builds` skip stays. So the `test` check is left as
+it was (`--lib --bins`); what stops it is this list. Each of these is a test
+or two to make independent of the build (a terminal, a shared store path,
+a non-multi-call stand-in), after which the check can run everything.
 
 ## How a herdr-core test is wired
 
@@ -169,19 +194,39 @@ flowchart LR
   t -. "SIGSTOP / SIGKILL the via script" .-> hcb
 ```
 
-- `Core::new` makes a temp directory under `/tmp` and writes a config whose
-  default agent is a stand-in script.
-- `Core::isolate` sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION`,
-  `HC_SOCKET`, `PATH` and `SHELL`, and removes `HC_TERMINAL_SOCKET`,
-  `HC_TERMINAL_ID` and the `BG_*` variables.
+- `Core::new` (cli's, on the kit's `Core`) makes a `Root` (`mkdtemp` under a short
+  directory: see the rules) and writes a config whose default agent is a
+  stand-in script, with links to the test tools in its `bin`.
+- `testkit::isolate` (cli's own `Core::isolate`, on top of it, adds `PATH` and `SHELL`)
+  sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION` and `HC_SOCKET`, and
+  removes `XDG_RUNTIME_DIR`, `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID`,
+  `HC_SCOPE`, `OSC7577_TOKEN` and the `BG_HOST`, `BG_HOSTS`, `BG_CONFIG`,
+  `BG_AGENT_PROGRAM` and `BG_CLAUDE_FLAGS` variables.
 - A "remote machine" is a second core on the same computer, joined with
   `hc machine add --via SCRIPT`. The script records its pid, so a test can
   freeze the line (`SIGSTOP`) or cut it (`SIGKILL`). A slow machine is the
   same script behind a Python relay that delays every chunk.
 - `Drop` thaws the line, stops the core and removes the directory.
 
-The recipe lives in `crates/cli/tests/cli.rs` and
-`crates/state/tests/common/mod.rs`, and again in four other test files.
+The recipe lives once, in `crates/testkit` (`Root`, `Core`, `Pair`, `via`,
+`slow_via`, `isolate`, `within`, `until`, `output` and `wait_output` with a
+deadline, `tool`). Each test file adds only what needs the crate it tests: the
+typed clients (an extension trait on the kit's `Core`), `expect`, and the
+helpers that know `bgr`'s output. `testkit` is a dev-dependency only; it
+knows no other crate of ours.
+
+A child `bgr` or `hc` runs under a deadline (`testkit::DEADLINE`, 120 s): a
+hang fails the test with what the child had printed, instead of hanging the
+suite. A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
+short (a Nix build's), else `/tmp`; a core whose `hc.sock` path is too long for
+a unix socket fails at once with that said.
+
+The tests run `ps`, `cat`, `script`, `zsh`, `perl` and the like by name, found
+on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. Absolute paths that remain: `/bin/sh`
+(every system has it, a Nix sandbox too); `/bin` and `/usr/bin` at the end of
+cli's test `PATH`, and in the no-`hc` tests; the search list in
+`transport/tests/connect.rs`; and `testkit::system_tool`, which prefers
+`/bin/sleep` and `/bin/cat` (see above).
 
 ## Writing a harness test
 
@@ -271,7 +316,11 @@ it is merged, to show it is not flaky.
   counts as Claude when its file name is `claude`; tests make a script with
   that name.
 - **Keep socket paths short.** A unix socket path is limited to about 103
-  bytes on macOS. Make temp directories under `/tmp`, not `$TMPDIR`.
+  bytes on macOS. `testkit::Root` makes temp directories for you (under `/tmp`
+  unless `$TMPDIR` is short) and `Core` fails clearly when a path is too long.
+- **Put a deadline on every child.** `testkit::output` and
+  `testkit::wait_output`, not `Command::output()` or `wait_with_output()`.
+- **Run tools by name.** `testkit::tool("cat")`, not `"/bin/cat"`.
 - **Poll with a deadline; do not sleep to wait for something to happen**
   (`wait_for`, `until`, `within`, `expect`). A fixed sleep is right only to
   prove that something did *not* happen.
@@ -312,10 +361,9 @@ computer.
 |---|---|
 | Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation for the herdr-core tests | No CI, and the flake checks cannot run them (below); they run only in `cargo test` by hand |
-| Tests need the host's own tools | The herdr-core tests run `/bin/ps`, `/bin/cat` (23 times), `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by absolute path, so they run only on a Mac outside Nix. A test kit (plan item 2) could look these up on `PATH` and let the flake check run them |
-| A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
-| Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
+| A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
+| Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
 | Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
@@ -417,7 +465,7 @@ been re-checked line by line.
   those crates' unit tests, and Nixbot builds it; the herdr-core
   tests need the test kit first.)
 
-### 2. One shared test kit (half a day)
+### 2. One shared test kit (half a day) — done, plan item 5.1
 
 A `crates/testkit` crate (`publish = false`, a dev-dependency only) holding
 `Root`, `Core`, `Pair`, `via`, `slow_via`, `within` and `until`, with one
