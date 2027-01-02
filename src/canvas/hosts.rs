@@ -725,6 +725,12 @@ impl CanvasView {
                     self.state = None;
                     self.hc = None;
                     self.links.clear();
+                    // The harness's stand-in for the state is its fixed canvas: it goes with
+                    // the state, and is what the state last read.
+                    #[cfg(test)]
+                    {
+                        self.last_canvas = self.fixed_canvas.take();
+                    }
                     // Drawn from the last read, dimmed, until it is read again.
                     self.canvas_dirty = true;
                     self.later(cx, RETRY, |v, cx| v.connect(cx));

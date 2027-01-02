@@ -1209,3 +1209,13 @@ impl Harness<'_> {
         });
     }
 }
+
+impl Harness<'_> {
+    /// The pointer moved, no button down, to a world point of the canvas on
+    /// screen (with `Modifiers::command()`: hovering a link).
+    pub fn hover_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let p = self.on_screen(x, y);
+        self.cx.simulate_mouse_move(p, None, modifiers);
+        self.draw();
+    }
+}

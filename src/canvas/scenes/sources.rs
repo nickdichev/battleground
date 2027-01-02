@@ -1,5 +1,5 @@
-//! Screenshot scenes: the sources: the fleet, its visuals and asking an agent, agent-desk
-//! and deploys, against fakes served in-process (the `*live` ones: the
+//! Screenshot scenes: the sources: the fleet, its visuals
+//! and deploys (`ask` and `desk` are harness tests now), against fakes served in-process (the `*live` ones: the
 //! configured sources).
 
 use crate::canvas::*;
@@ -59,43 +59,6 @@ impl CanvasView {
                 self.demo_fit_all(viewport);
                 Some(("after", 800))
             }
-            // BG_SHOT_SCENE=ask: ⌘K → Ask agent…: the list, the ask line, the
-            // run streaming (opened by the job id in the reply), the answer.
-            ("ask", 0) => {
-                self.show_sidebar = false;
-                self.sync_fleet();
-                self.fleet_shot_camera(1.0, None);
-                self.palette = None;
-                self.open_ask_picker();
-                Some(("list", 1500))
-            }
-            ("ask", 1) => {
-                let row = self.ask_rows().into_iter().find(|r| r.agent == "o11y-triage")?;
-                self.palette = Some(palette::Palette::asking_agent(row, None).with_text("why did checkout p99 jump at 14:10?"));
-                Some(("ask-line", 600))
-            }
-            ("ask", 2) => {
-                // Enter: the fake accepts with a job id; its run plays with
-                // that id, 0.7 s a step, and ends with an answer.
-                let row = self.ask_rows().into_iter().find(|r| r.agent == "o11y-triage")?;
-                let st = self.fleet.fake.as_ref()?.state.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..100 {
-                        if let Some(job) = st.jobs().last().and_then(|j| j["job_id"].as_str().map(String::from)) {
-                            let answer = ask_scene_answer();
-                            battleground_source::fake::play_ask_run(&st, "o11y-triage", &job, "succeeded", Some(&answer), std::time::Duration::from_millis(700));
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                });
-                let sent = self.send_ask(&row, "why did checkout p99 jump at 14:10?", cx);
-                self.palette = None;
-                eprintln!("ask sent: {sent}");
-                Some(("sent", 2500))
-            }
-            ("ask", 3) => Some(("streaming", 2500)),
-            ("ask", 4) => Some(("answer", 3500)),
             // BG_SHOT_SCENE=fleetviz: the roster fake (in-process, playing),
             // reached over a websocket: the zoom levels, the HUD and a toast,
             // run nodes.
@@ -190,44 +153,6 @@ impl CanvasView {
             ("fleetviz", 9) => {
                 self.fleet_shot_camera(fleet::FAR - 0.25, None);
                 Some(("far-after", 800))
-            }
-            // BG_SHOT_SCENE=desk: a fake agent-desk (in-process, the owner):
-            // the cards, an answer held with Undo, sent, ⌘J, the ask line.
-            ("desk", 0) => {
-                self.show_sidebar = false;
-                Some(("connect", 1500))
-            }
-            ("desk", 1) => {
-                self.sync_fleet();
-                self.demo_fit_all(viewport);
-                Some(("overview", 600))
-            }
-            ("desk", 2) => {
-                // The sidebar's desk row, from far away: the camera flies there.
-                self.camera = Camera { pos: point(-9000., -9000.), zoom: 1.0 };
-                if let Some(src) = self.fleet.widgets.iter().find(|w| w.kind == widgets::WKind::Desk).map(|w| w.addr.source.clone()) {
-                    self.go_to_block(&src, cx);
-                }
-                Some(("flight", 1000))
-            }
-            ("desk", 3) => Some(("cards", 600)),
-            ("desk", 4) => {
-                // ⌘J: the urgent item first; `a` holds its recommendation.
-                self.jump_to_next_attention_now(cx);
-                self.flight = None;
-                self.desk_shot_camera(1.0);
-                self.handle_desk_key("a", cx);
-                Some(("held", 700))
-            }
-            ("desk", 5) => Some(("answered", (desk::HOLD.as_millis() as u64) + 1500)),
-            ("desk", 6) => {
-                self.sync_fleet();
-                self.desk_shot_camera(1.0);
-                self.jump_to_next_attention_now(cx);
-                self.flight = None;
-                self.desk_shot_camera(1.0);
-                self.handle_desk_key("w", cx);
-                Some(("own-words", 600))
             }
             // BG_SHOT_SCENE=deploys: a fake deploy-control (in-process): the
             // target cards and deployment nodes, ⌘J, a push that raises a toast.
@@ -355,33 +280,4 @@ impl CanvasView {
         let Some((pos, _)) = self.first_widget_rect(widgets::WKind::Deploys) else { return };
         self.camera = Camera { pos: point(pos.x - 30. / zoom - self.sidebar_width() / zoom, pos.y - 70. / zoom), zoom };
     }
-
-    /// Point the camera at the first Desk widget at `zoom`.
-    fn desk_shot_camera(&mut self, zoom: f32) {
-        self.flight = None;
-        let Some((pos, _)) = self.first_widget_rect(widgets::WKind::Desk) else { return };
-        self.camera = Camera { pos: point(pos.x - 30. / zoom - self.sidebar_width() / zoom, pos.y - 70. / zoom), zoom };
-    }
-}
-
-/// The `ask` scene's answer: well over what the answer box shows (about
-/// three thousand characters in paragraphs), so the shot shows the box saying
-/// there is more to scroll to.
-fn ask_scene_answer() -> String {
-    let mut s = String::from("Checkout p99 went from 180 ms to 1.4 s at 14:10, when the payments-gateway pool dropped from 40 to 8 connections after the 14:08 config roll.\n\n");
-    for (k, what) in [
-        "gateway wait time tracks the pool size",
-        "cms-web and search are flat",
-        "the retry rate doubled at 14:11",
-        "no deploy touched checkout itself",
-        "the 14:08 roll changed the pool key",
-        "staging never got the roll",
-    ]
-    .iter()
-    .enumerate()
-    {
-        s.push_str(&format!("Evidence {}: {what}. The query was a 5 minute window around 14:10, grouped by service and pool, compared with the same window a week ago; nothing else moved by more than noise.\n\n", k + 1));
-    }
-    s.push_str("Suggested next step: roll the pool setting back, then check why the roll changed it.\n\nLast line: this is the end of the answer.");
-    s
 }
