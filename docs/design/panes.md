@@ -1,0 +1,158 @@
+# Panes: from two swapped splits to N panes
+
+> A proposal for plan item 6.4 ([plan.md](../plan.md), phase 6), written 2027-01-02 on `main` at
+> `476b78d`. Docs only. The owner answered on agent-desk the same day: **more than two panes are
+> likely**, so this is designed for N. Line numbers in `src/canvas.rs` and `src/canvas/hosts.rs`
+> are today's; items 6.2 and 6.3 move that code into `model.rs`, `render.rs`, `input_mouse.rs`,
+> `input_keys.rs` and four hosts files before 6.4 starts.
+
+## 1. Today
+
+A pane (the code says "split") is one canvas in the window. **Shared** by the window: nodes,
+terminals, keyboard focus, drags, menus, the palette, the per-canvas camera memory (`cameras`).
+**Per pane**, the 18 fields of `PaneState` (`src/canvas/splits.rs:57`): `camera`, `flight`,
+`project`, `project_set_at`, `show_sidebar`, `show_minimap`, `maximized`, `minimap_xf`,
+`last_viewport`, `regions`, `selected`, `selected_regions`, `glides`, `view_saved`,
+`camera_pending`, `pane_origin`, `hud_rect` (lives in `fleet`, `src/canvas/fleet.rs:215`) and
+`board_open` (lives in `board`, `src/canvas/machines.rs:343`).
+
+**How it works:** the view's own fields are the pane being drawn or handling an event. The other
+pane's copies wait in `Split::other`; `swap_pane` (`splits.rs:185`) exchanges all 18 by hand. To
+act on a given pane, `on_pane(second, f)` (`splits.rs:212`) swaps, runs `f`, swaps back. A new
+per-pane field must go in `CanvasView`, `PaneState` and `swap_pane`, and forgetting one puts state
+in the wrong pane (scan R6: six such fixes in two days).
+
+**Every place that assumes exactly two** (files are in `src/canvas/`, except `canvas.rs`, which is
+`src/canvas.rs`):
+
+| What | Where |
+|---|---|
+| `Split { dir, ratio, other, second_active, keyboard_second }`: one other pane, two booleans | `splits.rs:105`, held at `src/canvas.rs:463` |
+| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `canvas.rs:851`, `hosts.rs:1305`, `projects.rs:226`, `sync.rs:311` |
+| Saving routes on "first or second": pane 1 to `bg-view`'s top level, pane 2 to `split` | `hosts.rs:330`, `:371`, `:386`, `:410`, `:420`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`, `apply_split_view` `:399` |
+| Loops written as "first, then second" | `sync.rs:295-302` (regions), `sync.rs:358` (glides), `projects.rs:104-105` (project gone), `hosts.rs:457-458` (quit), `hosts.rs:1048-1050` (output needs a frame) |
+| Layout: two rectangles and one divider | `layout` `splits.rs:134`, `split_rects` `:228`, `divider_rect` `:239`, `drag_divider` `:348`, `render_divider` `:419`, `Drag::Divider` `canvas.rs:273` |
+| Drawing: the other pane, then this one; ids `split-1`/`split-2` | `canvas.rs:2134-2146`, `canvas.rs:2247` |
+| Mouse: "over the other split" | `over_other_split` `splits.rs:250`; `canvas.rs:938`, `:1362`, `:1399`; `transfer.rs:207` |
+| Keys ⌘D ⌘⇧D ⌘⇧W ⌘[ ⌘] | `hosts.rs:1711-1715`, `machines.rs:456` (they pass an open machine canvas), help `windows.rs:82` |
+| Opening, closing, moving the keyboard | `activate_other_split` `splits.rs:259`, `focus_split` `:278`, `open_split` `:288`, `close_split` `:312` |
+| Palette: "Go to the other split" | `palette.rs:100`, `palette.rs:562-564` (no side or node menu rows) |
+| Tests and scenes | `tests/panes.rs:28-56` (`Split { first, second, keyboard_second }`), `scenes/panes.rs:54-59` |
+
+## 2. Target model
+
+**Where panes live.** Two real choices:
+
+- **(A) The pane in hand.** `CanvasView` gets one field `pane: PaneState` (the keyboard's pane,
+  or the one being drawn or handling an event) and `others: Vec<PaneState>`. `on_pane(id, f)`
+  swaps the whole struct in, runs `f`, swaps it back: one `std::mem::swap`, so no field can be
+  forgotten.
+- **(B) A list and an index.** `panes: Vec<PaneState>` and `cur: usize`; code reads
+  `self.pane().camera` through an accessor.
+
+**Recommend (A).** In Rust, a method like `self.pane_mut()` borrows the *whole* view while its
+result is in use, so using it next to `self.nodes[i]` is refused and dozens of functions would
+need reshaping. A plain field, `self.pane.camera`, lets the compiler see that `pane` and `nodes`
+are separate. (A) also keeps today's proven routing; only what is swapped changes. **"Functions
+take a pane"** (the plan's words) then means: a function works on the pane in hand and its caller
+picks the pane with `on_pane(id, …)`; not a `&mut PaneState` argument, for the same reason.
+
+**Pane identity.** Each `PaneState` gets `id: PaneId`, a counter never reused (like node ids).
+`Split::second_active` becomes `self.pane.id`; `keyboard_second` becomes `keyboard: PaneId`.
+`on_pane(id, …)` returns `None` when that pane has closed, as `on_pane(true, …)` does today with no
+split, so a timer or write that captured a pane (`hosts.rs:371`, `projects.rs:332`) still lands
+right.
+
+**Layout.** Two real choices:
+
+- **(T) A split tree:** each split is `{ dir, ratio, a, b }` and `a`/`b` are a pane or another
+  split. ⌘D splits the keyboard's pane, as in iTerm or VS Code. Any mix (2×2, one big plus two
+  stacked).
+- **(F) One row or one column** of N panes with N−1 dividers.
+
+**Recommend (T).** Today's two panes *are* a tree with one split (`dir`, `ratio`), so the stored
+shape maps over unchanged (section 3), and ⌘D/⌘⇧D keep meaning "split this pane this way" for
+any N; (F) needs a new rule for ⌘⇧D on a row of three. The extra code is a recursive `layout`
+(rectangles per pane, one grab area per split) and "which divider is dragged" (`Drag::Divider`
+names its split); both are pure and unit-tested.
+
+**What replaces what.** `swap_pane` → one swap inside `on_pane`; `on_pane(bool)` →
+`on_pane(PaneId)`; "first, then second" loops → a loop over `pane_ids()` in layout order;
+`over_other_split` → `pane_at(point) -> Option<PaneId>`; `split_rects` → a rectangle per pane;
+drawing → every other pane, then the one with the keyboard last (so, as today, what drawing leaves
+behind belongs to it). **A new per-pane field goes in `PaneState` and its `new`, one place.**
+
+**Should 6.4 show a third pane?** (a) 6.4 makes the model N-capable and the UI still opens at most
+two; (b) 6.4 also lets ⌘D split again. **Recommend (a):** every step can then be proven
+behavior-neutral by the existing tests, and what the keys do with three panes is the owner's call
+(question 2). Turning N on is one small pull request afterwards.
+
+## 3. Saved state and wire formats
+
+No label, hook, OSC 7577 frame or `bgr` output knows about panes. The only stored state is the
+`bg-view` document, this computer's only, written one top-level key at a time (`ops::view_set`):
+pane 1 is `camera`, `project`, `sidebar`, `minimap` at the top level (as with no split); everything
+else is the `split` key: `{dir, ratio, second, project, camera, sidebar, minimap}`, or `null`.
+`cameras`, `fleet_hud` and the rest are per canvas, not per pane, and do not change.
+
+**The shape for N**, written only when there are more than two panes:
+
+```jsonc
+"split": {
+  "dir": "row", "ratio": 0.5, "second": true,          // the root split and pane 2, as today
+  "project": "r-…", "camera": {…}, "sidebar": true, "minimap": true,
+  "tree": { "dir": "row", "ratio": 0.5, "a": "1", "b": { "dir": "column", "ratio": 0.5, "a": "2", "b": "3" } },
+  "panes": { "3": { "project": "r-…", "camera": {…}, "sidebar": true, "minimap": false } },
+  "keyboard": "3"
+}
+```
+
+Stored pane names are positions in layout order ("1" is the top level, "2" is `split`'s own
+fields; `second` now means "the keyboard is not in pane 1"); runtime `PaneId`s are not stored. Today already renumbers this way: closing the first pane
+writes the one left to the top level (`splits.rs:328-335`). `panes` is an object keyed by pane
+name, never an array, per the rule. **Old data keeps loading:** a `split` with no `tree` is read as
+a tree of panes 1 and 2 with its `dir` and `ratio`, exactly today's meaning; with one or two panes
+the app writes byte-for-byte today's `split`, so nothing is migrated. An older app reading a
+three-pane `split` ignores the new keys and shows panes 1 and 2, with no error. The app writes
+`split` whole, so the "edit JSON in place" rule holds at the key level, as it does today.
+
+## 4. Steps
+
+Each is one pull request with no behavior change for two panes; each runs `just lint` and
+`cargo test -p battleground`, and `just shot splits` must print the same `splits race:` line.
+
+1. **Pin today's routing in tests** (`src/canvas/tests/panes.rs`): scroll and pinch over the other
+   pane move its camera and not the keyboard; a file drop there moves the keyboard; output in a
+   terminal seen only in the other pane asks for a frame; a camera timer started in one pane saves
+   that pane after the keyboard moves; a project deleted while shown in both panes; glides in the
+   other pane survive a sync; closing pane 1 writes the top-level keys.
+2. **Hold `PaneState` for real:** `CanvasView.pane: PaneState`, `Split::other: PaneState`,
+   `hud_rect` and `board.open` moved in, `swap_pane` is one swap. Mechanical (about 600 uses of
+   `self.camera`, `self.regions`, …; can go file by file). Rewrite rule 7 of
+   [app.md](../architecture/app.md) and the per-pane rule in [AGENTS.md](../../AGENTS.md). Item 6.1
+   is then unnecessary: one swap cannot miss a field. Proof: all of `src/canvas/tests/` (panes,
+   focus, layout, nav; dashboard for the HUD and the machine canvas).
+3. **Pane ids and a list:** `others: Vec<PaneState>`, `keyboard: PaneId`, `on_pane(PaneId)`, the
+   "first, then second" loops as loops; `second_active`/`keyboard_second` gone. Proof: tests as
+   above, plus `on_pane` on a closed pane is `None`; `tests/panes.rs`'s `split()` helper reads
+   panes by position.
+4. **The layout tree:** `Split { dir, ratio }` becomes the tree; `layout`, `pane_at`, drawing
+   and divider drags go through it. Proof: the two unit tests in `splits.rs` pass unchanged on a
+   one-split tree; new unit tests for a three-pane tree (rectangles tile the window, minimum size).
+5. **Save and load N:** section 3's shape. Proof: a harness test starting from a three-pane
+   `bg-view` (`Scene::view`) gets three panes and writes the same view back
+   (`Harness::written_view`); the `splits2` part of `the_splits_scene` still passes on today's shape.
+6. **Turn it on** (after the owner answers question 2): the keys, the palette entry, the help
+   overlay, a `panes` test for three. The only step that changes what the user sees.
+
+## 5. Questions for the owner
+
+1. **Which layouts?** (a) any mix, a split tree; (b) one row or one column of panes.
+   **Recommend (a)**: no later migration, and ⌘D keeps one meaning.
+2. **What do ⌘D / ⌘⇧D do when already split?** (a) split the keyboard's pane again, that way;
+   turning a split (today's ⌘⇧D on a row) goes, since closing and splitting the other way does it;
+   (b) keep today's turn, and add a new key to split again. ⌘[ ⌘] become previous/next pane,
+   without wrapping (the same as today with two). **Recommend (a)**: one rule, no new chrome.
+3. **Sidebar and minimap with three or four panes:** (a) each pane keeps its own, as today;
+   (b) one sidebar for the window, acting on the keyboard's pane. **Recommend (a) for now**: it is
+   today's behavior and each can already be hidden (⌘\); revisit once three panes are in use.
