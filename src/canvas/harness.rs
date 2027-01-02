@@ -742,12 +742,6 @@ impl<'a> Harness<'a> {
         })
     }
 
-    /// Every write the view made and could not send, in order, and forget
-    /// them (`writes::Unsent`).
-    pub fn take_unsent(&mut self) -> Vec<super::writes::Unsent> {
-        self.update(|v, _| std::mem::take(&mut v.unsent))
-    }
-
     /// A card the core made (a `NewCard` write, as the documents would take
     /// it): the next number, free in its region or pinned, on the canvas.
     pub fn made_card(&mut self, c: Card) -> CardRef {
