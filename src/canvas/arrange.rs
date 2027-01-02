@@ -155,7 +155,9 @@ impl CanvasView {
     /// Select the nodes (and loose cards) the lasso touches: its line passes
     /// over them, or its loop takes in any part of them. A workspace is in
     /// when the lasso touches its label strip (not its body: a loop inside
-    /// a workspace selects what is in it, not the workspace).
+    /// a workspace selects what is in it, not the workspace). A source
+    /// widget is in by its header strip too (`pick_size`), for the same
+    /// reason.
     pub(super) fn select_in_lasso(&mut self, lasso: &[Point<f32>]) {
         if lasso.is_empty() {
             return;
@@ -170,7 +172,7 @@ impl CanvasView {
             .filter(|(_, r)| lasso_touches(lasso, r.pos, Size { width: r.size.width, height: super::workspaces::LABEL_H }, slack))
             .map(|(k, _)| k)
             .collect();
-        self.selected = self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n)).filter(|n| lasso_touches(lasso, n.pos, n.shown_size(), slack)).map(|n| n.id).collect();
+        self.selected = self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n)).filter(|n| lasso_touches(lasso, n.pos, self.pick_size(n), slack)).map(|n| n.id).collect();
     }
 
     /// What a layout applies to: the selection, else the focused node's
@@ -352,8 +354,9 @@ impl CanvasView {
     }
 
     /// The magic wand moved from `a` to `b` (world units): select every
-    /// node it touches on the way, and every workspace whose label strip
-    /// it touches. Adds to the selection; nothing is taken out.
+    /// node it touches on the way (a source widget: its header strip), and
+    /// every workspace whose label strip it touches. Adds to the
+    /// selection; nothing is taken out.
     pub(super) fn wand_touch(&mut self, a: Point<f32>, b: Point<f32>) {
         let r = WAND_R / self.camera.zoom;
         // Points along the stroke, close enough that the brush leaves no gaps.
@@ -362,7 +365,7 @@ impl CanvasView {
         let pts: Vec<Point<f32>> = (0..=steps).map(|k| k as f32 / steps as f32).map(|t| point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)).collect();
         let touches = |p: Point<f32>, s: Size<f32>| pts.iter().any(|q| circle_hits(*q, r, p, s));
         let nodes: Vec<usize> =
-            self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id)).filter(|n| touches(n.pos, n.shown_size())).map(|n| n.id).collect();
+            self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id)).filter(|n| touches(n.pos, self.pick_size(n))).map(|n| n.id).collect();
         self.selected.extend(nodes);
         let regions: Vec<usize> = self
             .regions

@@ -373,6 +373,17 @@ and their items move is in
   and `filter` (≤ 200 chars), next to the usual `x`/`y`. `place` copies
   them, so they survive a move. `LayoutChange::Extent` and
   `LayoutChange::Filter` write them.
+- **The widget's node is its whole frame** (2027-01-01, step 1 of
+  [Widgets as containers](#widgets-as-containers)). It behaves like a
+  workspace: its header strip is what you grab, ⇧-click, lasso and wand;
+  its body is canvas (a click there pans, starts the wand or a lasso; a
+  lasso inside takes the items, not the widget); its corner is
+  `Zone::Grip`, resized by `Drag::Resize` like a terminal or a card, the
+  contents reflowing as it goes, and `save_layout` writes `Extent` on
+  mouse-up (the height as asked, so the frame shrinks back with its
+  contents). So arrange, selection bounds, workspace fitting and ⌘K "Go
+  to widget" all see the frame. Clicking the strip brings the widget's
+  items to the front with it. The rule is `widgets::part_at`.
 - **Reflow:** the width is the user's (drag the corner). What is inside is
   laid out again to fit: fleet clusters take as many columns as fit and
   wrap, desk cards fill columns, and deployments wrap under one another
@@ -406,24 +417,21 @@ and their items move is in
 
 ## Widgets as containers
 
-**Proposed** (2027-01-01). **Built so far:** step 2 of
-[the plan](../plans/widget-containers.md), the `items` pins in the state
-crate (`Entry::items`, `LayoutChange::ItemAt` and `ItemsCleared`,
-`Layout::items`; see [state-layer.md](../architecture/state-layer.md)).
-Nothing else here is built: the app does not read or write pins yet. The owner's complaint:
+**Proposed** (2027-01-01). **Built so far:** steps 1 and 2 of
+[the plan](../plans/widget-containers.md). Step 1, the frame is the
+node, is described in [Widgets](#widgets). Step 2 is the `items` pins
+in the state crate (`Entry::items`, `LayoutChange::ItemAt` and
+`ItemsCleared`, `Layout::items`; see
+[state-layer.md](../architecture/state-layer.md)). Nothing else here is
+built: the app does not read or write pins yet. The owner's complaint:
 everything in a widget feels outside the node, pane and terminal system.
 It can't be grabbed, lassoed or reorganized like the rest of the canvas.
 
 ### What is wrong today
 
-- **A widget's node is only its header strip** (`frame.width × LABEL_H`).
-  The frame is `Inst.size`, a table of its own that arrange, selection
-  bounds and workspace fitting never read. So an arranged widget overlaps
-  its neighbours, and a workspace grows to hold the strip, not the frame.
-- **Resize is a second mechanism**: `widget_grip_at` and
-  `Drag::WidgetResize`, tried only when the click hit no node, and it
-  clears the selection. Terminals and cards use `Zone::Grip` and
-  `Drag::Resize`.
+- ~~A widget's node is only its header strip; resize is a second
+  mechanism.~~ Fixed by step 1: the node is the frame, the corner is
+  `Drag::Resize` (see Widgets).
 - **Items can't keep a position.** `size_fleet_nodes` puts each one back
   at `header + slot` every frame; only a drag in progress holds it away.
 - **A drop has rules per kind**, all inside `fleet_save`: a dragged agent
@@ -434,14 +442,14 @@ It can't be grabbed, lassoed or reorganized like the rest of the canvas.
 
 ### Decisions
 
-1. **The widget's node is its frame.** `Node::size` is the whole frame;
+1. **Built (step 1).** **The widget's node is its frame.** `Node::size` is the whole frame;
    `Inst.size`, `widget_rect`'s second table, `widget_grip_at`,
    `Drag::WidgetResize` and `fleet.resizing` go. The corner is
    `Zone::Grip`, the drag is `Drag::Resize`, and the save is
    `save_layout` writing `LayoutChange::Extent`. The content still
    reflows to the width, and the height still never drops below what the
    flow needs.
-2. **A widget behaves like a workspace, not like a card.** Its header
+2. **Built (step 1), but for pins.** **A widget behaves like a workspace, not like a card.** Its header
    strip is what you grab, ⇧-click and lasso to select it. Its body is
    canvas: a click there pans or starts the wand, and a lasso inside it
    takes the items, not the widget. This is the rule workspaces have
@@ -511,10 +519,11 @@ its source:
 
 ### Order of work
 
-1. **The frame is the node.** No format change. Updates the `widgets`
-   scene. This alone fixes arrange, bounds, workspace fitting and resize.
-2. **`items` in `crates/state`**: the two operations, `Entry::parse`,
-   unit tests in `ops.rs`.
+1. **The frame is the node.** Built. No format change. Updates the
+   `widgets` scene. This alone fixes arrange, bounds, workspace fitting
+   and resize.
+2. **`items` in `crates/state`**: built. The two operations,
+   `Entry::parse`, unit tests in `ops.rs`.
 3. **Pins in the app**: the table above for agents, decisions and deploy
    cards inside a frame; the two menu verbs; the group rule. A new scene,
    `widget-pins`.
@@ -533,8 +542,8 @@ its source:
 - **Fleet cluster boxes** are drawn around where agents are
   (`layout_fleet_boxes`), so one pinned agent stretches its cluster's
   box. Proposed: a pinned agent is left out of its cluster's box.
-- **Draw order.** Clicking a widget's header brings its node to the
-  front; its items must come with it, or they are drawn under the frame.
+- **Draw order.** Built in step 1: clicking a widget's header brings its
+  items to the front with it.
 - **The smaller option, not taken:** items always flow and only step 1
   is done. It fixes the widget as a box but not "reorganize them".
 

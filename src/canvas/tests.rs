@@ -13,3 +13,4 @@ mod nodes;
 mod panes;
 mod sidebar;
 mod sources;
+mod widgets;

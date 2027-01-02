@@ -251,8 +251,11 @@ enum Drag {
     Pan { last: Point<f32> },
     /// A button held inside a terminal's grid (selection, or mouse events for the app).
     Terminal { index: usize, button: MouseButton },
-    /// Resizing a terminal by its corner grip.
-    Resize { index: usize },
+    /// Resizing a terminal, a card or a source widget by its corner grip.
+    /// `asked` is the size a widget's corner asks for (`asked_size`), set
+    /// only once the corner has moved: a click on it asks for nothing, and
+    /// a drag dropped midway (`self.drag = None`) leaves nothing behind.
+    Resize { index: usize, asked: Option<Size<f32>> },
     /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
     Group { last: Point<f32>, nodes: Vec<usize> },
     /// ⌥-dragging a freehand lasso (world units).
@@ -264,8 +267,6 @@ enum Drag {
     Region { index: usize, last: Point<f32>, nodes: Vec<usize> },
     /// Resizing a workspace by its corner.
     RegionResize { index: usize },
-    /// Resizing a source widget by its corner (its header node id).
-    WidgetResize { node: usize },
     /// Moving the camera by dragging on the minimap.
     Minimap,
     /// Moving the line between the splits.
@@ -879,15 +880,40 @@ impl CanvasView {
             let inside = world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height;
             return inside.then_some(i);
         }
-        self.nodes.iter().rposition(|n| {
+        // A widget's body is canvas: only its strip and corner are it. Its
+        // corner grip is drawn under every node, so any other node there
+        // (a terminal, a card, an item) wins over it, whatever the order.
+        let mut corner = None;
+        for (i, n) in self.nodes.iter().enumerate().rev() {
             let s = n.shown_size();
-            self.shown(n) && world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height
-        })
+            let inside = self.shown(n) && world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height;
+            if !inside {
+                continue;
+            }
+            if !self.is_widget_node(n) {
+                return Some(i);
+            }
+            match widgets::part_at(point(world.x - n.pos.x, world.y - n.pos.y), s) {
+                widgets::Part::Body | widgets::Part::Outside => {}
+                widgets::Part::Corner => {
+                    corner.get_or_insert(i);
+                }
+                widgets::Part::Strip => return Some(corner.unwrap_or(i)),
+            }
+        }
+        corner
     }
 
     fn zone(&self, index: usize, world: Point<f32>) -> Zone {
         let n = &self.nodes[index];
         let (lx, ly) = (world.x - n.pos.x, world.y - n.pos.y);
+        if self.is_widget_node(n) {
+            return match widgets::part_at(point(lx, ly), n.size) {
+                widgets::Part::Strip => Zone::Header,
+                widgets::Part::Corner => Zone::Grip,
+                widgets::Part::Body | widgets::Part::Outside => Zone::Body,
+            };
+        }
         if ly <= HEADER_H || self.is_fleet_agent(n) {
             Zone::Header
         } else if (self.session_of(index).is_some() || matches!(n.kind, NodeKind::Card { .. })) && !n.minimized && lx >= n.size.width - GRIP && ly >= n.size.height - GRIP {
@@ -958,16 +984,6 @@ impl CanvasView {
         }
         let world = self.camera.screen_to_world(screen);
         let Some(i) = self.node_at(world) else {
-            // A source widget's corner: resize it (its contents reflow).
-            if self.maximized.is_none()
-                && ev.button == MouseButton::Left
-                && let Some(node) = self.widget_grip_at(world)
-            {
-                self.clear_selection();
-                self.drag = Some(Drag::WidgetResize { node });
-                cx.notify();
-                return;
-            }
             let handle = if self.maximized.is_none() && ev.button == MouseButton::Left { self.region_handle_at(world) } else { None };
             if let Some((index, zone)) = handle {
                 let selected = self.selected_regions.contains(&index);
@@ -1024,12 +1040,16 @@ impl CanvasView {
             self.clear_selection();
         }
 
-        // Bring to front.
+        // Bring to front (a widget with its items, above it).
         let node = self.nodes.remove(i);
+        let id = node.id;
+        let widget = self.is_widget_node(&node);
         self.nodes.push(node);
-        let i = self.nodes.len() - 1;
+        if widget {
+            self.raise_widget_items(id);
+        }
+        let Some(i) = self.node_index(id) else { return };
         let n = &self.nodes[i];
-        let id = n.id;
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
         // A terminal you are not in is a handle: a drag anywhere on it moves
         // it and a click only focuses it. Inside the focused one, a drag
@@ -1052,7 +1072,7 @@ impl CanvasView {
                 self.toggle_maximize(id);
             }
             (Zone::Header, MouseButton::Left) if !maximized => self.start_move(i, world, grab),
-            (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
+            (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i, asked: None }),
             (Zone::Header, MouseButton::Right) => self.toggle_node_menu(id),
             (Zone::Body, MouseButton::Left) if handle => {
                 // ⌘-click still opens a link: ⌘ says which you meant.
@@ -1150,10 +1170,6 @@ impl CanvasView {
                 self.fit_region(index, &[], false);
                 cx.notify();
             }
-            Some(Drag::WidgetResize { node }) => {
-                self.resize_widget_to(node, world);
-                cx.notify();
-            }
             Some(Drag::Minimap) => {
                 self.minimap_drag(screen);
                 cx.notify();
@@ -1185,7 +1201,19 @@ impl CanvasView {
                 }
                 cx.notify();
             }
-            Some(Drag::Resize { index }) => {
+            Some(Drag::Resize { index, .. }) => {
+                if self.is_widget_node(&self.nodes[index]) {
+                    // A source widget: its contents reflow to the new frame now.
+                    let n = &self.nodes[index];
+                    let asked = Some(widgets::asked_size(point(world.x - n.pos.x, world.y - n.pos.y)));
+                    self.drag = Some(Drag::Resize { index, asked });
+                    if let Some(i) = self.resize_widget_to(index) {
+                        self.drag = Some(Drag::Resize { index: i, asked });
+                        self.fit_while_resizing(i);
+                    }
+                    cx.notify();
+                    return;
+                }
                 let Some(s) = self.session_of(index) else {
                     // A card: any size, down to something still readable.
                     let n = &mut self.nodes[index];
@@ -1243,11 +1271,30 @@ impl CanvasView {
                 // The workspace it lands in grows to hold it.
                 self.fit_after_drop(&dropped);
             }
-            Some(Drag::Resize { index }) => {
+            Some(Drag::Resize { index, asked }) => {
                 self.drag = None;
-                self.save_layout(index);
-                self.save_grown(index);
-                self.fit_after_drop(&[self.nodes[index].id]);
+                let id = self.nodes[index].id;
+                // A widget writes the size its corner asked for, and only if
+                // the corner moved: a click on it writes nothing. Its frame
+                // never drops below what its contents need.
+                let changed = match (self.is_widget_node(&self.nodes[index]), asked) {
+                    (false, _) => {
+                        self.save_layout(index);
+                        true
+                    }
+                    (true, Some(want)) => {
+                        self.save_widget_size(index, want);
+                        true
+                    }
+                    (true, None) => false,
+                };
+                if changed {
+                    // Saving a widget lays it out again, which may remove nodes.
+                    if let Some(i) = self.node_index(id) {
+                        self.save_grown(i);
+                    }
+                    self.fit_after_drop(&[id]);
+                }
             }
             Some(Drag::Region { index, ref nodes, .. }) => {
                 // Its members' positions are relative to it: one write moves them all.
@@ -1259,10 +1306,6 @@ impl CanvasView {
             Some(Drag::RegionResize { index }) => {
                 self.drag = None;
                 self.save_region_frame(index);
-            }
-            Some(Drag::WidgetResize { node }) => {
-                self.drag = None;
-                self.save_widget_extent(node);
             }
             Some(Drag::Divider) => {
                 self.drag = None;

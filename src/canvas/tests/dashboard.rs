@@ -54,7 +54,7 @@ fn widgets(h: &mut Harness) -> Vec<Shown> {
                 path: w.addr.path.clone(),
                 filter: w.filter.clone(),
                 saved: w.saved,
-                width: w.size.width,
+                width: v.widget_rect(w).map(|r| r.1.width).unwrap_or_default(),
                 count: w.count,
                 canvas: v.widget_rect(w).map(|r| v.project_name(r.2.as_ref())).unwrap_or_default(),
             })
@@ -288,9 +288,12 @@ fn the_widgets_scene(cx: &mut TestAppContext) {
     let [LayoutChange::Extent { w: ew, h: eh }, LayoutChange::Filter(None)] = changes[..] else { panic!("its frame, no filter: {changes:?}") };
     assert_eq!(ew, 900.);
     assert!(eh >= 1.);
+    // The frame comes from the entry once the core answers (with a
+    // `State`, from the write held in `cfg_pending` at once: here the write
+    // is not sent, so nothing holds it).
+    answer(&mut h, &mut saved, entry("portal", "fleet").on("Dashboard").at(pos.x as f64, pos.y as f64).size(ew, eh));
     assert_eq!(widget(&mut h, "fleet").2.width, 900.);
     assert!(cluster_rows(&mut h, "fleet") > rows_before, "narrower: more rows of clusters");
-    answer(&mut h, &mut saved, entry("portal", "fleet").on("Dashboard").at(pos.x as f64, pos.y as f64).size(ew, eh));
 
     // Step 17: ⋯ → Filter… on it: only failures, needing you, or live.
     let all = widgets(&mut h).into_iter().find(|w| w.path == "fleet").expect("fleet").count;

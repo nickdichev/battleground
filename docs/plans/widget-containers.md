@@ -1,8 +1,8 @@
 # Plan: widgets as containers
 
 Checked against `main` at `089aad9`. **Status: proposed, waiting for the
-owner's approval.** Nothing here has been started. The design and its
-reasons are in
+owner's approval.** Steps 1 (the frame is the node) and 2
+(`items` in the state crate) are built; the rest has not been started. The design and its reasons are in
 [design/sources.md, "Widgets as containers"](../design/sources.md#widgets-as-containers);
 this is the order of work.
 
@@ -59,7 +59,7 @@ answer any time before that step starts.
 
 Each step is one pull request from its own worktree, in this order.
 
-### 1. The frame is the node
+### 1. The frame is the node (built)
 
 No format change. No behavior the documents can see.
 
@@ -69,7 +69,9 @@ No format change. No behavior the documents can see.
   `Grip`. `node_at` does not hit a widget's body, so a click there pans,
   starts the wand or starts a lasso, as it does today.
 - `Drag::Resize` on a widget reflows it while dragging (what
-  `resize_widget_to` does) and `save_layout` writes `Extent` on mouse-up.
+  `resize_widget_to` does) and mouse-up writes `Extent` (`save_widget_size`),
+  only if the corner moved. The size asked for lives in the drag
+  (`Resize { asked }`), not in `Node::user_sized`.
   `Drag::WidgetResize`, `widget_grip_at`, `save_widget_extent` and
   `fleet.resizing` are deleted.
 - `select_in_lasso` and the wand test a widget by its strip, not its
@@ -80,12 +82,14 @@ No format change. No behavior the documents can see.
 - Anything that reads a widget node's height as `LABEL_H` (the sidebar,
   ⌘K "Go to widget", `free_widget_spot`, the camera flight) is checked.
 
-Tests: unit tests for the strip-or-frame rule as a pure function. Scene
-`widgets` updated: two widgets arranged in a row do not overlap; a
-workspace with a widget dropped in grows to the frame; a resize from the
-corner keeps the selection.
+Tests: unit tests for the strip-or-frame rule as a pure function. Harness
+tests (`src/canvas/tests/widgets.rs`): two widgets arranged in a row or a
+column do not overlap; a workspace with a widget dropped in grows to the
+frame; a resize from the corner keeps the selection; a click on the
+corner writes nothing; a resize dropped midway leaves the next move a
+move; a node drawn over the corner wins the click.
 
-### 2. `items` in the state crate
+### 2. `items` in the state crate (built)
 
 After nothing; can run beside step 1.
 
