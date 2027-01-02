@@ -9,7 +9,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 - **Green and stable**: 349 tests passed, 0 failed, 3 ignored, in 3 min 48 s
   for `cargo test --workspace`. The five slowest binaries passed a second
   time with near-identical times. (On 2027-01-01, after item 5.9: 745
-  tests and 3 doctests; `just test` runs 728 and the doctests in about a
+  tests and 3 doctests; `just test` runs 730 and the doctests in about a
   minute under nextest, skipping the 7 of the slow set and 10 ignored for a
   bug or run by hand. [Speed](#speed).)
 - **Strong where the product is riskiest for agents**: `bgr` end to end, the
@@ -164,7 +164,7 @@ the sum of each binary's slowest test.
   --workspace` ran 725 tests and 3 doctests, with 13 ignored; nextest ran the
   same 725 with the same 13 skipped, binary for binary. Now there are 745:
   the 93 s test became five (two in the slow set) and the dialog test four,
-  so `just test` runs 728 and the 3 doctests, and skips 17 (the 7 of the slow
+  so `just test` runs 730 and the 3 doctests, and skips 17 (the 7 of the slow
   set and 10 ignored for a scan bug or run by hand). The counts per binary
   are in the table under [Three layers](#three-layers).
 - **A skip still fails.** `just test` and `just slow` set `BG_REQUIRE_HC=1`
