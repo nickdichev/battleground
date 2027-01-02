@@ -62,7 +62,7 @@ pub struct Inner {
     pub topic: String,
     /// A Desk's connected actor.
     pub desk_actor: DeskActor,
-    /// Replaces the program (argv[0]) of a `step_in` spawn: a test names one that
+    /// Replaces the program (the first argv entry) of a `step_in` spawn: a test names one that
     /// cannot exist outside it (an absolute path in its temp dir), so no real launcher runs.
     pub step_in_program: Option<String>,
     conns: Vec<mpsc::Sender<Frame>>,
