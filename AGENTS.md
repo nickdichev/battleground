@@ -170,7 +170,7 @@ The reasons, and more rules, are in
 
 | To add | Touch |
 |---|---|
-| A `bgr` command | `crates/cli/src/main.rs` (the `Cmd` tree, the arm in `run`, and whether it starts bare or listed), `out.rs` for output, `guide.md` if agents use it, a test in `crates/cli/tests/cli.rs` |
+| A `bgr` command | `crates/cli/src/cmd.rs` (the `Cmd` tree, and `Cmd::start`: bare or listed, with its test), the arm in the module of its group (`spawn.rs`, `terminal.rs`, `declare.rs`, `mail.rs`, `region.rs`, `card.rs`, `sync.rs`, `config.rs`; a new group: a module and a line in `run` in `main.rs`), `out.rs` for output, `guide.md` if agents use it, a test in `crates/cli/tests/cli.rs` |
 | A document operation | `crates/state/src/ops.rs` (pure, re-appliable) with unit tests there, then a `State` method |
 | A new document type | Also `Kind::of_name` in `crates/state/src/doc.rs` |
 | An agent program | A file in `crates/harness/src/`, an entry in `all()`; `generic` stays last |
