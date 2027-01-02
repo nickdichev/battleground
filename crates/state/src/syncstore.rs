@@ -53,7 +53,7 @@ pub const LIB: &str = "loro 1.21.4";
 
 /// herdr-core refuses a document over 1 MiB; a write that would pass it is
 /// refused here first, with a message that says so.
-pub const MAX_DOC: usize = 1024 * 1024;
+pub(crate) const MAX_DOC: usize = 1024 * 1024;
 
 /// The Loro peer id for a core: its 128-bit id's two 64-bit halves XORed
 /// (core ids are 32 random hex digits). Any other id (none is expected)
@@ -76,14 +76,14 @@ pub fn peer_hex(p: u64) -> String {
 }
 
 /// `doc` in errors: `bg-sync on box`.
-pub fn what(on: &impl std::fmt::Display) -> String {
+pub(crate) fn what(on: &impl std::fmt::Display) -> String {
     format!("{NAME} on {on}")
 }
 
 /// The snapshot's bytes, after checking `lib`. `Ok(None)`: no snapshot yet
 /// (the document is absent). Doesn't look at `v` or `bg`: the engine
 /// checks those first.
-pub fn snap_of(what: &str, v: &Value) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn snap_of(what: &str, v: &Value) -> Result<Option<Vec<u8>>, Error> {
     if v.is_null() {
         return Ok(None);
     }
@@ -110,7 +110,8 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     short(&s.unwrap_or_else(|| "no message".into()))
 }
 
-/// `f`, with a panic inside it turned into [`Error::Corrupt`].
+/// `f` (the sync library loading or saving bytes), with a panic inside it
+/// turned into [`Error::Corrupt`].
 fn guarded<T>(what: &str, doing: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
@@ -121,7 +122,7 @@ fn guarded<T>(what: &str, doing: &str, f: impl FnOnce() -> Result<T, Error>) -> 
 /// The document as a `LoroDoc` that edits as `peer`: the snapshot loaded,
 /// or an empty document when there is none. Checks `lib`, not `v` (a
 /// reader may decode a newer `v`).
-pub fn load(what: &str, v: &Value, peer: u64) -> Result<LoroDoc, Error> {
+pub(crate) fn load(what: &str, v: &Value, peer: u64) -> Result<LoroDoc, Error> {
     let snap = snap_of(what, v)?;
     guarded(what, "loading it", || {
         let corrupt = |why: String| Error::Corrupt { doc: what.into(), why: short(&why) };
@@ -135,6 +136,10 @@ pub fn load(what: &str, v: &Value, peer: u64) -> Result<LoroDoc, Error> {
             return Err(corrupt("it holds changes whose dependencies are missing".into()));
         }
         d.set_peer_id(peer).map_err(|e| corrupt(format!("peer id: {e}")))?;
+        // Loro decodes a snapshot's containers lazily, the first time
+        // something reads them, and panics on bytes it can't decode. Read
+        // them all here, under the guard, so no caller's first read does.
+        let _ = d.get_deep_value();
         Ok(d)
     })
 }
@@ -152,14 +157,19 @@ pub fn ops(d: &LoroDoc) -> BTreeMap<u64, u64> {
 /// content (`f` is idempotent: it writes only keys that don't already hold
 /// its values, and Loro records no change for a map value set to what it
 /// already is).
-pub fn apply<R>(what: &str, cur: &Value, peer: u64, f: &mut impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<Edit<R>, Error> {
+pub(crate) fn apply<R>(what: &str, cur: &Value, peer: u64, f: &mut impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<Edit<R>, Error> {
     let d = load(what, cur, peer)?;
     let before = d.oplog_vv();
-    let r = guarded(what, "applying an edit", || {
+    // A panic here is the caller's closure (or the commit): a bug, not a
+    // bad copy, so it isn't `Corrupt`. Nothing was sent.
+    let r = match catch_unwind(AssertUnwindSafe(|| {
         let r = f(&d)?;
         d.commit();
-        Ok(r)
-    })?;
+        Ok::<R, Error>(r)
+    })) {
+        Ok(r) => r?,
+        Err(p) => return Err(Error::Invalid(format!("a panic while applying an edit to {what}: {}; nothing was written", panic_text(&*p)))),
+    };
     if d.oplog_vv() == before {
         return Ok(Edit::Keep(r));
     }
@@ -376,13 +386,119 @@ mod tests {
         }
     }
 
-    /// A panic while loading, editing or saving (the library's, on bytes
-    /// from another machine) is an error; the copy that panicked is dropped.
+    /// xxh32, for fixing up a snapshot's checksum after a change (Loro's
+    /// own is the one in `loro-internal`'s `encoding.rs`).
+    fn xxh32(data: &[u8], seed: u32) -> u32 {
+        const P: [u32; 5] = [2654435761, 2246822519, 3266489917, 668265263, 374761393];
+        let rd = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let round = |a: u32, x: u32| a.wrapping_add(x.wrapping_mul(P[1])).rotate_left(13).wrapping_mul(P[0]);
+        let mut rest = data;
+        let mut h = if data.len() >= 16 {
+            let mut v = [seed.wrapping_add(P[0]).wrapping_add(P[1]), seed.wrapping_add(P[1]), seed, seed.wrapping_sub(P[0])];
+            while rest.len() >= 16 {
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = round(*x, rd(&rest[i * 4..]));
+                }
+                rest = &rest[16..];
+            }
+            v[0].rotate_left(1).wrapping_add(v[1].rotate_left(7)).wrapping_add(v[2].rotate_left(12)).wrapping_add(v[3].rotate_left(18))
+        } else {
+            seed.wrapping_add(P[4])
+        };
+        h = h.wrapping_add(data.len() as u32);
+        while rest.len() >= 4 {
+            h = h.wrapping_add(rd(rest).wrapping_mul(P[2])).rotate_left(17).wrapping_mul(P[3]);
+            rest = &rest[4..];
+        }
+        for b in rest {
+            h = h.wrapping_add(u32::from(*b).wrapping_mul(P[4])).rotate_left(11).wrapping_mul(P[0]);
+        }
+        h ^= h >> 15;
+        h = h.wrapping_mul(P[1]);
+        h ^= h >> 13;
+        h = h.wrapping_mul(P[2]);
+        h ^ (h >> 16)
+    }
+
+    /// The snapshot with byte `i` (of the whole) changed by `x`, and both
+    /// checksums that would catch it made right again: the state
+    /// section's one block (`data | xxh32`, the section being a table with
+    /// a 5-byte header and its block meta offset in the last 4 bytes) and
+    /// the snapshot's own (`[16..20]`, xxh32 of `[20..]`, seeded "LORO").
+    /// `None` when `i` isn't inside that block's data.
+    fn altered(bytes: &[u8], i: usize, x: u8) -> Option<Vec<u8>> {
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+        let oplog = u32_at(bytes, 22);
+        let state_len_at = 22 + 4 + oplog;
+        let (start, len) = (state_len_at + 4, u32_at(bytes, state_len_at));
+        let sst = &bytes[start..start + len];
+        let meta = u32_at(sst, len - 4);
+        let (data_from, data_to) = (start + 5, start + meta - 4);
+        if i < data_from || i >= data_to {
+            return None;
+        }
+        let mut b = bytes.to_vec();
+        b[i] ^= x;
+        let sum = xxh32(&b[data_from..data_to], u32::from_le_bytes(*b"LORO"));
+        b[data_to..data_to + 4].copy_from_slice(&sum.to_le_bytes());
+        let sum = xxh32(&b[20..], u32::from_le_bytes(*b"LORO"));
+        b[16..20].copy_from_slice(&sum.to_le_bytes());
+        Some(b)
+    }
+
+    /// Bytes that pass both checksums but hold a container Loro can't
+    /// decode (it decodes containers lazily, and `unwrap`s). Load, edit
+    /// and status all say `Corrupt`; none panics.
     #[test]
-    fn a_panic_inside_is_contained() {
+    fn a_bad_container_behind_a_good_checksum_is_corrupt_not_a_panic() {
+        let peer = peer_of(CORE).unwrap();
+        let mut f = |d: &LoroDoc| -> Result<(), Error> {
+            for k in ["a", "b", "c"] {
+                d.get_map(k).insert("n", 1).map_err(|e| Error::Invalid(e.to_string()))?;
+            }
+            d.get_list("l").push("x").map_err(|e| Error::Invalid(e.to_string()))?;
+            d.get_text("s").insert(0, "hello").map_err(|e| Error::Invalid(e.to_string()))?;
+            Ok(())
+        };
+        let good = written(apply("t", &Value::Null, peer, &mut f).unwrap());
+        let bytes = B64.decode(good["snap"].as_str().unwrap()).unwrap();
+        let (mut tried, mut past_the_checksums) = (0, 0);
+        for i in 22..bytes.len() {
+            for x in [0xff_u8, 0x01, 0x80, 0x10] {
+                let Some(b) = altered(&bytes, i, x) else { continue };
+                tried += 1;
+                let mut v = good.clone();
+                v["snap"] = json!(B64.encode(b));
+                let Err(e) = load("t", &v, peer) else { continue };
+                assert!(matches!(e, Error::Corrupt { .. }), "{i}: {e:?}");
+                if matches!(&e, Error::Corrupt { why, .. } if why.contains("panicked")) {
+                    past_the_checksums += 1;
+                    assert!(matches!(apply("t", &v, peer, &mut set("z", 1)), Err(Error::Corrupt { .. })));
+                    assert!(matches!(Info::of("t", 1, &v, peer).problem, Some(Error::Corrupt { .. })));
+                }
+            }
+        }
+        assert!(tried > 100, "the state section wasn't found ({tried})");
+        assert!(past_the_checksums > 0, "no change reached a lazy decoder: the test proves nothing");
+    }
+
+    /// A panic in the caller's own closure is not a bad copy.
+    #[test]
+    fn a_panic_in_the_callers_closure_is_not_corrupt() {
         let peer = peer_of(CORE).unwrap();
         let r = apply("t", &Value::Null, peer, &mut |_: &LoroDoc| -> Result<(), Error> { panic!("boom") });
-        assert!(matches!(&r, Err(Error::Corrupt { why, .. }) if why.contains("panicked") && why.contains("boom")), "{r:?}");
+        assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("a panic while applying an edit") && m.contains("boom") && !m.contains("decode")), "{r:?}");
+        assert!(r.unwrap_err().did_not_happen());
+    }
+
+    /// Past herdr-core's 1 MiB: refused before anything is sent, and said
+    /// to be so.
+    #[test]
+    fn a_write_over_the_limit_is_refused_as_not_sent() {
+        let peer = peer_of(CORE).unwrap();
+        let big: String = (0..MAX_DOC + MAX_DOC / 10).map(|_| fastrand::alphanumeric()).collect();
+        let r = apply("t", &Value::Null, peer, &mut |d: &LoroDoc| d.get_map("t").insert("s", big.as_str()).map(|_| ()).map_err(|e| Error::Invalid(e.to_string())));
+        assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("1 MiB") && m.contains("nothing was written")), "{:?}", r.as_ref().map(|_| ()));
         assert!(r.unwrap_err().did_not_happen());
     }
 

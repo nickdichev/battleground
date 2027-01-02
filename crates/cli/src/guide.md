@@ -92,7 +92,7 @@ Canvas
                                              "state", "error", "version", "v", "lib", "peer", "bytes",
                                              "base64", "ops", "lacks"}], "peers": {peer: {"machine",
                                              "host"}}}; "state" is ok, absent, read-only, other-lib,
-                                             corrupt, unreadable, unreachable or error; "ops" and
+                                             corrupt, unreadable (not our document, or its core id is unknown), unreachable or error; "ops" and
                                              "lacks" are ops per peer id (16 hex). -H: one line each
 
 Declared agents and other sources

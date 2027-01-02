@@ -251,9 +251,16 @@ so nothing reads it to draw the canvas yet. One document per core:
   closure again; being idempotent, it changes nothing when its edit went
   in. (The version vector can't decide it: another writer on the same core
   may have used the same op ids, docs/design/sync.md §5.)
-- Bytes that don't decode, and a panic inside Loro while loading, editing
-  or saving (`catch_unwind`), are `Error::Corrupt`; the copy is dropped
-  and nothing is written. A write past 1 MiB is refused before it is sent.
+- Bytes that don't decode, and a panic inside Loro while loading or saving
+  (`catch_unwind`), are `Error::Corrupt`; the copy is dropped and nothing
+  is written. Loro decodes containers lazily and panics on bad ones, so
+  `load` reads every container (`get_deep_value`) inside the guard: a copy
+  that loads can be read without a panic. A panic in the caller's own
+  closure is `Error::Invalid`, not `Corrupt`. A write past 1 MiB is refused
+  before it is sent (`Error::Invalid`; `Invalid` counts as
+  `did_not_happen()`: it is always refused before sending). After an
+  unknown outcome, a refusal on the read-again (`ReadOnly`, `Unreadable`,
+  `OtherLib`, `Corrupt`, `Invalid`) is `MayNotHaveBeenSaved` for `bg-sync`.
 - Public calls: `State::sync_update`, `State::sync_doc` (read-only),
   `State::sync_status` (`bgr sync status`). `battleground_state::loro` is
   the pinned library for callers.
