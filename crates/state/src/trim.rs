@@ -16,6 +16,12 @@
 //!   it changed since the version the merge also has (its last sync) is set
 //!   again, as a new edit, unless another machine changed that key since;
 //!   then the newer value stays and its edit is lost.
+//! - **Two copies trimmed apart** (two relays cut off from each other, or
+//!   a trim that reached one copy and not another, then a second trim):
+//!   neither holds the state at their split any more, so what the copy
+//!   behind changed since can't be told ([`replay`] says `None`). The copy
+//!   with the most recent trim ([`Stamp`]) wins: the other is written over
+//!   with it, and its edits since its last sync are dropped.
 //! - **The relay's record** ([`Record`]), in the `relay` field of this
 //!   core's own `bg-sync` envelope: when every machine's copy was last
 //!   merged, and when the relay last trimmed. That is what "away more than
@@ -25,7 +31,7 @@ use loro::{ExportMode, LoroDoc, LoroValue, ValueOrContainer, VersionVector};
 use serde_json::{Map, Value};
 
 use crate::Error;
-use crate::syncstore::{guarded, short};
+use crate::syncstore::{guarded, peer_hex, short};
 
 /// The trim's size trigger: the merge as stored (envelope and base64), in
 /// bytes. herdr-core refuses a document over 1 MiB.
@@ -73,6 +79,65 @@ impl Record {
     pub fn away_too_long(&self, now: u64) -> bool {
         self.synced.is_some_and(|s| now.saturating_sub(s) > AWAY && self.trimmed.is_none_or(|t| t < s))
     }
+}
+
+/// Which trim a trimmed copy holds, and when it was made: the `trim` field
+/// of its envelope (`{"at": <ms>, "by": "<peer>", "root": "<trim point>"}`),
+/// written by the relay on every copy it writes over. `at` is the trimming
+/// relay's clock, `by` its core's peer id. A field whose `root` isn't the
+/// copy's trim point (left from an earlier trim), or that is missing or
+/// junk, counts as `at` 0 and `by` 0.
+///
+/// **The most recent trim** is the greatest stamp, compared as (`at`,
+/// `by`, `root`): read from the copies alone, so every relay, whichever
+/// copy it reads first, picks the same one. A copy that isn't trimmed has
+/// the least stamp (`root` empty).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Stamp {
+    pub at: u64,
+    pub by: u64,
+    pub root: String,
+}
+
+/// `d`'s trim point as text (`"<counter>@<peer>"`, sorted, comma
+/// separated); empty when `d` isn't trimmed.
+pub(crate) fn root_of(d: &LoroDoc) -> String {
+    if !d.is_shallow() {
+        return String::new();
+    }
+    let mut ids: Vec<String> = d.shallow_since_frontiers().iter().map(|id| format!("{}@{}", id.counter, peer_hex(id.peer))).collect();
+    ids.sort();
+    ids.join(",")
+}
+
+impl Stamp {
+    /// The stamp of `d`, as stored in its `envelope`.
+    pub fn of(envelope: &Value, d: &LoroDoc) -> Stamp {
+        let root = root_of(d);
+        if root.is_empty() {
+            return Stamp::default();
+        }
+        let t = envelope.get("trim").filter(|t| t.get("root").and_then(Value::as_str) == Some(root.as_str()));
+        let at = t.and_then(|t| t.get("at")).and_then(Value::as_u64).unwrap_or(0);
+        let by = t.and_then(|t| t.get("by")).and_then(Value::as_str).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+        Stamp { at, by, root }
+    }
+
+    /// Set in `envelope` (removed when not trimmed).
+    pub fn write(&self, envelope: &mut Map<String, Value>) {
+        if self.root.is_empty() {
+            envelope.remove("trim");
+            return;
+        }
+        envelope.insert("trim".into(), serde_json::json!({"at": self.at, "by": peer_hex(self.by), "root": self.root}));
+    }
+}
+
+/// How many ops `d` holds that `merged` lacks: what is dropped when
+/// `merged` is written over `d`.
+pub(crate) fn lost_ops(d: &LoroDoc, merged: &LoroDoc) -> u64 {
+    let all = merged.oplog_vv();
+    d.oplog_vv().iter().map(|(p, n)| u64::try_from(n.saturating_sub(all.get(p).copied().unwrap_or(0))).unwrap_or(0)).fold(0, u64::saturating_add)
 }
 
 /// The stored size of a snapshot of `bytes` bytes: base64 plus the envelope
@@ -159,9 +224,11 @@ fn keys(d: &LoroDoc, root: &str) -> Vec<String> {
 /// id `into` has never seen, so they can't collide with an id `behind` used
 /// for the changes it made while away.
 ///
-/// `Err(Unmergeable)`: `behind`'s own history doesn't reach back to that
-/// version (it was trimmed past it too), so what it changed can't be told.
-pub(crate) fn replay(what: &str, into: &LoroDoc, behind: &LoroDoc) -> Result<Replayed, Error> {
+/// `Ok(None)`, nothing done: `behind` is *apart* from `into`, its own
+/// history not reaching back to that version (it was trimmed past it too,
+/// apart from `into`'s trim), so what it changed can't be told. The relay
+/// then keeps the copy with the most recent trim ([`Stamp`]).
+pub(crate) fn replay(what: &str, into: &LoroDoc, behind: &LoroDoc) -> Result<Option<Replayed>, Error> {
     guarded(what, "replaying it", || {
         let all = into.oplog_vv();
         let mut common = VersionVector::new();
@@ -171,9 +238,16 @@ pub(crate) fn replay(what: &str, into: &LoroDoc, behind: &LoroDoc) -> Result<Rep
                 common.insert(*p, m);
             }
         }
+        // Its history starts at its trim point (that version, not the ops
+        // before it, which `shallow_since_vv` counts): the last sync must
+        // be at or after it.
+        let reaches = common.includes_vv(&behind.shallow_since_vv().to_vv()) && behind.shallow_since_frontiers().iter().all(|id| common.includes_id(id));
+        if behind.is_shallow() && !reaches {
+            return Ok(None);
+        }
         let then = behind
             .fork_at(&behind.vv_to_frontiers(&common))
-            .map_err(|e| Error::Unmergeable { doc: what.into(), why: short(&format!("it is behind the trim and its own history doesn't reach its last sync ({e})")) })?;
+            .map_err(|e| Error::Unmergeable { doc: what.into(), why: short(&format!("it is behind the trim and can't be read back to its last sync ({e})")) })?;
         let mut peer = fastrand::u64(..u64::MAX);
         while all.get(&peer).is_some() || behind.oplog_vv().get(&peer).is_some() {
             peer = fastrand::u64(..u64::MAX);
@@ -212,7 +286,7 @@ pub(crate) fn replay(what: &str, into: &LoroDoc, behind: &LoroDoc) -> Result<Rep
             }
         }
         into.commit();
-        Ok(out)
+        Ok(Some(out))
     })
 }
 
@@ -338,7 +412,7 @@ mod tests {
         let t = trimmed("t", &a).unwrap().unwrap();
         assert!(t.fork().import(&b.export(ExportMode::all_updates()).unwrap()).is_err(), "b is behind");
         let before = t.oplog_vv();
-        let r = replay("b", &t, &b).unwrap();
+        let r = replay("b", &t, &b).unwrap().unwrap();
         assert_eq!(r, Replayed { kept: 3, lost: 1 });
         assert_eq!([get(&t, "same"), get(&t, "both"), get(&t, "new"), get(&t, "gone"), get(&t, "theirs")], [Some(1), Some(2), Some(1), None, Some(2)]);
         // New edits, by a peer neither copy had.
@@ -346,7 +420,7 @@ mod tests {
         assert_eq!(new.len(), 1);
         assert!(b.oplog_vv().get(&new[0]).is_none());
         // Replayed again: nothing set (it holds b's values now).
-        assert_eq!(replay("b", &t, &b).unwrap(), Replayed { kept: 0, lost: 1 }, "\"both\" still lost");
+        assert_eq!(replay("b", &t, &b).unwrap().unwrap(), Replayed { kept: 0, lost: 1 }, "\"both\" still lost");
     }
 
     /// A copy behind the trim that changed nothing: nothing to replay.
@@ -360,7 +434,33 @@ mod tests {
         let t = trimmed("t", &a).unwrap().unwrap();
         assert!(!can_take(&b, &t));
         let before = t.oplog_vv();
-        assert_eq!(replay("b", &t, &b).unwrap(), Replayed::default());
+        assert_eq!(replay("b", &t, &b).unwrap().unwrap(), Replayed::default());
         assert_eq!(t.oplog_vv(), before, "no edit made");
+    }
+
+    /// A stamp counts only for the trim point it names; junk, a missing
+    /// field or one left from an earlier trim is the least stamp at that
+    /// point. An untrimmed copy has the least stamp of all.
+    #[test]
+    fn a_stamp_is_read_only_for_its_own_trim_point() {
+        let a = doc(1);
+        for i in 0..50 {
+            set(&a, "x", i);
+        }
+        assert_eq!(Stamp::of(&json!({"trim": {"at": 9, "by": "02", "root": ""}}), &a), Stamp::default());
+        let t = trimmed("t", &a).unwrap().unwrap();
+        let root = root_of(&t);
+        assert_eq!(root, format!("49@{}", peer_hex(1)));
+        let mut e = Map::new();
+        let s = Stamp { at: 7, by: 2, root: root.clone() };
+        s.write(&mut e);
+        assert_eq!(Stamp::of(&Value::Object(e.clone()), &t), s);
+        let zero = Stamp { at: 0, by: 0, root: root.clone() };
+        assert_eq!(Stamp::of(&json!({"trim": {"at": 7, "by": "02", "root": "3@0000000000000001"}}), &t), zero, "another trim's");
+        assert_eq!(Stamp::of(&json!({"trim": {"at": "x", "by": 2, "root": root}}), &t), zero, "junk");
+        assert_eq!(Stamp::of(&json!({}), &t), zero);
+        assert!(s > zero && zero > Stamp::default());
+        Stamp::default().write(&mut e);
+        assert!(e.get("trim").is_none(), "removed when not trimmed");
     }
 }

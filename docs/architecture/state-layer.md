@@ -246,6 +246,12 @@ S5) comes later, so nothing reads it to draw the canvas yet. One document per co
   [below](#the-relay)); an edit of a trimmed copy saves it trimmed.
 - On the app's own core, `relay` is the relay's record (`{"synced",
   "trimmed"}`, ms). Other clients keep it, like any field they don't know.
+- `trim` (`{"at": <ms>, "by": "<peer>", "root": "<trim point>"}`) says which
+  trim a trimmed copy holds and when it was made (the trimming relay's
+  clock and core); the relay writes it with every snapshot it writes over a
+  copy. `dropped` (`{"at": <ms>, "ops": <n>}`) notes the last time the relay
+  wrote over this copy and dropped its edits ([below](#the-relay)). Both are
+  kept by every other write.
 - Every client of a core edits with the same Loro peer id, derived from
   that core's id (`syncstore::peer_of`: the two 64-bit halves XORed). A
   write forwarded to `box` edits as `box`. The compare-and-swap is what
@@ -315,6 +321,30 @@ the option doesn't either.
   compared, so a key changed and changed back by another machine counts as
   untouched. Several copies behind: in the listing's order, a later one's
   edit to a key an earlier one replayed is lost.
+- **Two copies trimmed apart** (two relays cut off from each other for more
+  than 7 days, each trimming its own side; or one relay whose trim reached
+  one copy and not another, then a second trim): the copy behind is
+  trimmed past its own last sync too, so neither copy holds the state at
+  their split and what it changed can't be told (`trim::replay` returns
+  `None`: its trim point isn't in the version the merge also has). **The
+  copy with the most recent trim wins** (decided by the owner): the other
+  is written over with it (`Fate::Drop`, compare-and-swap at the version
+  read, like `Replace`), its edits since its last sync are dropped, the log
+  says how many ops, and its envelope gets `dropped`. "Most recent" is
+  `trim::Stamp`, compared as (`at`, `by`, `root`) from the copies' own
+  `trim` fields: the trimming relay's clock, then its core's peer id, then
+  the trim point. A `trim` field that doesn't name the copy's own trim
+  point, or is missing or junk, counts as time 0. Read from the copies
+  alone, it is the same on every relay, whichever copy it reads first, and
+  the winner's stamp is written with its snapshot, so once one relay has
+  written, no relay finds anything to do (no ping-pong). When the copy
+  apart wins, the merge starts again from it (each restart from a greater
+  stamp, so it ends), and the copies on the losing side are behind it or
+  apart from it in turn. Two Macs' clocks are compared as they are, so
+  one running ahead wins. Only this case drops edits. A copy merely
+  behind the trim (its history reaches its last sync) is still replayed,
+  and a copy refused for any other reason (a peer id, bytes that don't
+  load, ids the library refuses) is still left out and never written.
 - **The trim** (`trim.rs`, decision 6): when the merge would be stored at
   900 KiB or more, or when the relay's record says some machine's copy
   hasn't been merged for more than 7 days and nothing was trimmed since,
@@ -343,6 +373,8 @@ the option doesn't either.
     can't drop a change the merge didn't see. One that loses the race is
     read again, and the round runs again 200 ms later: the racing write is
     merged then (or, its copy now behind the trim, replayed).
+  - `Drop`: the same write as `Replace`, for a copy trimmed apart whose
+    trim lost (above); `dropped` is set in its envelope.
   - `Has`: nothing.
 
   The relay makes no edits of its own but the replays, and writes nothing
@@ -364,8 +396,9 @@ the option doesn't either.
   the app writes `bg-sync` on drags.
 - **Nothing is told to the user.** `bgr sync status` runs `relay::merge`
   (without trimming) on the copies it reads, without writing, and calls a
-  copy the relay would leave out `unmergeable`, and one behind the trim
-  `behind`.
+  copy the relay would leave out `unmergeable`, one behind the trim
+  `behind`, and one trimmed apart whose trim loses `apart`; each copy's
+  `dropped` is shown as read.
 
 Moving a node between regions has no transaction: `State::place` writes the
 target first with a `placed` stamp, then drops the source entry. A crash in

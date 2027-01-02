@@ -182,16 +182,47 @@ pub(crate) fn apply<R>(what: &str, cur: &Value, peer: u64, f: &mut impl FnMut(&L
 /// by `peer`'s core. Refused past herdr-core's 1 MiB, before anything is
 /// sent.
 pub(crate) fn envelope(what: &str, cur: &Value, peer: u64, snap: &[u8]) -> Result<Value, Error> {
+    envelope_with(what, cur, peer, snap, |_| {})
+}
+
+/// [`envelope`], with `more` setting other fields (the relay's `trim` and
+/// `dropped`) before the size is checked.
+pub(crate) fn envelope_with(what: &str, cur: &Value, peer: u64, snap: &[u8], more: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<Value, Error> {
     let mut m = doc::begin(Kind::Sync, cur);
     m.insert("lib".into(), LIB.into());
     m.insert("peer".into(), peer_hex(peer).into());
     m.insert("snap".into(), B64.encode(snap).into());
+    more(&mut m);
     let out = Value::Object(m);
     let size = doc::size_of(&out);
     if size > MAX_DOC {
         return Err(Error::Refused(format!("{what} would be {} KiB, over herdr-core's 1 MiB limit; nothing was written", size / 1024)));
     }
     Ok(out)
+}
+
+/// The last time the app's relay wrote over a copy and dropped its edits
+/// (it was trimmed apart from the others, and another copy's trim was the
+/// more recent): the `dropped` field of that copy's envelope,
+/// `{"at": <ms>, "ops": <n>}`, written with the copy that replaced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    /// The relay's clock, ms since 1970.
+    pub at: u64,
+    /// How many ops the copy held that the one written over it lacked.
+    pub ops: u64,
+}
+
+impl Dropped {
+    /// Read from an envelope; `None` when absent or junk.
+    pub fn of(envelope: &Value) -> Option<Dropped> {
+        let d = envelope.get("dropped")?;
+        Some(Dropped { at: d.get("at")?.as_u64()?, ops: d.get("ops")?.as_u64()? })
+    }
+
+    pub(crate) fn write(&self, envelope: &mut serde_json::Map<String, Value>) {
+        envelope.insert("dropped".into(), serde_json::json!({"at": self.at, "ops": self.ops}));
+    }
 }
 
 /// What one core's `bg-sync` says, read without writing
@@ -214,6 +245,8 @@ pub struct Info {
     /// Why it is read-only or wasn't decoded: [`Error::ReadOnly`],
     /// [`Error::OtherLib`], [`Error::Corrupt`], [`Error::Unreadable`].
     pub problem: Option<Error>,
+    /// The last time the relay dropped this copy's edits ([`Dropped`]).
+    pub dropped: Option<Dropped>,
 }
 
 impl Info {
@@ -233,6 +266,7 @@ impl Info {
             base64: snap.map(str::len),
             ops: None,
             problem: None,
+            dropped: Dropped::of(v),
         };
         let env = doc::envelope(Kind::Sync, v);
         if env == Envelope::Unreadable {
@@ -273,6 +307,10 @@ pub struct SyncCopy {
     /// copy over it, after replaying its edits to keys nobody else changed
     /// since its last sync.
     pub behind: bool,
+    /// It was trimmed apart from the others (two trims made apart), and
+    /// another copy's trim is the more recent: the relay writes that copy
+    /// over it, and its edits since its last sync are dropped.
+    pub apart: bool,
 }
 
 /// For each copy's ops per peer (`None`: not decoded), what it lacks

@@ -22,6 +22,12 @@
 //! 3. **Replay** each copy left behind a trim ([`crate::trim::replay`]):
 //!    its edits since its last sync, to keys nobody else changed since, go
 //!    into the merge as new edits; the rest are lost to the newer values.
+//!    A copy *trimmed apart* from the merge (its own history doesn't reach
+//!    its last sync: two trims made apart) can't be replayed: the copy
+//!    with the most recent trim ([`Stamp`], read from the copies, so every
+//!    relay picks the same one) wins. When that is the copy apart, the
+//!    merge starts again from it; the loser is written over and its edits
+//!    since its last sync are dropped ([`Fate::Drop`]).
 //! 4. **Trim** the merge ([`crate::trim`]) when it would be stored at
 //!    [`crate::trim::TRIM_AT`] or more, or when some machine's copy hasn't
 //!    been merged for more than [`crate::trim::AWAY`] (the relay's record
@@ -38,6 +44,8 @@
 //!      write can't drop anything the merge didn't see. One that loses the
 //!      race is read again and the round runs again after [`QUIET`]: the
 //!      racing write is merged (or, behind the trim now, replayed) then.
+//!      The merge's trim's stamp goes with the snapshot (the `trim` field),
+//!      and a copy whose edits are dropped gets a `dropped` note.
 //!
 //!    The relay makes no edits of its own but the replays.
 //!
@@ -70,8 +78,8 @@ use crate::Error;
 use crate::doc::{self, Envelope, Kind};
 use crate::engine::{Cached, Inner, sleep, within};
 use crate::ops::Edit;
-use crate::syncstore::{self, guarded, ops, peer_hex, short};
-use crate::trim::{self, Record, Replayed};
+use crate::syncstore::{self, Dropped, guarded, ops, peer_hex, short};
+use crate::trim::{self, Record, Replayed, Stamp};
 
 const TICK: Duration = Duration::from_millis(100);
 /// A round starts this long after the first wake-up, so a burst of changes
@@ -98,11 +106,14 @@ pub(crate) struct Rule {
     pub at: usize,
     /// Whatever the size: a machine has been away too long.
     pub force: bool,
+    /// A trim's [`Stamp`]: the relay's clock (ms) and its core's peer id.
+    pub now: u64,
+    pub by: u64,
 }
 
 impl Rule {
     /// Never trim (`bgr sync status`, the tests of the merge alone).
-    pub const NEVER: Rule = Rule { at: usize::MAX, force: false };
+    pub const NEVER: Rule = Rule { at: usize::MAX, force: false, now: 0, by: 0 };
 }
 
 /// What the relay does with one copy.
@@ -117,6 +128,12 @@ pub(crate) enum Fate {
     /// everything it holds being in the merge; or it is `behind` the trim,
     /// and its edits were replayed into the merge first.
     Replace { behind: bool },
+    /// Written over with the merge's snapshot at the version read, and
+    /// this many of its ops (its edits since its last sync) dropped: it was
+    /// trimmed apart from the merge (its history doesn't reach its last
+    /// sync, so they can't be replayed), and the merge's trim is the more
+    /// recent ([`Stamp`]).
+    Drop(u64),
 }
 
 /// What [`merge`] made of the copies.
@@ -135,6 +152,9 @@ pub(crate) struct Merged {
     pub trimmed: Option<Result<(usize, usize), Error>>,
     /// Per copy behind the trim (its index), what its replay did.
     pub replayed: Vec<(usize, Replayed)>,
+    /// The merge's trim (the least stamp when it isn't trimmed): written
+    /// with the snapshot over each copy replaced.
+    pub stamp: Stamp,
 }
 
 /// Why an import was refused: the copy is behind a trim (its changes
@@ -182,7 +202,7 @@ fn trim_depth(d: &LoroDoc) -> u64 {
 /// the merge as `rule` says.
 pub(crate) fn merge(inputs: &[Input], rule: &Rule) -> Merged {
     let mut copies: Vec<Result<Fate, Error>> = inputs.iter().map(|_| Ok(Fate::Has)).collect();
-    let mut out = Merged { updates: Vec::new(), snapshot: Vec::new(), copies: Vec::new(), trimmed: None, replayed: Vec::new() };
+    let mut out = Merged { updates: Vec::new(), snapshot: Vec::new(), copies: Vec::new(), trimmed: None, replayed: Vec::new(), stamp: Stamp::default() };
     // Two cores with one peer id: both refused, before either is loaded.
     for (i, a) in inputs.iter().enumerate() {
         if let Some(b) = inputs.iter().enumerate().find(|(j, b)| *j != i && b.peer == a.peer).map(|(_, b)| b) {
@@ -218,76 +238,108 @@ pub(crate) fn merge(inputs: &[Input], rule: &Rule) -> Merged {
             Err(e) => copies[i] = Err(e),
         }
     }
+    // Each copy's trim ([`Stamp`]), for copies trimmed apart.
+    let stamps: Vec<Stamp> = inputs.iter().zip(&docs).map(|(c, d)| d.as_ref().map(|d| Stamp::of(c.value, d)).unwrap_or_default()).collect();
     // The copy trimmed last first (it is the only one the others' changes
     // can go into), then the input's order.
-    let mut order: Vec<usize> = (0..inputs.len()).filter(|i| docs[*i].is_some()).collect();
-    order.sort_by_key(|i| std::cmp::Reverse(docs[*i].as_ref().map(trim_depth).unwrap_or(0)));
-    // One document with every copy that imports, starting from a copy of
-    // the first; a copy refused is left out (or, behind the trim, kept for
-    // the replay), and the merge starts again without it (so nothing of
-    // it stays, not even changes left waiting).
-    let mut behind: BTreeSet<usize> = BTreeSet::new();
-    let merged = 'merge: loop {
-        let mut m: Option<LoroDoc> = None;
-        for &i in &order {
-            let (Some(d), Some(b), Ok(_)) = (&docs[i], &blobs[i], &copies[i]) else { continue };
-            if behind.contains(&i) {
-                continue;
-            }
-            let Some(into) = &m else {
-                match guarded(&inputs[i].what, "copying it", || Ok(d.fork())) {
-                    Ok(f) => m = Some(f),
-                    Err(e) => {
+    let mut by_depth: Vec<usize> = (0..inputs.len()).filter(|i| docs[*i].is_some()).collect();
+    by_depth.sort_by_key(|i| std::cmp::Reverse(docs[*i].as_ref().map(trim_depth).unwrap_or(0)));
+    let loaded = copies.clone();
+    // A copy trimmed apart from the merge with the more recent trim: the
+    // merge starts again from it. Each such start is from a greater stamp,
+    // so this ends.
+    let mut first: Option<usize> = None;
+    let mut behind: BTreeSet<usize>;
+    let mut apart: BTreeSet<usize>;
+    let mut replayed: Vec<(usize, Replayed)>;
+    let built = 'again: loop {
+        copies = loaded.clone();
+        behind = BTreeSet::new();
+        apart = BTreeSet::new();
+        replayed = Vec::new();
+        let order: Vec<usize> = first.into_iter().chain(by_depth.iter().copied().filter(|i| Some(*i) != first)).collect();
+        // One document with every copy that imports, starting from a copy
+        // of the first (the base); a copy refused is left out (or, behind
+        // the trim, kept for the replay), and the merge starts again
+        // without it (so nothing of it stays, not even changes left
+        // waiting).
+        let merged = 'merge: loop {
+            let mut m: Option<(usize, LoroDoc)> = None;
+            for &i in &order {
+                let (Some(d), Some(b), Ok(_)) = (&docs[i], &blobs[i], &copies[i]) else { continue };
+                if behind.contains(&i) {
+                    continue;
+                }
+                let Some((_, into)) = &m else {
+                    match guarded(&inputs[i].what, "copying it", || Ok(d.fork())) {
+                        Ok(f) => m = Some((i, f)),
+                        Err(e) => {
+                            copies[i] = Err(e);
+                            continue 'merge;
+                        }
+                    }
+                    continue;
+                };
+                match try_import(&inputs[i].what, into, b) {
+                    Ok(()) => {}
+                    Err(Refusal::Behind(_)) => {
+                        behind.insert(i);
+                        continue 'merge;
+                    }
+                    Err(Refusal::Other(e)) => {
                         copies[i] = Err(e);
                         continue 'merge;
                     }
                 }
-                continue;
-            };
-            match try_import(&inputs[i].what, into, b) {
-                Ok(()) => {}
-                Err(Refusal::Behind(_)) => {
-                    behind.insert(i);
-                    continue 'merge;
-                }
-                Err(Refusal::Other(e)) => {
-                    copies[i] = Err(e);
-                    continue 'merge;
-                }
+            }
+            break m;
+        };
+        let Some((base, mut merged)) = merged else { break None };
+        // A copy merged with nothing of its own outside the merge, but that
+        // lacks the history the merge's changes start from, is behind too.
+        for &i in &order {
+            if let (Some(d), Ok(_)) = (&docs[i], &copies[i])
+                && !trim::can_take(d, &merged)
+            {
+                behind.insert(i);
             }
         }
-        break m;
+        // Replays, in the input's order: a later copy's edit to a key an
+        // earlier one replayed is lost to it. Each on a copy of the merge,
+        // kept only when it went through, so one that fails halfway leaves
+        // nothing.
+        for &i in &behind {
+            let Some(d) = &docs[i] else { continue };
+            if d.oplog_vv().is_empty() {
+                continue;
+            }
+            let what = &inputs[i].what;
+            match guarded(what, "replaying it", || Ok(merged.fork())).and_then(|trial| trim::replay(what, &trial, d).map(|r| (trial, r))) {
+                Ok((trial, Some(r))) => {
+                    replayed.push((i, r));
+                    merged = trial;
+                }
+                // Trimmed apart: the most recent trim wins. The merge's is
+                // its base's; a copy with a more recent one is the base of
+                // a new merge, and this one is behind or apart from it.
+                Ok((_, None)) => {
+                    if stamps[i] > stamps[base] && first.is_none_or(|f| stamps[i] > stamps[f]) {
+                        first = Some(i);
+                        continue 'again;
+                    }
+                    apart.insert(i);
+                }
+                Err(e) => copies[i] = Err(e),
+            }
+        }
+        break Some((base, merged));
     };
-    let Some(mut merged) = merged else {
+    out.replayed = replayed;
+    let Some((base, mut merged)) = built else {
         out.copies = copies;
         return out;
     };
-    // A copy merged with nothing of its own outside the merge, but that
-    // lacks the history the merge's changes start from, is behind too.
-    for &i in &order {
-        if let (Some(d), Ok(_)) = (&docs[i], &copies[i])
-            && !trim::can_take(d, &merged)
-        {
-            behind.insert(i);
-        }
-    }
-    // Replays, in the input's order: a later copy's edit to a key an
-    // earlier one replayed is lost to it. Each on a copy of the merge, kept
-    // only when it went through, so one that fails halfway leaves nothing.
-    for &i in &behind {
-        let Some(d) = &docs[i] else { continue };
-        if d.oplog_vv().is_empty() {
-            continue;
-        }
-        let what = &inputs[i].what;
-        match guarded(what, "replaying it", || Ok(merged.fork())).and_then(|trial| trim::replay(what, &trial, d).map(|r| (trial, r))) {
-            Ok((trial, r)) => {
-                out.replayed.push((i, r));
-                merged = trial;
-            }
-            Err(e) => copies[i] = Err(e),
-        }
-    }
+    out.stamp = Stamp::of(inputs[base].value, &merged);
     // The trim.
     let mut snap: Option<Result<Vec<u8>, Error>> = None;
     if rule.force || rule.at < usize::MAX {
@@ -303,6 +355,7 @@ pub(crate) fn merge(inputs: &[Input], rule: &Rule) -> Merged {
                     let after = s.as_ref().map(|b| trim::stored(b.len())).unwrap_or(usize::MAX);
                     if after < before {
                         out.trimmed = Some(Ok((before, after)));
+                        out.stamp = Stamp { at: rule.now, by: rule.by, root: trim::root_of(&t) };
                         snap = Some(s);
                         merged = t;
                     }
@@ -316,7 +369,9 @@ pub(crate) fn merge(inputs: &[Input], rule: &Rule) -> Merged {
     let root = merged.shallow_since_frontiers();
     for (i, d) in docs.iter().enumerate() {
         let (Some(d), Ok(fate)) = (d, &mut copies[i]) else { continue };
-        *fate = if behind.contains(&i) {
+        *fate = if apart.contains(&i) {
+            Fate::Drop(trim::lost_ops(d, &merged))
+        } else if behind.contains(&i) {
             Fate::Replace { behind: !d.oplog_vv().is_empty() }
         } else if merged.is_shallow() && d.shallow_since_frontiers() != root {
             Fate::Replace { behind: false }
@@ -339,10 +394,10 @@ pub(crate) fn merge(inputs: &[Input], rule: &Rule) -> Merged {
             Err(e) => fail(&mut copies, |f| *f == Fate::Lacks, e),
         }
     }
-    if copies.iter().any(|c| matches!(c, Ok(Fate::Replace { .. }))) {
+    if copies.iter().any(|c| matches!(c, Ok(Fate::Replace { .. } | Fate::Drop(_)))) {
         match snap.unwrap_or_else(|| trim::snapshot("the merged copy", &merged)) {
             Ok(b) => out.snapshot = b,
-            Err(e) => fail(&mut copies, |f| matches!(f, Fate::Replace { .. }), e),
+            Err(e) => fail(&mut copies, |f| matches!(f, Fate::Replace { .. } | Fate::Drop(_)), e),
         }
     }
     out.copies = copies;
@@ -447,7 +502,8 @@ async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<
     let now = clock(inner);
     let local = copies.iter().find(|(m, ..)| m.is_local()).map(|(_, _, c)| c.clone());
     let record = local.as_ref().map(|c| Record::of(&c.value)).unwrap_or_default();
-    let rule = Rule { at: trim::TRIM_AT, force: record.away_too_long(now) };
+    let by = copies.iter().find(|(m, ..)| m.is_local()).map_or(0, |(_, p, _)| *p);
+    let rule = Rule { at: trim::TRIM_AT, force: record.away_too_long(now), now, by };
     let inputs: Vec<Input> = copies.iter().map(|(m, peer, c)| Input { what: syncstore::what(m), peer: *peer, value: &c.value }).collect();
     let merged = merge(&inputs, &rule);
     let mut writes = Vec::new();
@@ -466,7 +522,7 @@ async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<
     let mut written = BTreeSet::new();
     if !writes.is_empty() {
         hold(inner).await;
-        let (updates, snap) = (&merged.updates, &merged.snapshot);
+        let (updates, merged) = (&merged.updates, &merged);
         let fs: Vec<_> = writes
             .iter()
             .map(|(m, c, f)| {
@@ -474,7 +530,7 @@ async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<
                 let f = *f;
                 Box::pin(async move {
                     match f {
-                        Fate::Replace { .. } => replace(inner, m, c, snap).await,
+                        Fate::Replace { .. } | Fate::Drop(_) => replace(inner, m, c, merged, f, now).await,
                         _ => inner.update_sync_from(m, Some(c.clone()), |d| import(&what, d, updates)).await.map(|()| true),
                     }
                 })
@@ -500,13 +556,24 @@ async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<
             }
         }
     }
-    let trimmed = matches!(merged.trimmed, Some(Ok(_))) && writes.iter().any(|(m, _, f)| matches!(f, Fate::Replace { .. }) && written.contains(m));
+    let trimmed = matches!(merged.trimmed, Some(Ok(_))) && writes.iter().any(|(m, _, f)| matches!(f, Fate::Replace { .. } | Fate::Drop(_)) && written.contains(m));
     if trimmed && let Some(Ok((before, after))) = merged.trimmed {
         eprintln!("bg relay: trimmed bg-sync's history ({} KiB to {} KiB stored)", before.div_ceil(1024), after.div_ceil(1024));
     }
     for (i, r) in &merged.replayed {
         if let Some((m, ..)) = copies.get(*i).filter(|(m, ..)| written.contains(m)) {
             eprintln!("bg relay: {} was behind the trim: {} of its edits replayed, {} lost to newer ones", crate::clean(&syncstore::what(m)), r.kept, r.lost);
+        }
+    }
+    for (m, _, f) in &writes {
+        if let Fate::Drop(n) = f
+            && written.contains(m)
+        {
+            eprintln!(
+                "bg relay: {} was trimmed apart from the others: written over with the copy trimmed most recently, and its {n} op{} since its last sync dropped",
+                crate::clean(&syncstore::what(m)),
+                if *n == 1 { "" } else { "s" }
+            );
         }
     }
     // The record: every machine merged (and written where it lacked
@@ -535,10 +602,21 @@ async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<
 
 /// Write the merge's snapshot over `m`'s copy, at the version read (`c`):
 /// `Ok(false)` when it lost the race (the copy changed since).
-async fn replace(inner: &Inner, m: &Machine, c: &Cached, snap: &[u8]) -> Result<bool, Error> {
-    let what = syncstore::what(m);
-    let v = syncstore::envelope(&what, &c.value, inner.sync_peer(m)?, snap)?;
+async fn replace(inner: &Inner, m: &Machine, c: &Cached, merged: &Merged, fate: Fate, now: u64) -> Result<bool, Error> {
+    let v = written_over(&syncstore::what(m), &c.value, inner.sync_peer(m)?, merged, fate, now)?;
     inner.set_at(m, syncstore::NAME, &v, c.version).await
+}
+
+/// What the relay writes over copy `cur` of `peer`'s core: the merge's
+/// snapshot and its trim's [`Stamp`], the copy's other fields kept; for
+/// [`Fate::Drop`], a note of the edits dropped ([`Dropped`]).
+pub(crate) fn written_over(what: &str, cur: &Value, peer: u64, merged: &Merged, fate: Fate, now: u64) -> Result<Value, Error> {
+    syncstore::envelope_with(what, cur, peer, &merged.snapshot, |e| {
+        merged.stamp.write(e);
+        if let Fate::Drop(ops) = fate {
+            Dropped { at: now, ops }.write(e);
+        }
+    })
 }
 
 /// Write the relay's record into this core's envelope (the snapshot, and
@@ -738,7 +816,7 @@ mod tests {
     /// snapshot over it, or its changes imported.
     fn after(v: &Value, peer: u64, m: &Merged, fate: &Result<Fate, Error>) -> Value {
         match fate {
-            Ok(Fate::Replace { .. }) => syncstore::envelope("t", v, peer, &m.snapshot).unwrap(),
+            Ok(f @ (Fate::Replace { .. } | Fate::Drop(_))) => written_over("t", v, peer, m, *f, 0).unwrap(),
             Ok(Fate::Lacks) => written(v, peer, m),
             Ok(Fate::Has) => v.clone(),
             Err(e) => panic!("{e:?}"),
@@ -777,7 +855,7 @@ mod tests {
         let c = Value::Null;
         let untrimmed = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]), &Rule::NEVER);
         assert!(untrimmed.trimmed.is_none());
-        let rule = Rule { at: 1, force: false };
+        let rule = Rule { at: 1, force: false, ..Rule::NEVER };
         let m = merge(&inputs(&[("a", A, &a), ("b", B, &b), ("c", C, &c)]), &rule);
         let Some(Ok((before, after_))) = m.trimmed else { panic!("not trimmed: {:?}", m.trimmed) };
         assert!(after_ * 4 < before, "{after_} against {before}");
@@ -810,7 +888,7 @@ mod tests {
     fn a_trim_that_drops_nothing_is_not_made() {
         let a = churn(&Value::Null, A, 500);
         let b = churn(&Value::Null, B, 500);
-        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]), &Rule { at: 1, force: true });
+        let m = merge(&inputs(&[("a", A, &a), ("b", B, &b)]), &Rule { at: 1, force: true, ..Rule::NEVER });
         assert!(m.trimmed.is_none());
         assert_eq!(m.copies, vec![Ok(Fate::Lacks); 2]);
     }
@@ -831,7 +909,7 @@ mod tests {
         let b = syncstore::apply("t", &b, B, &mut |d: &LoroDoc| d.get_map("t").delete("gone").map_err(|e| Error::Invalid(e.to_string()))).unwrap();
         let Edit::Write(b, ()) = b else { panic!() };
         let a = set(&set(&base, A, "shared", 2), A, "new", 2);
-        let m = merge(&inputs(&[("a", A, &a)]), &Rule { at: usize::MAX, force: true });
+        let m = merge(&inputs(&[("a", A, &a)]), &Rule { at: usize::MAX, force: true, ..Rule::NEVER });
         assert!(matches!(m.trimmed, Some(Ok(_))), "{:?}", m.trimmed.map(|t| t.map(|_| ())));
         let a = after(&a, A, &m, &m.copies[0]);
         assert!(shallow(&a, A));
@@ -862,7 +940,7 @@ mod tests {
         let a = set(&Value::Null, A, "x", 0);
         let behind = a.clone();
         let a = set(&set(&a, A, "x", 1), A, "x", 2);
-        let m = merge(&inputs(&[("a", A, &a)]), &Rule { at: usize::MAX, force: true });
+        let m = merge(&inputs(&[("a", A, &a)]), &Rule { at: usize::MAX, force: true, ..Rule::NEVER });
         let a = set(&after(&a, A, &m, &m.copies[0]), A, "y", 3);
         assert!(shallow(&a, A));
         let updates = syncstore::load("t", &a, A).unwrap().export(ExportMode::all_updates()).unwrap();
@@ -891,5 +969,116 @@ mod tests {
         ] {
             assert!(!transient(&e), "{e:?}");
         }
+    }
+
+    /// `v` (`peer`'s copy) trimmed alone by a relay on `peer`'s core at
+    /// `now`, as it writes it.
+    fn trim_alone(v: &Value, peer: u64, now: u64) -> Value {
+        let m = merge(&inputs(&[("t", peer, v)]), &Rule { at: usize::MAX, force: true, now, by: peer });
+        assert!(matches!(m.trimmed, Some(Ok(_))), "not trimmed");
+        let out = after(v, peer, &m, &m.copies[0]);
+        assert!(shallow(&out, peer));
+        assert_eq!(out["trim"]["at"], json!(now));
+        out
+    }
+
+    /// A base both copies hold; then apart, each edits (a key both edit,
+    /// one of its own) and is trimmed alone (two relays cut off from each
+    /// other, each trimming): `(a, b)`, trimmed at `ta` and `tb`.
+    fn trimmed_apart(ta: u64, tb: u64) -> (Value, Value) {
+        let base = churn(&set(&Value::Null, A, "base", 0), A, 200);
+        let m = merge(&inputs(&[("a", A, &base), ("b", B, &Value::Null)]), &Rule::NEVER);
+        let b = written(&Value::Null, B, &m);
+        let a = set(&set(&base, A, "x", 1), A, "only_a", 1);
+        let b = set(&set(&b, B, "x", 2), B, "only_b", 2);
+        (trim_alone(&a, A, ta), trim_alone(&b, B, tb))
+    }
+
+    /// What the relay writes to each copy for `m`, in the inputs' order.
+    fn after_all(cs: &[(&str, u64, &Value)], m: &Merged) -> Vec<Value> {
+        cs.iter().zip(&m.copies).map(|((_, p, v), f)| after(v, *p, m, f)).collect()
+    }
+
+    /// The review's repro: two copies trimmed apart can't be merged either
+    /// way, nor replayed (neither holds their split any more). The copy
+    /// trimmed most recently wins, whichever is read first: the other is
+    /// written over with it, its edits since its last sync dropped (and
+    /// noted in its envelope). Merged again: nothing to do.
+    #[test]
+    fn two_copies_trimmed_apart_converge_on_the_newer_trim() {
+        const T: u64 = 1_800_000_000_000;
+        // (a's trim, b's trim, the winner): by time; at one time, by the
+        // trimming core's peer id (B > A).
+        for (ta, tb, a_wins) in [(T, T + 1, false), (T + 1, T, true), (T, T, false)] {
+            let (a, b) = trimmed_apart(ta, tb);
+            let (win, lose) = if a_wins { (("a", A, &a), ("b", B, &b)) } else { (("b", B, &b), ("a", A, &a)) };
+            let want = if a_wins {
+                BTreeMap::from([("base".into(), 0), ("churn".into(), 199), ("x".into(), 1), ("only_a".into(), 1)])
+            } else {
+                BTreeMap::from([("base".into(), 0), ("churn".into(), 199), ("x".into(), 2), ("only_b".into(), 2)])
+            };
+            for order in [[win, lose], [lose, win]] {
+                let m = merge(&inputs(&order), &Rule::NEVER);
+                let (iw, il) = if order[0].0 == win.0 { (0, 1) } else { (1, 0) };
+                assert_eq!(m.copies[iw], Ok(Fate::Has), "{ta} {tb}: {:?}", m.copies);
+                assert_eq!(m.copies[il], Ok(Fate::Drop(2)), "{ta} {tb}: {:?}", m.copies);
+                assert!(m.replayed.is_empty());
+                let out = after_all(&order, &m);
+                let (dw, dl) = (syncstore::load("t", &out[iw], win.1).unwrap(), syncstore::load("t", &out[il], lose.1).unwrap());
+                assert_eq!(keys(&dw), want);
+                assert_eq!(keys(&dl), want);
+                assert_eq!(ops(&dw), ops(&dl));
+                assert_eq!(out[il]["dropped"], json!({"at": 0, "ops": 2}));
+                assert_eq!(out[il]["trim"], out[iw]["trim"], "the winner's stamp goes with its snapshot");
+                let cs: Vec<_> = order.iter().zip(&out).map(|((w, p, _), v)| (*w, *p, v)).collect();
+                let again = merge(&inputs(&cs), &Rule::NEVER);
+                assert_eq!(again.copies, vec![Ok(Fate::Has); 2]);
+            }
+        }
+    }
+
+    /// Two relays, one on each machine, each reading its own copy first:
+    /// they pick the same winner and write the same thing, so once either
+    /// has written, the other finds nothing to do (no ping-pong).
+    #[test]
+    fn two_relays_apply_the_rule_alike() {
+        let (a, b) = trimmed_apart(5, 9);
+        let on_a = [("a", A, &a), ("b", B, &b)];
+        let on_b = [("b", B, &b), ("a", A, &a)];
+        let (ma, mb) = (merge(&inputs(&on_a), &Rule::NEVER), merge(&inputs(&on_b), &Rule::NEVER));
+        assert_eq!(ma.copies, vec![Ok(Fate::Drop(2)), Ok(Fate::Has)]);
+        assert_eq!(mb.copies, vec![Ok(Fate::Has), Ok(Fate::Drop(2))]);
+        assert_eq!(ma.stamp, mb.stamp);
+        assert_eq!(ma.snapshot, mb.snapshot);
+        // a's relay writes; then b's reads the result: nothing to do. And
+        // the other way round.
+        let a2 = after(&a, A, &ma, &ma.copies[0]);
+        assert_eq!(merge(&inputs(&[("b", B, &b), ("a", A, &a2)]), &Rule::NEVER).copies, vec![Ok(Fate::Has); 2]);
+        let a3 = after(&a, A, &mb, &mb.copies[1]);
+        assert_eq!(merge(&inputs(&[("a", A, &a3), ("b", B, &b)]), &Rule::NEVER).copies, vec![Ok(Fate::Has); 2]);
+        assert_eq!(a2, a3);
+    }
+
+    /// With copies trimmed apart, a third copy merely behind the winner's
+    /// trim (not trimmed itself, last synced before the split) still gets
+    /// its edits replayed; only the loser's are dropped.
+    #[test]
+    fn a_copy_merely_behind_still_replays_next_to_one_apart() {
+        let base = churn(&set(&Value::Null, A, "base", 0), A, 200);
+        let m = merge(&inputs(&[("a", A, &base), ("b", B, &Value::Null), ("c", C, &Value::Null)]), &Rule::NEVER);
+        let (b, c) = (written(&Value::Null, B, &m), written(&Value::Null, C, &m));
+        let a = trim_alone(&set(&base, A, "only_a", 1), A, 5);
+        let b = trim_alone(&set(&b, B, "only_b", 2), B, 9);
+        let c = set(&c, C, "only_c", 3);
+        let cs = [("c", C, &c), ("a", A, &a), ("b", B, &b)];
+        let m = merge(&inputs(&cs), &Rule::NEVER);
+        assert_eq!(m.copies, vec![Ok(Fate::Replace { behind: true }), Ok(Fate::Drop(1)), Ok(Fate::Lacks)]);
+        assert_eq!(m.replayed, vec![(0, Replayed { kept: 1, lost: 0 })]);
+        let out = after_all(&cs, &m);
+        let want = BTreeMap::from([("base".into(), 0), ("churn".into(), 199), ("only_b".into(), 2), ("only_c".into(), 3)]);
+        for (v, p) in out.iter().zip([C, A, B]) {
+            assert_eq!(keys(&syncstore::load("t", v, p).unwrap()), want);
+        }
+        assert!(out[0].get("dropped").is_none() && out[2].get("dropped").is_none());
     }
 }
