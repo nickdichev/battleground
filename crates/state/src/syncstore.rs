@@ -168,7 +168,7 @@ pub(crate) fn apply<R>(what: &str, cur: &Value, peer: u64, f: &mut impl FnMut(&L
         Ok::<R, Error>(r)
     })) {
         Ok(r) => r?,
-        Err(p) => return Err(Error::Invalid(format!("a panic while applying an edit to {what}: {}; nothing was written", panic_text(&*p)))),
+        Err(p) => return Err(Error::Refused(format!("a panic while applying an edit to {what}: {}; nothing was written", panic_text(&*p)))),
     };
     if d.oplog_vv() == before {
         return Ok(Edit::Keep(r));
@@ -181,7 +181,7 @@ pub(crate) fn apply<R>(what: &str, cur: &Value, peer: u64, f: &mut impl FnMut(&L
     let out = Value::Object(m);
     let size = doc::size_of(&out);
     if size > MAX_DOC {
-        return Err(Error::Invalid(format!("{what} would be {} KiB, over herdr-core's 1 MiB limit; nothing was written", size / 1024)));
+        return Err(Error::Refused(format!("{what} would be {} KiB, over herdr-core's 1 MiB limit; nothing was written", size / 1024)));
     }
     Ok(Edit::Write(out, r))
 }
@@ -487,7 +487,7 @@ mod tests {
     fn a_panic_in_the_callers_closure_is_not_corrupt() {
         let peer = peer_of(CORE).unwrap();
         let r = apply("t", &Value::Null, peer, &mut |_: &LoroDoc| -> Result<(), Error> { panic!("boom") });
-        assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("a panic while applying an edit") && m.contains("boom") && !m.contains("decode")), "{r:?}");
+        assert!(matches!(&r, Err(Error::Refused(m)) if m.contains("a panic while applying an edit") && m.contains("boom") && !m.contains("decode")), "{r:?}");
         assert!(r.unwrap_err().did_not_happen());
     }
 
@@ -498,7 +498,7 @@ mod tests {
         let peer = peer_of(CORE).unwrap();
         let big: String = (0..MAX_DOC + MAX_DOC / 10).map(|_| fastrand::alphanumeric()).collect();
         let r = apply("t", &Value::Null, peer, &mut |d: &LoroDoc| d.get_map("t").insert("s", big.as_str()).map(|_| ()).map_err(|e| Error::Invalid(e.to_string())));
-        assert!(matches!(&r, Err(Error::Invalid(m)) if m.contains("1 MiB") && m.contains("nothing was written")), "{:?}", r.as_ref().map(|_| ()));
+        assert!(matches!(&r, Err(Error::Refused(m)) if m.contains("1 MiB") && m.contains("nothing was written")), "{:?}", r.as_ref().map(|_| ()));
         assert!(r.unwrap_err().did_not_happen());
     }
 

@@ -256,11 +256,11 @@ so nothing reads it to draw the canvas yet. One document per core:
   is written. Loro decodes containers lazily and panics on bad ones, so
   `load` reads every container (`get_deep_value`) inside the guard: a copy
   that loads can be read without a panic. A panic in the caller's own
-  closure is `Error::Invalid`, not `Corrupt`. A write past 1 MiB is refused
-  before it is sent (`Error::Invalid`; `Invalid` counts as
-  `did_not_happen()`: it is always refused before sending). After an
+  closure is `Error::Refused`, not `Corrupt`. A write past 1 MiB is refused
+  before it is sent (`Error::Refused`, which counts as
+  `did_not_happen()`; `Invalid` does not, as `type_resume` returns it after a write). After an
   unknown outcome, a refusal on the read-again (`ReadOnly`, `Unreadable`,
-  `OtherLib`, `Corrupt`, `Invalid`) is `MayNotHaveBeenSaved` for `bg-sync`.
+  `OtherLib`, `Corrupt`, `Refused`) is `MayNotHaveBeenSaved` for `bg-sync`.
 - Public calls: `State::sync_update`, `State::sync_doc` (read-only),
   `State::sync_status` (`bgr sync status`). `battleground_state::loro` is
   the pinned library for callers.
