@@ -517,6 +517,8 @@ impl Cmd {
     /// (by address) list nothing (`Bare`); every other one lists every
     /// machine's terminals (`Listed`).
     pub(super) fn start(&self) -> Start {
+        // No wildcard, down to the subcommands: a new command or subcommand
+        // does not compile until its start is decided here.
         match self {
             Cmd::Status { .. }
             | Cmd::NeedUser { .. }
@@ -528,8 +530,28 @@ impl Cmd {
             | Cmd::Read { .. }
             | Cmd::Kill { .. }
             // Machines, not terminals: no listing (hc waits ~3 s for a slow one).
-            | Cmd::Sync(_) => Start::Bare,
-            _ => Start::Listed,
+            | Cmd::Sync(SyncCmd::Status { .. }) => Start::Bare,
+            Cmd::Spawn { .. }
+            | Cmd::Browse { .. }
+            | Cmd::List { .. }
+            | Cmd::Send { .. }
+            | Cmd::Open { .. }
+            | Cmd::Action { .. }
+            | Cmd::Source(SourceCmd::List { .. })
+            | Cmd::Set { .. }
+            | Cmd::Region(
+                RegionCmd::Create { .. } | RegionCmd::List { .. } | RegionCmd::Set { .. } | RegionCmd::Move { .. } | RegionCmd::Remove { .. } | RegionCmd::Delete { .. },
+            )
+            | Cmd::Card(
+                CardCmd::Add { .. } | CardCmd::List { .. } | CardCmd::Check { .. } | CardCmd::AddItem { .. } | CardCmd::Archive { .. } | CardCmd::Restore { .. } | CardCmd::Rm { .. },
+            )
+            | Cmd::Mail(MailCmd::Send { .. })
+            | Cmd::Config { cmd: ConfigCmd::Path | ConfigCmd::Check | ConfigCmd::Default | ConfigCmd::Init }
+            | Cmd::Hook { .. }
+            | Cmd::Wait { .. }
+            | Cmd::Seen { .. }
+            | Cmd::Whoami
+            | Cmd::Guide => Start::Listed,
         }
     }
 }
@@ -538,11 +560,12 @@ impl Cmd {
 mod tests {
     use super::*;
 
-    /// Every command and subcommand, with the start it needs. A new command
-    /// must be added here (the match below has no wildcard).
+    /// Every command and subcommand, with the start it needs. `Cmd::start` has no
+    /// wildcard, so a new one cannot compile without a start; the last check below
+    /// fails until it is also listed here.
     #[test]
     fn each_command_says_which_start_it_needs() {
-        let bare = ["status working", "need-user why", "waiting what", "offer f", "on-restart", "mail read", "type t1 x", "read t1", "kill t1"];
+        let bare = ["status working", "need-user why", "waiting what", "offer f", "on-restart", "mail read", "type t1 x", "read t1", "kill t1", "sync status"];
         let listed = [
             "spawn",
             "browse 3000",
@@ -587,35 +610,31 @@ mod tests {
         for line in listed {
             assert!(start_of(line) == Start::Listed, "{line} should start listed");
         }
-        // A new `Cmd` variant does not compile here until it is named: add it to a list above.
-        let covered = |c: &Cmd| match c {
-            Cmd::Spawn { .. }
-            | Cmd::Browse { .. }
-            | Cmd::List { .. }
-            | Cmd::Read { .. }
-            | Cmd::Send { .. }
-            | Cmd::Open { .. }
-            | Cmd::Action { .. }
-            | Cmd::Source(_)
-            | Cmd::Type { .. }
-            | Cmd::Set { .. }
-            | Cmd::Region(_)
-            | Cmd::Card(_)
-            | Cmd::Mail(_)
-            | Cmd::Sync(_)
-            | Cmd::Kill { .. }
-            | Cmd::Status { .. }
-            | Cmd::NeedUser { .. }
-            | Cmd::Waiting { .. }
-            | Cmd::Offer { .. }
-            | Cmd::OnRestart { .. }
-            | Cmd::Config { .. }
-            | Cmd::Hook { .. }
-            | Cmd::Wait { .. }
-            | Cmd::Seen { .. }
-            | Cmd::Whoami
-            | Cmd::Guide => true,
-        };
-        assert!(covered(&Cli::try_parse_from(["bgr", "guide"]).unwrap().cmd));
+        // Every command and subcommand clap knows is listed above (`list` and
+        // `list --every-machine` are one command).
+        use clap::CommandFactory;
+        fn leaves(c: &clap::Command, path: String, out: &mut std::collections::BTreeSet<String>) {
+            let subs: Vec<_> = c.get_subcommands().filter(|s| s.get_name() != "help").collect();
+            if subs.is_empty() {
+                out.insert(path.clone());
+            }
+            for s in subs {
+                leaves(s, format!("{path} {}", s.get_name()), out);
+            }
+        }
+        let mut known = std::collections::BTreeSet::new();
+        leaves(&Cli::command(), String::new(), &mut known);
+        let mut listed_here = std::collections::BTreeSet::new();
+        for line in bare.iter().chain(listed.iter()) {
+            let argv = std::iter::once("bgr").chain(line.split(' '));
+            let mut m = Cli::command().try_get_matches_from(argv).unwrap_or_else(|e| panic!("{line}: {e}"));
+            let mut path = String::new();
+            while let Some((name, sub)) = m.remove_subcommand() {
+                path = format!("{path} {name}");
+                m = sub;
+            }
+            listed_here.insert(path);
+        }
+        assert_eq!(known, listed_here, "a command clap knows is missing from the lists above (or the reverse)");
     }
 }
