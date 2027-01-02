@@ -338,7 +338,11 @@ fn alt_l_moves_the_focus_to_the_right(cx: &mut TestAppContext) {
 **The canvas.** `Scene` builds the documents and the terminal records:
 `.project(name)`, `.workspace(name, (x, y, w, h), project)`,
 `.terminal(term(name)…)` with `.at(x, y)`, `.grid(cols, rows)`,
-`.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`;
+`.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`, `.at_prompt()` (its foreground is its
+shell, so closing it asks nothing) and `.running("less")` (a program in the
+foreground, so closing it asks); `.card(card(text).at(x, y))` (also
+`todo(text)` and `blocked(text).pinned_to(terminal, dx, dy)`), a card in the
+scene's `bg-cards` document;
 `.source(Arc<StaticSource>)` (keep your own `Arc` to push updates with
 `StaticSource::apply`); `.show(project)` to open on that canvas;
 `.view(json)` to start with `bg-view` fields set, as a restart reads them
@@ -373,7 +377,7 @@ are the other writes (below), `h.written_view()` the `bg-view` fields. The
 core's answer to a write is a change to the documents: `h.add_project`,
 `h.add_workspace`, `h.rename_region`, `h.remove_region`, `h.move_terminal`
 (or `h.documents`). Window points, not world ones: `h.click_window(x, y)`,
-`h.drag_window(from, to)` (the sidebar's rows, the divider). Anything else: `h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
+`h.drag_window(from, to)` (the sidebar's rows, the divider). Cards are found by the start of their text wherever a name is taken (`h.rect`, `h.unsaved`, `h.click_header`). `h.confirm_cards()` applies the card changes among the unsent writes to the cards document with the core's own `card_set` and has the view read it again, returning what it applied; call it after each user step whose write the next step would differ from (a save writes what differs from the documents). `h.made_card(card)` is a card the core made for a `NewCard` write. Anything else: `h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
 private fields can be read.
 
 **What stands in for the core, and what that leaves out.**
@@ -397,7 +401,9 @@ private fields can be read.
   herdr-core terminal behind them), so what looks for an attached terminal
   there does not see them: a new terminal taking the focus
   (`try_focus_new`), offered files, `bgr`-side typing holds.
-- Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing.
+- Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing: ⌘W
+  on a terminal is reached as `close_key` from `h.update` (an open menu takes
+  ⌘W as a key), and ⌘B as the palette's "Create blocked card".
 - Camera flights and glides (an arrangement, a fit) are timed by the wall
   clock: `h.land()` ends a flight at once (`fit_all` does), `h.settle()`
   ends both, each gliding node left to save where it landed. gpui's
@@ -426,11 +432,11 @@ check the real thing end to end. This is every scene and its fate.
 
 | Scene | Family (file) | Fate |
 |---|---|---|
-| `sizes`, `arrange`, `windows`, `tools`, `wand`, `keys`, `agents` | layout | Ported in the first 5.7 PR: `tests/layout.rs`, one test each, arms deleted (the whole family). Not ported: `tools`' last step (a card minimized: no cards in a `Scene` yet, goes with PR 3) and `wand`'s ⌘T in the focused terminal's folder (a spawn: goes with PR 4) |
+| `sizes`, `arrange`, `windows`, `tools`, `wand`, `keys`, `agents` | layout | Ported in the first 5.7 PR: `tests/layout.rs`, one test each, arms deleted (the whole family). Not ported: `wand`'s ⌘T in the focused terminal's folder (a spawn: goes with PR 4). `tools`' last step (a card minimized) is ported in PR #93 (https://github.com/nickdichev/battleground/pull/93), `the_tools_card_step` in `tests/nodes.rs` |
 | `nav` | focus | Ported in 5.6 (`tests/nav.rs`); its arms deleted in the first 5.7 PR |
 | `sidemenu`, `sidefold`, `sidefold2`, `sideorder`, `sideorder2`, `projects`, `projects2`, `rings`, `machine` | sidebar | Ported in PR #91 (https://github.com/nickdichev/battleground/pull/91) (`tests/sidebar.rs`, one test per scene, the `…2` scenes folded into their first: a `Scene` started from the `bg-view` fields the first wrote). `sideorder`, `sideorder2`, `rings`, `sidefold2` and `projects2` are gone. **Three scenes stay, cut down to what the tests can't reach**, because what the view does right after a write is sent sits behind the `State`: `sidemenu` (deleting the project on screen: the view goes to the Inbox and the row goes), `sidefold` (a terminal and a workspace dropped on other projects: focus, selection and maximize go off the canvas), `projects` (the Inbox's shell moved to the project: it leaves the canvas at once). `machine` keeps its sampling steps (0–4); its board opening, closing and the unreachable machine's reason are tested (`unsampled_reason_when`). `rings`' alignment was a picture: the test asserts the data behind it (which machines have rings) |
 | `splits`, `splits2` | panes | Ported in PR #91 (`tests/panes.rs`, one test for both). `splits` keeps only its ⌘T race (it needs a spawn: until phase 6), now three steps of its own; `splits2` is gone |
-| `cards`, `cards2`, `cardtext`, `cardtext2`, `flat`, `nodemenu` | nodes | To port (PR 3), with `tools`' card step |
+| `cards`, `cards2`, `cardtext`, `cardtext2`, `flat`, `nodemenu` | nodes | Ported in PR #93 (https://github.com/nickdichev/battleground/pull/93) (PR 3): `tests/nodes.rs`, `the_cards_scene`, `the_cards2_scene`, `the_cardtext_scene` (which also holds `cardtext2`: the documents read again), `the_flat_scene`, `the_nodemenu_scene`, and `the_tools_card_step`; the scenes file is deleted. Not ported: `flat`'s "needs you" step (a `bgr need-user` declared through the core, and the attention computed by a `State`: it goes with PR 4's attention scenes) and `nodemenu`'s Inbox document read back from the core (the move is asserted as the write it makes). Also dropped: the `create_session` spawns (`flat` 0, `nodemenu` 1, `cards2` 0, `cardtext` 0: a spawn needs a core, so they are `Scene` fixtures until phase 6), and where a new card lands (a free card mid-view, a pin fanned above the terminal's corner: `add_card_then`'s `State` branch, unreachable here; the test hardcodes the pin) |
 | `newfocus`, `attention`, `attn`, `mail` | focus | To port (PR 4), with `wand`'s ⌘T step |
 | `ask`, `desk` | sources | To port (PR 5) |
 | `fleet`, `fleetviz`, `fleetlive`, `deploys` | sources | Stay PNG generators for the docs (`docs/fleet/`, `docs/fleet/viz/`, `docs/fleet/live/`, `docs/deploys/`) |
@@ -467,9 +473,10 @@ end of the file, which merges cleanly:
   not sent. `save_layout`'s writes are read through `layout_write`
   (`h.unsaved`, `h.move_target`); a new workspace is kept in `unsent`
   (`h.new_workspaces`). PR 1 added projects (made, renamed, deleted), moves
-  to a project or workspace and the `bg-view` fields; PRs 3, 4 and 6 add
-  their writes' kinds to `writes::Unsent` where each finds no `State` (a
-  card made, changed or archived; mail sent; a `bg-view` key). What the
+  to a project or workspace and the `bg-view` fields; PR 3 added cards
+  (`Cards`, `NewCard`, from `change_cards`, `add_card_then` and the card
+  part of `save_layout`) and a terminal renamed (`RenameTerminal`) and
+  closed; PRs 4 and 6 add their writes' kinds (mail sent; a `bg-view` key). What the
   view does to itself at once after a write it sends can't run without a
   `State`: the part of a scene that checks it stays a scene (PR 1's three).
   Quitting and restarting are timing against a real core: phase 6.

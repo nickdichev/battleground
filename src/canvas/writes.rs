@@ -102,7 +102,7 @@ impl Drop for Busy {
 }
 
 /// A write the headless tests' view made and could not send (it has no
-/// `State`), kept in `unsent` for them to assert on (`Harness::unsent`).
+/// `State`), kept in `unsent` for them to assert on (`Harness::take_unsent`).
 /// Only the writes a ported scene needs are kept so far; another kind
 /// goes here when a test needs it (docs/testing.md, "The scenes").
 #[cfg(test)]
@@ -126,6 +126,16 @@ pub enum Unsent {
     /// A `bg-view` field written (`State::set_view`): the folds, the order,
     /// the project on screen, the split.
     View { key: &'static str, value: serde_json::Value },
+    /// Card changes (`change_cards`): each card with its change, `None` for
+    /// deleting it.
+    Cards(Vec<(battleground_state::CardRef, Option<battleground_state::CardChange>)>),
+    /// A new card (`add_card_then`): its colour and text, and the terminal
+    /// it is pinned to.
+    NewCard { color: String, text: String, pinned_to: Option<battleground_hcclient::Addr>, then: Option<super::cardedit::Editing> },
+    /// A terminal's new `bg.name` (`rename_terminal`); empty clears it.
+    RenameTerminal { addr: battleground_hcclient::Addr, name: String },
+    /// A terminal closed (`close_terminal`).
+    Close(battleground_hcclient::Addr),
 }
 
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {

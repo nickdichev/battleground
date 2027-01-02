@@ -794,6 +794,10 @@ impl CanvasView {
         }
         let Some(key) = self.nodes[ni].key.clone() else { return };
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if let Some((c, ch)) = self.layout_write(ni, &key).card {
+                self.unsent.push(writes::Unsent::Cards(ch.into_iter().map(|x| (c.clone(), Some(x))).collect()));
+            }
             self.status = STILL_READING.into();
             return;
         };
