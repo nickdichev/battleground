@@ -1,0 +1,20 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr read --help
+exit: 0
+stdout:
+Print a terminal's screen as plain text, or a source node's text view (`portal:agent/o11y-triage`, `portal:run/<id>`, `desk:item/<id>`)
+
+Usage: bgr read [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>  Terminal: id (t7, t2q, box/t7), name, or "self"; or a source node
+
+Options:
+      --host <HOST>    The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -s, --scrollback     Include scrollback history
+  -n, --lines <LINES>  Only the last N lines
+      --json           JSON: {"id", "text"} for a terminal, the record for a source node
+  -h, --help           Print help
+stderr:

@@ -218,16 +218,6 @@ impl CanvasView {
         shown.iter().copied().find(|&i| on_screen(i)).or(shown.first().copied()).map(|i| self.nodes[i].id)
     }
 
-    /// For screenshot scenes: which node has focus, and where.
-    #[cfg(feature = "screenshot")]
-    pub(super) fn nav_report(&self, step: &str) -> String {
-        let at = self.focused_node.and_then(|id| self.node_index(id)).map(|i| {
-            let n = &self.nodes[i];
-            format!("node {} at ({:.0}, {:.0})", n.id, n.pos.x, n.pos.y)
-        });
-        format!("{step}: canvas={} focus={}", self.project_name(self.project.as_ref()), at.unwrap_or_else(|| "none".into()))
-    }
-
     /// Before leaving a canvas: remember what was focused on it.
     pub(super) fn remember_canvas_focus(&mut self) {
         let key = camera_key(self.project.as_ref());

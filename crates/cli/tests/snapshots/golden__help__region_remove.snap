@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr region remove --help
+exit: 0
+stdout:
+Remove a node's entry from a region (for a member this machine can't reach): it shows where its other entries say, else in no region
+
+Usage: bgr region remove [OPTIONS] <NODE> <FROM>
+
+Arguments:
+  <NODE>  
+  <FROM>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

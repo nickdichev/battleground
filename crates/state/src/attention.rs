@@ -96,8 +96,8 @@ pub const LOGIN_SHELL: [&str; 3] = ["/bin/sh", "-c", "exec \"${SHELL:-/bin/sh}\"
 
 /// The terminal's foreground is a bare shell: `foreground.pid == pid`, its
 /// argv is the terminal's own, and its name is a shell (after a leading
-/// `-`). hc's OSC 7577 launcher is also a root zsh with that pid until it
-/// `exec`s, but its argv differs. A terminal started as [`LOGIN_SHELL`]
+/// `-`). hc's OSC 7577 launcher is also a root zsh with that pid, but it has
+/// no foreground until it `exec`s, and its argv differs. A terminal started as [`LOGIN_SHELL`]
 /// counts `<shell> -l` (what it `exec`s) as its own argv too.
 pub fn is_bare_shell(t: &TerminalInfo) -> bool {
     let Some(fg) = &t.foreground else { return false };
@@ -811,7 +811,8 @@ mod tests {
             raw: serde_json::Value::Null,
         };
         assert!(is_bare_shell(&t));
-        // hc's 7577 launcher: same pid, a root zsh, other arguments.
+        // hc's 7577 launcher has no foreground until it `exec`s; a foreground that
+        // looks like it (a root zsh, other arguments) is not a bare shell.
         t.foreground.as_mut().unwrap().argv = vec!["/bin/zsh".into(), "-lic".into(), "exec \"$1\" __resume".into()];
         assert!(!is_bare_shell(&t));
         t.foreground.as_mut().unwrap().argv = t.argv.clone();

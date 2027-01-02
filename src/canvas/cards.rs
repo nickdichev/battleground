@@ -37,6 +37,8 @@ impl CanvasView {
     /// if a change is refused, so nothing drawn early stays).
     pub(super) fn change_cards(&mut self, cards: Vec<(CardRef, Option<CardChange>)>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(super::writes::Unsent::Cards(cards));
             self.status = "Not connected to herdr-core yet".into();
             return;
         };

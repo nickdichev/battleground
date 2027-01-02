@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr browse --help
+exit: 0
+stdout:
+Open a web page in a terminal-browser node (a URL, or a port on this host). Drive it with `terminal-browser action ...`. Prints {"id": "t7"}
+
+Usage: bgr browse [OPTIONS] <URL>
+
+Arguments:
+  <URL>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --name <NAME>  
+      --size <SIZE>  Terminal size, COLSxROWS [default: 120x38]
+  -h, --help         Print help
+stderr:

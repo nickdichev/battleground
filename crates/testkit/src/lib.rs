@@ -462,7 +462,8 @@ impl Core {
     /// [`Self::via_filtered`] as the script `name` in `dir`.
     pub fn via_in(&self, dir: &Path, name: &str, filter: Option<&str>) -> PathBuf {
         let run = match filter {
-            Some(f) => format!("sh -c \"$last\" | {f}"),
+            // The link is the process that records its pid and execs into `herdr-core connect`, so `links()` finds it behind the pipe.
+            Some(f) => format!("sh -c \"echo \\$\\$ >> '{}/via.pids'; exec $last\" | {f}", self.dir.display()),
             None => "exec sh -c \"$last\"".into(),
         };
         write_script(dir, name, &self.via_body(&run))

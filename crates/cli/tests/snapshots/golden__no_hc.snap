@@ -1,0 +1,27 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr list
+exit: 1
+stderr:
+bgr: herdr-core isn't installed here: host "local": /nonexistent/hc isn't installed (looked beside this program and on PATH) (install hc, then try again)
+
+$ bgr read t1
+exit: 1
+stderr:
+bgr: herdr-core isn't installed here: host "local": /nonexistent/hc isn't installed (looked beside this program and on PATH) (install hc, then try again)
+
+$ bgr mail send t1 hi
+exit: 1
+stderr:
+bgr: herdr-core isn't installed here: host "local": /nonexistent/hc isn't installed (looked beside this program and on PATH) (install hc, then try again)
+
+(in terminal t1) $ bgr whoami
+exit: 1
+stderr:
+bgr: herdr-core isn't installed here: host "local": /nonexistent/hc isn't installed (looked beside this program and on PATH) (install hc, then try again)
+
+$ bgr --host box list
+exit: 1
+stderr:
+bgr: herdr-core isn't installed here: host "local": /nonexistent/hc isn't installed (looked beside this program and on PATH) (install hc, then try again)

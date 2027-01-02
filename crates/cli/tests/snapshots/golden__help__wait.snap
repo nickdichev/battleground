@@ -1,0 +1,21 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr wait --help
+exit: 0
+stdout:
+Wait until a terminal is blocked or done, or a turn of it that ran while waiting ends (prints its info), until a source's run finishes / agent has no live run, or until an item is decided or changes state (sent back: reply to it)
+
+Usage: bgr wait [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>  Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>, <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>
+
+Options:
+      --host <HOST>        The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --until <UNTIL>      Terminal states to wait for instead, comma-separated: working, waiting, blocked, done, idle, unknown. Without it: blocked or done, or the end of a turn that was running when the wait began or began after, whatever it shows then (idle after an interrupt, waiting on its workers). Not for source nodes
+      --timeout <TIMEOUT>  Give up after this many seconds (exit 1) [default: 600]
+      --json               For a source node: print the record as JSON (a terminal's info is JSON anyway)
+      --ok                 For a deploy node: exit 1 unless it went through (a deployment succeeded, a request admitted or prepared, a promotion approved)
+  -h, --help               Print help
+stderr:

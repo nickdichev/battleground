@@ -1,0 +1,97 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## source list: one source is not listening, one refuses a wrong token
+
+BG_GOLD_TOKEN=wrong $ bgr source list
+exit: 0
+stdout:
+down       unreachable <DOWN-URL>          source unreachable: connect <DOWN-ADDR>: Connection refused (os error 61)
+locked     unreachable <URL>          source unreachable: refused: HTTP 403 (bad token); the token was rejected: check $BG_GOLD_TOKEN  token $BG_GOLD_TOKEN
+
+BG_GOLD_TOKEN=wrong $ bgr source list --json
+exit: 0
+stdout:
+[
+  {
+    "name": "down",
+    "reason": "source unreachable: connect <DOWN-ADDR>: Connection refused (os error 61)",
+    "status": "unreachable",
+    "token": null,
+    "transport": "websocket",
+    "where": "<DOWN-URL>"
+  },
+  {
+    "name": "locked",
+    "reason": "source unreachable: refused: HTTP 403 (bad token); the token was rejected: check $BG_GOLD_TOKEN",
+    "status": "unreachable",
+    "token": {
+      "env": "BG_GOLD_TOKEN",
+      "set": true
+    },
+    "transport": "websocket",
+    "where": "<URL>"
+  }
+]
+
+## what reading, waiting and acting say
+
+BG_GOLD_TOKEN=wrong $ bgr read down:agent/x
+exit: 1
+stderr:
+bgr: source down (<DOWN-URL>): source unreachable: connect <DOWN-ADDR>: Connection refused (os error 61)
+
+BG_GOLD_TOKEN=wrong $ bgr read locked:agent/morning-report
+exit: 1
+stderr:
+bgr: source locked (<URL>): source unreachable: refused: HTTP 403 (bad token); the token was rejected: check $BG_GOLD_TOKEN
+
+BG_GOLD_TOKEN=wrong $ bgr wait locked:run/b2c3d4e5f6071829 --timeout 1
+exit: 1
+stderr:
+bgr: source locked (<URL>): source unreachable: refused: HTTP 403 (bad token); the token was rejected: check $BG_GOLD_TOKEN
+
+BG_GOLD_TOKEN=wrong $ bgr action locked:agent/o11y-triage run_now
+exit: 1
+stderr:
+bgr: source locked (<URL>): source unreachable: refused: HTTP 403 (bad token); the token was rejected: check $BG_GOLD_TOKEN
+
+## the right token
+
+BG_GOLD_TOKEN=secret $ bgr read locked:agent/morning-report --json
+exit: 0
+stdout:
+{
+  "actions": [
+    "run_now",
+    "enqueue_job",
+    "step_in"
+  ],
+  "host": "netc-man-agents-1",
+  "id": "agent/morning-report",
+  "last_run": {
+    "ended_at": 1766492985,
+    "id": "run/a1b2c3d4e5f60718",
+    "outcome": "succeeded",
+    "started_at": 1766492800
+  },
+  "live_runs": 0,
+  "model": "haiku",
+  "name": "morning-report",
+  "node": "locked:agent/morning-report",
+  "outputs": [
+    {
+      "kind": "slack",
+      "name": "#agents"
+    }
+  ],
+  "riglets": [
+    "portal-o11y",
+    "gh"
+  ],
+  "slots": 1,
+  "trigger": {
+    "kind": "timer",
+    "on_calendar": "07:00"
+  }
+}
