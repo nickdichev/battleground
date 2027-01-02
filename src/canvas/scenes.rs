@@ -36,8 +36,8 @@ impl CanvasView {
             "splits" => self.scenes_panes(scene, step, viewport, cx),
             "glyphs" => self.scenes_looks(scene, step, viewport, cx),
             "clipboard" | "offer" | "browser" => self.scenes_io(scene, step, viewport, cx),
-            "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "quitslow" | "placeb"
-            | "restart" | "watch" | "link" => self.scenes_lifecycle(scene, step, viewport, cx),
+            "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "quitslow" | "placeb" | "restart"
+            | "watch" | "link" => self.scenes_lifecycle(scene, step, viewport, cx),
             _ => None,
         }
     }
