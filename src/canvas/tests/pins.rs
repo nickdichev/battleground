@@ -7,11 +7,12 @@
 
 use std::sync::Arc;
 
+use battleground_hcclient::Machine;
 use battleground_source::fake::demo_model;
 use battleground_source::fakedeploys::deploys_model;
 use battleground_source::fakedesk::{DeskActor, desk_items, desk_model};
 use battleground_source::{NodeAddr, StaticSource};
-use battleground_state::{LayoutChange, NodeRef};
+use battleground_state::{Change, Error, LayoutChange, NodeRef};
 use gpui::{Modifiers, TestAppContext};
 
 use crate::canvas::arrange::Arrangement;
@@ -409,4 +410,25 @@ fn two_agents_dragged_out_together_are_both_placed(cx: &mut TestAppContext) {
     assert!(placed(&sent, "portal", a1), "the first placed: {sent:?}");
     assert!(placed(&sent, "portal", a2), "the second placed: {sent:?}");
     assert!(h.read(|v| [*id1, *id2].iter().all(|&id| v.node_index(id).is_some_and(|i| v.nodes[i].in_widget.is_none()))), "both out of the widget");
+}
+
+#[gpui::test]
+fn a_refused_pin_write_puts_the_item_back_in_its_slot(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["desk"], &[]);
+    let (_, fd) = frame(&mut h, "desk");
+    let (item, d_id, dr) = items(&mut h, "desk", "item/").into_iter().next().expect("a decision");
+    let to = (fd.0 + fd.2 - dr.2 - 40., fd.1 + fd.3 - dr.3 - 40.);
+    drag_by(&mut h, d_id, false, to.0 - dr.0, to.1 - dr.1);
+    one_pin(&mut h, "desk", &item);
+    assert!(menu_rows(&mut h, d_id).contains(&"Back to its slot".to_string()));
+
+    // The widget's layout write (its `ItemAt`s flushed) is refused.
+    let what = format!("layout of {}", NodeRef::source("desk", "fleet"));
+    h.update(|v, cx| v.on_changes(vec![Change::WriteFailed { what, error: Error::DidNotHappen { machine: Machine::Local, silent: false } }], cx));
+    assert!(h.status().starts_with("Not saved"), "{}", h.status());
+    let now = rect_of(&mut h, d_id);
+    assert!(near((now.0, now.1), (dr.0, dr.1)), "back in its slot: {now:?}, slot {dr:?}");
+    assert!(!menu_rows(&mut h, d_id).contains(&"Back to its slot".to_string()), "not shown as pinned");
+    let (wid, _) = frame(&mut h, "desk");
+    assert!(!menu_rows(&mut h, wid).contains(&"Reset layout".to_string()), "nothing to reset");
 }

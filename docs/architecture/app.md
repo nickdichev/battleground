@@ -227,7 +227,10 @@ flowchart LR
   before it.
 - While a write is out, the node is held for 3 s so the documents do not
   snap it back. If the write is refused, the hold is released and the
-  documents win.
+  documents win. A widget's frame, filter and pins are also drawn from
+  what was written (`fleet.cfg_pending`) until the read says it or the
+  entry expires (6 s after a pin); a refused layout write of a widget (`Change::WriteFailed`)
+  drops that entry and lays the widgets out again.
 - The state layer's own debounce is switched off; the app flushes queued
   layout itself after 300 ms of quiet, so every write is counted and quit can
   wait for it.

@@ -628,9 +628,11 @@ impl CanvasView {
     }
 
     /// A widget's frame and filter: what we last wrote (until the read
-    /// says it), else its entry's.
+    /// says it, or it expires), else its entry's.
     fn cfg_of(&self, r: &NodeRef) -> WidgetCfg {
-        if let Some((c, _)) = self.fleet.cfg_pending.get(r) {
+        if let Some((c, until)) = self.fleet.cfg_pending.get(r)
+            && *until > Instant::now()
+        {
             return c.clone();
         }
         self.fleet.widget_cfg.get(r).cloned().unwrap_or_default()
