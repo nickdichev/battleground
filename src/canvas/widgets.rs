@@ -468,9 +468,11 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, pi
     Laid { count: shown.len(), needs: kpis.needs, items, content, summary, kpis: Some(kpis), clusters, empty }
 }
 
-/// A decision card's colour: faint when sent back, else its urgency's.
+/// A decision card's colour: faint when sent back or decided (answered,
+/// withdrawn: only one placed on its own is drawn then), else its
+/// urgency's.
 fn decision_tone(it: &battleground_source::Item) -> Tone {
-    if it.state == "sent_back" { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) }
+    if it.state == "sent_back" || !it.is_active() { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) }
 }
 
 /// The size of a card that can be placed on its own (a decision, a deploy
@@ -1303,7 +1305,15 @@ impl CanvasView {
             let Some(a) = self.source_node_of(n) else { continue };
             let Some(m) = self.fleet.models.get(&a.source) else { continue };
             let look = match a.kind() {
-                "item" => m.items.get(&a.path).map(|it| (crate::remote::clean(&it.title), decision_tone(it))),
+                // A decided one says so in its header: "<title> · answered".
+                "item" => m.items.get(&a.path).map(|it| {
+                    let title = crate::remote::clean(&it.title);
+                    let title = match desk::decided_word(it) {
+                        Some(w) => format!("{title} · {w}"),
+                        None => title,
+                    };
+                    (title, decision_tone(it))
+                }),
                 "target" => m.targets.get(&a.path).map(|t| (crate::remote::clean(&t.name), self.target_tone(m, t))),
                 _ => None,
             };

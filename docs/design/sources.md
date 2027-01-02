@@ -434,7 +434,10 @@ described here.
   (a loose target's deployments stay in its row, as a pinned target's
   do). It is drawn as it is in a widget (the same body, size, title and
   colour, `look_of_loose_cards`), and kept when its source no longer
-  lists it (its body says it is gone). Dropped on any widget of its
+  lists it (its body says it is gone). A decision decided while on its
+  own (answered, withdrawn, expired: the desk keeps a few decided ones)
+  is drawn faint, its header saying what became of it ("… · answered")
+  and its body that instead of the question, until it is cleared. Dropped on any widget of its
   source, or with **⋯ → Back in its widgets** on it (⌘K: "Put focused
   item placed on its own back in its widgets"; the way to clear one where
   no widget of its source is at hand), its entry is removed and it is back

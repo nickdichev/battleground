@@ -100,6 +100,18 @@ pub(super) fn urgency_tone(u: &str) -> Tone {
     }
 }
 
+/// What became of a decision no longer on the desk (answered, withdrawn,
+/// expired, closed), as one word; `None` while it is open or sent back.
+/// Only one placed on its own is drawn then: the widgets show active ones.
+pub(super) fn decided_word(it: &Item) -> Option<String> {
+    (!it.is_active()).then(|| crate::remote::clean(&it.state.replace('_', " ")))
+}
+
+/// A decided decision's card body, instead of its question and buttons.
+pub(super) fn decided_text(it: &Item) -> Option<String> {
+    decided_word(it).map(|w| format!("{w} · no longer on the desk (⋯ → Back in its widgets clears it)"))
+}
+
 fn urgency_color(u: &str) -> Hsla {
     c(urgency_tone(u).token())
 }
@@ -299,6 +311,10 @@ impl CanvasView {
         let Some((addr, it)) = self.item_of(&self.nodes[i]) else {
             return div().flex_1().p(u(14.)).child(mono(TextSize::Body, pal::dim()).child("no longer on the desk")).into_any_element();
         };
+        // Decided while placed on its own: what became of it, not the question.
+        if let Some(t) = decided_text(&it) {
+            return div().flex_1().p(u(14.)).child(mono(TextSize::Body, pal::dim()).whitespace_normal().child(t)).into_any_element();
+        }
         let clean = |s: &str| crate::remote::clean(s);
         let now = now_secs();
         let open = it.needs_answer();

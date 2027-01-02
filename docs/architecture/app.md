@@ -199,7 +199,9 @@ flowchart LR
   is placed on its own (`fleet.placed`); `sync_fleet_nodes` keeps a node
   for each such entry, drawn by the same body as in a widget, with the
   size (`widgets::loose_size`), title and colour (`look_of_loose_cards`)
-  it has there.
+  it has there; a decision decided while on its own is faint, with its
+  state in its title (`desk::decided_word`) and in its body
+  (`desk::decided_text`).
 - The clipboard belongs to this Mac. ⌘C copies the selection and ⌘V pastes
   text. ⌘V of an image, or of files copied in Finder, sends them beside the
   terminal on its machine (`Client::put`, at most 8 MB each) and pastes

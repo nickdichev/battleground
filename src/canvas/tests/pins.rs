@@ -16,7 +16,7 @@ use battleground_hcclient::Machine;
 use battleground_source::fake::demo_model;
 use battleground_source::fakedeploys::deploys_model;
 use battleground_source::fakedesk::{DeskActor, desk_items, desk_model};
-use battleground_source::{NodeAddr, StaticSource};
+use battleground_source::{NodeAddr, StaticSource, Update};
 use battleground_state::{Change, Error, LayoutChange, NodeRef};
 use gpui::{Modifiers, TestAppContext};
 
@@ -635,4 +635,52 @@ fn back_in_its_widgets_on_a_loose_deploy_target(cx: &mut TestAppContext) {
 #[gpui::test]
 fn back_in_its_widgets_on_a_loose_agent(cx: &mut TestAppContext) {
     back_in_its_widgets(cx, "desk", "portal", "agent/o11y-triage");
+}
+
+/// A decision placed on its own and then decided (here answered, as the
+/// source pushes it) is still drawn, as the desk keeps decided items, but
+/// no longer as an open one: faint, its header saying what became of it,
+/// its body that instead of the question, no attention; ⋯ → Back in its
+/// widgets clears it, and no widget shows it then.
+#[gpui::test]
+fn a_decision_decided_while_placed_on_its_own_is_drawn_faint_with_its_state(cx: &mut TestAppContext) {
+    use crate::theme::Tone;
+    let path = "item/01JD8M3Q7Z";
+    let desk = Arc::new(StaticSource::new("desk", desk_model(desk_items(), DeskActor::Person)).with_topic("queue"));
+    let s = Scene::new()
+        .source(Arc::new(StaticSource::new("portal", demo_model())))
+        .entry(entry("portal", "fleet").at(0., 0.))
+        .source(desk.clone())
+        .entry(entry("desk", "fleet").at(700., 0.))
+        .entry(entry("desk", path).at(900., 4000.));
+    let mut h = Harness::new(cx, s);
+    h.fit_all();
+    h.take_unsent();
+    let (id, _, title) = loose(&mut h, "desk", path).expect("drawn on its own");
+    let look = |h: &mut Harness| {
+        h.read(|v| {
+            let n = &v.nodes[v.node_index(id).expect("the node")];
+            (n.title.clone(), n.accent, v.item_attention(n).is_some(), v.item_of(n).and_then(|(_, it)| crate::canvas::desk::decided_text(&it)))
+        })
+    };
+    assert_eq!(look(&mut h), (title.clone(), Tone::Err, true, None), "open and urgent: red, needs the user");
+    let shown = count(&mut h, "desk");
+
+    let mut it = desk_items().into_iter().find(|i| i.id == path).expect("the urgent decision");
+    it.state = "answered".into();
+    desk.apply(Update::Item(Box::new(it)));
+    h.draw();
+    let (t, tone, attention, body) = look(&mut h);
+    assert_eq!(t, format!("{title} · answered"), "its header says it was answered");
+    assert_eq!(tone, Tone::TextFaint, "faint, not its urgency's red");
+    assert!(!attention, "it no longer needs the user");
+    assert!(body.as_deref().is_some_and(|b| b.starts_with("answered · no longer on the desk")), "its body: {body:?}");
+    assert!(items(&mut h, "desk", path).is_empty(), "still not in its widget");
+    assert_eq!(count(&mut h, "desk"), shown);
+
+    pick(&mut h, id, "Back in its widgets");
+    let sent = h.take_unsent();
+    assert!(matches!(&sent[..], [Unsent::Unplace { node, .. }] if *node == NodeRef::source("desk", path)), "its entry removed: {sent:?}");
+    assert!(loose(&mut h, "desk", path).is_none(), "gone from the canvas");
+    assert!(items(&mut h, "desk", path).is_empty(), "and not in the widget: it is decided");
 }
