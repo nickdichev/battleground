@@ -150,11 +150,13 @@ impl CanvasView {
     }
 
     fn save_setting_changes(&mut self, cx: &mut Context<Self>) {
+        let v = cfg::changes_to_json(&cfg::changes());
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::View { key: VIEW_KEY, value: v });
             self.status = super::sync::STILL_READING.into();
             return;
         };
-        let v = cfg::changes_to_json(&cfg::changes());
         self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view(VIEW_KEY, v).await }, |v, r, _| {
             if let Err(e) = r {
                 v.status = format!("Settings not saved: {}", crate::remote::clean(&e.to_string()));

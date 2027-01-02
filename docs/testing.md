@@ -46,14 +46,14 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    clicks in, focus, layout and what a terminal was sent out. See
    [Writing a harness test](#writing-a-harness-test).
 4. **Screenshot scenes** (`--features screenshot`) drive the real app
-   through 43 scripted scenes and save PNGs. They are not tests: nothing
+   through 36 scripted scenes and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
 | `crates/testkit` unit | 11 | 0.6 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
-| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 38 | 0.6 s | nothing (gpui's test platform) |
+| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 53 + 1 ignored | 2 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
@@ -339,12 +339,18 @@ fn alt_l_moves_the_focus_to_the_right(cx: &mut TestAppContext) {
 `.project(name)`, `.workspace(name, (x, y, w, h), project)`,
 `.terminal(term(name)…)` with `.at(x, y)`, `.grid(cols, rows)`,
 `.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`, `.at_prompt()` (its foreground is its
-shell, so closing it asks nothing) and `.running("less")` (a program in the
-foreground, so closing it asks); `.card(card(text).at(x, y))` (also
+shell, so closing it asks nothing), `.running("less")` (a program in the
+foreground, so closing it asks), `.cwd(dir)` (the folder it is in), and what
+its program said, as labels that name its pid: `.hook(state, kind, msg, ms)`
+(its hooks' report, `bg.hook`), `.needs_user(why, ms)` (`bgr need-user`,
+`bg.decl`) and `.resume_offered(argv)` (`bg.restore`: with `.at_prompt()`, a
+resume is offered); `.card(card(text).at(x, y))` (also
 `todo(text)` and `blocked(text).pinned_to(terminal, dx, dy)`), a card in the
 scene's `bg-cards` document;
 `.source(Arc<StaticSource>)` (keep your own `Arc` to push updates with
-`StaticSource::apply`); `.show(project)` to open on that canvas;
+`StaticSource::apply`); `.entry(entry(source, path).on(project).at(x, y))`
+(also `.size(w, h)`, `.filter(f)`), a source's entry in the documents (a
+widget, or an agent placed on its own); `.show(project)` to open on that canvas;
 `.view(json)` to start with `bg-view` fields set, as a restart reads them
 (`h.written_view()` is what a run wrote: the way to test "the next start"). Terminals
 are found by name (`bg.name`) in every helper.
@@ -377,7 +383,20 @@ are the other writes (below), `h.written_view()` the `bg-view` fields. The
 core's answer to a write is a change to the documents: `h.add_project`,
 `h.add_workspace`, `h.rename_region`, `h.remove_region`, `h.move_terminal`
 (or `h.documents`). Window points, not world ones: `h.click_window(x, y)`,
-`h.drag_window(from, to)` (the sidebar's rows, the divider). Cards are found by the start of their text wherever a name is taken (`h.rect`, `h.unsaved`, `h.click_header`). `h.confirm_cards()` applies the card changes among the unsent writes to the cards document with the core's own `card_set` and has the view read it again, returning what it applied; call it after each user step whose write the next step would differ from (a save writes what differs from the documents). `h.made_card(card)` is a card the core made for a `NewCard` write. Anything else: `h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
+`h.drag_window(from, to)` (the sidebar's rows, the divider). **Attention**
+("needs you", ⌘J's queue, the chips) is what the state computes from the
+records: `h.attend(now)` runs the same pure `attention::attention` over each
+record's `Facts` (and `resume::offered`) and hands the results to the view's
+own `on_changes`, as the state's events; set the facts, never the
+attention (`Term::hook`, `h.set_label`, `h.need_user`), and call it again
+after a change. `h.changes(batch)` is any other event the state sends (mail
+arrived, a resume done). **A terminal the view starts** (`create_session`)
+is an `Unsent::Create`; `h.answer_create(name, dir)` is herdr-core's reply
+(handed to the view's own `created`), then the two events that race in the
+app: `h.listed(name)` (the state lists it, no entry yet) and
+`h.answer_place(name)` (the place the view wrote lands). `h.put_entry(e)` is
+the documents after a source's entry is written (a widget moved, sized,
+filtered or added, an agent placed). Cards are found by the start of their text wherever a name is taken (`h.rect`, `h.unsaved`, `h.click_header`). `h.confirm_cards()` applies the card changes among the unsent writes to the cards document with the core's own `card_set` and has the view read it again, returning what it applied; call it after each user step whose write the next step would differ from (a save writes what differs from the documents). `h.made_card(card)` is a card the core made for a `NewCard` write. Anything else: `h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
 private fields can be read.
 
 **What stands in for the core, and what that leaves out.**
@@ -390,20 +409,28 @@ private fields can be read.
   or the view instead. Other writes are recorded where they find no
   `State` (`unsent`, a list only the tests keep, `writes::Unsent`): a
   workspace, a project made, renamed or deleted, a node moved to a project
-  or a workspace, a workspace to a project, and the `bg-view` fields (the
-  sidebar's folds and order, the project on screen and the cameras, the
-  split, the panels). A test that needs another adds its kind there. What
+  or a workspace, a workspace to a project, cards, a terminal renamed,
+  closed or started, a resume, a `done` seen, a source's entry placed or
+  taken back, a widget's frame and filter, a widget added, and the
+  `bg-view` fields (the sidebar's folds and order, the project on screen
+  and the cameras, the split, the panels, the sources turned off, the HUD,
+  new terminals' machine, the settings changed here). A test that needs
+  another adds its kind there. What
   the view does to itself *after* the write starts (it leaves a deleted
   project, drops a moved node) is behind the `State` and not run: that is
   what the three cut-down sidebar scenes are still for.
 - Terminals are `TerminalSession::offline`, attached by `attach_offline`
   through the real attach's `show_session`. They are not in `links` (no
-  herdr-core terminal behind them), so what looks for an attached terminal
-  there does not see them: a new terminal taking the focus
-  (`try_focus_new`), offered files, `bgr`-side typing holds.
+  herdr-core terminal behind them); the view keeps them in `offline`
+  (tests only), and `is_attached` counts them, so a new terminal taking
+  the focus (`try_focus_new`) works. What reads `links` itself (offered
+  files, `bgr`-side typing holds) does not see them.
 - Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing: ⌘W
   on a terminal is reached as `close_key` from `h.update` (an open menu takes
-  ⌘W as a key), and ⌘B as the palette's "Create blocked card".
+  ⌘W as a key), ⌘B as the palette's "Create blocked card", ⌘J as its "Go
+  to next node that needs you", and ⌘T as the `create_session` it runs,
+  from `h.update`. A machine's menu offers nothing to start (it is "not
+  connected yet").
 - Camera flights and glides (an arrangement, a fit) are timed by the wall
   clock: `h.land()` ends a flight at once (`fit_all` does), `h.settle()`
   ends both, each gliding node left to save where it landed. gpui's
@@ -411,7 +438,13 @@ private fields can be read.
   moves it (`h.cx.executor().advance_clock(d)`).
 - Settings are the defaults in every app test, never the user's
   `config.kdl`: under `cfg(test)` `src/settings.rs` neither reads it at
-  start nor sees it change (`file_stamp`, `read_file`).
+  start nor sees it change (`file_stamp`, `read_file`). Each test thread
+  has its own settings (tests run side by side in one process), so a test
+  may change them (`set_setting`) or give its own file
+  (`crate::settings::write_file_for_test(text)`; the watch, or
+  `reload_config`, reads it again). A reload refreshes the colour scheme:
+  call `theme::pin_default_for_test()` first, and the process-wide scheme
+  is left alone.
 
 **Porting a screenshot scene** (plan item 5.7): follow
 `src/canvas/tests/layout.rs` (seven scenes ported), `tests/sidebar.rs`
@@ -432,16 +465,16 @@ check the real thing end to end. This is every scene and its fate.
 
 | Scene | Family (file) | Fate |
 |---|---|---|
-| `sizes`, `arrange`, `windows`, `tools`, `wand`, `keys`, `agents` | layout | Ported in the first 5.7 PR: `tests/layout.rs`, one test each, arms deleted (the whole family). Not ported: `wand`'s ⌘T in the focused terminal's folder (a spawn: goes with PR 4). `tools`' last step (a card minimized) is ported in PR #93 (https://github.com/nickdichev/battleground/pull/93), `the_tools_card_step` in `tests/nodes.rs` |
+| `sizes`, `arrange`, `windows`, `tools`, `wand`, `keys`, `agents` | layout | Ported in the first 5.7 PR: `tests/layout.rs`, one test each, arms deleted (the whole family). `wand`'s ⌘T in the focused terminal's folder is ported in PR #PRNUM (PRURL), `the_wand_scene_new_terminal_in_the_focused_folder` in `tests/focus.rs` (the terminal asked for, with its folder; the shell itself needs a core). `tools`' last step (a card minimized) is ported in PR #93 (https://github.com/nickdichev/battleground/pull/93), `the_tools_card_step` in `tests/nodes.rs` |
 | `nav` | focus | Ported in 5.6 (`tests/nav.rs`); its arms deleted in the first 5.7 PR |
 | `sidemenu`, `sidefold`, `sidefold2`, `sideorder`, `sideorder2`, `projects`, `projects2`, `rings`, `machine` | sidebar | Ported in PR #91 (https://github.com/nickdichev/battleground/pull/91) (`tests/sidebar.rs`, one test per scene, the `…2` scenes folded into their first: a `Scene` started from the `bg-view` fields the first wrote). `sideorder`, `sideorder2`, `rings`, `sidefold2` and `projects2` are gone. **Three scenes stay, cut down to what the tests can't reach**, because what the view does right after a write is sent sits behind the `State`: `sidemenu` (deleting the project on screen: the view goes to the Inbox and the row goes), `sidefold` (a terminal and a workspace dropped on other projects: focus, selection and maximize go off the canvas), `projects` (the Inbox's shell moved to the project: it leaves the canvas at once). `machine` keeps its sampling steps (0–4); its board opening, closing and the unreachable machine's reason are tested (`unsampled_reason_when`). `rings`' alignment was a picture: the test asserts the data behind it (which machines have rings) |
 | `splits`, `splits2` | panes | Ported in PR #91 (`tests/panes.rs`, one test for both). `splits` keeps only its ⌘T race (it needs a spawn: until phase 6), now three steps of its own; `splits2` is gone |
-| `cards`, `cards2`, `cardtext`, `cardtext2`, `flat`, `nodemenu` | nodes | Ported in PR #93 (https://github.com/nickdichev/battleground/pull/93) (PR 3): `tests/nodes.rs`, `the_cards_scene`, `the_cards2_scene`, `the_cardtext_scene` (which also holds `cardtext2`: the documents read again), `the_flat_scene`, `the_nodemenu_scene`, and `the_tools_card_step`; the scenes file is deleted. Not ported: `flat`'s "needs you" step (a `bgr need-user` declared through the core, and the attention computed by a `State`: it goes with PR 4's attention scenes) and `nodemenu`'s Inbox document read back from the core (the move is asserted as the write it makes). Also dropped: the `create_session` spawns (`flat` 0, `nodemenu` 1, `cards2` 0, `cardtext` 0: a spawn needs a core, so they are `Scene` fixtures until phase 6), and where a new card lands (a free card mid-view, a pin fanned above the terminal's corner: `add_card_then`'s `State` branch, unreachable here; the test hardcodes the pin) |
-| `newfocus`, `attention`, `attn`, `mail` | focus | To port (PR 4), with `wand`'s ⌘T step |
+| `cards`, `cards2`, `cardtext`, `cardtext2`, `flat`, `nodemenu` | nodes | Ported in PR #93 (https://github.com/nickdichev/battleground/pull/93) (PR 3): `tests/nodes.rs`, `the_cards_scene`, `the_cards2_scene`, `the_cardtext_scene` (which also holds `cardtext2`: the documents read again), `the_flat_scene`, `the_nodemenu_scene`, and `the_tools_card_step`; the scenes file is deleted. `flat`'s "needs you" step is ported in PR #PRNUM (PRURL), `the_flat_scene_needs_you_step` in `tests/focus.rs`. Not ported: `nodemenu`'s Inbox document read back from the core (the move is asserted as the write it makes). Also dropped: the `create_session` spawns (`flat` 0, `nodemenu` 1, `cards2` 0, `cardtext` 0: a spawn needs a core, so they are `Scene` fixtures until phase 6), and where a new card lands (a free card mid-view, a pin fanned above the terminal's corner: `add_card_then`'s `State` branch, unreachable here; the test hardcodes the pin) |
+| `newfocus`, `attention`, `attn`, `mail` | focus | Ported in PR #PRNUM (PRURL) (PR 4): `tests/focus.rs`, `the_newfocus_scene` (with `a_new_terminal_listed_before_its_place_lands_takes_the_focus_on_the_inbox`, the other order of the race, and the same on a project, `#[ignore]`d: scan bug 22), `the_attention_scene`, `the_attn_scene`, `the_mail_scene`; `scenes/focus.rs` is deleted. Dropped: `newfocus`' project made first (the sidebar's test; it starts on the project), `attn`'s "Resuming in …" status (set once the write is sent), `mail`'s `send_mail` (only the scene called it: deleted; the test hands the view the state's `Mail` and `Mailbox` events) and its envelope's flight (a wall-clock picture: the envelopes are asserted as data) |
 | `ask`, `desk` | sources | To port (PR 5) |
 | `fleet`, `fleetviz`, `fleetlive`, `deploys` | sources | Stay PNG generators for the docs (`docs/fleet/`, `docs/fleet/viz/`, `docs/fleet/live/`, `docs/deploys/`) |
 | `fleetvizlive` | sources | Stays a scene: it shows a real console, which a test cannot have |
-| `widgets`, `widgets2`, `prefs` | dashboard | To port (PR 6). `prefs` rewrites `config.kdl`, which no test reads: it needs the file's text given to `settings.rs` under `cfg(test)` |
+| `widgets`, `widgets2`, `prefs` | dashboard | Ported in PR #PRNUM (PRURL) (PR 6): `tests/dashboard.rs`, `the_widgets_scene` (which holds `widgets2`: a `Scene` of the entries and `bg-view` fields it wrote) and `the_prefs_scene` (the file given to `settings.rs`, read by the watch on the test's clock). **`widgets` stays, cut down to its last step**: a machine's menu (New terminal here, Start agent here…) offers them only when connected to herdr-core. Dropped: the project made first (the sidebar's test) and the zoomed picture of the agent placed |
 | `themes`, `textsize` | looks | To port (PR 7): the scheme's tokens and the text sizes and grids are data; the no-op text system gives a fixed cell, so assert sizes relative to it |
 | `glyphs` | looks | Stays a scene: it is a look at real fonts (Nerd Font, emoji, CJK widths), which the no-op text system doesn't have; cell widths are the frame goldens' (5.4) |
 | `links` | io | To port (PR 8): an OSC 8 link fed to an offline terminal, ⌘ over it |
@@ -460,9 +493,9 @@ end of the file, which merges cleanly:
 | 1 | `scenes/sidebar.rs` | `tests/sidebar.rs` | 9 (done, with 3 cut down, see above) |
 | 2 | `scenes/panes.rs` | `tests/panes.rs` | 2 (done) |
 | 3 | `scenes/nodes.rs` | `tests/nodes.rs` | 6 (and `tools`' card step) |
-| 4 | `scenes/focus.rs` | `tests/focus.rs` | 4 (and `wand`'s ⌘T step) |
+| 4 | `scenes/focus.rs` | `tests/focus.rs` | 4 (and `wand`'s ⌘T step, `flat`'s "needs you"; done) |
 | 5 | `scenes/sources.rs` | `tests/sources.rs` | 2 (4 stay for the docs, 1 stays) |
-| 6 | `scenes/dashboard.rs` | `tests/dashboard.rs` | 3 |
+| 6 | `scenes/dashboard.rs` | `tests/dashboard.rs` | 3 (done, `widgets` cut down) |
 | 7 | `scenes/looks.rs` | `tests/looks.rs` | 2 (1 stays) |
 | 8 | `scenes/io.rs` | `tests/io.rs` | 1 (3 stay) |
 | 9 | `scenes/lifecycle.rs` | `tests/lifecycle.rs` | 1 (15 wait for phase 6) |
@@ -476,14 +509,18 @@ end of the file, which merges cleanly:
   to a project or workspace and the `bg-view` fields; PR 3 added cards
   (`Cards`, `NewCard`, from `change_cards`, `add_card_then` and the card
   part of `save_layout`) and a terminal renamed (`RenameTerminal`) and
-  closed; PRs 4 and 6 add their writes' kinds (mail sent; a `bg-view` key). What the
+  closed; PR 4 a terminal started (`Create`), a resume and a `done` seen;
+  PR 6 a source's entry placed or taken back, a widget's layout, a widget
+  added and four `bg-view` keys. What the
   view does to itself at once after a write it sends can't run without a
   `State`: the part of a scene that checks it stays a scene (PR 1's three).
   Quitting and restarting are timing against a real core: phase 6.
 - **Offline terminals are not in `links`** (no herdr-core terminal behind
-  them): a new terminal taking the focus (`try_focus_new`, PR 4) needs it to
-  count an offline attached terminal; offered files and the `nudge` scene's
-  typing holds stay scenes or wait. `links` doesn't need it.
+  them): `is_attached` counts them (PR 4), so a new terminal takes the
+  focus; offered files and the `nudge` scene's typing holds read `links`
+  itself and stay scenes or wait.
+- **Attention** comes from the state: PR 4 feeds the view what the pure
+  `attention` function says about the records (`h.attend`), not a stand-in.
 - **The wall clock**: flights and glides end with `h.land()` and
   `h.settle()`. Holds (`desk::HOLD`, a node's `hold_until`) and the fleet's
   start time and time zone (`init_fleet`, which the harness doesn't run:
@@ -558,7 +595,7 @@ computer.
 | Scenes are not compiled by any routine check | They sit behind a feature |
 | A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
-| The app | Key routing, focus, navigation, layout (sizes, arrangements, the lasso and the wand), the sidebar (projects, folds, order, machine rings) and splits have harness tests (5.6, 5.7). Drop onto the minimap, quit-after-writes, reconnect, what the view does right after a write it sends (it has no `State`), and most other features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
+| The app | Key routing, focus, navigation, layout (sizes, arrangements, the lasso and the wand), the sidebar (projects, folds, order, machine rings), splits, cards and the node menu, a new terminal's focus, attention and ⌘J, the resume button, mail's envelopes, widgets and Settings' rows have harness tests (5.6, 5.7). Drop onto the minimap, quit-after-writes, reconnect, what the view does right after a write it sends (it has no `State`), and most other features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes (bold, italic, faint, each underline style, strikethrough, inverse, invisible), colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided); unit tests check the pure steps from a run's attributes to the text run and the lines it paints (`run_style`, `drawn_lines`, `run_lines`), including that every line stays inside its row and run over a range of cell sizes and screen scales |
 | Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |

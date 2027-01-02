@@ -7,7 +7,6 @@
 use super::*;
 
 mod dashboard;
-mod focus;
 mod io;
 mod lifecycle;
 mod looks;
@@ -32,10 +31,9 @@ impl CanvasView {
         cx.notify();
         match scene {
             "fleet" | "ask" | "fleetviz" | "fleetvizlive" | "fleetlive" | "desk" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
-            "widgets" | "widgets2" | "prefs" => self.scenes_dashboard(scene, step, viewport, cx),
+            "widgets" => self.scenes_dashboard(scene, step, viewport, cx),
             "sidemenu" | "sidefold" | "projects" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
             "splits" => self.scenes_panes(scene, step, viewport, cx),
-            "newfocus" | "attention" | "attn" | "mail" => self.scenes_focus(scene, step, viewport, cx),
             "themes" | "glyphs" | "textsize" => self.scenes_looks(scene, step, viewport, cx),
             "clipboard" | "offer" | "links" | "browser" => self.scenes_io(scene, step, viewport, cx),
             "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "failed" | "quitslow" | "placeb"
@@ -86,11 +84,6 @@ impl CanvasView {
 
     pub fn status_line(&self) -> String {
         self.status.clone()
-    }
-
-    /// The node (index) of the terminal named `name`.
-    fn node_named(&self, name: &str) -> Option<usize> {
-        self.nodes.iter().position(|n| self.term_name(n).as_deref() == Some(name))
     }
 
     fn scene_report(&self) -> String {
