@@ -189,9 +189,10 @@ const WINDOW_W: f32 = crate::canvas::harness::WINDOW.0;
 
 /// `swap_pane` moves each per-pane field to the other split, each to the
 /// right place. `swap_pane` itself will not compile when `PaneState` has a
-/// field it does not name; this checks that the pairs are right. Fields with
-/// no public constructor or equality (`maximized`, `minimap_xf`, `glides`)
-/// rely on the compile check alone.
+/// field it does not name; this checks that the pairs are right. Three fields
+/// have private fields and no equality, so no test outside their modules can
+/// build or compare them (`maximized`, `minimap_xf`, `glides`); they rely on
+/// the compile check alone.
 #[gpui::test]
 fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
     use std::time::{Duration, Instant};
@@ -207,6 +208,7 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
     struct Fields {
         camera: Camera,
         flight: bool,
+        project: Option<battleground_state::RegionKey>,
         project_set_at: Instant,
         sidebar: bool,
         minimap: bool,
@@ -228,6 +230,7 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
         Fields {
             camera: v.camera,
             flight: v.flight.is_some(),
+            project: v.project.clone(),
             project_set_at: v.project_set_at,
             sidebar: v.show_sidebar,
             minimap: v.show_minimap,
@@ -248,6 +251,7 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
         Fields {
             camera: o.camera,
             flight: o.flight.is_some(),
+            project: o.project.clone(),
             project_set_at: o.project_set_at,
             sidebar: o.show_sidebar,
             minimap: o.show_minimap,
@@ -283,6 +287,7 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
         let o = &mut v.split.as_mut().expect("split").other;
         o.camera = cam(5.);
         o.flight = None;
+        o.project = None; // the Inbox; the view is on alpha
         o.project_set_at = t0 + Duration::from_secs(5);
         o.show_sidebar = false;
         o.show_minimap = true;
@@ -299,7 +304,10 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
         v.swap_pane();
         (a, b, own(v), other(v))
     });
-    assert_ne!(a, b, "the two panes' values differ in every field");
+    assert_ne!(a.project, b.project, "the panes start on different projects");
+    // Every other field was given two different values above; the swaps below
+    // are mutation-checked one field at a time (each removed line fails this test).
+    assert_ne!(a, b, "the two panes hold different values");
     assert_eq!(a2, b, "the view's own fields are now the other split's");
     assert_eq!(b2, a, "the other split now holds the view's old fields");
 }
