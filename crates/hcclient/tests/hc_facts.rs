@@ -30,7 +30,12 @@ use serde_json::{Value, json};
 use battleground_testkit::{Core, Root, need_hc, until, within};
 
 const T: Duration = Duration::from_secs(15);
-const DOC: &str = include_str!("../../../docs/design/state.md");
+/// Read when a test runs, not compiled in: the Nix build's source has no `docs/`
+/// (`flake.nix` `fileset`), and clippy there compiles this file.
+fn doc() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/design/state.md");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
 const SOURCE: &str = include_str!("hc_facts.rs");
 
 // ---------------------------------------------------------------------------
@@ -38,8 +43,9 @@ const SOURCE: &str = include_str!("hc_facts.rs");
 
 /// The first cell of each row of the Facts table, as written.
 fn table() -> (String, Vec<String>) {
-    let start = DOC.find("\n## Facts checked against hc ").expect("state.md has no Facts section") + 1;
-    let mut lines = DOC[start..].lines();
+    let doc = doc();
+    let start = doc.find("\n## Facts checked against hc ").expect("state.md has no Facts section") + 1;
+    let mut lines = doc[start..].lines();
     let heading = lines.next().unwrap_or_default();
     let version = heading.trim_start_matches("## Facts checked against hc ").trim().to_string();
     let rows = lines
