@@ -64,7 +64,7 @@ app, `bgr` or an `hc` core from a worktree:
 Parallel worktrees each need their own temp dir and `HC_SESSION`.
 
 Screenshots: `just shot <scene>` from the worktree, in the dev shell above
-(scenes are `scene_step` in `src/canvas.rs`). It makes its own temp dir,
+(scenes are in `src/canvas/scenes/`). It makes its own temp dir,
 `HC_SESSION` and core, saves to `target/shots`, and stops the core when the
 scene ends or fails, so parallel worktrees don't collide. A screenshot build
 started without isolation refuses to run (`src/isolation.rs`).
