@@ -186,3 +186,150 @@ fn the_splits_scene(cx: &mut TestAppContext) {
 }
 
 const WINDOW_W: f32 = crate::canvas::harness::WINDOW.0;
+
+/// `swap_pane` moves each per-pane field to the other split, each to the
+/// right place. `swap_pane` itself will not compile when `PaneState` has a
+/// field it does not name; this checks that the pairs are right, for all 18
+/// fields. `maximized`, `minimap_xf` and `glides` have no equality, so they
+/// are built through `toggle_maximize`, `render_minimap` and `glide_nodes`
+/// and compared by `Maximized::node`, `is_some()` and `len()`.
+#[gpui::test]
+fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    use battleground_hcclient::Machine;
+    use gpui::{point, size};
+
+    use crate::camera::{Camera, CameraFlight};
+    use crate::canvas::splits::PaneState;
+
+    /// Every per-pane field that can be compared, as plain values.
+    #[derive(Debug, PartialEq)]
+    struct Fields {
+        camera: Camera,
+        flight: bool,
+        project: Option<battleground_state::RegionKey>,
+        project_set_at: Instant,
+        sidebar: bool,
+        minimap: bool,
+        last_viewport: (f32, f32),
+        regions: usize,
+        selected: Vec<usize>,
+        selected_regions: Vec<usize>,
+        view_saved: (Camera, Instant),
+        camera_pending: bool,
+        pane_origin: (f32, f32),
+        hud: Option<((f32, f32), (f32, f32))>,
+        board: Option<Machine>,
+        maximized: Option<usize>,
+        minimap_xf: bool,
+        glides: usize,
+    }
+    let cam = |x: f32| Camera { pos: point(x, x + 1.), zoom: 1. + x / 100. };
+    let t0 = Instant::now();
+
+    // The view's own fields.
+    fn own(v: &crate::canvas::CanvasView) -> Fields {
+        Fields {
+            camera: v.camera,
+            flight: v.flight.is_some(),
+            project: v.project.clone(),
+            project_set_at: v.project_set_at,
+            sidebar: v.show_sidebar,
+            minimap: v.show_minimap,
+            last_viewport: v.last_viewport,
+            regions: v.regions.len(),
+            selected: v.selected.clone(),
+            selected_regions: v.selected_regions.clone(),
+            view_saved: v.view_saved,
+            camera_pending: v.camera_pending,
+            pane_origin: (v.pane_origin.x, v.pane_origin.y),
+            hud: v.fleet.hud_rect.map(|(p, s)| ((p.x, p.y), (s.width, s.height))),
+            board: v.board.open.clone(),
+            maximized: v.maximized.as_ref().map(|m| m.node),
+            minimap_xf: v.minimap_xf.is_some(),
+            glides: v.glides.len(),
+        }
+    }
+    // The other split's, read straight from `Split::other` (not through `swap_pane`).
+    fn other(v: &crate::canvas::CanvasView) -> Fields {
+        let o: &PaneState = &v.split.as_ref().expect("split").other;
+        Fields {
+            camera: o.camera,
+            flight: o.flight.is_some(),
+            project: o.project.clone(),
+            project_set_at: o.project_set_at,
+            sidebar: o.show_sidebar,
+            minimap: o.show_minimap,
+            last_viewport: o.last_viewport,
+            regions: o.regions.len(),
+            selected: o.selected.clone(),
+            selected_regions: o.selected_regions.clone(),
+            view_saved: o.view_saved,
+            camera_pending: o.camera_pending,
+            pane_origin: (o.pane_origin.x, o.pane_origin.y),
+            hud: o.hud_rect.map(|(p, s)| ((p.x, p.y), (s.width, s.height))),
+            board: o.board_open.clone(),
+            maximized: o.maximized.as_ref().map(|m| m.node),
+            minimap_xf: o.minimap_xf.is_some(),
+            glides: o.glides.len(),
+        }
+    }
+
+    let mut h = Harness::new(cx, alpha());
+    h.keys("cmd-d");
+    let (a, b, a2, b2) = h.update(|v, cx| {
+        // Real values for the three fields with no equality: a minimap
+        // transform, a glide and a maximized node in the view; none in the other.
+        v.show_minimap = true;
+        assert!(v.render_minimap(cx).is_some());
+        let id = v.nodes[0].id;
+        v.glide_nodes(&[(id, point(500., 500.))]);
+        v.toggle_maximize(id);
+        {
+            let o = &mut v.split.as_mut().expect("split").other;
+            o.maximized = None;
+            o.minimap_xf = None;
+            o.glides.clear();
+        }
+        // Distinct values in the view's own fields (1) and the other's (2).
+        v.camera = cam(1.);
+        v.flight = Some(CameraFlight::new(cam(1.), cam(2.)));
+        v.project_set_at = t0;
+        v.show_sidebar = true;
+        v.show_minimap = false;
+        v.last_viewport = (1., 2.);
+        v.selected = vec![1];
+        v.selected_regions = vec![11];
+        v.view_saved = (cam(3.), t0);
+        v.camera_pending = true;
+        v.pane_origin = point(1., 1.);
+        v.fleet.hud_rect = Some((point(1., 1.), size(1., 1.)));
+        v.board.open = Some(Machine::Local);
+        let o = &mut v.split.as_mut().expect("split").other;
+        o.camera = cam(5.);
+        o.flight = None;
+        o.project = None; // the Inbox; the view is on alpha
+        o.project_set_at = t0 + Duration::from_secs(5);
+        o.show_sidebar = false;
+        o.show_minimap = true;
+        o.last_viewport = (5., 6.);
+        o.regions.clear();
+        o.selected = vec![5, 6];
+        o.selected_regions = vec![15];
+        o.view_saved = (cam(7.), t0 + Duration::from_secs(5));
+        o.camera_pending = false;
+        o.pane_origin = point(5., 5.);
+        o.hud_rect = Some((point(5., 5.), size(5., 5.)));
+        o.board_open = Some(Machine::Named("box".into()));
+        let (a, b) = (own(v), other(v));
+        v.swap_pane();
+        (a, b, own(v), other(v))
+    });
+    assert_ne!(a.project, b.project, "the panes start on different projects");
+    // Every other field was given two different values above; the swaps below
+    // are mutation-checked one field at a time (each removed line fails this test).
+    assert_ne!(a, b, "the two panes hold different values");
+    assert_eq!(a2, b, "the view's own fields are now the other split's");
+    assert_eq!(b2, a, "the other split now holds the view's old fields");
+}

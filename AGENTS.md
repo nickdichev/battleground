@@ -161,7 +161,7 @@ The reasons, and more rules, are in
 
 - A new user-editable node property goes in `Saved`, `sync_node` and
   `save_layout`.
-- A new per-pane field goes in `CanvasView`, `PaneState` and `swap_pane`.
+- A new per-pane field goes in `CanvasView`, `PaneState` and `swap_pane` (the compiler fails until `swap_pane` names it; a test checks the pairs).
 - A document write goes through `run_write` or `write_thread` with the right
   lane, or quit will not wait for it.
 - Prefer simplification over new chrome.

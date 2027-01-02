@@ -299,7 +299,7 @@ one lock is not, it recovers.
    `camera`, `project`, `regions`, `selected`… belong to the active split and
    the other split's copies live in `Split::other`. `swap_pane` exchanges
    them by hand. **A new per-pane field must be added to `CanvasView`,
-   `PaneState` and `swap_pane`.** Use `on_pane(second, |v| …)` to act on a
+   `PaneState` and `swap_pane`** (the compiler refuses a `PaneState` field `swap_pane` does not name, and a test checks each pair). Use `on_pane(second, |v| …)` to act on a
    given split.
 8. **Two identities.** Node **id** (a stable counter, never reused; also the
    key of its terminal session in `terminals`) and node **index** into
