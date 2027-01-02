@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use battleground_source::fake::{FakeFleet, FakeState};
 use battleground_source::fakedesk::{DeskActor, desk_items, filed_item};
-use battleground_source::recording::{self, Dir, Known, Recording, TIME_BASE};
+use battleground_source::recording::{self, Dir, Known, Recording, SCRUB_RULES, TIME_BASE, TextMode};
 use battleground_source::{Client, Endpoint, HistoryState, Model, Source};
 use serde_json::Value;
 
@@ -141,10 +141,23 @@ fn the_fakes_deploys_recording_replays() {
     assert!(!m.promotions.is_empty() && !m.requests.is_empty());
 }
 
-/// Every committed recording is already scrubbed (scrubbing it again, with
-/// this computer's user, home and host names as words to remove too,
-/// changes nothing and stops on nothing), says in its header what made it
-/// and when, and holds no frame the recorder must never send.
+/// Words no recording holds, the same on every computer: the rescrub below
+/// must fail only for a leak, never because this computer's user or host is
+/// called like a word the fake uses (`agent`, `desk`, `fleet`, …).
+fn made_up_computer() -> Known {
+    let mut k = Known::none();
+    k.add("/Users/quillonzed", "/home/user");
+    k.add("quillonzed", "user");
+    k.add("zephyrbox-mbp.example.org", "host");
+    k.add("zephyrbox-mbp", "host");
+    k
+}
+
+/// Every committed recording is already scrubbed (scrubbing it again, in
+/// the mode its header names and with made-up words of a computer to remove
+/// too, changes nothing and stops on nothing), says in its header what made
+/// it, when and how its text was written, and holds no frame the recorder
+/// must never send. Only a recording of the fake keeps its text.
 #[test]
 fn every_committed_recording_is_scrubbed_and_says_where_it_came_from() {
     let mut n = 0;
@@ -155,11 +168,16 @@ fn every_committed_recording_is_scrubbed_and_says_where_it_came_from() {
         }
         n += 1;
         let rec = load(&path);
-        for key in ["topic", "from", "made-by", "recorded", "scrubbed", "tried-against-real"] {
+        for key in ["topic", "from", "made-by", "recorded", "scrubbed", "text", "tried-against-real"] {
             assert!(rec.get(key).is_some_and(|v| !v.is_empty()), "{}: no `{key}` in the header", path.display());
         }
         assert_eq!(rec.get("time-base"), Some(TIME_BASE.to_string().as_str()), "{}", path.display());
-        let (again, _) = recording::scrub(&rec, TIME_BASE as f64, &Known::of_this_computer(&[])).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(rec.get("scrubbed").is_some_and(|s| s.ends_with(&format!("scrub rules {SCRUB_RULES}"))), "{}: made with older scrub rules", path.display());
+        let mode = TextMode::of(&rec);
+        if mode == TextMode::Kept {
+            assert!(rec.get("from").is_some_and(|f| f.starts_with("the fake")), "{}: text is kept only in a recording of the fake", path.display());
+        }
+        let (again, _) = recording::scrub(&rec, TIME_BASE as f64, &made_up_computer(), mode).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(again, rec, "{}: scrubbing it again changed it", path.display());
         assert_eq!(again.to_text(), std::fs::read_to_string(&path).unwrap(), "{}: not as the recorder writes it", path.display());
         for l in rec.lines.iter().filter(|l| l.dir == Dir::Sent) {
@@ -169,15 +187,20 @@ fn every_committed_recording_is_scrubbed_and_says_where_it_came_from() {
     assert!(n >= 3, "the fake's three recordings");
 }
 
-/// The recorder against a live source (the fake agent-desk in-process, over
-/// a websocket with a token): it records the join and a push, the token is
-/// nowhere in what it writes, and what it writes replays to the same items.
+/// The recorder against a live source that is not the fake's command (the
+/// fake agent-desk in-process, over a websocket with a token): it records
+/// the join and a push, its text is replaced but the keep-list's fields, the
+/// token is nowhere in what it writes, and what it writes replays to as many
+/// items, in the same states. Keeping the text is refused.
 #[test]
 fn the_recorder_records_a_live_source_and_its_recording_replays() {
     let token = "Zq8XwP2mN5vB7cR1tY4uI0oLpK";
     let state = FakeState::desk(desk_items(), DeskActor::Person).with_token(token);
     let f = FakeFleet::serve("127.0.0.1:0", state.clone()).unwrap();
     let endpoint = Endpoint::Url { url: f.url(), token: Some(token.into()), bearer: false };
+    let refused = recording::record(&endpoint, "queue", Duration::from_millis(100), None, TextMode::Kept).err().expect("keep-text refused");
+    assert!(refused.contains("--keep-text"), "{refused}");
+    assert_eq!(state.joins(), 0, "refused before it connected");
     let pusher = std::thread::spawn({
         let state = state.clone();
         move || {
@@ -190,12 +213,17 @@ fn the_recorder_records_a_live_source_and_its_recording_replays() {
             state.push_item(filed_item(7));
         }
     });
-    let raw = recording::record(&endpoint, "queue", Duration::from_millis(1500), None).unwrap();
+    let raw = recording::record(&endpoint, "queue", Duration::from_millis(1500), None, TextMode::Replaced).unwrap();
     pusher.join().unwrap();
-    let (rec, _) = recording::finish(&raw, "queue", "the fake, in a test", "the test", &Known::none()).unwrap();
+    let (rec, n) = recording::finish(&raw, "queue", "the fake, in a test", "the test", &Known::none(), TextMode::Replaced).unwrap();
+    assert!(n.replaced > 0, "{n:?}");
     let text = rec.to_text();
     assert!(!text.contains(token), "the token is in the recording");
-    assert!(!text.contains("127.0.0.1:") || text.contains("127.0.0.1:0"), "a port stayed");
+    assert!(!text.contains("127.0.0.1"), "an address stayed");
+    let fake = state.model();
+    for i in fake.items.values() {
+        assert!(!text.contains(&i.title) && !text.contains(&i.item_id), "an item's title or id stayed: {}", i.item_id);
+    }
     assert_eq!(
         rec.lines.iter().map(|l| (l.dir, l.event().to_string())).collect::<Vec<_>>(),
         [(Dir::Sent, "phx_join".into()), (Dir::Got, "phx_reply".into()), (Dir::Got, "item".into())]
@@ -207,10 +235,60 @@ fn the_recorder_records_a_live_source_and_its_recording_replays() {
     let (c, rec) = replay(&path, "desk");
     let m = c.model();
     check_all_records_arrived(&m, &rec);
-    let want: BTreeSet<String> = state.model().items.keys().cloned().collect();
-    assert_eq!(m.items.keys().cloned().collect::<BTreeSet<_>>(), want);
+    let states = |m: &Model| m.items.values().map(|i| (i.state.clone(), i.urgency.clone(), i.actions.clone())).collect::<Vec<_>>();
+    let (mut got, mut want) = (states(&m), states(&fake));
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "as many items, in the same states, urgencies and actions");
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The keep-list is enough: each of the fake's recordings, scrubbed again
+/// with its text replaced (as a real source's would be), replays to as many
+/// records of each kind, in the same states and outcomes.
+#[test]
+fn a_recording_with_its_text_replaced_replays_to_the_same_shape() {
+    let dir = std::env::temp_dir().join(format!("bg-replay-replaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, name) in [("fleet-fake.rec", "portal"), ("desk-fake.rec", "desk"), ("deploys-fake.rec", "deploy")] {
+        let kept = load(&recordings().join(file));
+        let (mut replaced, _) = recording::scrub(&kept, TIME_BASE as f64, &Known::none(), TextMode::Replaced).unwrap();
+        replaced.set("text", TextMode::Replaced.header());
+        let text = replaced.to_text();
+        assert!(!text.contains("Drop the legacy invoices") && !text.contains("o11y-triage") && !text.contains("brand-builder"), "{file}: text stayed");
+        let path = dir.join(file);
+        std::fs::write(&path, &text).unwrap();
+        let (a, _) = replay(&recordings().join(file), name);
+        let (b, rec) = replay(&path, name);
+        let (ma, mb) = (a.model(), b.model());
+        check_all_records_arrived(&mb, &rec);
+        let shape = |m: &Model| {
+            let mut v: Vec<String> = m.runs.values().map(|r| format!("run {} {}", r.outcome, r.is_running())).collect();
+            v.extend(m.items.values().map(|i| format!("item {} {} {:?}", i.state, i.urgency, i.actions)));
+            v.extend(m.deployments.values().map(|d| format!("deployment {} {} {}", d.state, d.deployment_kind, d.steps.iter().filter(|s| s.state == "succeeded").count())));
+            v.extend(m.targets.values().map(|t| format!("target {:?} {}", t.environment, t.is_production())));
+            v.push(format!("{} agents, {} promotions, {} requests, {} history", m.agents.len(), m.promotions.len(), m.requests.len(), m.history.len()));
+            v.sort();
+            v
+        };
+        assert_eq!(shape(&mb), shape(&ma), "{file}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fake over the command transport is the one source whose text may be
+/// kept: its recording holds the fake's own titles.
+#[test]
+fn the_fake_over_the_command_transport_may_keep_its_text() {
+    let bin = env!("CARGO_BIN_EXE_bg-fake-source");
+    let endpoint = Endpoint::Command { argv: vec![bin.into(), "--desk".into(), "--stdio".into()] };
+    assert!(recording::is_the_fake(&endpoint));
+    let raw = recording::record(&endpoint, "queue", Duration::from_millis(1500), None, TextMode::Kept).unwrap();
+    let (rec, _) = recording::finish(&raw, "queue", "the fake, in a test", "the test", &Known::none(), TextMode::Kept).unwrap();
+    assert_eq!(rec.get("text"), Some(TextMode::Kept.header()));
+    let text = rec.to_text();
+    assert!(text.contains("Drop the legacy invoices table?"), "{text}");
 }
 
 // ---------------------------------------------------------------------------

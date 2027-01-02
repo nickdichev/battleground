@@ -9,7 +9,7 @@
 //! bg-fake-source --desk [--as-agent] [--play] [--listen …] [--token T] [--stdio]
 //! bg-fake-source --deploys [--play] [--listen …] [--token T]
 //! bg-fake-source --replay FILE            (a recording, on stdio: the command= transport)
-//! bg-fake-source --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]…
+//! bg-fake-source --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]… [--keep-text]
 //! ```
 //!
 //! `--replay FILE`: play a recorded session (`docs/testing.md`, "Source
@@ -22,8 +22,12 @@
 //! for `history`, record what it sends for `--for` seconds (20), scrub it,
 //! and write FILE. It sends no action and no read. `--from` says in the
 //! header what was recorded; `--name` adds a word to scrub (a person, a
-//! machine) beyond the user's and host's names. A recording the scrubber
-//! stops on is not written.
+//! machine) beyond the user's and host's names. Every text the source sent
+//! is replaced by a placeholder but the few fields the client needs as they
+//! are (`recording::KEEP`). `--keep-text` keeps the text, and only for a
+//! recording of the fake itself: a command source running `bg-fake-source`;
+//! for any other source it refuses before connecting. A recording the
+//! scrubber stops on is not written.
 //!
 //! `--deploys`: deploy-control's deploys instead (topic `deploys`, at
 //! `/deploy/socket/websocket`): the mockups' four targets, a staging
@@ -62,7 +66,7 @@ fn main() {
     let (mut listen, mut token, mut stdio, mut accept, mut read, mut play) = ("127.0.0.1:4000".to_string(), None, false, false, true, false);
     let (mut history, mut fleet, mut seed) = (true, false, 20261225u64);
     let (mut desk, mut as_agent, mut deploys) = (false, false, false);
-    let (mut replay, mut record, mut source, mut secs, mut from, mut names) = (None, None, None, 20u64, String::new(), Vec::new());
+    let (mut replay, mut record, mut source, mut secs, mut from, mut names, mut keep_text) = (None, None, None, 20u64, String::new(), Vec::new(), false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--listen" => listen = args.next().expect("--listen ADDR"),
@@ -83,9 +87,10 @@ fn main() {
             "--for" => secs = args.next().and_then(|s| s.parse().ok()).expect("--for SECS"),
             "--from" => from = args.next().expect("--from TEXT"),
             "--name" => names.push(args.next().expect("--name WORD")),
+            "--keep-text" => keep_text = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "bg-fake-source [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play] | --replay FILE | --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]..."
+                    "bg-fake-source [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play] | --replay FILE | --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]... [--keep-text]"
                 );
                 return;
             }
@@ -99,7 +104,8 @@ fn main() {
         return replay_file(&file);
     }
     if let Some(file) = record {
-        return record_file(&file, source.as_deref(), secs, &from, &names);
+        let text = if keep_text { recording::TextMode::Kept } else { recording::TextMode::Replaced };
+        return record_file(&file, source.as_deref(), secs, &from, &names, text);
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let mut state = if deploys {
@@ -171,7 +177,7 @@ fn replay_file(file: &str) {
 }
 
 /// `--record FILE --source NAME`: record, scrub, write.
-fn record_file(file: &str, source: Option<&str>, secs: u64, from: &str, names: &[String]) {
+fn record_file(file: &str, source: Option<&str>, secs: u64, from: &str, names: &[String], text: recording::TextMode) {
     let fail = |why: String| -> ! {
         eprintln!("bg-fake-source: {why}");
         std::process::exit(1);
@@ -183,19 +189,24 @@ fn record_file(file: &str, source: Option<&str>, secs: u64, from: &str, names: &
     };
     let endpoint = battleground_source::endpoint(entry);
     let topic = entry.topic().to_string();
-    eprintln!("bg-fake-source: recording {secs} s of source {name:?} (topic {topic}); it sends no action and no read");
-    let raw = recording::record(&endpoint, &topic, Duration::from_secs(secs), None).unwrap_or_else(|e| fail(format!("source {name:?}: {}", recording::clean(&e))));
+    let kept = text == recording::TextMode::Kept;
+    eprintln!(
+        "bg-fake-source: recording {secs} s of source {name:?} (topic {topic}); it sends no action and no read; text {}",
+        if kept { "kept (the fake only)" } else { "replaced but the keep-list's fields" }
+    );
+    let raw = recording::record(&endpoint, &topic, Duration::from_secs(secs), None, text).unwrap_or_else(|e| fail(format!("source {name:?}: {}", recording::clean(&e))));
     let from = if from.is_empty() { format!("source {name:?}") } else { from.to_string() };
-    let made_by = format!("bg-fake-source --record --for {secs}");
-    let (rec, n) = recording::finish(&raw, &topic, &from, &made_by, &Known::of_this_computer(names))
-        .unwrap_or_else(|e| fail(format!("the recording was not written: {e}. The scrubber stops on a field or text that may hold a secret, and on the source's own token; the error says where and which rule, never the value (docs/testing.md)")));
+    let made_by = format!("bg-fake-source --record --for {secs}{}", if kept { " --keep-text" } else { "" });
+    let (rec, n) = recording::finish(&raw, &topic, &from, &made_by, &Known::of_this_computer(names), text)
+        .unwrap_or_else(|e| fail(format!("the recording was not written: {e}. The scrubber stops on a kept field or text that may hold a secret, and on the source's own token; the error says where and which rule, never the value (docs/testing.md)")));
     if let Err(e) = std::fs::write(file, rec.to_text()) {
         fail(format!("{file}: {e}"));
     }
     let got = rec.lines.iter().filter(|l| l.dir == recording::Dir::Got).count();
     eprintln!(
-        "bg-fake-source: wrote {file}: {} frames ({got} from the source); scrubbed {} secret fields, {} people, {} machines, {} times, {} texts. Read it before committing it.",
+        "bg-fake-source: wrote {file}: {} frames ({got} from the source); {} values, keys and events replaced, {} secret fields, {} people, {} machines, {} times, {} texts scrubbed. Read it before committing it.",
         rec.lines.len(),
+        n.replaced,
         n.redacted,
         n.persons,
         n.hosts,
