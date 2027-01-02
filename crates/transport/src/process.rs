@@ -589,7 +589,7 @@ mod tests {
         let before = watchdogs();
         let e = spawn(&env, &target, launch).err().expect("an error");
         assert!(matches!(e, Error::NotFound { .. }), "{e}");
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + battleground_testkit::budget(Duration::from_secs(2));
         while watchdogs().len() > before.len() {
             assert!(Instant::now() < until, "a watchdog stayed");
             std::thread::sleep(Duration::from_millis(20));
@@ -683,13 +683,13 @@ mod tests {
             assert!(alive(pgid), "{shell}: the group died early");
             // Our end of the pipe goes, as when we die.
             drop(dog.stdin.take());
-            let until = Instant::now() + Duration::from_secs(5);
+            let until = Instant::now() + battleground_testkit::budget(Duration::from_secs(5));
             while group.try_wait().unwrap().is_none() {
                 assert!(Instant::now() < until, "{shell}: the watchdog didn't kill the group");
                 std::thread::sleep(Duration::from_millis(20));
             }
             // And the rest of the group (the `sleep 300`).
-            let until = Instant::now() + Duration::from_secs(2);
+            let until = Instant::now() + battleground_testkit::budget(Duration::from_secs(2));
             // SAFETY: signal 0 only checks the group exists.
             while unsafe { libc::kill(-pgid, 0) } == 0 {
                 assert!(Instant::now() < until, "{shell}: something in the group survived");

@@ -3,9 +3,10 @@
 //! carries JSON-RPC; `terminal.attach` and `events.subscribe` open others.
 //!
 //! `fuzz/fuzz_targets/hc_frame.rs` includes this file by `#[path]`, outside the
-//! crate: keep it free of `crate::` and `super::` paths and of any import but
-//! `std` and `futures_lite`, or that target stops building (nothing in the
-//! workspace builds `fuzz/`).
+//! crate: outside its `#[cfg(test)]` module (which the fuzz build does not
+//! compile), keep it free of `crate::` and `super::` paths and of any import
+//! but `std` and `futures_lite`, or that target stops building (nothing in
+//! the workspace builds `fuzz/`).
 
 use futures_lite::io::{AsyncRead, AsyncReadExt as _};
 

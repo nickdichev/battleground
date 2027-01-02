@@ -166,9 +166,14 @@ the dev shell:
 
 ```sh
 just lint     # cargo fmt --all --check, and both clippy runs with -D warnings (below)
-just test     # BG_REQUIRE_HC=1 cargo test --workspace: about 4 minutes, see testing.md
+just test     # cargo nextest run --workspace, then the doctests, BG_REQUIRE_HC=1: about 1 minute, see testing.md
 just check    # nix flake check -L: this computer's flake checks, in Nix builds
 ```
+
+`just slow` runs the slow set (tests ignored as `slow: …`, in a `slow`
+module), and `just bench` the benchmarks; both are in
+[testing.md](testing.md#speed). Run `just slow` too when a change touches
+what a slow test covers (a slow or frozen machine, scale).
 
 `just lint` and `just test` run cargo directly, for a fast loop. `just lint`
 is:

@@ -53,7 +53,7 @@ cargo build -p battleground-cli'
 | Lint | `just lint`: `cargo fmt --all --check` (must pass; `cargo fmt --all` fixes it), `cargo clippy --workspace --all-targets -- -D warnings`, then `cargo clippy -p battleground --features screenshot -- -D warnings` |
 | Unit tests only (seconds, no core) | `cargo test --workspace --lib --bins` |
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli` (build `bg-fake-source` first: see [docs/testing.md](docs/testing.md)), and `-p battleground` for the app) |
-| Test everything | `just test` (`BG_REQUIRE_HC=1 cargo test --workspace`, about 4 minutes) |
+| Test everything | `just test` (`cargo nextest run --workspace` with `BG_REQUIRE_HC=1`, then the doctests; about 1 minute. Without nextest in the shell, `cargo test`, about 4). The slow set: `just slow` (about 1 minute). Benchmarks: `just bench` |
 | The flake checks | `just check` (`nix flake check -L`: this computer's checks in Nix builds, the app's too on a Mac; about 2 minutes after a code change, 16 from cold). Unit tests only: the herdr-core tests cannot run in a Nix build |
 | Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are in `src/canvas/scenes/`, one file per family, dispatched by `scene_step` |
 
