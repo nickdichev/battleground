@@ -61,7 +61,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/config` unit | 17 | 0.1 s | |
 | `crates/harness` unit | 22 | 0.0 s | |
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
-| `crates/hcclient` unit | 32 (2 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
+| `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
 | `crates/source` unit | 25 | 0.0 s | |
@@ -70,7 +70,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/state/tests/local.rs` | 17 | 15.7 s | hc |
 | `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
 | `crates/state/tests/frozen.rs` | 4 | 41.7 s | hc, three cores |
-| `crates/state/tests/faults.rs` (5.10) | 12 + 1 ignored (scan bug 26) | 24 s | hc; hcclient's `failpoints` feature (its dev-dependency) |
+| `crates/state/tests/faults.rs` (5.10) | 13 + 3 ignored (scan bugs 26, 28, 30) | 36 s (the leak check's own test waits out its 10 s) | hc; hcclient's `failpoints` feature (its dev-dependency) |
 | `crates/state/tests/scale.rs` (5.10) | 1 + 2 ignored (slow: 50, 200 terminals) | 0.7 s (the slow two about 10 s) | hc; ptys |
 | `crates/transport` unit, `tests/connect.rs` | 9, 10 | 3.4 s, 2.5 s | `/bin/sh`; hc for 1 |
 
@@ -193,6 +193,7 @@ for N = 200:
 | Start 200 terminals | 1.9 s | 2.6 s | 13 s |
 | List (hc) | 16 ms | 16 ms | 0.5 s |
 | List (`State::once` + `refresh`) | 62 ms | 38 ms | 0.9 s |
+| The app sees them all | 47 µs (at load 10) | | 4 s |
 | Label 200 | 1.1-1.9 s | 1.1 s | 10.5 s |
 | Every label on the event stream | 1-3 ms | 3 ms | 3 s |
 | Place 200 nodes (200 writes to one document) | 1.7-2.1 s | 3.3 s | 12.5 s |
@@ -204,16 +205,31 @@ for N = 200:
 
 herdr-core holds about 1.1 MB per terminal (23 MB at 10, 68 MB at 50). The
 time budgets are about seven times the numbers at load 5, with floors of
-half a second to two seconds per step, and load 33 passes. Only four steps
-have a budget tight enough to catch a tenfold slowdown, and only at 200:
-start, label, place and the burst (measured 1.5 s, 1.0 s, 1.5 s and 0.2 s
-against 13 s, 10.5 s, 12.5 s and 2 s). The others (both lists, the canvas
-read, attach, the event stream) sit 30 to 2,500 times under their budgets at
-every size, so a tenfold slowdown passes them; they catch a hang or a
-blow-up. Label and place at 50 are the same (0.26 s against 3 s). At 10 the
-floors dominate everything: the default run catches a hang or a blow-up, not
-a slope. The floors stay because a tighter budget would flake at load 33. Memory does not swell with
-load; its budgets are about twice what was measured.
+half a second to two seconds per step, and load 33 passes. A run at load 10
+(on 2027-01-01, while `just check` built) measured, at 200: start 1.5 s,
+label 0.82 s, place 1.6 s, the burst 0.22 s.
+
+What a tenfold slowdown does, from these numbers:
+
+- **Caught at 200:** start (1.5-1.9 s; ten times is 15-19 s, against 13 s),
+  place (1.6-2.1 s against 12.5 s) and the burst (0.22-0.33 s against 2 s,
+  only just at 0.22 s).
+- **Label at 200 only sometimes:** its budget is 10.5 s, so a tenfold
+  slowdown fails only while the step takes over 1.05 s. It measured 1.1-1.9
+  s at load 5 but 0.82 s at load 10, where ten times over (8.2 s) passes.
+- **Passed at 200:** both lists, the app seeing them all, every label on
+  the event stream, the canvas read and attach. At load 5 they sit 14 times
+  (the `State::once` list) to 3,000 times (the event stream) under their
+  budgets, and the app sees them all in microseconds (it has them before
+  the step starts). They catch a hang or a blow-up.
+- **Passed at 50:** label 0.20-0.26 s against 3 s, place 0.31 s against 3.5
+  s, the burst 0.10 s against 1.1 s, and the rest. Start (0.40 s against 4
+  s) is on the edge: ten times over is its budget.
+- **At 10** the floors dominate everything: the default run catches a hang
+  or a blow-up, not a slope.
+
+The floors stay because a tighter budget would flake at load 33. Memory does
+not swell with load; its budgets are about twice what was measured.
 
 **`BG_TEST_BUDGET`** (`testkit::BUDGET_VAR`): a number, default 1, that
 multiplies every time and memory budget of these tests (`testkit::budget`,
@@ -231,6 +247,10 @@ on the real thing (it kills or stops the `hc connect` child's process group,
 closes the pipe to it, drops a request or a reply, or sends a stale version)
 and the rest (the error, the reconnect, the engine's retry) is the shipped
 code.
+`Client::hold_next_install` is the one point that is not a fault: the
+client's next reconnect stops after its new child's hello and before it
+becomes the live connection, until the returned `Held` is released, so a
+test can put a close in that gap every time (scan bug 30).
 
 They exist only with hcclient's **`failpoints` cargo feature** (it turns on
 transport's of the same name, for `Handle::kill_for_test` and
@@ -267,12 +287,24 @@ nothing is left once the test's values drop, also when it panics:
 - no socket file and no temp dir.
 
 The fault tests take turns (a lock in the file), since "no child of this
-process" only means something while no other test starts children.
+process" only means something while no other test starts children. The
+check drops the clients first and looks for their children while the core
+still runs (a live `hc connect` child exits with its core, so a leaked
+client would not show after it), then stops the core and looks for the
+rest. `a_leaked_client_is_seen_by_the_leak_check` leaks a client on purpose
+and checks that the check reports its child.
 `a_failing_fault_test_leaves_nothing_behind` fails on purpose, with a
-frozen child and a write out, and checks the same. Deleting a region
-(`set_at`, which resolves an unknown outcome by reading the version) has its
-own test. One test is `#[ignore]`d for scan bug 26 (running `bgr card add`
-again after a 75 makes a second card).
+frozen child and a write out, and checks the same; its line is down, so the
+client can't dial again while the test drops it (that would meet scan bug
+30, and the test failed about one run in twenty before it did this).
+Deleting a region (`set_at`, which resolves an unknown outcome by reading
+the version) has its own test. Three tests are `#[ignore]`d for bugs they
+found: scan bug 26 (running `bgr card add` again after a 75 makes a second
+card), 28 (a read that fails while a write's outcome is unknown is exit 1,
+not 75) and 30 (a client dropped while it dials again keeps its new `hc
+connect` child until the core stops; the test stops the reconnect in that
+gap with `Client::hold_next_install`, a failpoints-only hold, so it fails
+every time).
 
 Not here: a remote machine's line lost during a write (`LineLost`). The
 engine treats it as it treats `ConnectionLost` (both are
@@ -757,7 +789,7 @@ Two "tests" are helpers that re-run the test binary as a child
 (`helper_client` in `connect.rs`, `helper` in `osc7577_hc.rs`); they return
 at once on their own.
 
-hcclient's failure points (`Client::arm`, the non-default `failpoints`
+hcclient's failure points (`Client::arm` and `Client::hold_next_install`, the non-default `failpoints`
 feature) make a call meet a fault; see [Faults](#faults-faultsrs).
 
 `BGR_TEST_HOLD=FILE` makes a debug-build `bgr` pause before a write, or

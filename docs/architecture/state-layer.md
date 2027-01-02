@@ -229,9 +229,9 @@ token, so running a command again after a 75 can apply it twice (scan bug
 
 The connection's failures on a write have a failure point and a test
 (`crates/state/tests/faults.rs`): the `hc connect` child dying or freezing,
-its pipe closed, a request or reply lost, a stale version. These have none:
-the gate refusing at the start, a read that fails (scan bug 28 is one, an
-`#[ignore]`d test), a write refused after an unknown one, a permanent
+its pipe closed, a request or reply lost, a stale version. A read that fails
+has a point (`doc.get`) but only an `#[ignore]`d test (scan bug 28). These
+have none: the gate refusing at the start, a write refused after an unknown one, a permanent
 refusal, `set_at`'s plain conflict and a remote machine's `LineLost`. The points are
 hcclient's `fail` module, compiled only with its `failpoints` feature, which
 no shipped build turns on ([testing.md](../testing.md#scale-and-fault-tests)).
