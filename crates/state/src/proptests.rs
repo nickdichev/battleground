@@ -195,6 +195,76 @@ fn check_entry(e: &Entry) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Sizes from just under each document limit to well over it, so the
+/// truncation runs (the generators above make four entries at most).
+fn around(max: usize) -> impl Strategy<Value = usize> {
+    prop_oneof![Just(max - 2), Just(max - 1), Just(max), Just(max + 1), Just(max + 20)]
+}
+
+proptest! {
+    // Big documents: a few cases each keep this fast.
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// More nodes than `MAX_NODES`: the first `MAX_NODES` in key order are
+    /// read and the rest are counted as ignored.
+    #[test]
+    fn nodes_stop_at_the_limit(count in around(doc::MAX_NODES)) {
+        let nodes: Map<String, Value> = (0..count).map(|i| (format!("t/a/t{i:05}"), json!({"placed": i}))).collect();
+        let r = RegionData::parse(&json!({"nodes": nodes}));
+        prop_assert_eq!(r.nodes.len(), count.min(doc::MAX_NODES));
+        prop_assert_eq!(r.ignored, count.saturating_sub(doc::MAX_NODES));
+        prop_assert!(r.nodes.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn cards_stop_at_the_limit(count in around(doc::MAX_CARDS)) {
+        let cards: Map<String, Value> = (1..=count).map(|i| (i.to_string(), json!({"text": "x"}))).collect();
+        prop_assert_eq!(doc::cards(&json!({"cards": cards})).len(), count.min(doc::MAX_CARDS));
+    }
+
+    /// Past `MAX_MAIL` the newest messages are the ones kept, oldest first.
+    #[test]
+    fn mail_keeps_the_newest_at_the_limit(count in around(doc::MAX_MAIL)) {
+        let mail: Map<String, Value> = (1..=count).map(|i| (i.to_string(), json!({"id": i.to_string(), "body": "hi"}))).collect();
+        let got = doc::mail(&json!({"mail": mail}));
+        prop_assert_eq!(got.len(), count.min(doc::MAX_MAIL));
+        prop_assert_eq!(got.last().map(|m| m.n), Some(count as u64));
+        prop_assert_eq!(got.first().map(|m| m.n), Some((count - got.len() + 1) as u64));
+        prop_assert!(got.windows(2).all(|w| w[0].n + 1 == w[1].n));
+    }
+
+    /// `bg-regions` keeps the oldest `MAX_REGIONS` valid ids.
+    #[test]
+    fn the_region_index_stops_at_the_limit(count in around(doc::MAX_REGIONS), junk in 0usize..5) {
+        let mut regions: Map<String, Value> = (0..count).map(|i| (format!("{i:08}"), json!({"ms": i}))).collect();
+        for j in 0..junk {
+            regions.insert(format!("BAD{j}"), json!({"ms": 0}));
+        }
+        let got = doc::index_entries(&json!({"regions": regions}));
+        prop_assert_eq!(got.len(), count.min(doc::MAX_REGIONS));
+        prop_assert!(got.iter().all(|(id, _)| valid_region_id(id)));
+        prop_assert!(got.windows(2).all(|w| w[0].1 <= w[1].1), "oldest first");
+        prop_assert_eq!(got.last().map(|g| g.1), Some((got.len() - 1) as u64));
+    }
+
+    /// A label or a filter of any length, across the bound: cut to the
+    /// limit, in characters (never in the middle of one), and kept whole
+    /// when it fits.
+    #[test]
+    fn labels_and_filters_are_cut_at_their_limits(
+        label in prop_oneof![proptest::collection::vec(proptest::char::any(), 0..300), proptest::collection::vec(Just('é'), doc::MAX_LABEL - 1..doc::MAX_LABEL + 3)],
+        filter in proptest::collection::vec(proptest::char::any(), doc::MAX_FILTER - 2..doc::MAX_FILTER + 40),
+    ) {
+        let (label, filter): (String, String) = (label.into_iter().collect(), filter.into_iter().collect());
+        let e = Entry::parse(&json!({"placed": 1, "label": label, "filter": filter})).unwrap();
+        let (l, f) = (e.label.unwrap(), e.filter.unwrap());
+        prop_assert_eq!(l.chars().count(), label.chars().count().min(doc::MAX_LABEL));
+        prop_assert!(label.starts_with(&l));
+        prop_assert_eq!(f.chars().count(), filter.chars().count().min(doc::MAX_FILTER));
+        prop_assert!(filter.starts_with(&f));
+    }
+}
+
 // ----- keys, ids, labels -----
 
 proptest! {
