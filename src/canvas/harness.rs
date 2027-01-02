@@ -106,7 +106,7 @@ impl Scene {
         self
     }
 
-    /// A source's entry in the documents (a widget, an agent placed on its own).
+    /// A source's entry in the documents (a widget, a thing placed on its own).
     pub fn entry(mut self, e: Entry) -> Self {
         self.entries.push(e);
         self
@@ -1147,8 +1147,8 @@ impl Harness<'_> {
 }
 
 /// A source's entry in a [`Scene`]'s documents (`s/<source>/<path>`): a
-/// widget (`fleet`, `widget/<id>`, with its frame and filter) or an agent
-/// placed on its own (`agent/<name>`).
+/// widget (`fleet`, `widget/<id>`, with its frame and filter) or a thing
+/// placed on its own (`agent/<name>`, `item/<id>`, `target/<name>`).
 #[derive(Clone, Debug)]
 pub struct Entry {
     source: String,
@@ -1173,7 +1173,8 @@ impl Entry {
         self
     }
 
-    /// Where it is, in world units (a widget's corner; an agent's middle).
+    /// Where it is, in world units (a widget's or a card's corner; an
+    /// agent's middle).
     pub fn at(mut self, x: f64, y: f64) -> Self {
         self.at = (x, y);
         self

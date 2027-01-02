@@ -3,7 +3,11 @@
 //! the widget's corner. What is written (`Unsent::Layout` with `ItemAt` or
 //! `ItemsCleared`), what a rebuild from the documents draws, the group
 //! rule, arranging, several drops saved together, a refused pin write,
-//! and the two menu rows.
+//! and the two menu rows. And what a drop outside the frame does: an
+//! agent, a decision or a deploy target is placed on its own
+//! (`Unsent::Place`; its widgets leave it out, also after a rebuild) and
+//! dropped back on its widget rejoins it (`Unsent::Unplace`); a
+//! deployment goes back beside its target.
 
 use std::sync::Arc;
 
@@ -320,17 +324,6 @@ fn back_to_its_slot_and_drops_outside_the_frame(cx: &mut TestAppContext) {
     assert!(near((r.0, r.1), first_slot), "back in the first slot: {r:?} {first_slot:?}");
     assert!(h.status().contains("back in its slot"), "{}", h.status());
 
-    // A decision dragged out of its frame (its middle into the gap between
-    // the two widgets): back to its slot, nothing written, and the status
-    // line says why.
-    let pr = rect_of(&mut h, pid);
-    drag_by(&mut h, pid, false, 575. - middle(pr).0, 0.);
-    assert_eq!(layout_writes(&mut h), vec![]);
-    h.draw();
-    let r = rect_of(&mut h, pid);
-    assert!(near((r.0, r.1), first_slot), "back in its slot: {r:?}");
-    assert!(h.status().contains("only agents can be placed outside"), "{}", h.status());
-
     // An agent dragged out: placed on its own, as before.
     let (agent, a_id, ar) = items(&mut h, "portal", "agent/").into_iter().next().expect("an agent");
     let to = (575., middle(ar).1);
@@ -431,4 +424,155 @@ fn a_refused_pin_write_puts_the_item_back_in_its_slot(cx: &mut TestAppContext) {
     assert!(!menu_rows(&mut h, d_id).contains(&"Back to its slot".to_string()), "not shown as pinned");
     let (wid, _) = frame(&mut h, "desk");
     assert!(!menu_rows(&mut h, wid).contains(&"Reset layout".to_string()), "nothing to reset");
+}
+
+/// The node of `source`'s `path` placed on its own (not in a widget):
+/// its id, rect and title.
+fn loose(h: &mut Harness, source: &str, path: &str) -> Option<(usize, Rect, String)> {
+    h.read(|v| {
+        v.nodes
+            .iter()
+            .filter(|n| n.in_widget.is_none() && v.source_node_of(n).is_some_and(|a| a.source == source && a.path == path))
+            .map(|n| (n.id, (n.pos.x, n.pos.y, n.size.width, n.size.height), n.title.clone()))
+            .next()
+    })
+}
+
+/// How many things `source`'s widget shows.
+fn count(h: &mut Harness, source: &str) -> usize {
+    h.read(|v| v.fleet.widgets.iter().find(|w| w.addr.source == source).map(|w| w.count)).expect("the widget")
+}
+
+fn title_of(h: &mut Harness, id: usize) -> String {
+    h.read(|v| v.node_index(id).map(|i| v.nodes[i].title.clone())).expect("the node")
+}
+
+/// Drag node `id` (by a point of its header) so its middle lands at `to`.
+fn drag_middle_to(h: &mut Harness, id: usize, to: (f32, f32)) {
+    let r = rect_of(h, id);
+    drag_by(h, id, false, to.0 - middle(r).0, to.1 - middle(r).1);
+}
+
+/// A point between `left`'s widget and `right`'s, on no widget, level
+/// with `y`.
+fn gap_between(h: &mut Harness, left: &str, right: &str, y: f32) -> (f32, f32) {
+    let (_, l) = frame(h, left);
+    let (_, r) = frame(h, right);
+    assert!(r.0 - (l.0 + l.2) > 60., "a gap between the widgets: {l:?} {r:?}");
+    ((l.0 + l.2 + r.0) / 2., y)
+}
+
+/// Step 4 of `docs/plans/widget-containers.md`, for a decision (`item/`)
+/// or a deploy target (`target/`) of `source`, whose widget stands right
+/// of `left`'s: dragged out of its widget it is placed on its own (its
+/// own entry, at its corner), its widget leaves it out, and it stays so
+/// when the canvas is opened again from the documents; dropped back on
+/// its widget, its entry is removed and it is back in the flow.
+fn out_and_back(cx: &mut TestAppContext, left: &str, source: &str, kind: &str) {
+    let both = [left, source];
+    let (path, at, title, size, shown) = {
+        let mut h = open(cx, &both, &[]);
+        let shown = count(&mut h, source);
+        let (path, id, r) = items(&mut h, source, kind).into_iter().next().unwrap_or_else(|| panic!("a {kind} in {source}"));
+        let title = title_of(&mut h, id);
+        let to = gap_between(&mut h, left, source, middle(r).1);
+        drag_middle_to(&mut h, id, to);
+        let sent = h.take_unsent();
+        let me = NodeRef::source(source, path.as_str());
+        let [Unsent::Place { node, at, .. }] = &sent[..] else { panic!("one write, its place: {sent:?}") };
+        assert_eq!(node, &me);
+        let now = rect_of(&mut h, id);
+        assert!(near((now.0, now.1), to_f32(*at)), "its entry is its corner: {at:?}, drawn at {now:?}");
+        assert!(near(middle(now), to), "it stays where it was dropped: {now:?}");
+        assert!(h.status().contains("placed on its own"), "{}", h.status());
+        let (lid, _, ltitle) = loose(&mut h, source, &path).expect("a node of its own");
+        assert_eq!((lid, ltitle.as_str()), (id, title.as_str()), "the same node, with its title");
+        assert!(items(&mut h, source, &path).is_empty(), "its widget leaves it out");
+        assert_eq!(count(&mut h, source), shown - 1, "and does not count it");
+
+        // The core's answer: the documents hold its entry. Nothing moves.
+        h.put_entry(entry(source, &path).at(at.0, at.1));
+        assert!(near((rect_of(&mut h, id).0, rect_of(&mut h, id).1), to_f32(*at)), "still where it was dropped");
+        assert!(items(&mut h, source, &path).is_empty(), "still out of its widget");
+        (path, *at, title, (now.2, now.3), shown)
+    };
+
+    // Opened again from documents holding that entry (a restart).
+    let mut h = Harness::new(cx, scene(&both, &[]).entry(entry(source, &path).at(at.0, at.1)));
+    h.fit_all();
+    h.take_unsent();
+    let (id, r, t) = loose(&mut h, source, &path).expect("drawn on its own after a rebuild");
+    assert!(near((r.0, r.1), to_f32(at)), "where its entry says: {r:?} vs {at:?}");
+    assert_eq!(((r.2, r.3), t.as_str()), (size, title.as_str()), "its size and title, as in its widget");
+    assert!(items(&mut h, source, &path).is_empty(), "its widget leaves it out");
+    assert_eq!(count(&mut h, source), shown - 1);
+
+    // Dropped back on its widget: its entry removed, back in the flow.
+    let (_, f) = frame(&mut h, source);
+    drag_middle_to(&mut h, id, (f.0 + f.2 / 2., f.1 + f.3 / 2.));
+    let sent = h.take_unsent();
+    let me = NodeRef::source(source, path.as_str());
+    assert!(matches!(&sent[..], [Unsent::Unplace { node, .. }] if *node == me), "one write, its entry removed: {sent:?}");
+    assert!(loose(&mut h, source, &path).is_none(), "no node of its own");
+    assert_eq!(items(&mut h, source, &path).len(), 1, "back in its widget");
+    assert_eq!(count(&mut h, source), shown);
+    assert!(h.status().contains("back in the"), "{}", h.status());
+    // The core's answer: the entry is gone. It stays in the widget.
+    h.documents(|c| c.regions.iter_mut().for_each(|g| g.nodes.retain(|n| n.r != me)));
+    assert_eq!(items(&mut h, source, &path).len(), 1, "still in its widget");
+    assert!(loose(&mut h, source, &path).is_none());
+}
+
+fn to_f32(p: (f64, f64)) -> (f32, f32) {
+    (p.0 as f32, p.1 as f32)
+}
+
+#[gpui::test]
+fn a_decision_dragged_out_is_placed_on_its_own_and_dropped_back_rejoins_its_widget(cx: &mut TestAppContext) {
+    out_and_back(cx, "portal", "desk", "item/");
+}
+
+#[gpui::test]
+fn a_deploy_target_dragged_out_is_placed_on_its_own_and_dropped_back_rejoins_its_widget(cx: &mut TestAppContext) {
+    out_and_back(cx, "desk", "deploy", "target/");
+}
+
+#[gpui::test]
+fn a_decision_placed_on_its_own_leaves_its_slot_to_the_next(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["portal", "desk"], &[]);
+    let desk = items(&mut h, "desk", "item/");
+    let ((_, id, r), (next, next_id, _)) = (desk[0].clone(), desk[1].clone());
+    let to = gap_between(&mut h, "portal", "desk", middle(r).1);
+    drag_middle_to(&mut h, id, to);
+    h.take_unsent();
+    let now = rect_of(&mut h, next_id);
+    assert!(near((now.0, now.1), (r.0, r.1)), "{next} took its slot: {now:?} vs {r:?}");
+}
+
+#[gpui::test]
+fn a_pinned_decision_dragged_out_is_placed_and_its_pin_taken_out(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["portal", "desk"], &[("desk", "item/01JD8M3Q7Z", 700., 600.)]);
+    let (_, id, r) = items(&mut h, "desk", "item/01JD8M3Q7Z").into_iter().next().expect("the pinned decision");
+    let to = gap_between(&mut h, "portal", "desk", middle(r).1);
+    drag_middle_to(&mut h, id, to);
+    let sent = h.take_unsent();
+    assert!(placed(&sent, "desk", "item/01JD8M3Q7Z"), "placed on its own: {sent:?}");
+    let unpinned = sent.iter().any(|u| {
+        matches!(u, Unsent::Layout { node, changes, .. } if *node == NodeRef::source("desk", "fleet")
+            && changes == &vec![LayoutChange::ItemAt { path: "item/01JD8M3Q7Z".into(), at: None }])
+    });
+    assert!(unpinned, "its pin taken out: {sent:?}");
+}
+
+#[gpui::test]
+fn a_deployment_dragged_out_goes_back_beside_its_target(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["desk", "deploy"], &[]);
+    let (_, id, r) = items(&mut h, "deploy", "deployment/").into_iter().next().expect("a deployment in the fake deploys");
+    let to = gap_between(&mut h, "desk", "deploy", middle(r).1);
+    drag_middle_to(&mut h, id, to);
+    assert_eq!(h.take_unsent().len(), 0, "nothing written");
+    h.draw();
+    let now = rect_of(&mut h, id);
+    assert!(near((now.0, now.1), (r.0, r.1)), "back in its slot: {now:?} vs {r:?}");
+    assert!(h.status().contains("a deployment stays beside its target"), "{}", h.status());
 }

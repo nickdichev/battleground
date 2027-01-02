@@ -359,10 +359,10 @@ runs don't raise new attention while it is down.
 ## Widgets
 
 **Built** (2026-12-31; code in `src/canvas/widgets.rs` and `wfilter.rs`).
-This replaces "one block per source". Steps 1 to 3 of
+This replaces "one block per source". All four steps of
 [Widgets as containers](#widgets-as-containers), the proposal that makes
 a widget and its items move like the rest of the canvas, are built and
-described here; step 4 is not.
+described here.
 
 - **A widget is an entry** `s/<source>/widget/<id>` (8 of `[a-z0-9]`) in
   a region document on this computer's core. The older `s/<source>/fleet`
@@ -417,12 +417,27 @@ described here; step 4 is not.
   pin whose thing is not listed (filtered out, gone, the source down) is
   kept and not drawn. What a drop writes is one pure function,
   `widgets::drop_rule` (the table in
-  [What `fleet_save` does](#what-fleet_save-does)): an agent dragged out
-  of its frame is placed on its own, as before (and its pin, if any, taken
-  out); a decision or a deploy card dragged out goes back to its slot, and
-  the status line says so (until step 4); dropped on another widget of
-  its source, any item goes back. A click is not a drop. Runs are never
+  [What `fleet_save` does](#what-fleet_save-does)): dragged out of its
+  frame, an item is placed on its own (next bullet) or, a deployment, goes
+  back to its slot and the status line says so; dropped on another widget
+  of its source, any item goes back. A click is not a drop. Runs are never
   pinned or saved.
+- **An agent, a decision or a deploy target can be placed on its own**
+  (agents: 2026-12-31; decisions and deploy targets: 2027-01-02, step 4
+  of [Widgets as containers](#widgets-as-containers)). Dragged out of its
+  widget's frame (its middle on no widget of its source), it gets an
+  entry of its own, `s/<source>/<path>` in the region it lands in (the
+  workspace its middle is in), at its middle (an agent) or its corner (a
+  card), as `State::place` writes any entry; its pin in the widget it
+  left, if any, is taken out in the same drop. The widgets of its source
+  then leave it out: not drawn, not counted, and the rest close the gap
+  (a loose target's deployments stay in its row, as a pinned target's
+  do). It is drawn as it is in a widget (the same body, size, title and
+  colour, `look_of_loose_cards`), and kept when its source no longer
+  lists it (its body says it is gone). Dropped on any widget of its
+  source, its entry is removed and it is back in the flow. A deployment
+  is not placed on its own: it goes back beside its target
+  (`Why::Deployment`), as it is gone when it finishes.
 - **A group follows the same rule, node by node.** An item whose widget is
   selected too (or is in a selected workspace) rides with it: the
   selection's movers and an arrangement leave it out (`riding_items`).
@@ -437,10 +452,11 @@ described here; step 4 is not.
   that one (`ItemAt` with no place). ⌘K has both for the focused widget
   or item: "Reset focused widget's layout" and "Put focused item back in
   its widget slot".
-- **Sidebar WIDGETS** lists only the widgets (and loose agents) on the
-  canvas on screen, with how many things each one shows and how many need
-  you. Right-click a row, or use its ⋯, for the widget's menu. ⌘K → "Go to
-  widget" still searches every canvas.
+- **Sidebar WIDGETS** lists only the widgets (and loose agents, not
+  loose decisions or deploy targets) on the canvas on screen, with how
+  many things each one shows and how many need you. Right-click a row,
+  or use its ⋯, for the widget's menu. ⌘K → "Go to widget" still
+  searches every canvas.
 - **Verbs:** ⌘K → "Add widget to this canvas…" (a list: the source, then a filter), and
   ⌘K → "Filter focused widget". On the header's ⋯: Filter…, Add another
   here, Reset layout (with pins), Move to project, Remove widget. A source keeps at least one widget:
@@ -449,15 +465,16 @@ described here; step 4 is not.
 
 ## Widgets as containers
 
-**Proposed** (2027-01-01). **Built so far:** steps 1 to 3 of
-[the plan](../plans/widget-containers.md), all described in
-[Widgets](#widgets): step 1, the frame is the node; step 2, the `items`
-pins in the state crate (`Entry::items`, `LayoutChange::ItemAt` and
-`ItemsCleared`, `Layout::items`; see
+**Built** (proposed 2027-01-01; all four steps of
+[the plan](../plans/widget-containers.md) built by 2027-01-02), all
+described in [Widgets](#widgets): step 1, the frame is the node; step 2,
+the `items` pins in the state crate (`Entry::items`,
+`LayoutChange::ItemAt` and `ItemsCleared`, `Layout::items`; see
 [state-layer.md](../architecture/state-layer.md)); step 3, pins in the
-app (`drop_rule`, the flows, the group rule, the two menu verbs). **Not
-built:** step 4, decisions and deploy targets placed on their own outside
-a widget (decision 4). The owner's complaint: everything in a widget
+app (`drop_rule`, the flows, the group rule, the two menu verbs); step 4,
+decisions and deploy targets placed on their own outside a widget
+(decision 4). What follows is the proposal as it was, each part marked
+with the step that built it. The owner's complaint: everything in a widget
 feels outside the node, pane and terminal system. It can't be grabbed,
 lassoed or reorganized like the rest of the canvas.
 
@@ -495,13 +512,14 @@ lassoed or reorganized like the rest of the canvas.
    item somewhere else **inside the frame pins it there**, for every
    kind. The pin is an offset from the widget's corner (an agent: its
    centre, as its own entry already is).
-4. **Dropped outside the frame, an item is placed on its own**, as an
-   agent is today (`s/<source>/<path>` in the region it lands in), and
-   the widgets of its source stop showing it. Dropped back on a widget of
-   its source, that entry is removed. **Built for agents** (as before,
-   and a pinned agent's pin is taken out); step 4, not built, extends it
-   to decisions and deploy targets. Until then those go back to their
-   slot, and the status line says so (`Why::NotLooseYet`).
+4. **Built (agents before, step 3 for their pins, step 4 for decisions
+   and deploy targets).** **Dropped outside the frame, an item is placed
+   on its own**, as an agent was already (`s/<source>/<path>` in the
+   region it lands in), and the widgets of its source stop showing it.
+   Dropped back on a widget of its source, that entry is removed. A
+   pinned item's pin is taken out. A deployment is the exception: it
+   goes back beside its target (`Why::Deployment`), since it is shown
+   only while it runs.
 5. **Built (step 3).** **A group follows the same rule, node by node**, with one exception:
    an item whose widget is moving too is carried, not dropped.
    `selection_movers` (and an arrangement's targets) leave such items
@@ -542,7 +560,7 @@ its source:
 
 ### What `fleet_save` does
 
-**Built (step 3)** but for the row marked step 4. `widgets::drop_rule(what,
+**Built (steps 3 and 4).** `widgets::drop_rule(what,
 in_widget, landed, loose, widget_moving)` decides, with this table as its
 unit tests; `fleet_save` makes the one write it names. Where an item
 landed is its middle: inside its own widget's frame, on another widget of
@@ -553,8 +571,8 @@ widget of its source).
 |---|---|---|
 | A widget | anywhere | its entry's place (as before) |
 | An item in a widget | inside its frame | `ItemAt` on the widget's entry |
-| An agent in a widget | outside it | its own entry; `ItemAt(None)` on the widget's, if it was pinned |
-| A decision or deploy card in a widget | outside it | nothing: back to its slot, said on the status line (**step 4**: its own entry) |
+| An agent, a decision or a deploy target in a widget | outside it | its own entry; `ItemAt(None)` on the widget's, if it was pinned |
+| A deployment in a widget | outside it | nothing: back to its slot, said on the status line |
 | An item in a widget | on another widget of its source | nothing: back to its slot |
 | A loose item | on a widget of its source | its entry removed |
 | A loose item | elsewhere | its entry's place (as before) |
@@ -577,8 +595,11 @@ An item that did not move (a click) writes nothing.
    rebuilds from documents holding the pins, drags the widget, lassoes
    and arranges, and resets. The round trip through a real core is
    `crates/state/tests/local.rs`.
-4. **Loose decisions and deploy targets** (decision 4). Not built.
-   Separate, because the app must learn to draw them outside a widget.
+4. **Loose decisions and deploy targets** (decision 4): built. The app
+   draws them outside a widget, the desk and deploys flows leave a loose
+   one out, and `drop_rule` places them on their own instead of sending
+   them back. Proved by harness tests in `src/canvas/tests/pins.rs` (out,
+   opened again from the documents, back in), not a scene.
 
 ### Decided, and risks
 
@@ -599,7 +620,8 @@ built them so:
   items to the front with it.
 - **An arrangement that reaches past the frame** follows the drop rule
   for each item: one whose middle lands outside is placed on its own (an
-  agent) or goes back (the rest). The frame does not widen for pins.
+  agent, a decision, a deploy target) or goes back (a deployment). The
+  frame does not widen for pins.
 - **The smaller option, not taken:** items always flow and only step 1
   is done. It fixes the widget as a box but not "reorganize them".
 
@@ -651,6 +673,9 @@ nothing.
   onto its block removes its entry. The app writes source entries only into
   this computer's documents (a drop on another machine's workspace lands in
   the canvas on screen).
+  A decision or a deploy target is placed on its own the same way since
+  step 4 of [Widgets as containers](#widgets-as-containers), at its corner
+  (its size is fixed); see [Widgets](#widgets).
 - A source that is off (below) or not configured: its entries are kept
   and not drawn. A placed agent the source stops listing is drawn as
   `name · not listed` until moved back.

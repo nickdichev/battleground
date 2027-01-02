@@ -152,11 +152,11 @@ pub enum Unsent {
     Resume { addr: battleground_hcclient::Addr, go: bool },
     /// A counted `done` the user has now seen (`mark_seen`).
     Seen(battleground_hcclient::Addr),
-    /// A source's widget or agent placed on its own (`fleet_save`): its
-    /// entry, in `target`, at `at`.
+    /// A source's widget, or a thing placed on its own (`fleet_save`): its
+    /// entry, in `target`, at `at` (an agent's middle, else a corner).
     Place { node: battleground_state::NodeRef, target: battleground_state::RegionKey, at: (f64, f64) },
-    /// An agent dropped back into its fleet widget (`fleet_save`): its entry
-    /// in `from` goes.
+    /// A thing placed on its own dropped back on a widget of its source
+    /// (`fleet_save`): its entry in `from` goes.
     Unplace { node: battleground_state::NodeRef, from: battleground_state::RegionKey },
     /// A widget's entry written (`write_entry`): its frame and filter
     /// (`write_widget`), or its pins (`ItemAt`, `ItemsCleared`: `write_pins`,

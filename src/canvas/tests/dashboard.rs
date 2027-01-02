@@ -189,7 +189,7 @@ fn the_widgets_scene(cx: &mut TestAppContext) {
         v.nodes[i].pos = point(out.x - v.nodes[i].size.width / 2., out.y - v.nodes[i].size.height / 2.);
         v.save_layout(i);
     });
-    assert_eq!(h.status(), "o11y-triage placed on its own (drop it on a portal fleet widget to put it back)");
+    assert_eq!(h.status(), "o11y-triage placed on its own (drop it on a portal widget to put it back)");
     let placed = writes(&mut h);
     let [Unsent::Place { node: n, target, at: (x, y) }] = &placed[..] else { panic!("one place written: {placed:?}") };
     assert_eq!((n, target), (&NodeRef::source("portal", "agent/o11y-triage"), &region_key("Dashboard")));
