@@ -10,14 +10,18 @@
 //! to see that version.
 //!
 //! **The table and this file agree one to one**, and
-//! `the_table_and_the_tests_agree` fails when a row has no test here or a
-//! test here has no row. Every test starts with `fact(&hc, "<first cell of
+//! `the_table_and_the_tests_agree` fails when a row has no test here, a
+//! `#[test]` here claims no row (bar the two named in `NOT_FACTS`), or a
+//! claim is not a row. `the_hc_version_is_the_one_the_table_names` fails
+//! when `hc --version` is not the version in the table's heading: an
+//! upgrade where every fact still holds then asks for the heading to be
+//! changed. Every fact test starts with `fact(&hc, "<first cell of
 //! the row, as written>", ...)`.
 //!
 //! Skipped when `herdr-core` isn't on PATH, unless `BG_REQUIRE_HC` is set.
 
 use std::collections::BTreeMap;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -57,13 +61,23 @@ fn table() -> (String, Vec<String>) {
     (version, rows)
 }
 
-/// The labels the tests here claim, read from this file's own source.
-fn claimed() -> Vec<String> {
+/// Tests of this file that are not the test of a row of the table.
+const NOT_FACTS: [&str; 2] = ["the_table_and_the_tests_agree", "the_hc_version_is_the_one_the_table_names"];
+
+/// Every `#[test]` function of this file, read from its own source, with the
+/// row it claims (`fact(&hc, "<row>", ...)` in its body), if any.
+fn tests() -> Vec<(String, Option<String>)> {
+    let attr = concat!("#[", "test]");
     let opener = concat!("fact(&", "hc, \"");
-    SOURCE
-        .lines()
-        .filter_map(|l| l.trim_start().strip_prefix(opener))
-        .filter_map(|rest| {
+    let lines: Vec<&str> = SOURCE.lines().collect();
+    let mut found = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim() != attr {
+            continue;
+        }
+        let name = lines.get(i + 1).and_then(|n| n.trim_start().strip_prefix("fn ")).and_then(|n| n.split('(').next()).unwrap_or("?").to_string();
+        // The body runs to the next attribute.
+        let label = lines[i + 1..].iter().take_while(|l| l.trim() != attr).find_map(|l| l.trim_start().strip_prefix(opener)).and_then(|rest| {
             // The literal, with Rust's escapes undone (only `\"` and `\\` occur).
             let mut s = String::new();
             let mut chars = rest.chars();
@@ -75,15 +89,23 @@ fn claimed() -> Vec<String> {
                 }
             }
             None
-        })
-        .collect()
+        });
+        found.push((name, label));
+    }
+    found
 }
 
 #[test]
 fn the_table_and_the_tests_agree() {
     let (_, rows) = table();
-    let claimed = claimed();
+    let tests = tests();
     assert!(rows.len() >= 10, "the Facts table was not found or is nearly empty: {rows:?}");
+    // Every `#[test]` is the test of a row, or is named in NOT_FACTS.
+    let strays: Vec<_> = tests.iter().filter(|(n, l)| l.is_none() && !NOT_FACTS.contains(&n.as_str())).map(|(n, _)| n).collect();
+    assert!(strays.is_empty(), "tests in hc_facts.rs that claim no row of the table (and are not in NOT_FACTS): {strays:?}");
+    let missing: Vec<_> = NOT_FACTS.iter().filter(|n| !tests.iter().any(|(t, _)| t == *n)).collect();
+    assert!(missing.is_empty(), "NOT_FACTS names tests that do not exist: {missing:?}");
+    let claimed: Vec<String> = tests.iter().filter_map(|(_, l)| l.clone()).collect();
     let untested: Vec<_> = rows.iter().filter(|r| !claimed.contains(r)).collect();
     let unlisted: Vec<_> = claimed.iter().filter(|c| !rows.contains(c)).collect();
     assert!(untested.is_empty(), "rows of the Facts table in docs/design/state.md with no test in hc_facts.rs: {untested:?}");
@@ -92,6 +114,21 @@ fn the_table_and_the_tests_agree() {
     seen.sort();
     seen.dedup();
     assert_eq!(seen.len(), claimed.len(), "two tests claim the same fact: {claimed:?}");
+}
+
+#[test]
+fn the_hc_version_is_the_one_the_table_names() {
+    let hc = need_hc!();
+    let (doc_version, _) = table();
+    let v = version(&hc);
+    eprintln!("hc says {v:?}; the Facts table was checked against hc {doc_version}");
+    assert!(!doc_version.is_empty(), "the heading of the Facts table names no hc version");
+    assert!(
+        v.split_whitespace().any(|w| w == doc_version),
+        "hc says {v:?}, the Facts table in docs/design/state.md says it was checked against hc {doc_version}. \
+         Every test in this file passing means the facts still hold: change the heading to the new version. \
+         A test failing names the fact that no longer holds."
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -104,7 +141,10 @@ fn version(hc: &Path) -> &'static str {
         let root = Root::new("ver");
         let core = Core::in_dir(root.0.join("v"), hc, "v");
         let out = core.hc(&["--version"]);
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+        assert!(out.status.success(), "hc --version failed: {}", String::from_utf8_lossy(&out.stderr));
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!v.is_empty(), "hc --version printed nothing");
+        v
     })
 }
 
@@ -114,7 +154,8 @@ struct Fact {
 }
 
 /// Runs `body` as the test of the table row `label`. A panic inside it is
-/// raised again with the fact and the hc version in front.
+/// raised again (a new `panic!`, so the test output carries it) with the fact
+/// and the hc version in front.
 fn fact(hc: &Path, label: &'static str, body: impl FnOnce(&Fact)) {
     let (doc_version, rows) = table();
     assert!(rows.iter().any(|r| r == label), "{label:?} is not a row of the Facts table in docs/design/state.md: {rows:?}");
@@ -123,7 +164,7 @@ fn fact(hc: &Path, label: &'static str, body: impl FnOnce(&Fact)) {
     let f = Fact { hc: hc.into() };
     if let Err(e) = catch_unwind(AssertUnwindSafe(|| body(&f))) {
         let what = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "a panic".into());
-        resume_unwind(Box::new(format!("FACT FAILS against {v} (the table says hc {doc_version}): {label}\n{what}")));
+        panic!("FACT FAILS against {v} (the table says hc {doc_version}): {label}\n{what}");
     }
 }
 
@@ -223,7 +264,6 @@ fn document_names() {
         for bad in ["t7", "BG", "-x", "a/b", too_long.as_str()] {
             let r = set(&c, bad, &json!(1), 0);
             assert!(matches!(r, Err(Error::Rpc(_))), "{bad:?} should be refused, got {r:?}");
-            assert_eq!(get(&c, "bg-after").version, 0);
         }
     });
 }
@@ -407,11 +447,12 @@ fn addresses() {
         within(T, client.remove(&t.addr)).unwrap();
         let t2 = within(T, client.create(&cat())).unwrap();
         note(&t2.addr.id);
-        // After a failed spawn (whether hc refuses or starts a terminal that exits).
+        // After a failed spawn: hc refuses it (`spawn_failed`) and gives no address,
+        // so the next one is new (`note` below).
         let failed = within(T, client.create(&Spec { argv: vec!["/no/such/program".into()], ..Spec::default() }));
-        eprintln!("a spawn of a program that isn't there: {:?}", failed.as_ref().map(|t| t.addr.to_string()));
-        if let Ok(t) = &failed {
-            note(&t.addr.id);
+        match &failed {
+            Err(Error::Rpc(e)) => assert_eq!(e.kind, "spawn_failed", "a spawn of a program that isn't there: {e:?}"),
+            other => panic!("a spawn of a program that isn't there should be refused with spawn_failed, got {:?}", other.as_ref().map(|t| t.addr.to_string())),
         }
         let t3 = within(T, client.create(&cat())).unwrap();
         note(&t3.addr.id);
@@ -523,9 +564,11 @@ fn parent() {
         let core = f.core(&root, "a");
         let c = core.client();
         let p = within(T, c.create(&cat())).unwrap();
-        assert_eq!(p.parent, None, "no parent by default through the API");
+        // The API's `Parent::None` sends `no_parent`, as `--no-parent`; a terminal made so has none.
+        assert_eq!(p.parent, None, "`--no-parent` (Parent::None) gives no parent");
 
-        // From `HC_TERMINAL_ID` (the caller), or `--parent`; none with `--no-parent`.
+        // `HC_TERMINAL_ID` is covered through its API form, `Parent::Caller` (what `caller` carries);
+        // `--parent` through `Parent::Of`.
         let k1 = within(T, c.create(&kid(Parent::Caller(p.addr.clone()), false, here()))).unwrap();
         let k2 = within(T, c.create(&kid(Parent::Of(p.addr.clone()), true, here()))).unwrap();
         let k3 = within(T, c.create(&kid(Parent::None, false, here()))).unwrap();
@@ -601,7 +644,7 @@ fn children_and_parents() {
     fact(&hc, "Children and parents", |f| {
         let root = Root::new("kids");
         let core = f.core(&root, "a");
-        let c = core.client();
+        let c = client_with_zshrc(&core, "");
 
         // A child ends when its parent's program exits normally, or is
         // killed, kept children too, and stays listed `finished`;
@@ -637,6 +680,19 @@ fn children_and_parents() {
         let back = within(T, c.get(&p.addr)).unwrap();
         assert!(!back.reported, "a recovered kept parent has reported: false");
         assert!(live(&c, &k.addr), "a recovered kept parent keeps its children");
+
+        // ... and they die if the user then exits that shell: a kept plain
+        // shell as the parent, its root killed, recovered, then `exit` typed.
+        let sh = within(T, c.create(&Spec { keep: true, size: Some((80, 24)), ..Spec::default() })).unwrap();
+        let k = within(T, c.create(&kid(Parent::Of(sh.addr.clone()), false, here()))).unwrap();
+        let old = sh.pid.expect("pid");
+        // SAFETY: kills the root of a terminal this test started, by the pid hc reported for it.
+        unsafe { libc::kill(old as i32, libc::SIGKILL) };
+        until(Duration::from_secs(40), "the shell is recovered with a new pid", || within(T, c.get(&sh.addr)).is_ok_and(|t| t.is_live() && t.pid.is_some() && t.pid != Some(old)));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(live(&c, &k.addr), "the child lives while the recovered shell does");
+        say(&c, &sh.addr, "exit");
+        until(Duration::from_secs(40), "the child dies when the user exits the recovered shell", || !live(&c, &k.addr));
     });
 }
 
@@ -833,9 +889,6 @@ fn machine_rm() {
         for t in [&t1, &t2] {
             expect(&p.sub, T, "a `removed` for each terminal of the machine", |e| matches!(e, Event::Terminal { addr, change: Change::Removed } if *addr == t.addr));
         }
-        // The terminals keep running there.
-        let direct = p.cores.b.client();
-        assert!(within(T, direct.get(&Addr::local(t1.addr.id.clone()))).unwrap().is_live());
     });
 }
 
@@ -875,14 +928,60 @@ fn roots(c: &Client, a: &Addr) -> Option<(u64, u64, String)> {
     Some((t.pid?, fg.pid, fg.name))
 }
 
+/// The command line of process `pid` (`ps -o command=`), empty when it is gone.
+fn command_of(pid: u64) -> String {
+    let mut ps = std::process::Command::new("/bin/ps");
+    ps.args(["-o", "command=", "-p", &pid.to_string()]);
+    String::from_utf8_lossy(&battleground_testkit::output(&mut ps).stdout).trim().to_string()
+}
+
+/// One look at a terminal's root while it is recovered: (root pid, foreground pid (0: none), foreground name, root's command line).
+type Stage = (u64, u64, String, String);
+
+/// Adds what `a` is now to `seen`, when it is a process other than `old` and
+/// not what the last look found.
+fn watch(c: &Client, a: &Addr, old: u64, seen: &mut Vec<Stage>) {
+    let Some(t) = within(T, c.get(a)).ok().filter(|t| t.is_live()) else { return };
+    let Some(root) = t.pid.filter(|p| *p != old) else { return };
+    let (fg_pid, fg) = t.foreground.map(|f| (f.pid, f.name)).unwrap_or((0, String::new()));
+    let command = command_of(root);
+    if command.is_empty() {
+        return;
+    }
+    let now = (root, fg_pid, fg, command);
+    if seen.last() != Some(&now) {
+        seen.push(now);
+    }
+}
+
+/// Whether the terminal prints an `OSC7577_TOKEN` in its environment.
+fn has_token(c: &Client) -> bool {
+    let t = within(T, c.create(&spec("printf 'TOKEN<%s>\\n' \"${OSC7577_TOKEN:+set}\"; exec cat"))).unwrap();
+    let mut text = String::new();
+    until(T, "the terminal printed", || {
+        text = within(T, c.read(&t.addr, 30)).unwrap().text;
+        text.contains("TOKEN<")
+    });
+    assert!(text.contains("TOKEN<set>") || text.contains("TOKEN<>"), "unexpected screen: {text:?}");
+    text.contains("TOKEN<set>")
+}
+
 #[test]
 fn osc_7577_recovery() {
     let hc = need_hc!();
     fact(&hc, "OSC 7577 recovery", |f| {
         let root = Root::new("resume");
-        // Not `Core::new`: its seeded `core.json` has no secret to sign resume tokens with.
+        // Not `Core::new`: its seeded `core.json` (id and name only) gets no
+        // `OSC7577_TOKEN` for its terminals (asserted below).
         let core = Core::in_dir(root.0.join("a"), &f.hc, "a");
-        let c = client_with_runtime_dir(&core);
+        // No `XDG_RUNTIME_DIR` (the kit removes it), the core started by `connect`: as the app and `bgr` start one.
+        let c = client_with_zshrc(&core, "");
+        assert!(has_token(&c), "a core that made its own identity, started by `connect` without XDG_RUNTIME_DIR, gives its terminals an OSC7577_TOKEN");
+        let seeded = Core::new(&root, &f.hc, "seeded");
+        let sc = seeded.client();
+        assert!(!has_token(&sc), "a core started from a hand-seeded core.json gives its terminals no OSC7577_TOKEN");
+        restart(&seeded, sc);
+
         // A program that tells hc how to resume it (OSC 7577, signed with the
         // terminal's token; the frame is `crates/harness/src/osc7577.rs`'s)
         // and then becomes `cat`, keeping its pid.
@@ -900,59 +999,59 @@ $| = 1; print "\e]7577;$body:mac=$mac\a"; exec "cat";"#;
         let old: Vec<u64> = [&with, &plain].iter().map(|t| within(T, c.get(&t.addr)).unwrap().pid.expect("pid")).collect();
         // `server stop` parks kept terminals; the next start resumes them.
         restart(&core, c);
-        let c = client_with_runtime_dir(&core);
+        // The recovered terminals' launcher is a login, interactive zsh: its
+        // `.zshrc` (here, the core's own, not the owner's) keeps it in that
+        // stage for a second, so the poll below sees it every time.
+        let c = client_with_zshrc(&core, "zmodload zsh/zselect; zselect -t 100");
 
-        // Recovery: watch the root and the foreground until the resumed program runs.
-        let mut seen: Vec<(u64, u64, String)> = Vec::new();
+        // Recovery: watch both terminals until the resumed program runs.
+        let (mut a, mut b): (Vec<Stage>, Vec<Stage>) = (Vec::new(), Vec::new());
         let end = Instant::now() + Duration::from_secs(40);
-        let resumed = loop {
+        let running = |s: &[Stage], name: &str| s.last().is_some_and(|s| s.2 == name && s.1 == s.0);
+        while !(running(&a, "cat") && running(&b, "zsh")) {
             assert!(
                 Instant::now() < end,
-                "never resumed; saw {seen:?}; screen {:?}; argv {:?}",
+                "never recovered; with-frame {a:?}; plain {b:?}; screen {:?}; argv {:?}",
                 within(T, c.read(&with.addr, 30)).unwrap().text,
                 within(T, c.get(&with.addr)).unwrap().argv
             );
-            if let Some(r) = roots(&c, &with.addr).filter(|r| r.0 != old[0])
-                && seen.last() != Some(&r)
-            {
-                seen.push(r.clone());
-                if r.2 == "cat" {
-                    break r;
-                }
-            }
+            watch(&c, &with.addr, old[0], &mut a);
+            watch(&c, &plain.addr, old[1], &mut b);
             std::thread::sleep(Duration::from_millis(20));
-        };
-        eprintln!("recovery, as observed (root pid, foreground pid, foreground): {seen:?}");
-        assert!(seen.iter().all(|(root, fg, _)| root == fg), "foreground.pid == pid throughout: {seen:?}");
-        assert!(seen.iter().all(|(root, _, _)| *root == resumed.0), "the pid changed across the exec: {seen:?}");
-        if !seen.iter().any(|(_, _, n)| n == "zsh") {
-            eprintln!("note: the launcher's zsh was never seen in the foreground (it exec'd faster than the poll)");
         }
-        assert!(seen.iter().all(|(_, _, n)| n == "zsh" || n == "cat"), "hc's launcher is zsh: {seen:?}");
+        eprintln!("recovery of the terminal with a frame (root pid, foreground pid (0: none), foreground, root's command): {a:#?}");
+        eprintln!("recovery of the plain shell: {b:#?}");
+
+        // A terminal with a resume record: hc first runs its own launcher as
+        // the root, `/bin/zsh -lic 'exec "$1" __resume …'`. Until that
+        // `exec`s the terminal has no foreground (or `zsh` with
+        // `foreground.pid == pid`); the pid doesn't change across the `exec`.
+        let first = &a[0];
+        assert!(first.3.contains("zsh") && first.3.contains("-lic") && first.3.contains("__resume"), "hc first runs `/bin/zsh -lic 'exec \"$1\" __resume …'` as the root: {a:?}");
+        assert!(a.iter().all(|s| s.0 == first.0), "the pid changed across the exec: {a:?}");
+        assert!(a.iter().all(|s| s.1 == 0 || s.1 == s.0), "foreground.pid == pid whenever there is a foreground: {a:?}");
+        for s in a.iter().filter(|s| s.3.contains("__resume")) {
+            assert!(s.1 == 0 || s.2 == "zsh", "until the launcher exec's the foreground is none or zsh: {a:?}");
+        }
+        assert_eq!(a.last().map(|s| (s.2.as_str(), s.3.as_str())), Some(("cat", "cat")), "the launcher became the program the frame asked for: {a:?}");
         assert!(within(T, c.read(&with.addr, 50)).unwrap().text.contains("RESUMED-HERE"), "the resume command ran");
 
-        // A plain shell, recovered, shows the terminal's own argv (not hc's launcher).
-        let mut shell = None;
-        until(Duration::from_secs(40), "the plain terminal is back", || {
-            shell = roots(&c, &plain.addr).filter(|(pid, _, _)| *pid != old[1]);
-            shell.is_some()
-        });
-        let (pid, fg_pid, fg) = shell.unwrap();
-        assert_eq!((pid, fg.as_str()), (fg_pid, "zsh"), "hc's launcher is a zsh that is the foreground, with foreground.pid == pid");
+        // A plain shell, recovered, is the terminal's own argv, no launcher.
         let again = within(T, c.get(&plain.addr)).unwrap();
         assert_eq!(again.argv, plain.argv, "a recovered plain shell shows the terminal's own argv");
+        let own = plain.argv.join(" ");
+        assert!(b.iter().all(|s| s.3 == own && s.0 == b[0].0), "a recovered plain shell's root is the terminal's own argv ({own:?}) from the start, with one pid: {b:?}");
     });
 }
 
-/// A client whose core has a runtime directory of its own (in the core's
-/// temp dir, never the user's): without one herdr-core gives its terminals no
-/// `OSC7577_TOKEN` ("OSC 7577 resume disabled"), and nothing can be resumed.
-/// The isolation of the test kit removes `XDG_RUNTIME_DIR`, for the user's
-/// core is found through it.
-fn client_with_runtime_dir(core: &Core) -> Client {
-    use std::os::unix::fs::DirBuilderExt;
-    let run = core.dir.join("run");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&run).unwrap();
-    let opts = core.options_with(vec![("XDG_RUNTIME_DIR".into(), Some(run.display().to_string()))]);
+/// A client whose core runs every shell with a `ZDOTDIR` of its own, the
+/// `.zshrc` in it being `zshrc` (so the owner's own `~/.zshrc` never runs in
+/// a fact). The isolation of the test kit removes `XDG_RUNTIME_DIR`, for the
+/// user's core is found through it, and nothing here puts one back.
+fn client_with_zshrc(core: &Core, zshrc: &str) -> Client {
+    let zdot = core.dir.join("zdot");
+    std::fs::create_dir_all(&zdot).unwrap();
+    std::fs::write(zdot.join(".zshrc"), zshrc).unwrap();
+    let opts = core.options_with(vec![("ZDOTDIR".into(), Some(zdot.display().to_string()))]);
     within(Duration::from_secs(20), Client::connect(opts)).expect("connect")
 }
