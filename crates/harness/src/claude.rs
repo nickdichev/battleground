@@ -612,11 +612,7 @@ mod tests {
 
     #[test]
     fn users_inline_settings_merge_with_suggestions_off() {
-        let req = LaunchRequest {
-            argv: s(&["claude", "--settings", r#"{"model":"opus"}"#]),
-            hook_command: Some("/bin/bgr hook claude".into()),
-            ..Default::default()
-        };
+        let req = LaunchRequest { argv: s(&["claude", "--settings", r#"{"model":"opus"}"#]), hook_command: Some("/bin/bgr hook claude".into()), ..Default::default() };
         let l = Claude.launch(&req);
         let v: Value = serde_json::from_str(&l.argv[2]).unwrap();
         assert_eq!(v["model"], "opus");
