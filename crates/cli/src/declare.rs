@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use battleground_harness::Status as HStatus;
 use battleground_state::{self as state, Declaration};
 
@@ -49,6 +49,27 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
             let r = (!argv.is_empty()).then_some((argv, cwd));
             Ok(block(c.state.set_restore(&a, r))?)
         }
-        _ => unreachable!("routed by main"),
+        // Other groups' commands: `main` never routes them here.
+        Cmd::Spawn { .. }
+        | Cmd::Browse { .. }
+        | Cmd::List { .. }
+        | Cmd::Read { .. }
+        | Cmd::Send { .. }
+        | Cmd::Open { .. }
+        | Cmd::Action { .. }
+        | Cmd::Source(_)
+        | Cmd::Type { .. }
+        | Cmd::Set { .. }
+        | Cmd::Region(_)
+        | Cmd::Card(_)
+        | Cmd::Mail(_)
+        | Cmd::Sync(_)
+        | Cmd::Kill { .. }
+        | Cmd::Config { .. }
+        | Cmd::Hook { .. }
+        | Cmd::Wait { .. }
+        | Cmd::Seen { .. }
+        | Cmd::Whoami
+        | Cmd::Guide => bail!("internal error: routed to the wrong command group"),
     }
 }

@@ -6,13 +6,13 @@ use battleground_state::{Address, clean};
 use serde_json::{Value, json};
 
 use crate::args::{delivery_of, read_body};
-use crate::cmd::{Cmd, MailCmd};
+use crate::cmd::MailCmd;
 use crate::ctx::{self, Ctx, block};
 use crate::out::{self, print_json};
 
-pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
+pub(super) fn run(c: Ctx, cmd: MailCmd) -> Result<()> {
     match cmd {
-        Cmd::Mail(MailCmd::Send { to, body, via }) => {
+        MailCmd::Send { to, body, via } => {
             let (on, to) = mail_target(&c, &to)?;
             let body = read_body(body)?;
             let me = ctx::me();
@@ -48,7 +48,7 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
                 None => Ok(()),
             }
         }
-        Cmd::Mail(MailCmd::Read { on, all, peek, json }) => {
+        MailCmd::Read { on, all, peek, json } => {
             let a = c.resolve(&on)?;
             let read = block(c.state.read_mail(&a, all, !peek))?;
             if json {
@@ -60,7 +60,6 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
             }
             read.marked.map_err(|e| anyhow::Error::from(e).context("the messages above weren't marked read"))
         }
-        _ => unreachable!("routed by main"),
     }
 }
 
@@ -69,7 +68,7 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
 /// ([`Ctx::resolve`]: an id, else a name; `box/t7` names its machine). So a
 /// duplicate name is the same error here as for `read`, and mail goes to
 /// exactly one terminal.
-pub(super) fn mail_target(c: &Ctx, s: &str) -> Result<(Machine, Address)> {
+fn mail_target(c: &Ctx, s: &str) -> Result<(Machine, Address)> {
     if s == "*" || s == "all" || s.starts_with("role:") || s.starts_with("tag:") {
         return Ok((c.machine.clone(), s.parse::<Address>().map_err(|e| anyhow!(e))?));
     }

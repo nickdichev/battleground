@@ -83,7 +83,31 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
             print_json(&json!({ "id": out::addr(&addr), "browser": key }));
             Ok(())
         }
-        _ => unreachable!("routed by main"),
+        // Other groups' commands: `main` never routes them here.
+        Cmd::List { .. }
+        | Cmd::Read { .. }
+        | Cmd::Send { .. }
+        | Cmd::Open { .. }
+        | Cmd::Action { .. }
+        | Cmd::Source(_)
+        | Cmd::Type { .. }
+        | Cmd::Set { .. }
+        | Cmd::Region(_)
+        | Cmd::Card(_)
+        | Cmd::Mail(_)
+        | Cmd::Sync(_)
+        | Cmd::Kill { .. }
+        | Cmd::Status { .. }
+        | Cmd::NeedUser { .. }
+        | Cmd::Waiting { .. }
+        | Cmd::Offer { .. }
+        | Cmd::OnRestart { .. }
+        | Cmd::Config { .. }
+        | Cmd::Hook { .. }
+        | Cmd::Wait { .. }
+        | Cmd::Seen { .. }
+        | Cmd::Whoami
+        | Cmd::Guide => bail!("internal error: routed to the wrong command group"),
     }
 }
 

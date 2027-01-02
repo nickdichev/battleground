@@ -180,7 +180,24 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
             print_json(&v);
             Ok(())
         }
-        _ => unreachable!("routed by main"),
+        // Other groups' commands: `main` never routes them here.
+        Cmd::Spawn { .. }
+        | Cmd::Browse { .. }
+        | Cmd::Send { .. }
+        | Cmd::Action { .. }
+        | Cmd::Source(_)
+        | Cmd::Region(_)
+        | Cmd::Card(_)
+        | Cmd::Mail(_)
+        | Cmd::Sync(_)
+        | Cmd::Status { .. }
+        | Cmd::NeedUser { .. }
+        | Cmd::Waiting { .. }
+        | Cmd::Offer { .. }
+        | Cmd::OnRestart { .. }
+        | Cmd::Config { .. }
+        | Cmd::Hook { .. }
+        | Cmd::Guide => bail!("internal error: routed to the wrong command group"),
     }
 }
 

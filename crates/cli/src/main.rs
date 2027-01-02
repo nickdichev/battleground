@@ -143,8 +143,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::List { .. } | Cmd::Read { .. } | Cmd::Type { .. } | Cmd::Set { .. } | Cmd::Kill { .. } | Cmd::Wait { .. } | Cmd::Open { .. } | Cmd::Seen { .. } | Cmd::Whoami => {
             terminal::run(c, cli.cmd)
         }
-        Cmd::Mail(_) => mail::run(c, cli.cmd),
-        Cmd::Sync(_) => sync::run(c, cli.cmd),
+        Cmd::Mail(cmd) => mail::run(c, cmd),
+        Cmd::Sync(cmd) => sync::run(c, cmd),
         Cmd::Status { .. } | Cmd::NeedUser { .. } | Cmd::Waiting { .. } | Cmd::Offer { .. } | Cmd::OnRestart { .. } => declare::run(c, cli.cmd),
         Cmd::Region(cmd) => region::region_cmd(&c, cmd),
         Cmd::Card(cmd) => card::card_cmd(&c, cmd),
