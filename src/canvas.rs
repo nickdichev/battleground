@@ -475,6 +475,11 @@ pub struct CanvasView {
     /// assert on.
     #[cfg(test)]
     unsent: Vec<writes::Unsent>,
+    /// The headless tests' terminals attached offline (`attach_offline`):
+    /// nothing in `links` stands behind them, so what asks whether a
+    /// terminal is attached also looks here (`is_attached`).
+    #[cfg(test)]
+    offline: HashSet<Addr>,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -685,6 +690,8 @@ impl CanvasView {
             fixed_canvas: None,
             #[cfg(test)]
             unsent: Vec::new(),
+            #[cfg(test)]
+            offline: HashSet::new(),
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]

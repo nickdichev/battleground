@@ -570,12 +570,18 @@ impl CanvasView {
     /// The sidebar's bit for a machine: [`rings`] for CPU (outside), memory
     /// and the home disk (inside), once a sample has come in.
     pub(super) fn machine_meter(&self, m: &Machine) -> Option<AnyElement> {
+        Some(div().flex_none().size(px(RINGS)).child(rings(self.meter_fractions(m)?)).into_any_element())
+    }
+
+    /// What the rings show: CPU, memory and disk as fractions (`None`: no
+    /// ring), or nothing at all before a sample has come in.
+    pub(super) fn meter_fractions(&self, m: &Machine) -> Option<[Option<f32>; 3]> {
         let st = self.board.stats.get(m)?;
         if st.cpu.is_empty() && st.mem.is_none() {
             return None;
         }
         let frac = |v: Option<(u64, u64)>| v.map(|(u, t)| u as f32 / t.max(1) as f32);
-        Some(div().flex_none().size(px(RINGS)).child(rings([st.cpu_now(), frac(st.mem), frac(st.disk)])).into_any_element())
+        Some([st.cpu_now(), frac(st.mem), frac(st.disk)])
     }
 
     fn board_cards(&self, m: &Machine) -> Vec<(Option<Option<RegionKey>>, Card)> {

@@ -547,6 +547,7 @@ dependencies = [
  "battleground-transport",
  "clap",
  "futures-lite",
+ "insta",
  "libc",
  "proptest",
  "serde_json",

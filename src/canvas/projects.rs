@@ -266,12 +266,16 @@ impl CanvasView {
             #[cfg(test)]
             {
                 let cams: serde_json::Map<String, Value> = self.cameras.iter().map(|(k, c)| (k.clone(), hosts::camera_json(*c))).collect();
-                if !self.second_active() {
+                // As the real write below: the second split's project and camera are in `split`.
+                if self.second_active() {
+                    self.unsent.push(writes::Unsent::View { key: "cameras", value: Value::Object(cams) });
+                    self.save_split(cx);
+                } else {
                     let project = self.project.as_ref().map(|k| Value::from(key_str(k))).unwrap_or(Value::Null);
                     self.unsent.push(writes::Unsent::View { key: "project", value: project });
+                    self.unsent.push(writes::Unsent::View { key: "cameras", value: Value::Object(cams) });
                     self.unsent.push(writes::Unsent::View { key: "camera", value: hosts::camera_json(self.camera) });
                 }
-                self.unsent.push(writes::Unsent::View { key: "cameras", value: Value::Object(cams) });
             }
             return;
         };
@@ -312,7 +316,9 @@ impl CanvasView {
     pub(super) fn create_project(&mut self, name: String, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
             #[cfg(test)]
-            self.unsent.push(writes::Unsent::Project { name: name.trim().to_string() });
+            if !name.trim().is_empty() {
+                self.unsent.push(writes::Unsent::Project { name: name.trim().to_string() });
+            }
             self.status = super::sync::STILL_READING.into();
             return;
         };

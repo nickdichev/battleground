@@ -614,8 +614,9 @@ nothing.
   client is dropped). Saved in `bg-view`, never in the KDL file (Nix writes
   it). Sources start once `bg-view` is read (or after 3 s without it), so
   one turned off never connects.
-- Scene: `BG_SHOT_SCENE=widgets` (then `widgets2` against the same core for
-  the restart).
+- Tests: `src/canvas/tests/dashboard.rs` (`the_widgets_scene`, the restart
+  included, and `the_prefs_scene`). The scene `BG_SHOT_SCENE=widgets` is
+  left with a machine's menu, which needs herdr-core.
 
 ## Config (KDL)
 

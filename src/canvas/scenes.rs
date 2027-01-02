@@ -7,7 +7,6 @@
 use super::*;
 
 mod dashboard;
-mod focus;
 mod io;
 mod lifecycle;
 mod looks;
@@ -31,15 +30,14 @@ impl CanvasView {
     pub fn scene_step(&mut self, scene: &str, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) -> Option<(&'static str, u64)> {
         cx.notify();
         match scene {
-            "fleet" | "ask" | "fleetviz" | "fleetvizlive" | "fleetlive" | "desk" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
-            "widgets" | "widgets2" | "prefs" => self.scenes_dashboard(scene, step, viewport, cx),
+            "fleet" | "fleetviz" | "fleetvizlive" | "fleetlive" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
+            "widgets" => self.scenes_dashboard(scene, step, viewport, cx),
             "sidemenu" | "sidefold" | "projects" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
             "splits" => self.scenes_panes(scene, step, viewport, cx),
-            "newfocus" | "attention" | "attn" | "mail" => self.scenes_focus(scene, step, viewport, cx),
-            "themes" | "glyphs" | "textsize" => self.scenes_looks(scene, step, viewport, cx),
-            "clipboard" | "offer" | "links" | "browser" => self.scenes_io(scene, step, viewport, cx),
-            "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "failed" | "quitslow" | "placeb"
-            | "restart" | "watch" | "link" => self.scenes_lifecycle(scene, step, viewport, cx),
+            "glyphs" => self.scenes_looks(scene, step, viewport, cx),
+            "clipboard" | "offer" | "browser" => self.scenes_io(scene, step, viewport, cx),
+            "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "quitslow" | "placeb" | "restart"
+            | "watch" | "link" => self.scenes_lifecycle(scene, step, viewport, cx),
             _ => None,
         }
     }
@@ -59,55 +57,6 @@ impl CanvasView {
 
     pub fn demo_set_camera(&mut self, pos: Point<f32>, zoom: f32) {
         self.camera = Camera { pos, zoom };
-    }
-
-    /// A world point as a window point, for `scene_drag`.
-    fn scene_window_point(&self, world: Point<f32>) -> Point<f32> {
-        let s = self.camera.world_to_screen(world);
-        point(s.x + self.pane_origin.x, s.y + self.pane_origin.y)
-    }
-
-    /// The widgets on the canvas on screen (their node ids), left to right.
-    fn scene_widgets_here(&self) -> Vec<usize> {
-        let mut out: Vec<(f32, usize)> = self.fleet.widgets.iter().filter_map(|w| self.widget_rect(w).filter(|r| r.2 == self.project).map(|r| (r.0.x, w.node))).collect();
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        out.into_iter().map(|w| w.1).collect()
-    }
-
-    /// The widget narrowed and filtered to `state:…` (steps 16, 17).
-    fn scene_state_widget(&self) -> Option<usize> {
-        self.fleet.widgets.iter().find(|w| w.filter.starts_with("state:")).map(|w| w.node)
-    }
-
-    /// The camera on where the widgets here land when arranged in a row
-    /// (else a column), while they are still gliding there.
-    fn scene_frame_arranged(&mut self, row: bool) {
-        let sizes: Vec<(Point<f32>, gpui::Size<f32>)> =
-            self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| (self.nodes[i].pos, self.nodes[i].size)).collect();
-        let Some(x) = sizes.iter().map(|s| s.0.x).min_by(f32::total_cmp) else { return };
-        let Some(y) = sizes.iter().map(|s| s.0.y).min_by(f32::total_cmp) else { return };
-        let gaps = 32. * sizes.len().saturating_sub(1) as f32;
-        let (w, h) = if row {
-            (sizes.iter().map(|s| s.1.width).sum::<f32>() + gaps, sizes.iter().map(|s| s.1.height).fold(0., f32::max))
-        } else {
-            (sizes.iter().map(|s| s.1.width).fold(0., f32::max), sizes.iter().map(|s| s.1.height).sum::<f32>() + gaps)
-        };
-        self.flight = None;
-        self.camera = self.framing(point(x - 60., y - 60.), (w + 120., h + 120.));
-    }
-
-    /// The widgets here: each frame, and whether any two overlap. A
-    /// fleet widget grows with its live runs, so frames can change after
-    /// they were arranged: the report before arranging says what arrange saw.
-    fn scene_widget_report(&self) -> String {
-        let rects: Vec<(Point<f32>, gpui::Size<f32>)> =
-            self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| (self.nodes[i].pos, self.nodes[i].size)).collect();
-        let overlap = |a: &(Point<f32>, gpui::Size<f32>), b: &(Point<f32>, gpui::Size<f32>)| {
-            a.0.x < b.0.x + b.1.width && b.0.x < a.0.x + a.1.width && a.0.y < b.0.y + b.1.height && b.0.y < a.0.y + a.1.height
-        };
-        let any = rects.iter().enumerate().any(|(k, a)| rects.iter().skip(k + 1).any(|b| overlap(a, b)));
-        let list: Vec<String> = rects.iter().map(|(p, s)| format!("{:.0},{:.0} {:.0}×{:.0}", p.x, p.y, s.width, s.height)).collect();
-        format!("{} · overlap: {any}", list.join("; "))
     }
 
     /// The first widget of a kind: its frame (world units).
@@ -135,11 +84,6 @@ impl CanvasView {
 
     pub fn status_line(&self) -> String {
         self.status.clone()
-    }
-
-    /// The node (index) of the terminal named `name`.
-    fn node_named(&self, name: &str) -> Option<usize> {
-        self.nodes.iter().position(|n| self.term_name(n).as_deref() == Some(name))
     }
 
     fn scene_report(&self) -> String {

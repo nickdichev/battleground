@@ -121,7 +121,9 @@ fn the_cards_scene(cx: &mut TestAppContext) {
             v.create_workspace(name.into(), cx);
             c
         });
-        let made = h.take_unsent();
+        // A workspace already there may be grown to hold what is in it: its frame is written too (`Region`).
+        let (made, others): (Vec<_>, Vec<_>) = h.take_unsent().into_iter().partition(|u| matches!(u, Unsent::Workspace { .. }));
+        assert!(others.iter().all(|u| matches!(u, Unsent::Region { .. })), "nothing but a frame write besides the workspace: {others:?}");
         let [Unsent::Workspace { name: n, rect, members }] = &made[..] else { panic!("one workspace write: {made:?}") };
         assert_eq!(n, name);
         assert!((rect.0 + rect.2 / 2. - c.x as f64).abs() < 1. && (rect.1 + rect.3 / 2. - c.y as f64).abs() < 1., "centered on the view: {rect:?} {c:?}");
@@ -298,18 +300,21 @@ fn the_nodemenu_scene(cx: &mut TestAppContext) {
     h.keys("enter");
     assert_eq!(h.read(|v| v.rename_text()), Some("first".to_string()));
     h.keys("cmd-backspace");
-    h.type_text("api-server");
-    assert_eq!(h.read(|v| v.rename_text()), Some("api-server".to_string()));
+    // A padded name, too long: it is written trimmed and cut at 64 characters.
+    let typed = format!("  {}  ", "a".repeat(70));
+    h.type_text(&typed);
+    assert_eq!(h.read(|v| v.rename_text()), Some(typed.clone()), "the line holds what was typed");
     h.keys("enter");
     assert!(h.read(|v| v.node_menu.is_none()));
     let unsent = h.take_unsent();
-    assert!(matches!(&unsent[..], [Unsent::RenameTerminal { addr, name }] if addr.id == "t-first" && name == "api-server"), "{unsent:?}");
+    let api = "a".repeat(64);
+    assert!(matches!(&unsent[..], [Unsent::RenameTerminal { addr, name }] if addr.id == "t-first" && *name == api), "{unsent:?}");
     // The core's answer is the record's new labels: the canvas names it.
     h.update(|v, _| {
         let a = v.records.keys().find(|a| a.id == "t-first").cloned().expect("a record");
-        v.records.get_mut(&a).expect("a record").labels.insert("bg.name".into(), "api-server".into());
+        v.records.get_mut(&a).expect("a record").labels.insert("bg.name".into(), api.clone());
     });
-    h.id("api-server");
+    h.id(&api);
 
     // Steps 5–6: ⌘K "Move focused node to workspace": the workspaces, and
     // "No workspace" ticked (it is in none); up, Enter: moved into Inbox.
@@ -322,8 +327,14 @@ fn the_nodemenu_scene(cx: &mut TestAppContext) {
     assert!(matches!(&unsent[..], [Unsent::MoveToWorkspace { node, target }] if node.key().ends_with("t-first") && target.id == "r-Inbox"), "{unsent:?}");
     assert!(h.status().contains("Still reading"), "not sent: {}", h.status());
 
+    // Moving it into where it already is (it is in no workspace: "No workspace", which the
+    // ticked row is) writes nothing and says so. Without the shim's `already_in_region` guard it would record a move.
+    palette(&mut h, "move focused", "Move focused node to workspace");
+    h.keys("enter");
+    assert!(h.take_unsent().is_empty(), "already there: nothing recorded");
+
     // Step 8: ⌘W on the running program: it asks, with Close armed.
-    h.click("api-server");
+    h.click(&api);
     h.update(|v, cx| v.close_key(false, cx));
     let (rows, cursor) = h.read(|v| v.menu_titles()).expect("the menu opened");
     assert_eq!(rows[cursor].0, "Click again to close");

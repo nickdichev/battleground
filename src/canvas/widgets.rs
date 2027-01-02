@@ -695,17 +695,17 @@ impl CanvasView {
     /// Write a widget's frame and filter; a stand-in is placed where it is
     /// first (on the canvas it is on), which makes it a widget of its own.
     fn write_widget(&mut self, w: &Inst, cfg: WidgetCfg, what: String) {
+        let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
+        let changes = [
+            cfg.w.map(|ww| LayoutChange::Extent { w: ww as f64, h: cfg.h.unwrap_or(0.).max(1.) as f64 }),
+            Some(LayoutChange::Filter(Some(cfg.filter.clone()).filter(|f| !f.is_empty()))),
+        ];
         let Some(s) = self.state.clone() else {
             #[cfg(test)]
-            self.unsent.push(writes::Unsent::Widget {
-                node: NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str()),
-                extent: cfg.w.map(|ww| (ww, cfg.h.unwrap_or(0.))),
-                filter: cfg.filter.clone(),
-            });
+            self.unsent.push(writes::Unsent::Layout { node: r, saved: w.saved, changes: changes.into_iter().flatten().collect() });
             self.status = super::sync::STILL_READING.into();
             return;
         };
-        let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
         self.fleet.cfg_pending.insert(r.clone(), (cfg.clone(), Instant::now() + super::sync::HOLD * 2));
         let Some(i) = self.node_index(w.node) else { return };
         let n = &self.nodes[i];
@@ -723,10 +723,6 @@ impl CanvasView {
         if let Some(t) = &place {
             lanes.push(writes::region_lane(t));
         }
-        let changes = [
-            cfg.w.map(|ww| LayoutChange::Extent { w: ww as f64, h: cfg.h.unwrap_or(0.).max(1.) as f64 }),
-            Some(LayoutChange::Filter(Some(cfg.filter.clone()).filter(|f| !f.is_empty()))),
-        ];
         let r2 = r.clone();
         self.write_thread("bg-layout", what.clone(), &lanes, async move {
             if let Some(target) = place
@@ -760,7 +756,10 @@ impl CanvasView {
             self.status = format!("{}: no widget for topic {:?}", crate::remote::clean(source), src.topic());
             return;
         };
+        let filter: String = filter.trim().chars().take(battleground_state::doc::MAX_FILTER).collect();
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::AddWidget { source: source.into(), project: self.project.clone(), at: self.free_widget_spot(source), filter });
             self.status = super::sync::STILL_READING.into();
             return;
         };
@@ -769,7 +768,6 @@ impl CanvasView {
         let addr = NodeAddr::new(source, path.as_str());
         let at = self.free_widget_spot(source);
         let target = self.project.clone().unwrap_or_else(|| RegionKey::home(Machine::Local));
-        let filter: String = filter.trim().chars().take(battleground_state::doc::MAX_FILTER).collect();
         let until = Instant::now() + super::sync::HOLD;
         self.fleet.cfg_pending.insert(r.clone(), (WidgetCfg { w: None, h: None, filter: filter.clone() }, until + super::sync::HOLD));
         self.fleet.placing.insert(r.clone(), until);

@@ -1,0 +1,62 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## a terminal on machine b
+
+$ bgr --host b spawn --name rb -- cat
+exit: 0
+stdout:
+{
+  "id": "b/t1"
+}
+
+$ bgr --host b list -H
+exit: 0
+stdout:
+  b/t1   rb           -             unknown                                       cat
+
+$ bgr --host b read rb
+exit: 0
+
+## the line goes while a kill is out: it may have happened (exit 75)
+
+BGR_TEST_HOLD=<DIR>/hold $ bgr --host b kill b/t1
+exit: 75
+stderr:
+bgr: the line to b was lost during the call; it may or may not have happened (lost the line to b during the call): check, then run it again
+
+$ bgr --host b list --all -H
+exit: 0
+stdout:
+  b/t1   rb           -             unknown                                       cat
+
+## b's line is frozen (hc still calls it connected): one line, not an empty listing
+
+$ bgr --host b spawn --name rc -- cat
+exit: 0
+stdout:
+{
+  "id": "b/t2"
+}
+
+$ bgr --host b list
+exit: 1
+stderr:
+bgr: b is not answering (no reply in 5 s); nothing was sent. `hc machine ls` shows its line
+
+$ bgr --host b read rc
+exit: 1
+stderr:
+bgr: b is not answering (no reply in 5 s); nothing was sent. `hc machine ls` shows its line
+
+$ bgr --host b mail send rc hi
+exit: 1
+stderr:
+bgr: b is not answering (no reply in 5 s); nothing was sent. `hc machine ls` shows its line
+
+## hc is not installed on b any more, and its line is cut
+
+$ bgr --host b list
+exit: 1
+stderr:
+bgr: b is unreachable: hc is not installed on <DIR>/via-bgtb (run `hc machine update b` to install it); nothing was sent

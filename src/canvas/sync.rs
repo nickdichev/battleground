@@ -897,6 +897,11 @@ impl CanvasView {
 
     fn write_region_rect(&mut self, k: usize, keep_members: bool) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if let Some(r) = self.regions.get(k).filter(|r| r.editable()) {
+                let rect = (r.pos.x as f64, r.pos.y as f64, r.size.width as f64, r.size.height as f64);
+                self.unsent.push(writes::Unsent::Region { key: r.key.clone(), keep_members, rect });
+            }
             self.status = STILL_READING.into();
             return;
         };

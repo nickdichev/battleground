@@ -21,5 +21,11 @@ battleground-testkit.workspace = true
 proptest.workspace = true
 libc.workspace = true
 
+[features]
+# Tests only (plan item 5.10): named failure points on a client's calls
+# (`src/fail.rs`, `Client::arm`). Off in every shipped build; `crates/state`'s
+# dev-dependencies turn it on for its fault tests.
+failpoints = ["battleground-transport/failpoints"]
+
 [lints]
 workspace = true

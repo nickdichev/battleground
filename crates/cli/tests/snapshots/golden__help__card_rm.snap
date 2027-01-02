@@ -1,0 +1,17 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr card rm --help
+exit: 0
+stdout:
+Delete a card for good
+
+Usage: bgr card rm [OPTIONS] <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

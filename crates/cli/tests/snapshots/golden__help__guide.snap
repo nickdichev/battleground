@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr guide --help
+exit: 0
+stdout:
+How agents work with Battleground: workers, waiting, mail
+
+Usage: bgr guide [OPTIONS]
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

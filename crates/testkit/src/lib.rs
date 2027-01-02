@@ -16,6 +16,9 @@
 //!   child away from the user's core. Read the note on it before changing it.
 //! - [`output`] / [`wait_output`]: a child with a deadline, so a hang fails.
 //! - [`within`], [`until`]: a future or a condition with a deadline.
+//! - [`budget`], [`budget_kib`]: time and memory budgets scaled by
+//!   `BG_TEST_BUDGET`; [`Traces`], [`children`], [`rss_kib`]: what a test left
+//!   running or on disk, and how much memory a process holds.
 //! - [`tool`]: `ps`, `cat`, `script`, `zsh`, `perl` found on `PATH`, not at
 //!   `/bin/…`, so the tests can run in a Nix build (plan item 2.4).
 //! - [`need_hc!`], [`need_hc_dir!`], [`skip`]: a missing herdr-core is a skip
@@ -223,8 +226,9 @@ impl Drop for Root {
     fn drop(&mut self) {
         // The cores in it have stopped (each `Core` drops first); this
         // catches what they left, and a core started without a `Core`.
-        best_effort("stopping the units of a temp dir's cores", || stop_units(&self.0));
+        let units = step("stopping the units of a temp dir's cores", || stop_units(&self.0));
         let _ = std::fs::remove_dir_all(&self.0);
+        finish([units]);
     }
 }
 
@@ -284,9 +288,11 @@ pub fn output(cmd: &mut Command) -> Output {
     output_within(cmd, DEADLINE)
 }
 
-/// [`output`] with a deadline of your choosing.
+/// [`output`] with a deadline of your choosing. The child leads a process
+/// group of its own, so a deadline kills whatever it started too.
 pub fn output_within(cmd: &mut Command, d: Duration) -> Output {
-    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
+    use std::os::unix::process::CommandExt as _;
+    let child = cmd.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
     wait_output_within(child, d, &describe(cmd))
 }
 
@@ -311,6 +317,8 @@ pub fn wait_output_as(child: Child, what: &str) -> Output {
 }
 
 /// [`wait_output`] with a deadline of your choosing and a name for the failure.
+/// At the deadline the child's process group is killed when it leads one
+/// ([`output`] makes it so), else the child alone.
 pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
     let drain = |r: Option<Box<dyn std::io::Read + Send>>| -> (Arc<Mutex<Vec<u8>>>, Option<std::thread::JoinHandle<()>>) {
         let buf = Arc::new(Mutex::new(Vec::new()));
@@ -335,6 +343,7 @@ pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
         match child.try_wait().unwrap() {
             Some(s) => break s,
             None if Instant::now() >= end => {
+                kill_group_of(&child);
                 let _ = child.kill();
                 let _ = child.wait();
                 let (o, e) = (out.lock().unwrap().clone(), err.lock().unwrap().clone());
@@ -352,6 +361,18 @@ pub fn wait_output_within(mut child: Child, d: Duration, what: &str) -> Output {
     }
     let (stdout, stderr) = (out.lock().unwrap().clone(), err.lock().unwrap().clone());
     Output { status, stdout, stderr }
+}
+
+/// SIGKILL to the process group `child` leads, if it leads one (not yet
+/// reaped, so its pid is still its own).
+fn kill_group_of(child: &Child) {
+    let Ok(pid) = i32::try_from(child.id()) else { return };
+    // SAFETY: plain syscalls about our own unreaped child's group.
+    unsafe {
+        if libc::getpgid(pid) == pid {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +393,140 @@ pub fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
     while !f() {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Budgets and leaks (plan item 5.10)
+
+/// The variable that multiplies every time and memory budget of the scale
+/// and fault tests ([`budget`], [`budget_kib`]): a number, default 1. Set it
+/// for a slow or loaded machine (`BG_TEST_BUDGET=3`); plan item 5.9 sets it
+/// for its slow runs.
+pub const BUDGET_VAR: &str = "BG_TEST_BUDGET";
+
+/// [`BUDGET_VAR`] as read: a finite number of at least 1, else 1.
+pub fn budget_factor() -> f64 {
+    parse_budget(std::env::var(BUDGET_VAR).ok().as_deref())
+}
+
+fn parse_budget(v: Option<&str>) -> f64 {
+    v.and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite() && *f >= 1.0).unwrap_or(1.0)
+}
+
+/// A time budget, times [`budget_factor`].
+pub fn budget(d: Duration) -> Duration {
+    d.mul_f64(budget_factor())
+}
+
+/// A memory budget in KiB, times [`budget_factor`].
+pub fn budget_kib(kib: u64) -> u64 {
+    (kib as f64 * budget_factor()) as u64
+}
+
+/// Whether process `pid` exists (a zombie counts).
+pub fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the pid exists.
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+/// `ps -ax` as (pid, parent, state, command), without the `ps` itself.
+fn processes() -> Vec<(i32, i32, String, String)> {
+    let ps = tool("ps");
+    let out = output(Command::new(&ps).args(["-ax", "-o", "pid=,ppid=,stat=,command="]));
+    let ps = ps.display().to_string();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let pid = f.next()?.parse().ok()?;
+            let ppid = f.next()?.parse().ok()?;
+            let stat = f.next()?.to_string();
+            let cmd = f.collect::<Vec<_>>().join(" ");
+            (!cmd.starts_with(&ps)).then_some((pid, ppid, stat, cmd))
+        })
+        .collect()
+}
+
+/// This process's children, zombies included, as `pid stat command`: what
+/// a test started and has not stopped and reaped (an `hc connect`, its
+/// watchdog, a script). Other tests of the same binary have theirs too, so
+/// compare only while they are held off (a lock the tests share).
+pub fn children() -> Vec<String> {
+    let me = std::process::id() as i32;
+    processes().into_iter().filter(|p| p.1 == me).map(|(pid, _, stat, cmd)| format!("{pid} {stat} {cmd}")).collect()
+}
+
+/// Resident memory of `pid` in KiB (`ps -o rss=`), if it is running.
+pub fn rss_kib(pid: i32) -> Option<u64> {
+    let out = output(Command::new(tool("ps")).args(["-o", "rss=", "-p", &pid.to_string()]));
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// What a test must leave behind: nothing. Record what it made, then call
+/// [`Self::left`] once everything it holds has been dropped.
+#[derive(Debug, Default)]
+pub struct Traces {
+    /// This process's children before the test ([`children`]).
+    pub before: Vec<String>,
+    /// Its cores' processes ([`Core::pid`]).
+    pub cores: Vec<i32>,
+    /// Its temp dirs and sockets, and any process naming one.
+    pub paths: Vec<PathBuf>,
+}
+
+impl Traces {
+    pub fn new() -> Self {
+        Traces { before: children(), ..Traces::default() }
+    }
+
+    /// What is still there: children that weren't there before, a core
+    /// still running, a path that still exists or that a process names (a
+    /// core's holder, `herdr-core hold --socket DIR/…`).
+    pub fn now(&self) -> Vec<String> {
+        let mut left = self.new_children();
+        let me = std::process::id() as i32;
+        for (pid, _, _, cmd) in processes() {
+            if pid != me && self.paths.iter().any(|p| cmd.contains(&p.display().to_string())) {
+                left.push(format!("process {pid} {cmd}"));
+            }
+        }
+        left.extend(self.cores.iter().filter(|&&p| alive(p)).map(|p| format!("core process {p}")));
+        left.extend(self.paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).map(|p| format!("path {}", p.display())));
+        left
+    }
+
+    /// Children of this process that were not there before the test.
+    fn new_children(&self) -> Vec<String> {
+        children().into_iter().filter(|c| !self.before.contains(c)).map(|c| format!("child {c}")).collect()
+    }
+
+    /// Only the children, once there are none or `d` has passed. Call it
+    /// after the test's clients are dropped and while its core still runs: a
+    /// live `hc connect` child exits with its core, so after the core stops a
+    /// leaked client can no longer be seen ([`Self::left`] checks the rest).
+    pub fn children_left(&self, d: Duration) -> Vec<String> {
+        let end = Instant::now() + d;
+        loop {
+            let left = self.new_children();
+            if left.is_empty() || Instant::now() >= end {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// [`Self::now`], once it is empty or `d` has passed: stopping is not
+    /// instant (a closed connection gets a grace time before SIGKILL).
+    pub fn left(&self, d: Duration) -> Vec<String> {
+        let end = Instant::now() + d;
+        loop {
+            let left = self.now();
+            if left.is_empty() || Instant::now() >= end {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -411,6 +566,21 @@ impl Core {
         c
     }
 
+    /// [`Self::new`], with its state directories private (0700), as
+    /// herdr-core makes them for itself. Only then does it sign resume
+    /// frames, so only then do its terminals get an `OSC7577_TOKEN`
+    /// (otherwise its log says "OSC 7577 resume disabled: state directory
+    /// must be private"). For a test of OSC 7577 resume.
+    pub fn resumable(root: &Root, hc: &Path, tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Self::new(root, hc, tag);
+        let state = c.dir.join("state");
+        for d in [state.clone(), state.join("herdr-core"), state.join("herdr-core").join(&c.session)] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        c
+    }
+
     /// A core in `dir` (made if need be) that keeps the identity herdr-core
     /// gives it.
     pub fn in_dir(dir: PathBuf, hc: &Path, tag: &str) -> Self {
@@ -420,6 +590,14 @@ impl Core {
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
         Core { dir, hc: hc.into(), session: format!("bgt{tag}"), id: String::new() }
+    }
+
+    /// Its server's pid (`hc server status`) while it runs, for
+    /// [`Traces::cores`].
+    pub fn pid(&self) -> Option<i32> {
+        let out = self.hc(&["server", "status"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        v.get("pid")?.as_i64().and_then(|p| i32::try_from(p).ok())
     }
 
     pub fn env(&self) -> Vec<(String, Option<String>)> {
@@ -462,7 +640,8 @@ impl Core {
     /// [`Self::via_filtered`] as the script `name` in `dir`.
     pub fn via_in(&self, dir: &Path, name: &str, filter: Option<&str>) -> PathBuf {
         let run = match filter {
-            Some(f) => format!("sh -c \"$last\" | {f}"),
+            // The link is the process that records its pid and execs into `herdr-core connect`, so `links()` finds it behind the pipe.
+            Some(f) => format!("sh -c \"echo \\$\\$ >> '{}/via.pids'; exec $last\" | {f}", self.dir.display()),
             None => "exec sh -c \"$last\"".into(),
         };
         write_script(dir, name, &self.via_body(&run))
@@ -584,24 +763,39 @@ impl Core {
     }
 }
 
-/// Run `f` for a `Drop`: a panic in it (a missing tool, a deadline) is printed
-/// and swallowed, because one inside a drop during a failing test is a double
-/// panic, which aborts the whole test binary and leaves cores running.
-fn best_effort(what: &str, f: impl FnOnce()) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-        eprintln!("testkit: {what} failed (see above); going on");
+/// One teardown step of a `Drop`, with a panic in it (a missing tool, a
+/// deadline) caught, so the steps after it still run. Returns the panic, for
+/// [`finish`].
+fn step(what: &str, f: impl FnOnce()) -> Option<Box<dyn std::any::Any + Send>> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err();
+    if r.is_some() {
+        eprintln!("testkit: {what} failed (see above)");
+    }
+    r
+}
+
+/// After a `Drop`'s steps: a step that failed fails the test (a hung or
+/// unspawnable `hc server stop` must not pass unseen). While the test is
+/// already panicking it is only printed: a second panic inside a drop aborts
+/// the whole test binary and leaves cores running.
+fn finish(steps: impl IntoIterator<Item = Option<Box<dyn std::any::Any + Send>>>) {
+    if let Some(p) = steps.into_iter().flatten().next()
+        && !std::thread::panicking()
+    {
+        std::panic::resume_unwind(p);
     }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
-        best_effort("thawing a core's links", || self.thaw());
+        let thawed = step("thawing a core's links", || self.thaw());
         let _ = std::fs::write(self.dir.join("down"), "");
         let _ = std::fs::write(self.dir.join("nohc"), "");
-        best_effort("stopping a core", || {
+        let stopped = step("stopping a core", || {
             self.hc(&["server", "stop"]);
         });
-        best_effort("stopping a core's units", || stop_units(&self.dir));
+        let units = step("stopping a core's units", || stop_units(&self.dir));
+        finish([thawed, stopped, units]);
     }
 }
 
@@ -610,14 +804,14 @@ pub struct Frozen(Vec<i32>);
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        best_effort("thawing frozen links", || {
+        finish([step("thawing frozen links", || {
             for &pid in &self.0 {
                 if is_link(pid) {
                     // SAFETY: continues a link process this test stopped.
                     unsafe { libc::kill(pid, libc::SIGCONT) };
                 }
             }
-        });
+        })]);
     }
 }
 
@@ -835,12 +1029,48 @@ p.wait()
 mod tests {
     use super::*;
 
+    /// A teardown whose one step fails.
+    struct Failing;
+
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            finish([step("a step", || panic!("the tool is missing"))]);
+        }
+    }
+
     #[test]
-    fn a_panic_in_a_drop_step_is_swallowed() {
+    fn every_teardown_step_runs_though_one_panics() {
         let mut after = false;
-        best_effort("a step", || panic!("the tool is missing"));
-        best_effort("another", || after = true);
-        assert!(after);
+        let first = step("a step", || panic!("the tool is missing"));
+        let second = step("another", || after = true);
+        assert!(after && first.is_some() && second.is_none());
+    }
+
+    #[test]
+    fn a_failed_teardown_fails_a_test_that_passed() {
+        let r = std::panic::catch_unwind(|| drop(Failing));
+        let msg = *r.unwrap_err().downcast::<&str>().unwrap();
+        assert_eq!(msg, "the tool is missing");
+    }
+
+    #[test]
+    fn a_failed_teardown_in_a_failing_test_is_only_printed() {
+        // A second panic here would abort the test binary, not fail the test.
+        let r = std::panic::catch_unwind(|| {
+            let _core = Failing;
+            panic!("the test failed");
+        });
+        assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "the test failed");
+    }
+
+    #[test]
+    fn a_budget_multiplier_is_a_number_of_at_least_one() {
+        assert_eq!(parse_budget(None), 1.0);
+        assert_eq!(parse_budget(Some("3")), 3.0);
+        assert_eq!(parse_budget(Some(" 2.5 ")), 2.5);
+        for bad in ["", "0", "0.5", "-2", "fast", "inf", "NaN"] {
+            assert_eq!(parse_budget(Some(bad)), 1.0, "{bad}");
+        }
     }
 
     #[test]
@@ -867,6 +1097,15 @@ mod tests {
         let r = std::panic::catch_unwind(|| output_within(Command::new("sh").args(["-c", "echo partial; sleep 30"]), Duration::from_millis(300)));
         let msg = *r.unwrap_err().downcast::<String>().unwrap();
         assert!(msg.contains("was killed") && msg.contains("partial"), "{msg}");
+    }
+
+    #[test]
+    fn a_deadline_kills_what_the_child_started_too() {
+        let r = std::panic::catch_unwind(|| output_within(Command::new("sh").args(["-c", "sleep 30 & echo \"grandchild $!\"; wait"]), Duration::from_millis(300)));
+        let msg = *r.unwrap_err().downcast::<String>().unwrap();
+        let pid: i32 = msg.split("stdout: grandchild ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("{msg}"));
+        // SAFETY: signal 0 only asks whether the pid exists.
+        until(Duration::from_secs(5), "the grandchild is gone", || unsafe { libc::kill(pid, 0) } != 0);
     }
 
     #[test]

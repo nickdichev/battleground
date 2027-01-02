@@ -82,10 +82,12 @@ No format change. No behavior the documents can see.
 - Anything that reads a widget node's height as `LABEL_H` (the sidebar,
   ⌘K "Go to widget", `free_widget_spot`, the camera flight) is checked.
 
-Tests: unit tests for the strip-or-frame rule as a pure function. Scene
-`widgets` updated: two widgets arranged in a row do not overlap; a
-workspace with a widget dropped in grows to the frame; a resize from the
-corner keeps the selection.
+Tests: unit tests for the strip-or-frame rule as a pure function. Harness
+tests (`src/canvas/tests/widgets.rs`): two widgets arranged in a row or a
+column do not overlap; a workspace with a widget dropped in grows to the
+frame; a resize from the corner keeps the selection; a click on the
+corner writes nothing; a resize dropped midway leaves the next move a
+move; a node drawn over the corner wins the click.
 
 ### 2. `items` in the state crate (built)
 

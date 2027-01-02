@@ -13,7 +13,7 @@ attaches to them.
 | `src/isolation.rs` | The screenshot build's guard: whether the environment names an isolated core and config (built for tests and the `screenshot` feature) |
 | `src/canvas.rs` | The view: data model (`Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`), the `CanvasView` struct, mouse/keyboard/IME input, and rendering |
 | `src/canvas/scenes.rs`, `src/canvas/scenes/` | The screenshot scenes (`screenshot` feature only): `scene_step` picks the family file that runs the scene |
-| `src/canvas/*.rs` | 27 files, each an `impl CanvasView` block for one feature (table below) |
+| `src/canvas/*.rs` | 36 feature files, each an `impl CanvasView` block for one feature (table below), and `harness.rs`, `scenes.rs`, `tests.rs` |
 | `src/terminal.rs` | One terminal: libghostty-vt state, key/mouse/paste encoding, selection, building a `TermFrame`, painting it |
 | `src/terminal/golden.rs` | Tests only: the frame goldens. `dump(frame)` prints a `TermFrame` as text; `insta` snapshots of offline terminals are in `src/terminal/snapshots/`, the raw byte streams they replay in `src/terminal/recordings/` |
 | `src/kitty.rs` | Kitty graphics protocol images to gpui images |
@@ -22,7 +22,7 @@ attaches to them.
 | `src/pty.rs` | `PtyBackend` trait; `Offline` (no program behind the terminal: `TerminalSession::offline`, for `BG_STRESS` and unit tests) |
 | `src/theme.rs` | The color scheme as a global swapped at runtime (`theme::t()`); a test can pin the built-in default for its own thread (`pin_default_for_test`) |
 | `src/ui/` | Small pieces shared by menus and lists. `confirm.rs`: the one confirm rule (`needs_confirm`) and the armed-action type (`Confirm`) |
-| `src/settings.rs` | Loads `config.kdl` once into a static; under `cfg(test)` every setting is its default, whoever runs the tests |
+| `src/settings.rs` | Loads `config.kdl` once into a static; under `cfg(test)` each test thread has its own settings, every one its default unless the test writes a file of its own (`write_file_for_test`), whoever runs the tests |
 | `nix/launcher.c` | The `.app` bundle's executable: adds Nix profile dirs to `PATH`, then `execv`s the real binary |
 
 `src/canvas/` by feature:
@@ -373,14 +373,14 @@ so before anything connects) unless the environment names an isolated core
 and a config made for the run: `isolation::check` in `src/isolation.rs`, documented there and in
 [../development.md](../development.md).
 
-There are about 43 scenes, one file per family in `src/canvas/scenes/`
+There are 30 scenes, one file per family in `src/canvas/scenes/`
 (`scene_step` in `scenes.rs` passes each scene to its family's `match (scene,
 step)`). They print reports to stderr; **nothing is asserted**. Scenes create
 and delete real projects, terminals and cards, so they must run against an
 isolated core: `just shot <scene>` makes one.
 
 The headless tests (`src/canvas/harness.rs`, `src/canvas/tests/`) are where
-scenes go to assert (`tests/nav.rs`, `tests/layout.rs`, `tests/sidebar.rs`, `tests/panes.rs`: scenes ported; every
+scenes go to assert (`tests/nav.rs`, `layout`, `sidebar`, `panes`, `nodes`, `focus`, `dashboard`, `sources`, `looks`, `io`, `lifecycle`: scenes ported; every
 scene's fate: [../testing.md](../testing.md#the-scenes)). They need no
 core and run in `cargo test -p battleground`; see
 [../testing.md](../testing.md#writing-a-harness-test).
