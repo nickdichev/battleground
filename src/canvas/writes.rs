@@ -102,7 +102,7 @@ impl Drop for Busy {
 }
 
 /// A write the headless tests' view made and could not send (it has no
-/// `State`), kept in `unsent` for them to assert on (`Harness::unsent`).
+/// `State`), kept in `unsent` for them to assert on (`Harness::take_unsent`).
 /// Only the writes a ported scene needs are kept so far; another kind
 /// goes here when a test needs it (docs/testing.md, "The scenes").
 #[cfg(test)]
@@ -126,6 +126,46 @@ pub enum Unsent {
     /// A `bg-view` field written (`State::set_view`): the folds, the order,
     /// the project on screen, the split.
     View { key: &'static str, value: serde_json::Value },
+    /// Card changes (`change_cards`): each card with its change, `None` for
+    /// deleting it.
+    Cards(Vec<(battleground_state::CardRef, Option<battleground_state::CardChange>)>),
+    /// A new card (`add_card_then`): its colour and text, and the terminal
+    /// it is pinned to.
+    NewCard { color: String, text: String, pinned_to: Option<battleground_hcclient::Addr>, then: Option<super::cardedit::Editing> },
+    /// A terminal's new `bg.name` (`rename_terminal`); empty clears it.
+    RenameTerminal { addr: battleground_hcclient::Addr, name: String },
+    /// A terminal closed (`close_terminal`).
+    Close(battleground_hcclient::Addr),
+    /// A terminal started (`create_on`): what it runs and where (the
+    /// folder as asked for: `None` is home), the point it was asked for
+    /// (`None`: placed like a spawn), the canvas on screen then, and the
+    /// focused node then. `Harness::answer_create` is herdr-core's answer.
+    Create {
+        machine: battleground_hcclient::Machine,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        pos: Option<gpui::Point<f32>>,
+        project: Option<battleground_state::RegionKey>,
+        from: Option<usize>,
+    },
+    /// A resume clicked (`resume`): typed (`go`) or dismissed.
+    Resume { addr: battleground_hcclient::Addr, go: bool },
+    /// A counted `done` the user has now seen (`mark_seen`).
+    Seen(battleground_hcclient::Addr),
+    /// A source's widget or agent placed on its own (`fleet_save`): its
+    /// entry, in `target`, at `at`.
+    Place { node: battleground_state::NodeRef, target: battleground_state::RegionKey, at: (f64, f64) },
+    /// An agent dropped back into its fleet widget (`fleet_save`): its entry
+    /// in `from` goes.
+    Unplace { node: battleground_state::NodeRef, from: battleground_state::RegionKey },
+    /// A widget's frame and filter (`write_widget`); `saved`: it has an
+    /// entry (a stand-in is placed first, which is not kept here).
+    Layout { node: battleground_state::NodeRef, saved: bool, changes: Vec<battleground_state::LayoutChange> },
+    /// A widget added (`add_widget`): its source, the canvas, where, and its filter.
+    AddWidget { source: String, project: Option<battleground_state::RegionKey>, at: gpui::Point<f32>, filter: String },
+    /// A workspace's rect written (`write_region_rect`): moved or resized with its
+    /// members, or (`keep_members`) grown around them by `fit_region`. (x, y, w, h).
+    Region { key: battleground_state::RegionKey, keep_members: bool, rect: (f64, f64, f64, f64) },
 }
 
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {

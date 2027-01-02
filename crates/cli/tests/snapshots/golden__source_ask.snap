@@ -1,0 +1,57 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## send --wait: the run with the job's id, its answer
+
+$ bgr send portal:agent/morning-report "why?" --wait --timeout 30
+exit: 0
+stdout:
+queued for morning-report
+job <job>
+portal:run/bbbbbbbbbbbbbbbb succeeded · 2s · $0.02
+answer:
+p99 rose at 14:10
+[2Jbecause of X
+
+## the same as JSON
+
+$ bgr send portal:agent/morning-report "why again?" --wait --timeout 30 --json
+exit: 0
+stdout:
+{
+  "reply": {
+    "job_id": "<job2>",
+    "message": "queued for morning-report",
+    "status": "accepted"
+  },
+  "run": {
+    "agent": "morning-report",
+    "answer": "the answer",
+    "answer_truncated": true,
+    "cost_usd": 0.0246,
+    "ended_at": 1766600002,
+    "events": [],
+    "host": "netc-man-agents-1",
+    "id": "run/cccccccccccccccc",
+    "job_id": "<job2>",
+    "model": "claude-opus-5-5",
+    "node": "portal:run/cccccccccccccccc",
+    "outcome": "succeeded",
+    "run_id": "cccccccccccccccc",
+    "session_id": "5e55cccccccccccccccc",
+    "started_at": 1766600000,
+    "subjects": [],
+    "trigger_kind": "operator",
+    "turns": 4
+  }
+}
+
+## no run comes: the timeout says so
+
+$ bgr send portal:agent/morning-report "still there?" --wait --timeout 1
+exit: 1
+stdout:
+queued for morning-report
+job <job3>
+stderr:
+bgr: timed out; no run started for job <job3> yet

@@ -4,7 +4,7 @@
 //! `the_nav_scene` is the `nav` screenshot scene ported to the harness:
 //! the worked example for porting the others (item 5.7 of docs/plan.md).
 //! Each scene step becomes a step here that asserts what the scene only
-//! printed (its `nav_report`).
+//! printed (which node had the focus, and where).
 
 use gpui::TestAppContext;
 

@@ -59,6 +59,8 @@ impl CanvasView {
         }
         self.status = format!("Color scheme: {name}");
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::View { key: "theme", value: Value::from(name) });
             self.status = super::sync::STILL_READING.into();
             return;
         };

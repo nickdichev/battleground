@@ -7,6 +7,7 @@
 //! `get()` stays a plain `&'static Config`: a few KB per edit of the file.
 
 use std::path::PathBuf;
+#[cfg(not(test))]
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -34,6 +35,7 @@ fn stamp(path: &std::path::Path) -> Option<Stamp> {
     Some(Stamp(std::fs::canonicalize(path).ok(), meta.modified().ok(), meta.len()))
 }
 
+#[cfg(not(test))]
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
 fn leak(l: Loaded) -> &'static Loaded {
@@ -67,19 +69,31 @@ fn read_file() -> Loaded {
 #[cfg(test)]
 const TEST_PATH: &str = "/nonexistent/battleground/config.kdl";
 
-/// Tests never look at the user's file, at start or later: it never
-/// changes ([`reload_if_changed`] finds nothing new)...
+// Tests run side by side in one process: each thread has its own settings
+// (`STORE`) and its own stand-in for the file (`TEST_FILE`: its text, and
+// how many times a test wrote it).
 #[cfg(test)]
-fn file_stamp() -> Option<Stamp> {
-    None
+thread_local! {
+    static STORE: std::cell::RefCell<Option<Store>> = const { std::cell::RefCell::new(None) };
+    static TEST_FILE: std::cell::RefCell<(String, u64)> = const { std::cell::RefCell::new((String::new(), 0)) };
 }
 
-/// ...and reads as empty: every setting is its default and the schemes
-/// are the built-ins, whoever runs them.
+/// Tests never look at the user's file, at start or later: it never
+/// changes ([`reload_if_changed`] finds nothing new) unless the test
+/// writes its own ([`write_file_for_test`])...
+#[cfg(test)]
+fn file_stamp() -> Option<Stamp> {
+    let writes = TEST_FILE.with_borrow(|f| f.1);
+    (writes > 0).then_some(Stamp(None, None, writes))
+}
+
+/// ...and reads as empty (or as the test wrote it): every setting is its
+/// default and the schemes are the built-ins, whoever runs them.
 #[cfg(test)]
 fn read_file() -> Loaded {
     let path = PathBuf::from(TEST_PATH);
-    let (config, _) = battleground_config::parse("");
+    let text = TEST_FILE.with_borrow(|f| f.0.clone());
+    let (config, _) = battleground_config::parse(&text);
     let (schemes, problems) = battleground_config::theme::catalog(&config.theme_files, &path);
     Loaded { config, path, problems, schemes }
 }
@@ -91,10 +105,26 @@ fn first_read() -> Store {
     Store { file, effective: file, changes: Vec::new(), stamp }
 }
 
+#[cfg(not(test))]
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     let mut guard = STORE.lock().unwrap();
     let store = guard.get_or_insert_with(first_read);
     f(store)
+}
+
+#[cfg(test)]
+fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    STORE.with_borrow_mut(|s| f(s.get_or_insert_with(first_read)))
+}
+
+/// Tests only: this thread's config file now says `text` (as a Nix switch
+/// writes it); [`reload_if_changed`] reads it, as the watch would.
+#[cfg(test)]
+pub fn write_file_for_test(text: &str) {
+    TEST_FILE.with_borrow_mut(|f| {
+        f.0 = text.into();
+        f.1 += 1;
+    });
 }
 
 /// The config in use, with the problems found and the color schemes.

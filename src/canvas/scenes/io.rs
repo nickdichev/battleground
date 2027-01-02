@@ -1,4 +1,4 @@
-//! Screenshot scenes: terminals and the Mac, for real: the clipboard, offered files, links,
+//! Screenshot scenes: terminals and the Mac, for real: the clipboard, offered files,
 //! a browser node.
 
 use crate::canvas::*;
@@ -152,26 +152,6 @@ impl CanvasView {
                 Some(("fetched", 300))
             }
             ("offer", 4) => None,
-            ("links", 0) => {
-                self.show_minimap = false;
-                let (w, h) = self.last_viewport;
-                let c = self.camera.screen_to_world(point(w / 2., h / 2.));
-                self.create_session(battleground_hcclient::Machine::Local, Some(point(c.x - 300., c.y - 200.)), cx);
-                Some(("start", 6000))
-            }
-            ("links", 1) => {
-                // A line with a link on it, and ⌘ held over the link.
-                let i = self.nodes.iter().rposition(|n| matches!(n.kind, NodeKind::Terminal { .. }))?;
-                let s = self.session_of(i)?;
-                self.terminals[s].feed(b"\x1b[H\x1b[2J\x1b[2;1Hsee \x1b]8;;https://example.com/docs\x1b\\the docs\x1b]8;;\x1b\\ for more\r\n");
-                let id = self.nodes[i].id;
-                self.set_focused_node(Some(id));
-                self.demo_fit_all(viewport);
-                self.link_hover = Some(links::LinkHover { node: id, link: terminal::Link { row: 1, start: 4, end: 12, uri: "https://example.com/docs".into() } });
-                self.status = "https://example.com/docs  ·  ⌘-click: your browser, ⌘⇧-click: a browser node".into();
-                Some(("hover", 800))
-            }
-            ("links", 2) => None,
             ("browser", 0) => {
                 // Give terminal-browser time to redraw at the app's cell size.
                 self.fly_to_fit_all();

@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr need-user --help
+exit: 0
+stdout:
+I need the user, even while my workers run or I keep working. Counted at once; ends when my next turn begins
+
+Usage: bgr need-user [OPTIONS] [WHY]
+
+Arguments:
+  [WHY]  What for, in a few words
+
+Options:
+      --clear        Take it back
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

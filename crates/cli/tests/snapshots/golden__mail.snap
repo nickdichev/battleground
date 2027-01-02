@@ -1,0 +1,539 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr spawn --name a --role worker -- cat
+exit: 0
+stdout:
+{
+  "id": "t1"
+}
+
+$ bgr spawn --name b --role worker --tag t -- cat
+exit: 0
+stdout:
+{
+  "id": "t2"
+}
+
+## send: to a name, an id, a role, a tag, all
+
+$ bgr mail send a "hello a"
+exit: 0
+stdout:
+[
+  {
+    "address": "a",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 1,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t1"
+  }
+]
+stderr:
+bgr: t1 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+$ bgr mail send t2 "hello t2"
+exit: 0
+stdout:
+[
+  {
+    "address": "t2",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 1,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+$ bgr mail send role:worker "hello workers"
+exit: 0
+stdout:
+[
+  {
+    "address": "role:worker",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 2,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t1"
+  },
+  {
+    "address": "role:worker",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 2,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t1 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+$ bgr mail send tag:t "hello tag"
+exit: 0
+stdout:
+[
+  {
+    "address": "tag:t",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 3,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+$ bgr mail send all "hello all"
+exit: 0
+stdout:
+[
+  {
+    "address": "all",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 3,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t1"
+  },
+  {
+    "address": "all",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 4,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t1 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+## a terminal that does not exist, a group nobody is in, bad delivery
+
+$ bgr mail send nobody hi
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr mail send role:nobody hi
+exit: 1
+stderr:
+bgr: anyone at role:nobody on this machine not found
+
+$ bgr mail send a hi --via pigeon
+exit: 1
+stderr:
+bgr: unknown delivery "pigeon" (auto, inbox, inject)
+
+## the body from stdin
+
+$ bgr mail send a -   (stdin: "from\nstdin\n")
+exit: 0
+stdout:
+[
+  {
+    "address": "a",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 4,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t1"
+  }
+]
+stderr:
+bgr: t1 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+## read: text, JSON, --all, --peek, and when there is nothing
+
+$ bgr mail read --on a --peek
+exit: 0
+stdout:
+--- message 1 from user (to a)
+  hello a
+--- message 2 from user (to role:worker)
+  hello workers
+--- message 3 from user (to all)
+  hello all
+--- message 4 from user (to a)
+  from
+  stdin
+
+$ bgr mail read --on a --json --peek
+exit: 0
+stdout:
+[
+  {
+    "address": "a",
+    "body": "hello a",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 1,
+    "read": false,
+    "sent_ms": <ms>,
+    "to": "t1"
+  },
+  {
+    "address": "role:worker",
+    "body": "hello workers",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 2,
+    "read": false,
+    "sent_ms": <ms>,
+    "to": "t1"
+  },
+  {
+    "address": "all",
+    "body": "hello all",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 3,
+    "read": false,
+    "sent_ms": <ms>,
+    "to": "t1"
+  },
+  {
+    "address": "a",
+    "body": "from\nstdin\n",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 4,
+    "read": false,
+    "sent_ms": <ms>,
+    "to": "t1"
+  }
+]
+
+$ bgr mail read --on a
+exit: 0
+stdout:
+--- message 1 from user (to a)
+  hello a
+--- message 2 from user (to role:worker)
+  hello workers
+--- message 3 from user (to all)
+  hello all
+--- message 4 from user (to a)
+  from
+  stdin
+
+$ bgr mail read --on a
+exit: 0
+stdout:
+No new messages.
+
+$ bgr mail read --on a --json
+exit: 0
+stdout:
+[]
+
+$ bgr mail read --on a --all
+exit: 0
+stdout:
+--- message 1 from user (to a)
+  hello a
+--- message 2 from user (to role:worker)
+  hello workers
+--- message 3 from user (to all)
+  hello all
+--- message 4 from user (to a)
+  from
+  stdin
+
+$ bgr mail read --on nobody
+exit: 1
+stderr:
+bgr: no terminal "nobody" on this machine
+
+$ bgr mail read
+exit: 1
+stderr:
+bgr: not inside a herdr-core terminal (HC_TERMINAL_ID is unset)
+
+## from a terminal: the sender is named
+
+(in terminal t1) $ bgr mail send b "from a"
+exit: 0
+stdout:
+[
+  {
+    "address": "b",
+    "delivery": "inbox",
+    "from": "t1",
+    "from_name": "a",
+    "id": 5,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+(in terminal t1) $ bgr send b "same, with `bgr send`"
+exit: 0
+stdout:
+[
+  {
+    "address": "b",
+    "delivery": "inbox",
+    "from": "t1",
+    "from_name": "a",
+    "id": 6,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+(in terminal t2) $ bgr mail read
+exit: 0
+stdout:
+--- message 1 from user
+  hello t2
+--- message 2 from user (to role:worker)
+  hello workers
+--- message 3 from user (to tag:t)
+  hello tag
+--- message 4 from user (to all)
+  hello all
+--- message 5 from a (to b)
+  from a
+--- message 6 from a (to b)
+  same, with `bgr send`
+
+(in terminal t2) $ bgr mail read --json --all
+exit: 0
+stdout:
+[
+  {
+    "address": "t2",
+    "body": "hello t2",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 1,
+    "read": true,
+    "sent_ms": <ms>,
+    "to": "t2"
+  },
+  {
+    "address": "role:worker",
+    "body": "hello workers",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 2,
+    "read": true,
+    "sent_ms": <ms>,
+    "to": "t2"
+  },
+  {
+    "address": "tag:t",
+    "body": "hello tag",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 3,
+    "read": true,
+    "sent_ms": <ms>,
+    "to": "t2"
+  },
+  {
+    "address": "all",
+    "body": "hello all",
+    "delivery": "auto",
+    "from": null,
+    "from_name": "user",
+    "id": 4,
+    "read": true,
+    "sent_ms": <ms>,
+    "to": "t2"
+  },
+  {
+    "address": "b",
+    "body": "from a",
+    "delivery": "auto",
+    "from": "t1",
+    "from_name": "a",
+    "id": 5,
+    "read": true,
+    "sent_ms": <ms>,
+    "to": "t2"
+  },
+  {
+    "address": "b",
+    "body": "same, with `bgr send`",
+    "delivery": "auto",
+    "from": "t1",
+    "from_name": "a",
+    "id": 6,
+    "read": true,
+    "sent_ms": <ms>,
+    "to": "t2"
+  }
+]
+
+## a plain program never gets mail typed in (it would run as a command)
+
+$ bgr mail send b "typed in" --via inject
+exit: 0
+stdout:
+[
+  {
+    "address": "b",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 7,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t2"
+  }
+]
+stderr:
+bgr: t2 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+## an agent (a stand-in claude, so its hooks are assumed) gets it typed in whole, and a nudge under auto
+
+$ bgr spawn --name ag -- <DIR>/bin/claude
+exit: 0
+stdout:
+{
+  "id": "t3"
+}
+
+$ bgr mail send ag "rebase\u{1b}[2J on main" --via inject
+exit: 0
+stdout:
+[
+  {
+    "address": "ag",
+    "delivery": "typed",
+    "from": null,
+    "from_name": "user",
+    "id": 1,
+    "inbox_only": false,
+    "nudged": false,
+    "to": "t3"
+  }
+]
+
+$ bgr read ag
+exit: 0
+stdout:
+[mail from user] rebase[2J on main
+[mail from user] rebase[2J on main
+
+$ bgr mail send ag "look at t3"
+exit: 0
+stdout:
+[
+  {
+    "address": "ag",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 2,
+    "inbox_only": false,
+    "nudged": true,
+    "to": "t3"
+  }
+]
+
+$ bgr read ag
+exit: 0
+stdout:
+[mail from user] rebase[2J on main
+[mail from user] rebase[2J on main
+[Battleground] New mail from user. Run `bgr mail read` and act on it.
+[Battleground] New mail from user. Run `bgr mail read` and act on it.
+
+$ bgr mail read --on ag
+exit: 0
+stdout:
+--- message 2 from user (to ag)
+  look at t3
+
+## the hooks of an agent hand mail over: at a prompt, and when its turn ends
+
+$ bgr mail send ag second --via inbox
+exit: 0
+stdout:
+[
+  {
+    "address": "ag",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 3,
+    "inbox_only": false,
+    "nudged": false,
+    "to": "t3"
+  }
+]
+
+(in terminal t3) $ bgr hook claude   (stdin: "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"s1\"}")
+exit: 0
+stdout:
+{"hookSpecificOutput":{"additionalContext":"New Battleground mail (also readable with `bgr mail read`):\n--- message 3 from user (to ag)\n  second\nAct on it if it changes your task. Reply with `bgr mail send <name> \"...\"` if asked.","hookEventName":"UserPromptSubmit"}}
+
+$ bgr mail send ag third --via inbox
+exit: 0
+stdout:
+[
+  {
+    "address": "ag",
+    "delivery": "inbox",
+    "from": null,
+    "from_name": "user",
+    "id": 4,
+    "inbox_only": false,
+    "nudged": false,
+    "to": "t3"
+  }
+]
+
+(in terminal t3) $ bgr hook claude   (stdin: "{\"hook_event_name\":\"Stop\",\"session_id\":\"s1\"}")
+exit: 0
+stdout:
+{"decision":"block","reason":"New Battleground mail (also readable with `bgr mail read`):\n--- message 4 from user (to ag)\n  third\nAct on it if it changes your task. Reply with `bgr mail send <name> \"...\"` if asked."}
+
+(in terminal t3) $ bgr hook claude   (stdin: "{\"hook_event_name\":\"Stop\",\"session_id\":\"s1\"}")
+exit: 0
+
+## `bgr send` to a terminal is refused with --wait
+
+$ bgr send a x --wait
+exit: 1
+stderr:
+bgr: --wait is for source agents; for a terminal, `bgr wait a` after the send

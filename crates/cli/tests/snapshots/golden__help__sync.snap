@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr sync --help
+exit: 0
+stdout:
+The replicated canvas document (`bg-sync`) on each machine
+
+Usage: bgr sync [OPTIONS] <COMMAND>
+
+Commands:
+  status  Read-only: each machine's copy of `bg-sync` (this one, then every machine this one added): its size (bytes, and as base64), herdr-core version, schema `v`, library `lib`, `peer` id, and, from the copies' version vectors, what each lacks compared with the others (ops per peer). A copy that can't be read or decoded says why (`state`, `error`); that is still exit 0. JSON unless --human
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

@@ -1,0 +1,177 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## read an item
+
+$ bgr read desk:item/01JD8M3Q7Z
+exit: 0
+stdout:
+desk:item/01JD8M3Q7Z Drop the legacy invoices table?
+state: open · urgent · blocks its orchestrator · past its deadline
+queue: nick@example.com · filed by orchestrator-7 (box/t7)
+filed: 2025-12-23 13:26:40Z
+
+The migration can drop `legacy_invoices` (no reads in 90 days) or keep it read-only for another quarter. Which?
+  - Drop it: frees 41 GB; restore from the nightly backup if needed
+  * Keep read-only: rename to legacy_invoices_ro, revoke writes
+  - Ask finance first
+recommended because: Finance's year-end close may still read it; read-only costs nothing.
+why: The schema cleanup PR is waiting on this.
+blocks: orchestrator-7 and 3 workers
+keeps running: the other workers
+link pr: https://github.com/example/app/pull/812
+link table: legacy_invoices
+actions: withdraw
+
+$ bgr read desk:item/01JD8M3Q7Z --json
+exit: 0
+stdout:
+{
+  "acting_for": "nick@example.com",
+  "actions": [
+    "withdraw"
+  ],
+  "askers": [],
+  "attention": {
+    "reason": "urgent",
+    "text": "Drop the legacy invoices table?: urgent, blocks its orchestrator, has a deadline"
+  },
+  "blocks": "orchestrator-7 and 3 workers",
+  "blocks_orchestrator": true,
+  "created_at": 1766496400,
+  "deadline": 1766500900,
+  "filer": "orchestrator-7",
+  "id": "item/01JD8M3Q7Z",
+  "item_id": "01JD8M3Q7Z",
+  "keeps_running": "the other workers",
+  "links": [
+    {
+      "href": "https://github.com/example/app/pull/812",
+      "key": "pr",
+      "value": "https://github.com/example/app/pull/812"
+    },
+    {
+      "key": "table",
+      "value": "legacy_invoices"
+    }
+  ],
+  "messages": [],
+  "node": "desk:item/01JD8M3Q7Z",
+  "options": [
+    {
+      "detail": "frees 41 GB; restore from the nightly backup if needed",
+      "label": "Drop it",
+      "recommended": false
+    },
+    {
+      "detail": "rename to legacy_invoices_ro, revoke writes",
+      "label": "Keep read-only",
+      "recommended": true
+    },
+    {
+      "label": "Ask finance first",
+      "recommended": false
+    }
+  ],
+  "origin": "box/t7",
+  "question": "The migration can drop `legacy_invoices` (no reads in 90 days) or keep it read-only for another quarter. Which?",
+  "queue_owner": "nick@example.com",
+  "recommendation_reason": "Finance's year-end close may still read it; read-only costs nothing.",
+  "recommended": "Keep read-only",
+  "state": "open",
+  "title": "Drop the legacy invoices table?",
+  "updated_at": 1766496400,
+  "urgency": "urgent",
+  "why": "The schema cleanup PR is waiting on this."
+}
+
+$ bgr read desk:item/01JD8Q1B7E
+exit: 0
+stdout:
+desk:item/01JD8Q1B7E Pin the Postgres minor version?
+state: sent_back
+queue: nick@example.com · filed by orchestrator-7 (box/t7)
+filed: 2025-12-23 10:26:40Z
+
+The CI image floats on 17.x. Pin to 17.4?
+  * Pin 17.4
+  - Keep floating
+recommended because: Two flaky runs last week were a minor bump.
+keeps running: the other workers
+question from nick@example.com: Which runs flaked? Link them.
+actions: reply, enqueue_job, withdraw
+
+$ bgr read desk:item/nope
+exit: 1
+stderr:
+bgr: no open item desk:item/nope (a decided one: `bgr read desk:item/nope`)
+
+## what an agent may do with them
+
+$ bgr action desk:item/01JD8M3Q7Z answer --arg form=accept_recommendation
+exit: 1
+stderr:
+bgr: desk:item/01JD8M3Q7Z has no action "answer" (it has: withdraw)
+
+$ bgr send desk:item/01JD8M3Q7Z "a reply"
+exit: 1
+stderr:
+bgr: desk:item/01JD8M3Q7Z has no action "enqueue_job" (it has: withdraw)
+
+$ bgr send desk:item/01JD8Q1B7E "the runs are X and Y"
+exit: 0
+stdout:
+replied; the item is back with its owner
+
+$ bgr action desk:item/01JD8M3Q7Z withdraw
+exit: 0
+stdout:
+withdrawn
+
+$ bgr action desk:item/01JD8M3Q7Z withdraw --json
+exit: 1
+stdout:
+{
+  "message": "only the filing agent withdraws, while the item is open or sent back",
+  "status": "refused"
+}
+stderr:
+bgr: withdraw on desk:item/01JD8M3Q7Z refused: only the filing agent withdraws, while the item is open or sent back
+
+$ bgr read desk:item/01JD8M3Q7Z
+exit: 0
+stdout:
+desk:item/01JD8M3Q7Z Drop the legacy invoices table?
+state: withdrawn · urgent · blocks its orchestrator · past its deadline
+queue: nick@example.com · filed by orchestrator-7 (box/t7)
+filed: 2025-12-23 13:26:40Z
+
+The migration can drop `legacy_invoices` (no reads in 90 days) or keep it read-only for another quarter. Which?
+  - Drop it: frees 41 GB; restore from the nightly backup if needed
+  * Keep read-only: rename to legacy_invoices_ro, revoke writes
+  - Ask finance first
+recommended because: Finance's year-end close may still read it; read-only costs nothing.
+why: The schema cleanup PR is waiting on this.
+blocks: orchestrator-7 and 3 workers
+keeps running: the other workers
+link pr: https://github.com/example/app/pull/812
+link table: legacy_invoices
+
+## wait on an item that is decided
+
+$ bgr wait desk:item/01JD8M3Q7Z --timeout 1
+exit: 0
+stdout:
+desk:item/01JD8M3Q7Z is not open (`bgr read desk:item/01JD8M3Q7Z` for how it ended)
+
+$ bgr wait desk:item/01JD8M3Q7Z --timeout 1 --json
+exit: 0
+stdout:
+desk:item/01JD8M3Q7Z is not open (`bgr read desk:item/01JD8M3Q7Z` for how it ended)
+
+## wait on an item that is decided while it waits
+
+$ bgr wait desk:item/01JD8N0K2A --timeout 30
+exit: 0
+stdout:
+desk:item/01JD8N0K2A answered: accept_recommendation

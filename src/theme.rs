@@ -41,6 +41,19 @@ pub fn pin_default_for_test() {
     PINNED.set(Some(DEFAULT.get_or_init(battleground_config::theme::default_colors)));
 }
 
+/// Tests only: keeps tests that switch the scheme, or read it and need it to
+/// stay put, apart. The scheme on screen is the process's (`set` and
+/// `refresh` change it for every thread), so a test that calls `set` or
+/// `refresh`, or compares something with the scheme it sees, holds the guard
+/// for its whole body; tests run at once otherwise. A test that only pins the
+/// default ([`pin_default_for_test`]) needs no guard. Taken without
+/// poisoning: one failed test does not fail the rest.
+#[cfg(test)]
+pub fn switching_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SWITCHING: Mutex<()> = Mutex::new(());
+    SWITCHING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The scheme on screen.
 pub fn t() -> &'static Theme {
     #[cfg(test)]
@@ -105,6 +118,12 @@ fn show(name: &str) {
 /// file's `colors { }` may have changed); one that is gone gives way to the
 /// file's `theme`, else the default.
 pub fn refresh() {
+    // A test thread with the default pinned leaves the process-wide scheme
+    // alone (another test may be looking at it).
+    #[cfg(test)]
+    if PINNED.get().is_some() {
+        return;
+    }
     let names = names();
     let mut name = current();
     if !names.contains(&name) {
