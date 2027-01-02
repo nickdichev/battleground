@@ -1,0 +1,17 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr card restore --help
+exit: 0
+stdout:
+Bring an archived card back
+
+Usage: bgr card restore [OPTIONS] <ID>
+
+Arguments:
+  <ID>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

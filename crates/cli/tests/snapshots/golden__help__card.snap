@@ -1,0 +1,24 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr card --help
+exit: 0
+stdout:
+Cards on the canvas
+
+Usage: bgr card [OPTIONS] <COMMAND>
+
+Commands:
+  add       Drop a card. Prints {"id": N}
+  list      List cards as JSON (archived ones only with --all)
+  check     Tick (or with --undo, untick) item N (1-based) on a todo card
+  add-item  Add an item to a todo card
+  archive   Hide a card from the canvas but keep it (restore brings it back)
+  restore   Bring an archived card back
+  rm        Delete a card for good
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

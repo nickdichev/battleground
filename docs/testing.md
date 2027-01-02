@@ -57,6 +57,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
+| `crates/cli/tests/golden.rs` (item 5.2) | 19 | 75 s | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-fleet` for 1; `--help`, usage, config and hook need nothing |
 | `crates/config` unit | 17 | 0.1 s | |
 | `crates/harness` unit | 22 | 0.0 s | |
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
@@ -93,7 +94,8 @@ isolates itself from the real core.
 | Everything | `cargo test --workspace` (about 4 minutes) |
 | Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
 | Frame goldens | `cargo test -p battleground golden` |
-| Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden`, then read the `.snap` diff (or `cargo insta review`, if installed) |
+| `bgr` goldens | `cargo test -p battleground-cli --test golden` |
+| Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden` (frame) or `-p battleground-cli --test golden` (`bgr`), then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
@@ -599,7 +601,7 @@ computer.
 | The app | Key routing, focus, navigation, layout (sizes, arrangements, the lasso and the wand), the sidebar (projects, folds, order, machine rings), splits, cards and the node menu, a new terminal's focus, attention and ⌘J, the resume button, mail's envelopes, widgets and Settings' rows have harness tests (5.6, 5.7). Drop onto the minimap, quit-after-writes, reconnect, what the view does right after a write it sends (it has no `State`), and most other features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes (bold, italic, faint, each underline style, strikethrough, inverse, invisible), colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided); unit tests check the pure steps from a run's attributes to the text run and the lines it paints (`run_style`, `drawn_lines`, `run_lines`), including that every line stays inside its row and run over a range of cell sizes and screen scales |
 | Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
-| `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
+| `bgr`'s output | Goldens (item 5.2) hold every command's output whole; what they cannot reach is listed under "Goldens for `bgr`" below |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
 | Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
 | The hc version | Tests depend on 0.1.23's timings. `hc_facts.rs` (item 5.5) prints the version and asserts each row of the Facts table in `docs/design/state.md`; its failure says which fact and which version, and `the_hc_version_is_the_one_the_table_names` fails when the version is not the one the table names. They run only in a local `just test`, not in Nixbot |
@@ -705,7 +707,93 @@ A `crates/testkit` crate (`publish = false`, a dev-dependency only) holding
 and checks the socket path is under 100 bytes. This is the code that keeps
 tests away from the real core; it should exist once.
 
-### 3. Golden tests for `bgr`'s output (one day)
+### 3. Golden tests for `bgr`'s output
+
+**Done (item 5.2).** The text below is the proposal; what was built is this section.
+
+`crates/cli/tests/golden.rs` runs the real `bgr` against an isolated
+herdr-core (through the test kit) or the fake source, records each call as
+`$ bgr ARGS`, `exit: N`, `stdout:`, `stderr:`, and snapshots a scenario's
+calls together with `insta` in `crates/cli/tests/snapshots/golden__NAME.snap`:
+
+- `help`, `help__COMMAND`: the `--help` of `bgr` and of every command,
+  found by walking clap's own `Commands:` list. One test fails when a
+  command has no committed `--help` golden (or one is left of a command that
+  is gone), so a command cannot be added without one.
+- `guide`, `usage_errors` (exit 2), `no_hc`, `config`, `hook`.
+- `terminals`, `mail`, `regions_and_cards`: every command with a core, as
+  text and `--json`, and each error line with its exit code. `regions_and_cards`
+  has a project (a region of kind project, a region made into it, a terminal
+  in it and `whoami`).
+- `host_b` (two cores, joined as machine `b`): exit 75 (a kill goes out, the
+  line is lost once `b` has done it), and the `--host b` lines "b is not
+  answering" (a frozen line) and "b is unreachable ... hc machine update b".
+- `nudge_in_a_shell`: a `claude` stand-in in a shell gets the fixed nudge only
+  while herdr-core says it is an idle `claude-code`.
+- `source_portal`, `source_portal_with_a_core` (with `step_in --open`, which
+  starts a stand-in launcher), `source_ask`, `source_desk` (with a `wait`
+  that ends when the item is decided), `source_deploy`: the source verbs on
+  the fake source (`wait` on a run the source removes is exit 3).
+- `source_75`: an action whose line goes before the reply, and one that gets
+  none (the `command=` source is the fake behind a `perl` filter that stops
+  at the first action; the second takes `bgr`'s 10 s).
+- `source_down`: a source nobody listens on and one that refuses a wrong
+  token, in `source list` and in `read`, `wait` and `action`.
+
+What the normalizer changes (`Env::clean` and `canonical_json`, in one place),
+and nothing else:
+
+- the temp directory (`<DIR>`), this build's `bgr` path (`<BGR>`), and the
+  number of the version in `bgr --version` (`bgr <version>`: the version is
+  not recorded);
+- the number after `"since_ms": `, `"sent_ms": `, `"created_ms": ` and
+  `"placed": ` (`<ms>`; a zero stays), an age before ` ago` (`<age>`), an
+  action's attempt id (`bgr-` and 16 hex digits) and the id made from it, and
+  the ids a test names with `Env::redact` (region and job ids, the core ids,
+  the fake's URL and a closed port);
+- **key order and JSON layout**: the keys of a JSON stdout are sorted and the
+  JSON is written again, one line or with a two-space indent as `bgr` laid it
+  out, so **the whitespace inside it is not recorded**. Where `bgr` sorts its
+  own keys (no `preserve_order`: `cargo test -p battleground-cli`) the test
+  asserts the rewrite equals `bgr`'s text; in the workspace build (gpui turns
+  `preserve_order` on, bug 25) a change of indent width or spacing is not
+  seen. Arrays keep their order.
+
+Terminal ids are not redacted: a fresh core hands out `t1`, `t2`, ....
+The fake's demo fleet and queue are built from the clock, so the test moves
+their times to a fixed moment first.
+
+Not reached, and why:
+
+- A successful `browse`, and its `"browser": null` after the 45 s wait for the
+  browser's key. A stand-in `terminal-browser` on `PATH` is not what the
+  terminal runs: a terminal's `PATH` starts with the user's login `PATH`, so
+  a real `terminal-browser` there is probably found first (tried once in an
+  isolated core: the terminal's screen stayed empty and `browse` printed
+  `"browser": null` after 45 s; the cause was not looked into further).
+  Running the real one in a test is not acceptable.
+- `source_down`'s snapshot holds `Connection refused (os error 61)`: 61 is macOS's
+  errno (Linux's is 111), so that golden does not pass on Linux (nor does the
+  rest of the file run in Nixbot: the herdr-core tests cannot run in a Nix build).
+- The goldens' `PATH` holds a test-owned `bin` (links to `hc`, `herdr-core`
+  and the kit's tools) and the build's directory, nothing else. A terminal's
+  own `PATH` starts with the login `PATH`, so a test starts nothing there by a
+  bare name: the step-in stand-in is an absolute path that the fake source is
+  told to send (`FakeState::set_step_in_program`), and its marker file is
+  asserted; the nudge's `claude` is an absolute link; the `browse` calls are
+  refused before anything is started.
+- `a_machine_too_slow_to_be_listed_is_said_so`'s lines ("... answered too
+  slowly to be listed"): the delaying line needs `python3`, and the test is
+  slow (see `cli.rs`, which asserts them).
+- `spawn` of the real Claude, and a real Claude's status (see "What is
+  deliberately not tested").
+
+`bgr` prints the bugs it showed as they are: see `docs/scan-2026-12-31.md`,
+bugs 22 to 25. The key order depends on the build (`gpui` turns on
+`serde_json/preserve_order`, so `cargo test --workspace` builds a `bgr` that
+prints keys in code order; bug 25), and the goldens pass in both.
+
+**The proposal, as written before it was built:**
 
 A golden (snapshot) test keeps the expected output as a file in git; the
 test fails on any difference and a reviewer approves changes. With the

@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr region move --help
+exit: 0
+stdout:
+Move a node into a region ("home": out of every region)
+
+Usage: bgr region move [OPTIONS] <NODE> <INTO>
+
+Arguments:
+  <NODE>  A terminal (id, name, self), card:N, or a node key from `region list`
+  <INTO>  Region name or id, or "home"
+
+Options:
+      --at <AT>      X,Y (absolute; default: automatic placement inside it)
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

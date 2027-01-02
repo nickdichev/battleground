@@ -1,0 +1,15 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr source list --help
+exit: 0
+stdout:
+Each configured source: connected or why not, and its counts. Records the source sent that didn't parse are counted (`parse_failures`) with the last reason (`last_parse_error`)
+
+Usage: bgr source list [OPTIONS]
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --json         
+  -h, --help         Print help
+stderr:

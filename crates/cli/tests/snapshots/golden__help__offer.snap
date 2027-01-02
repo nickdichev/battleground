@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr offer --help
+exit: 0
+stdout:
+Offer the user files from this machine (a build, a log, a report): they show on my terminal in the app, and a click there saves them to the user's Downloads. Nothing is sent until that click. A new offer replaces the last one
+
+Usage: bgr offer [OPTIONS] [FILES]...
+
+Arguments:
+  [FILES]...  The files: at most 8, each a regular file of at most 1 GB
+
+Options:
+      --clear        Take it back
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

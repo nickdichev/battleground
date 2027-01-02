@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr mail read --help
+exit: 0
+stdout:
+Print your unread messages and mark them read
+
+Usage: bgr mail read [OPTIONS]
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --on <ON>      Whose mailbox (default: self) [default: self]
+      --all          Include already-read messages
+      --peek         Don't mark them read
+      --json         
+  -h, --help         Print help
+stderr:

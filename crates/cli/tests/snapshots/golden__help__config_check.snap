@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr config check --help
+exit: 0
+stdout:
+Check the config file; exits 1 if anything is wrong
+
+Usage: bgr config check [OPTIONS]
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

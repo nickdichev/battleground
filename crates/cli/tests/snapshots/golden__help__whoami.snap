@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr whoami --help
+exit: 0
+stdout:
+Print this terminal's info as JSON, with where the canvas shows it: `region` (null: in none) and `project` (null: the Inbox), read from every machine's regions
+
+Usage: bgr whoami [OPTIONS]
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:
