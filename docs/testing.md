@@ -46,14 +46,14 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    clicks in, focus, layout and what a terminal was sent out. See
    [Writing a harness test](#writing-a-harness-test).
 4. **Screenshot scenes** (`--features screenshot`) drive the real app
-   through 36 scripted scenes (after item 5.7's ports; the last two families take 7 more away) and save PNGs. They are not tests: nothing
+   through 30 scripted scenes and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
 | `crates/testkit` unit | 11 | 0.6 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
-| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 50 | 0.6 s | nothing (gpui's test platform) |
+| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored | 2.5 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
