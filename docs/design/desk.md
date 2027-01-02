@@ -106,7 +106,7 @@ removed, never acted on. Links are shown, not opened.
 
 ```sh
 # A fake agent-desk on :4711, you as the owner; files an item every 20 s:
-devenv shell -- cargo run -p battleground-source --bin bg-fake-fleet -- --desk --play --listen 127.0.0.1:4711
+devenv shell -- cargo run -p battleground-source --features fake --bin bg-fake-source -- --desk --play --listen 127.0.0.1:4711
 #   --as-agent: the filing agent instead (reply, withdraw; answers refused)
 printf 'source "desk" url="ws://127.0.0.1:4711/desk/socket/websocket" topic="queue"\n' > /tmp/bg-desk.kdl
 export BG_CONFIG=/tmp/bg-desk.kdl

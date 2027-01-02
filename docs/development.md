@@ -15,8 +15,9 @@ in `nix/herdr-core.nix` (0.1.23, the release tarball; also the flake's
 - `BG_REQUIRE_HC=1` (any value but empty or `0` counts): a test that needs
   `hc`, `python3` or `script` and does not find it fails instead of skipping.
   `cargo test -p battleground-cli` alone also fails there on a target directory without
-  `bg-fake-fleet`; build it first with `cargo build -p battleground-source --bin bg-fake-fleet`
-  (or test with `--workspace`).
+  `bg-fake-source`; build it first with `cargo build -p battleground-source --features fake --bin bg-fake-source`
+  (or test with `--workspace`). The fake source is behind the source crate's `fake` feature, so
+  `cargo build` alone no longer builds it; `nix run .#bg-fake-source` runs the packaged one.
 - `LIBGHOSTTY_VT_SYS_OPTIMIZE=ReleaseFast`, see below.
 
 Outside the dev shell, `hc` and `herdr-core` must come from your own profile
@@ -189,7 +190,7 @@ they need neither gpui nor Zig.
 
 | Check | What it runs | Systems |
 |---|---|---|
-| `bgr`, `herdr-core` | the packages of the same names (every package but `default` is a check) | all |
+| `bgr`, `bg-fake-source`, `herdr-core` | the packages of the same names (every package but `default` is a check) | all |
 | `clippy` | `cargo clippy --workspace --exclude battleground --all-targets -- -D warnings` | all |
 | `fmt` | `cargo fmt --all -- --check` | all |
 | `doc` | `cargo doc --no-deps` for the crates, `RUSTDOCFLAGS=-D warnings` | all |
@@ -305,6 +306,10 @@ sandboxed build cannot fetch.
 - Dependencies build in one derivation and the workspace crates in a second.
 - `nix build .#bgr` is `cargo build --locked -p battleground-cli`, on Linux
   and macOS.
+- `nix build .#bg-fake-source` is `cargo build --locked -p battleground-source --features fake
+  --bin bg-fake-source`: the fake source, the recording replayer and the recorder (plan 5.8),
+  for demos and tests (`nix run .#bg-fake-source -- --desk --play`). It builds on `bgr`'s
+  compiled dependencies. The `fake` feature stays out of `bgr` and the app.
 - `nix build .#battleground` builds the app and `bgr` together, then a
   `Battleground.app` bundle with `Info.plist` and the compiled
   `nix/launcher.c`. aarch64-darwin only.

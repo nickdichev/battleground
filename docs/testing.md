@@ -26,8 +26,8 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
   only in `cargo test` / `just test`, where every one of them passes silently
   when `hc` is not installed and `BG_REQUIRE_HC` is off (unset, empty or `0`;
   the dev shell and `just test` set `1`). Under `BG_REQUIRE_HC`, `cargo test -p battleground-cli`
-  alone also fails on a target directory without `bg-fake-fleet`; build it with
-  `cargo build -p battleground-source --bin bg-fake-fleet`, or test with `--workspace`.
+  alone also fails on a target directory without `bg-fake-source`; build it with
+  `cargo build -p battleground-source --features fake --bin bg-fake-source`, or test with `--workspace`.
 
 ## Three layers
 
@@ -57,15 +57,16 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
-| `crates/cli/tests/golden.rs` (item 5.2) | 19 | 75 s | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-fleet` for 1; `--help`, usage, config and hook need nothing |
+| `crates/cli/tests/golden.rs` (item 5.2) | 19 | 75 s | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-source` for 1; `--help`, usage, config and hook need nothing |
 | `crates/config` unit | 17 | 0.1 s | |
 | `crates/harness` unit | 22 | 0.0 s | |
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
 | `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
-| `crates/source` unit | 25 | 0.0 s | |
+| `crates/source` unit | 46 | 0.0 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
+| `crates/source/tests/replay.rs` (item 5.8) | 5 + 2 ignored | 1.7 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
 | `crates/state` unit | 55 | 0.0 s | |
 | `crates/state/tests/local.rs` | 17 | 15.7 s | hc |
 | `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
@@ -96,6 +97,7 @@ isolates itself from the real core.
 | Everything | `cargo test --workspace` (about 4 minutes) |
 | Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
 | Frame goldens | `cargo test -p battleground golden` |
+| Source recordings replayed | `cargo test -p battleground-source --test replay` |
 | `bgr` goldens | `cargo test -p battleground-cli --test golden` |
 | Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden` (frame) or `-p battleground-cli --test golden` (`bgr`), then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
@@ -312,6 +314,141 @@ engine treats it as it treats `ConnectionLost` (both are
 the cli tests checks that a call whose line is cut while it is out
 (`BGR_TEST_HOLD`) is exit 75. The app's side of the lifecycle scenes
 (quitting with writes in flight) waits for phase 6.
+
+## Source recordings
+
+A **recording** is what a source sent a client during one session, kept as
+a small text file and replayed to the real client over the command
+transport (item 5.8). It checks the client (the engine, the model, the
+parsing of every record) against what a service really sends, where the
+fake can only check it against the fake's own reading of the service's
+documents. The code is `crates/source/src/recording.rs`; the files are in
+`crates/source/tests/recordings/`; the tests are
+`crates/source/tests/replay.rs`. All of it, and `bg-fake-source`, is behind
+the source crate's `fake` feature, which a shipped `bgr` and the app leave
+out.
+
+**The format**, one item per line:
+
+```text
+# bg-source-recording 1
+# topic: queue
+# from: the fake: bg-fake-source --desk --play
+# made-by: bg-fake-source --record --for 22
+# recorded: 2027-01-02
+# scrubbed: 2027-01-02, scrub rules 1
+# time-base: 1800000000
+# tried-against-real: not yet
+> ["1","1","queue","phx_join",{}]
+< ["1","1","queue","phx_reply",{"response":{"items":[…]},"status":"ok"}]
+< [null,null,"queue","item",{"item":{…}}]
+```
+
+- The first line is the magic line. Then the header, `# key: value`:
+  `topic` (the channel joined), `from` (what was recorded, in words),
+  `made-by` (the command), `recorded` and `scrubbed` (UTC dates, and the
+  version of the scrub rules), `time-base`, and `tried-against-real`.
+- `>` is a frame the client sent, `<` one the source sent: the Phoenix v2
+  frame (`[join_ref, ref, topic, event, payload]`) exactly as the command
+  transport carries it, one JSON array per line, in the order it went, with
+  object keys sorted (the same bytes whatever serde_json features a build
+  has). Heartbeats are left out.
+- Times (`at`, `deadline`, `since`, `until`, `time`, `timestamp`, `ts`,
+  `expires`, and any key ending in `_at`, when it holds unix seconds) are
+  moved so the session starts at `time-base` (1800000000), a fixed value so a
+  re-recorded file differs only where the service did. The replayer moves
+  them to its own clock, so a week of history stays a week old and a deadline
+  stays ahead.
+
+**Replaying**: `bg-fake-source --replay FILE` is a command source:
+`source "desk" command="bg-fake-source --replay FILE" topic="queue"`. It
+writes the recorded `<` frames in order; each recorded `>` frame waits for
+the client's frame with the same topic and event, and the replies after it
+carry the client's refs. After the last frame it keeps the line open and
+answers what the client asks: a `read` with `replayed N frames` (the tests'
+barrier: the line keeps the order, so every push has reached the model when
+the read returns), anything else with the error `not in the recording`. The
+tests start the client from a config line with `battleground_source::start`,
+as `bgr` and the app do, and then check the model: no record failed to parse
+(`parse_failures` is 0), every record the source sent is in the model, and
+what each recording must show.
+
+**Recording**: `bg-fake-source --record FILE --source NAME [--for SECS]
+[--from TEXT] [--name WORD]…` connects to the configured source NAME from the
+config `bgr` reads (`BG_CONFIG`, else `~/.config/battleground/config.kdl`),
+with its `url`, `topic`, `token-env`/`token-file` and `token-in`, exactly as
+`bgr` would. It joins the topic (for `fleet` it also asks for `history`, as
+the client does), records for `--for` seconds (20), and sends nothing else:
+never an `action`, never a `read`. On a websocket it sends a heartbeat every
+30 s. The frames stay in memory until they are scrubbed; a recording the
+scrubber stops on is not written. `crates/source/tests/recordings/record-fakes.sh`
+re-makes the fake's three recordings this way.
+
+**Scrubbing** (`recording::scrub`, rules version 1), for every object key at
+any depth of a payload:
+
+| Rule | Keys | What happens |
+|---|---|---|
+| Secrets it knows | `token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `password`, `secret`, `client_secret`, `authorization`, `cookie`, `set-cookie`, `private_key` | the value becomes `"<scrubbed>"` |
+| People | `author`, `by`, `filer`, `owner`, `queue_owner`, `acting_for`, `askers`, `requested_by`, `requested_by_id`, `user`, `username`, `login`, `email`, `person`, `actor`, any `*_by` | each different text becomes `person-N` (the same text, the same N), except a role (`agent`, `person`, `owner`, `operator`, `service`, `system`, `human`, `user`, `you`, `me`, `deploy_control`, `policy`) |
+| Machines | `host`, `hostname`, `machine`, `origin` | each different text becomes `host-N` |
+| Per-run values | the time keys above; `pid`, `ppid` | times moved to `time-base`; pids become 0 |
+| **Fail closed** | any other key containing `token`, `secret`, `passw`, `credential`, `auth`, `cookie`, `bearer`, `apikey`, `api_key`, `private_key`, `signature` or `signing` | when its value is anything but numbers, booleans and null (token *counts* pass): **the recording stops**, and the error names the line and the key, never the value |
+
+And for every text value (and the header's `from`):
+
+- **Fail closed**: a word starting like a well-known token (`ghp_`, `gho_`,
+  `github_pat_`, `glpat-`, `sk-`, `xoxb-`, `AKIA`, `tskey-`, `dca_`, `eyJ` for
+  a JWT, `Bearer `, `Basic `, `-----BEGIN`, …), a URL with a user or password
+  in it, or, outside id fields (`id`, `*_id`, `sha`, `*_sha`, `commit`,
+  `release`, `digest`, `ref`, `version`), a word of 20 or more of
+  `A-Za-z0-9+/=_-` with a digit, an upper- and a lower-case letter: **the
+  recording stops**. Topics and events are checked too.
+- The people and machines found by the keyed rules, wherever they appear as
+  whole words; so do the words of the recording computer: ``,
+  ``, `` (and its last part), the host name (from `hostname`,
+  whole and short), and each `--name` (words under 3 characters are left
+  alone).
+- Paths: `/Users/<name>` and `/home/<name>` become `/home/user`; `/tmp/…`,
+  `/private/…` and `/var/folders/…` become `/tmp/scrubbed`.
+- `127.0.0.1:<port>` and `localhost:<port>` become `:0`; `<name>.<tailnet>.ts.net`
+  becomes `host.example.ts.net`; an e-mail address becomes
+  `person.com`.
+
+Scrubbing a scrubbed recording changes nothing; a test checks that of every
+committed file, and that each one's header is complete and its `>` frames
+are only `phx_join` and `history`. The scrubber cannot know every name in
+free text (an item's question can name anyone): **read a recording before
+committing it**, and add a `--name` for what it missed.
+
+### Per source
+
+| Source | Recording of the fake | Tried against real |
+|---|---|---|
+| Fleet (`topic` `fleet`) | `fleet-fake.rec`: the demo roster, a week of history, the live run ending and a whole run played (8 events) | the client was used against the real console (`docs/fleet-demo.md`); no recording. Not in part 2 |
+| Desk (`queue`) | `desk-fake.rec`: the four demo items and one filed during the session | **not yet** (5.8 part 2) |
+| Deploys (`deploys`) | `deploys-fake.rec`: four targets, deployments, a promotion, requests; the staging deployment moving a step | **not yet** (5.8 part 2) |
+
+### Part 2: recording the real desk and deploys (not done)
+
+This needs the owner's access to the services; an agent does not do it on
+its own. For each of desk and deploys, on a computer whose config already
+names the source (the names below are the config's; use yours):
+
+1. `cargo build -p battleground-source --features fake --bin bg-fake-source`
+   (or `nix build .#bg-fake-source`).
+2. `target/debug/bg-fake-source --record crates/source/tests/recordings/desk-real.rec --source desk --for 60 --from "the real agent-desk"`
+   (and `deploys-real.rec`, `--source deploy`, `--from "the real deploy-control"`).
+   It reads the source's token the way `bgr` does and never prints it. If the
+   scrubber stops, it says which key: decide whether it is a secret, and
+   change the rules in `recording.rs` (with a unit test) rather than the file.
+3. Read the file; add a `--name` and record again for anything personal left.
+   Set its header's `tried-against-real` to the date.
+4. In `crates/source/tests/replay.rs`, remove the `#[ignore]` on
+   `the_real_desks_recording_replays` (or `the_real_deploys_recording_replays`)
+   and add what the recording must show; run it three times. Update the
+   table above and the "Tried against the real service" row in
+   `docs/architecture/sources.md`.
 
 ## The flake checks
 
@@ -800,8 +937,9 @@ is compiled out of release builds.
 ## What is deliberately not tested
 
 Real ssh, a real remote machine, the real Claude Code, and the
-real fleet, desk and deploy services. "Remote" always means two cores on one
-computer.
+real fleet, desk and deploy services ([Source recordings](#source-recordings)
+replay what a service sent; recordings of the real desk and deploys are
+plan 5.8 part 2). "Remote" always means two cores on one computer.
 
 ## What is missing
 
@@ -1139,7 +1277,9 @@ and `config::parse`) can come later, built in CI and run by hand.
   cannot produce on demand: a malformed reply, an unknown event, a late
   reply.
 - For sources: a recorded session from each real service, replayed over the
-  command transport as a test.
+  command transport as a test. The machinery, and recordings of the fake, are
+  **done** (5.8 part 1, [Source recordings](#source-recordings)); the
+  recordings of the real desk and deploys are part 2.
 
 ### 8. Speed (half a day)
 

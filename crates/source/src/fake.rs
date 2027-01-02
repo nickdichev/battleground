@@ -1,6 +1,6 @@
 //! A fake Fleet Channel source: the protocol's server side, in memory. Tests
 //! use it in-process ([`FakeFleet::serve`], or [`FakeFleet::serve_tls`] for
-//! `wss://` with a certificate of the test's own); `bg-fake-fleet` runs it on a
+//! `wss://` with a certificate of the test's own); `bg-fake-source` runs it on a
 //! port or on stdio, optionally playing runs in a loop, for demos without the
 //! agent console.
 //!
@@ -1401,7 +1401,7 @@ pub fn play_fleet(state: FakeState, seed: u64) {
                 let (st, sd) = (state.clone(), rng.u64(..));
                 std::thread::spawn(move || {
                     let id = play_live_run(&st, &agent, p.clone(), sd);
-                    eprintln!("bg-fake-fleet: run/{id} of {agent} {}", p.outcome);
+                    eprintln!("bg-fake-source: run/{id} of {agent} {}", p.outcome);
                 });
                 std::thread::sleep(Duration::from_millis(300 + rng.u64(0..1500)));
             }

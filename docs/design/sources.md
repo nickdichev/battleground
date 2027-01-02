@@ -673,7 +673,7 @@ nodes), which is the beads card idea of the Plugin System note.
 - `crates/source`: records, addresses, the frame codec, the client engine
   (websocket and command), a `Source` trait with the client and an
   in-memory `StaticSource` (tests, the screenshot scene), and
-  `bg-fake-fleet`, a fake console (websocket or stdio) that answers as the
+  `bg-fake-source`, a fake console (websocket or stdio) that answers as the
   protocol says and can play runs in a loop.
 - `bgr source list`, `bgr read|wait|send` on source nodes, `bgr action`
   (with `--open`), config `source` entries, `bgr guide` lines. `bgr send` to
@@ -702,9 +702,9 @@ field, which hc reports as `Change::View`).
 
 ```sh
 # A fake console on :4000 that plays runs (token "tok"):
-devenv shell -- cargo run -p battleground-source --bin bg-fake-fleet -- --token tok --play
+devenv shell -- cargo run -p battleground-source --features fake --bin bg-fake-source -- --token tok --play
 # Or the mockups' nine agents with a busy week, playing forever:
-#   ... bg-fake-fleet -- --token tok --fleet --play   (--no-history: an older console)
+#   ... bg-fake-source -- --token tok --fleet --play   (--no-history: an older console)
 # Another shell: point bgr (./target/debug/bgr) at it, or put the line in
 # ~/.config/battleground/config.kdl.
 printf 'source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"\n' > /tmp/bg-fleet.kdl
