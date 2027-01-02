@@ -429,6 +429,21 @@ impl Core {
         c
     }
 
+    /// [`Self::new`], with its state directories private (0700), as
+    /// herdr-core makes them for itself. Only then does it sign resume
+    /// frames, so only then do its terminals get an `OSC7577_TOKEN`
+    /// (otherwise its log says "OSC 7577 resume disabled: state directory
+    /// must be private"). For a test of OSC 7577 resume.
+    pub fn resumable(root: &Root, hc: &Path, tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Self::new(root, hc, tag);
+        let state = c.dir.join("state");
+        for d in [state.clone(), state.join("herdr-core"), state.join("herdr-core").join(&c.session)] {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        c
+    }
+
     /// A core in `dir` (made if need be) that keeps the identity herdr-core
     /// gives it.
     pub fn in_dir(dir: PathBuf, hc: &Path, tag: &str) -> Self {
