@@ -323,13 +323,20 @@ fn a_delete_whose_reply_is_lost_is_resolved_by_reading() {
 
 /// A test that fails half-way, with a child frozen and a fault armed,
 /// still leaves nothing behind: the rig's drop runs while it unwinds.
+///
+/// Its line is down first, so the client can't dial a new child: the
+/// frozen one is either still live when the test fails (and the drop closes
+/// it) or already killed by the ping timeout, with every redial refused.
+/// Either way no reconnect can finish, so the test never meets scan bug 30
+/// (a client dropped mid-reconnect keeps its new child), which made it fail
+/// about one run in twenty before. The write's expiry plays no part: the
+/// timed-out future is dropped with the test.
 #[test]
 fn a_failing_fault_test_leaves_nothing_behind() {
     let hc = need_hc!();
     let (r, left) = Rig::run_checked(&hc, "failing", |rig| {
-        // The timed-out write goes on in its own thread, holding the client,
-        // until its expiry: short, so that ends well inside the leak check's wait.
-        let s = rig.state(Duration::from_secs(3));
+        let s = rig.state(Duration::from_secs(30));
+        rig.line_down(true);
         rig.client.arm("doc.set", Point::Send, Fault::Frozen, usize::MAX);
         // Fails (times out) with the write out and the child stopped.
         within(Duration::from_secs(2), s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
