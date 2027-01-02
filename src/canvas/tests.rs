@@ -2,5 +2,6 @@
 
 mod documents;
 mod keys;
+mod layout;
 mod nav;
 mod sources;

@@ -34,7 +34,7 @@ use battleground_hcclient::{Addr, Machine, TerminalInfo};
 use battleground_source::{Source, StaticSource};
 use battleground_state::canvas::{Layout, NodeView, NodeWhat, RegionView};
 use battleground_state::{Access, Canvas, CardChange, LayoutChange, NodeRef, RegionKey, doc::Rect};
-use gpui::{Context, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use gpui::{Context, Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 
 use super::{CanvasView, HEADER_H, NodeKind};
 use crate::terminal::TerminalSession;
@@ -344,6 +344,30 @@ impl<'a> Harness<'a> {
     /// on the canvas part of the window (not under the sidebar or the
     /// status bar): [`Self::fit_all`] first if it may not be.
     pub fn click_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let p = self.on_screen(x, y);
+        self.cx.simulate_click(p, modifiers);
+        self.draw();
+    }
+
+    /// A left-button drag through world points of the canvas on screen:
+    /// down at the first, a move to each of the others, up at the last, as
+    /// the platform sends them. Each must be on the canvas part of the
+    /// window, as for [`Self::click_world`]. From the empty canvas it is
+    /// the wand (with `Modifiers::alt()`, a lasso); from a header, a move.
+    pub fn drag_world(&mut self, path: &[(f32, f32)], modifiers: Modifiers) {
+        let points: Vec<_> = path.iter().map(|&(x, y)| self.on_screen(x, y)).collect();
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return };
+        self.cx.simulate_mouse_down(first, MouseButton::Left, modifiers);
+        for &p in &points[1..] {
+            self.cx.simulate_mouse_move(p, MouseButton::Left, modifiers);
+        }
+        self.cx.simulate_mouse_up(last, MouseButton::Left, modifiers);
+        self.draw();
+    }
+
+    /// Where a world point of the canvas on screen is in the window. It
+    /// must be on the canvas part (not under the sidebar or the status bar).
+    fn on_screen(&mut self, x: f32, y: f32) -> gpui::Point<gpui::Pixels> {
         let (p, free) = self.read(|v| {
             let s = v.camera.world_to_screen(point(x, y));
             let (w, h) = v.last_viewport;
@@ -351,8 +375,7 @@ impl<'a> Harness<'a> {
             (point(px(s.x + v.pane_origin.x), px(s.y + v.pane_origin.y)), free)
         });
         assert!(free, "the world point ({x}, {y}) is not on the canvas on screen (at {p:?}): fit_all() first?");
-        self.cx.simulate_click(p, modifiers);
-        self.draw();
+        p
     }
 
     /// A left click in the middle of the named terminal's body.

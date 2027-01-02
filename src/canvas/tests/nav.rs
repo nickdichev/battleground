@@ -22,7 +22,7 @@ fn grid() -> Scene {
         .show("alpha")
 }
 
-/// The `nav` scene (`scene_step`'s `("nav", _)` arms), step by step.
+/// The `nav` scene (its arms are gone from `src/canvas/scenes/`), step by step.
 #[gpui::test]
 fn the_nav_scene(cx: &mut TestAppContext) {
     // Steps 0–1: the project and its grid (the scene makes them through
