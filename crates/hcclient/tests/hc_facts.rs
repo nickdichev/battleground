@@ -75,7 +75,15 @@ fn tests() -> Vec<(String, Option<String>)> {
         if l.trim() != attr {
             continue;
         }
-        let name = lines.get(i + 1).and_then(|n| n.trim_start().strip_prefix("fn ")).and_then(|n| n.split('(').next()).unwrap_or("?").to_string();
+        // Attributes may be stacked under `#[test]`: the name is on the first `fn` line.
+        let name = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim_start())
+            .find(|l| !l.starts_with("#["))
+            .and_then(|n| n.strip_prefix("fn "))
+            .and_then(|n| n.split('(').next())
+            .unwrap_or("?")
+            .to_string();
         // The body runs to the next attribute.
         let label = lines[i + 1..].iter().take_while(|l| l.trim() != attr).find_map(|l| l.trim_start().strip_prefix(opener)).and_then(|rest| {
             // The literal, with Rust's escapes undone (only `\"` and `\\` occur).
@@ -644,7 +652,8 @@ fn children_and_parents() {
     fact(&hc, "Children and parents", |f| {
         let root = Root::new("kids");
         let core = f.core(&root, "a");
-        let c = client_with_zshrc(&core, "");
+        let c = core.client();
+        let z = zdot(&core, "");
 
         // A child ends when its parent's program exits normally, or is
         // killed, kept children too, and stays listed `finished`;
@@ -670,7 +679,7 @@ fn children_and_parents() {
 
         // A kept parent recovered after its root was killed keeps its
         // children, and has `reported: false`.
-        let p = within(T, c.create(&Spec { keep: true, ..spec("printf '\\033]7501;state=done:app=x\\007'; exec cat") })).unwrap();
+        let p = within(T, c.create(&zsh(&z, Spec { keep: true, ..spec("printf '\\033]7501;state=done:app=x\\007'; exec cat") }))).unwrap();
         until(T, "reported", || within(T, c.get(&p.addr)).unwrap().reported);
         let k = within(T, c.create(&kid(Parent::Of(p.addr.clone()), false, here()))).unwrap();
         let old = p.pid.expect("pid");
@@ -683,7 +692,7 @@ fn children_and_parents() {
 
         // ... and they die if the user then exits that shell: a kept plain
         // shell as the parent, its root killed, recovered, then `exit` typed.
-        let sh = within(T, c.create(&Spec { keep: true, size: Some((80, 24)), ..Spec::default() })).unwrap();
+        let sh = within(T, c.create(&zsh(&z, Spec { keep: true, size: Some((80, 24)), ..Spec::default() }))).unwrap();
         let k = within(T, c.create(&kid(Parent::Of(sh.addr.clone()), false, here()))).unwrap();
         let old = sh.pid.expect("pid");
         // SAFETY: kills the root of a terminal this test started, by the pid hc reported for it.
@@ -975,7 +984,8 @@ fn osc_7577_recovery() {
         // `OSC7577_TOKEN` for its terminals (asserted below).
         let core = Core::in_dir(root.0.join("a"), &f.hc, "a");
         // No `XDG_RUNTIME_DIR` (the kit removes it), the core started by `connect`: as the app and `bgr` start one.
-        let c = client_with_zshrc(&core, "");
+        let c = core.client();
+        let z = zdot(&core, "export BG_TEST_ZSHRC=yes");
         assert!(has_token(&c), "a core that made its own identity, started by `connect` without XDG_RUNTIME_DIR, gives its terminals an OSC7577_TOKEN");
         let seeded = Core::new(&root, &f.hc, "seeded");
         let sc = seeded.client();
@@ -989,10 +999,17 @@ fn osc_7577_recovery() {
 my $body = "pid=$$:time=" . time . ":argv=" . join(",", map { encode_base64($_, "") } ("sh", "-c", "echo RESUMED-HERE; exec cat"));
 my $mac = sha256_hex("$body:" . $ENV{OSC7577_TOKEN});
 $| = 1; print "\e]7577;$body:mac=$mac\a"; exec "cat";"#;
-        let with =
-            within(T, c.create(&Spec { keep: true, argv: vec![battleground_testkit::tool_str("perl"), "-e".into(), script.into()], size: Some((80, 24)), ..Spec::default() }))
-                .unwrap();
-        let plain = within(T, c.create(&Spec { keep: true, size: Some((80, 24)), ..Spec::default() })).unwrap();
+        let with = within(
+            T,
+            c.create(&zsh(&z, Spec { keep: true, argv: vec![battleground_testkit::tool_str("perl"), "-e".into(), script.into()], size: Some((80, 24)), ..Spec::default() })),
+        )
+        .unwrap();
+        let plain = within(T, c.create(&zsh(&z, Spec { keep: true, size: Some((80, 24)), ..Spec::default() }))).unwrap();
+        // Proof that the owner's zsh configuration is not what runs here: the
+        // shell sees the test's `ZDOTDIR`, and the marker only its `.zshrc` sets.
+        say(&c, &plain.addr, "printf 'ZD<%s> MARK<%s>\\n' \"$ZDOTDIR\" \"$BG_TEST_ZSHRC\"");
+        let want = format!("ZD<{}> MARK<yes>", z.display());
+        until(T, "the shell printed the test's ZDOTDIR and marker", || within(T, c.read(&plain.addr, 30)).unwrap().text.contains(&want));
         // The frame is taken once the program is `cat`, and the 2 s grace is not over.
         until(T, "the resume frame is printed and the program is cat", || roots(&c, &with.addr).is_some_and(|(_, _, n)| n == "cat"));
         std::thread::sleep(Duration::from_millis(500));
@@ -1000,9 +1017,10 @@ $| = 1; print "\e]7577;$body:mac=$mac\a"; exec "cat";"#;
         // `server stop` parks kept terminals; the next start resumes them.
         restart(&core, c);
         // The recovered terminals' launcher is a login, interactive zsh: its
-        // `.zshrc` (here, the core's own, not the owner's) keeps it in that
+        // `.zshrc` (the test's own, through `ZDOTDIR` in each terminal's `Spec.env`, not the owner's) keeps it in that
         // stage for a second, so the poll below sees it every time.
-        let c = client_with_zshrc(&core, "zmodload zsh/zselect; zselect -t 100");
+        std::fs::write(z.join(".zshrc"), "zmodload zsh/zselect; zselect -t 100").unwrap();
+        let c = core.client();
 
         // Recovery: watch both terminals until the resumed program runs.
         let (mut a, mut b): (Vec<Stage>, Vec<Stage>) = (Vec::new(), Vec::new());
@@ -1044,14 +1062,21 @@ $| = 1; print "\e]7577;$body:mac=$mac\a"; exec "cat";"#;
     });
 }
 
-/// A client whose core runs every shell with a `ZDOTDIR` of its own, the
-/// `.zshrc` in it being `zshrc` (so the owner's own `~/.zshrc` never runs in
-/// a fact). The isolation of the test kit removes `XDG_RUNTIME_DIR`, for the
-/// user's core is found through it, and nothing here puts one back.
-fn client_with_zshrc(core: &Core, zshrc: &str) -> Client {
+/// The directory of a `.zshrc` of the test's own, holding `zshrc`. Each terminal
+/// that might start a zsh gets it as `ZDOTDIR` in its own `Spec.env` (through
+/// [`zsh`]); putting it in the core's environment does not reach the
+/// terminals. So the owner's `~/.zshrc` never runs in these tests. The
+/// isolation of the test kit removes `XDG_RUNTIME_DIR`, for the user's core is
+/// found through it, and nothing here puts one back.
+fn zdot(core: &Core, zshrc: &str) -> std::path::PathBuf {
     let zdot = core.dir.join("zdot");
     std::fs::create_dir_all(&zdot).unwrap();
     std::fs::write(zdot.join(".zshrc"), zshrc).unwrap();
-    let opts = core.options_with(vec![("ZDOTDIR".into(), Some(zdot.display().to_string()))]);
-    within(Duration::from_secs(20), Client::connect(opts)).expect("connect")
+    zdot
+}
+
+/// `spec` with the test's own `ZDOTDIR` (see [`zdot`]).
+fn zsh(zdot: &std::path::Path, mut spec: Spec) -> Spec {
+    spec.env.insert("ZDOTDIR".into(), zdot.display().to_string());
+    spec
 }
