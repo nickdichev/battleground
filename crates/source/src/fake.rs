@@ -62,6 +62,9 @@ pub struct Inner {
     pub topic: String,
     /// A Desk's connected actor.
     pub desk_actor: DeskActor,
+    /// Replaces the program (argv[0]) of a `step_in` spawn: a test names one that
+    /// cannot exist outside it (an absolute path in its temp dir), so no real launcher runs.
+    pub step_in_program: Option<String>,
     conns: Vec<mpsc::Sender<Frame>>,
 }
 
@@ -85,6 +88,7 @@ impl FakeState {
             raw_snapshot: Vec::new(),
             topic: "fleet".into(),
             desk_actor: DeskActor::Person,
+            step_in_program: None,
             conns: Vec::new(),
         })))
     }
@@ -147,6 +151,11 @@ impl FakeState {
 
     pub fn set_control(&self, c: Control) {
         self.0.lock().unwrap().control = c;
+    }
+
+    /// Make `step_in` spawns run `program` in place of `agent-<name>-interactive`.
+    pub fn set_step_in_program(&self, program: &str) {
+        self.0.lock().unwrap().step_in_program = Some(program.into());
     }
 
     pub fn set_read(&self, on: bool) {
@@ -354,7 +363,12 @@ impl FakeState {
                 let node = f.payload.get("node").and_then(Value::as_str).unwrap_or("");
                 let action = f.payload.get("action").and_then(Value::as_str).unwrap_or("");
                 match act(&g.model, g.control, node, action) {
-                    Ok(r) => {
+                    Ok(mut r) => {
+                        if let (Some(p), Some(s)) = (&g.step_in_program, r.spawn.as_mut())
+                            && let Some(a0) = s.argv.first_mut()
+                        {
+                            *a0 = p.clone();
+                        }
                         if let Some(j) = &r.job_id {
                             let agent = node.trim_start_matches("agent/");
                             let message = f.payload.pointer("/args/message").cloned().unwrap_or(Value::Null);

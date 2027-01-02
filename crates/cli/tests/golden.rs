@@ -91,6 +91,13 @@ struct Env {
     subs: RefCell<Vec<(String, String)>>,
 }
 
+/// Links to `hc` and `herdr-core` (only those) in `dir`.
+fn link_hc(dir: &Path, hc_dir: &Path) {
+    for t in ["hc", "herdr-core"] {
+        std::os::unix::fs::symlink(hc_dir.join(t), dir.join(t)).unwrap();
+    }
+}
+
 impl Env {
     /// No herdr-core: `hc` can't be started (`BG_HC`), so only what needs none works.
     fn bare(tag: &str) -> Env {
@@ -104,6 +111,7 @@ impl Env {
         let root = Root::new(&format!("gold-{tag}"));
         std::fs::create_dir_all(root.0.join("bin")).unwrap();
         testkit::link_tools(&root.0.join("bin"));
+        link_hc(&root.0.join("bin"), &hc_dir);
         let core = testkit::Core::new(&root, &hc_dir.join("hc"), tag);
         let id = core.id.clone();
         let e = Env { core: Some(core), other: None, root, hc_dir: Some(hc_dir), log: RefCell::default(), subs: RefCell::default() };
@@ -121,6 +129,7 @@ impl Env {
         let root = Root::new(&format!("gold-{tag}"));
         std::fs::create_dir_all(root.0.join("bin")).unwrap();
         testkit::link_tools(&root.0.join("bin"));
+        link_hc(&root.0.join("bin"), &hc_dir);
         let hc = hc_dir.join("hc");
         let b = testkit::Core::new(&root, &hc, "b");
         let a = testkit::Core::new(&root, &hc, "a");
@@ -161,12 +170,15 @@ impl Env {
 
     /// The isolation of this env's core, and its `PATH`: this root's `bin`
     /// (links to the tools the tests name, and the stand-ins), this build's
-    /// `bgr`, hc.
+    /// `bgr` and nothing else: `hc` and `herdr-core` are links in `bin` (the
+    /// directory they live in may be the owner's whole profile, with a real
+    /// `claude` and `terminal-browser`). A terminal's own `PATH` still starts with the
+    /// login `PATH`, so no test may start a program there by a bare name.
     fn isolate(&self, c: &mut Command) {
-        let (Some(core), Some(hc)) = (&self.core, &self.hc_dir) else { panic!("no core") };
+        let Some(core) = &self.core else { panic!("no core") };
         core.isolate(c);
         let bgr = Path::new(env!("CARGO_BIN_EXE_bgr")).parent().unwrap().to_path_buf();
-        c.env("PATH", std::env::join_paths([self.dir().join("bin"), bgr, hc.clone()]).unwrap());
+        c.env("PATH", std::env::join_paths([self.dir().join("bin"), bgr]).unwrap());
         c.env("SHELL", "/bin/sh");
     }
 
@@ -997,13 +1009,17 @@ fn the_portal_source_with_a_core() {
     e.run(&["open", "t7"]);
     e.run(&["open", "portal:nothing/x"]);
     e.run(&["--host", "box", "open", "portal:agent/o11y-triage"]);
-    // The spec names the agent's interactive launcher; here, a stand-in on `bin` (on `bgr`'s and the terminal's PATH).
-    e.root.script("bin/agent-portal-review-database-interactive", "echo \"stepped in $*\"; exec cat");
+    // The spec's program is an absolute path in this test's temp dir (the fake is told to send it),
+    // so no real launcher can run whatever the terminal's `PATH` is; the stand-in leaves a marker file.
+    let marker = e.dir().join("stepped-in");
+    let launcher = e.root.script("step-in-stand-in", &format!("echo \"stepped in $*\"; echo ran > '{}'; exec cat", marker.display()));
+    s.fake.state.set_step_in_program(launcher.to_str().unwrap());
     e.note("step_in --open: the spec's host is not one of the core's machines");
     e.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
     let o = e.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open", "--allow-local"]);
     let id = o.json()["id"].as_str().expect("a terminal id").to_string();
     e.until_screen(&id, "stepped in --resume 5e55b2c3d4e5f6071829");
+    assert!(marker.exists(), "the stand-in did not run");
     e.run(&["read", &id]);
     e.run(&["list", "--all", "-H"]);
     e.snap("source_portal_with_a_core");
@@ -1195,8 +1211,11 @@ fn a_lost_line_is_exit_75_and_a_silent_machine_is_said_so() {
         let got: Value = serde_json::from_slice(&b.hc(&["get", &local, "--json"]).stdout).unwrap_or_default();
         got["state"].as_str() != Some("live")
     });
-    b.drop_links();
+    // The filter goes before the line does: a redial that wins the gap then meets no filter
+    // and b's hello is not lost. (b answered the kill when it ended rb, well before this `hc get`
+    // saw it, so nothing it sent is still to come; if one slipped through, bgr would exit 0, not 75.)
     std::fs::remove_file(&drop_replies).unwrap();
+    b.drop_links();
     let o = p.finish(&e);
     assert_eq!(o.code, 75, "{}", o.stderr);
     until(Duration::from_secs(20), "b to be connected again", || e.machine_state("b") == "connected");
@@ -1260,7 +1279,8 @@ fn a_source_action_whose_line_goes_or_reply_does_not_come_is_exit_75() {
 #[test]
 fn a_source_that_is_down_or_refuses_its_token() {
     let fake = FakeFleet::serve("127.0.0.1:0", FakeState::new(fixed_demo()).with_token("secret")).unwrap();
-    // A port nobody listens on.
+    // A port nobody listens on. The snapshot records "Connection refused (os error 61)": 61 is
+    // macOS's errno (Linux's is 111), so these goldens are macOS-only until that is redacted.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let down = format!("ws://127.0.0.1:{port}/fleet/socket/websocket");
     let e = Env::bare("srcdown");

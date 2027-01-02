@@ -772,6 +772,16 @@ Not reached, and why:
   isolated core: the terminal's screen stayed empty and `browse` printed
   `"browser": null` after 45 s; the cause was not looked into further).
   Running the real one in a test is not acceptable.
+- `source_down`'s snapshot holds `Connection refused (os error 61)`: 61 is macOS's
+  errno (Linux's is 111), so that golden does not pass on Linux (nor does the
+  rest of the file run in Nixbot: the herdr-core tests cannot run in a Nix build).
+- The goldens' `PATH` holds a test-owned `bin` (links to `hc`, `herdr-core`
+  and the kit's tools) and the build's directory, nothing else. A terminal's
+  own `PATH` starts with the login `PATH`, so a test starts nothing there by a
+  bare name: the step-in stand-in is an absolute path that the fake source is
+  told to send (`FakeState::set_step_in_program`), and its marker file is
+  asserted; the nudge's `claude` is an absolute link; the `browse` calls are
+  refused before anything is started.
 - `a_machine_too_slow_to_be_listed_is_said_so`'s lines ("... answered too
   slowly to be listed"): the delaying line needs `python3`, and the test is
   slow (see `cli.rs`, which asserts them).
