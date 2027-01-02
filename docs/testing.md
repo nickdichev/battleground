@@ -9,8 +9,8 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 - **Green and stable**: 349 tests passed, 0 failed, 3 ignored, in 3 min 48 s
   for `cargo test --workspace`. The five slowest binaries passed a second
   time with near-identical times. (On 2027-01-01, after item 5.9: 745
-  tests and 3 doctests; `just test` runs 727 and the doctests in about a
-  minute under nextest, skipping the 8 of the slow set and 10 ignored for a
+  tests and 3 doctests; `just test` runs 728 and the doctests in about a
+  minute under nextest, skipping the 7 of the slow set and 10 ignored for a
   bug or run by hand. [Speed](#speed).)
 - **Strong where the product is riskiest for agents**: `bgr` end to end, the
   mail and typing rules, machines that freeze, slow down or vanish. These
@@ -79,7 +79,7 @@ marked slow is in the [slow set](#the-slow-set).
 | `crates/state/tests/remote.rs` | 4 | 3.9 s | hc, two cores |
 | `crates/state/tests/frozen.rs` | 2 + 2 slow | 9.5 s | hc, three cores |
 | `crates/state/tests/faults.rs` (5.10) | 13 + 3 ignored (scan bugs 26, 28, 30) | 35.8 s (10.7 s: the leak check's own test waits out its 10 s; the tests take turns) | hc; hcclient's `failpoints` feature (its dev-dependency) |
-| `crates/state/tests/scale.rs` (5.10) | 1 + 2 slow (50, 200 terminals) | 0.8 s | hc; ptys |
+| `crates/state/tests/scale.rs` (5.10) | 2 + 1 slow (10 and 50 terminals by default, 200 slow) | 0.8 s | hc; ptys |
 | `crates/transport` unit, `tests/connect.rs` | 11, 10 | 3.4 s, 2.1 s | `/bin/sh`; hc for 1 |
 | Doctests (`hcclient`, `source`, `state`) | 3 | 0.0 s | `cargo test --doc` only: nextest does not run them |
 
@@ -107,14 +107,14 @@ isolates itself from the real core.
 | One crate | `cargo test -p battleground-state` |
 | One integration file | `cargo test -p battleground-cli --test cli` |
 | One test | `cargo test -p battleground-cli --test cli mail_addressing` |
-| Everything, one binary after another | `cargo test --workspace` (about 5 minutes) |
+| Everything, one binary after another | `cargo test --workspace` (about 4 minutes; 230 s measured) |
 | Ignored tests | `cargo test -p battleground-state --test faults -- --ignored` (the slow set and the tests ignored for a scan bug alike) |
 | Frame goldens | `cargo test -p battleground golden` |
 | Source recordings replayed | `cargo test -p battleground-source --test replay` |
 | `bgr` goldens | `cargo test -p battleground-cli --test golden` |
 | Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden` (frame) or `-p battleground-cli --test golden` (`bgr`), then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release -p battleground bench_frame -- --ignored --nocapture` (or `just bench 0`) |
-| Scale test, slow sizes (50, 200) | `cargo test -p battleground-state --test scale -- --ignored --nocapture --test-threads=1` |
+| Scale test, the slow size (200) | `cargo test -p battleground-state --test scale -- --ignored --nocapture --test-threads=1` |
 | On a slow or loaded machine | `BG_TEST_BUDGET=3 just test` (multiplies every deadline and "must be fast" limit: [Speed](#speed)); with nextest's longer leash too: `BG_TEST_BUDGET=3 just test --workspace --profile slow` |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
@@ -145,11 +145,26 @@ the sum of each binary's slowest test.
   the child printed. The slow profile (`--profile slow`, `just slow`) waits
   60 s and kills at 300 s. Neither is scaled by `BG_TEST_BUDGET`: on a
   loaded machine add `--profile slow`.
+  **A kill leaves the test's cores behind.** nextest ends the test process
+  with SIGTERM, so no `Drop` runs, and the test's herdr-core servers, the
+  `herdr-core hold` and the python relay of the joined-core tests were
+  started through launchd (parent pid 1), outside nextest's process group:
+  they keep running, and so do the `/tmp/bgt-*` directories. Ctrl-C under
+  `cargo test` has always left the same. None of it can reach the owner's
+  real core (each test's socket, state and session are under its own temp
+  dir). To find them: `ps -axo pid,command | grep '/tmp/bgt-'` lists only
+  processes whose command line names a test dir. To stop them, stop by
+  socket, never by name: for each `/tmp/bgt-*/…/hc.sock` that no test is
+  using now, run `HC_SOCKET=<that socket> hc server stop` (with
+  `HC_TERMINAL_SOCKET` unset), then `rm -rf` the `/tmp/bgt-*` directory;
+  kill a leftover `hold` or relay by the pid `ps` showed, after checking
+  its command line names that directory. Never `pkill herdr-core` or a
+  pattern without `/tmp/bgt-`: that could match the owner's real core.
 - **Nothing that ran before stopped running.** Before 5.9 `cargo test
   --workspace` ran 725 tests and 3 doctests, with 13 ignored; nextest ran the
   same 725 with the same 13 skipped, binary for binary. Now there are 745:
   the 93 s test became five (two in the slow set) and the dialog test four,
-  so `just test` runs 727 and the 3 doctests, and skips 18 (the 8 of the slow
+  so `just test` runs 728 and the 3 doctests, and skips 17 (the 7 of the slow
   set and 10 ignored for a scan bug or run by hand). The counts per binary
   are in the table under [Three layers](#three-layers).
 - **A skip still fails.** `just test` and `just slow` set `BG_REQUIRE_HC=1`
@@ -206,7 +221,6 @@ cargo test --workspace -- --ignored slow::   # without nextest
 | `frozen` `slow::a_machine_frozen_during_a_resync_keeps_its_entries` | 42 s | a resync held up by two frozen machines, then 15 s that the entry stays |
 | `frozen` `slow::machines_frozen_at_watch_start_keep_their_entries` | 38 s | the watch's first resync with two machines frozen |
 | hcclient `client` `slow::the_cap_lands_before_hcs_own_timeout` | 47 s | past hc's own 30 s call timeout (ignored since 5.5) |
-| `scale` `slow::fifty_terminals_against_one_core_within_budget` | 2 s | 50 live terminals (slow for its size, not its time) |
 | `scale` `slow::two_hundred_terminals_against_one_core_within_budget` | 7 s | 200 live terminals and ptys |
 
 `just slow` took 58 s. The mail and wait tests are under 25 s alone but
@@ -227,9 +241,43 @@ assertion kept: `a_machine_that_answers_within_hcs_wait_is_listed` (5 s) and
 
 ### The multiplier
 
-`BG_TEST_BUDGET` (a number, default 1; below 1 or not a number counts as 1)
-multiplies every deadline and "must be fast" limit in the tests, so one
-variable lets a slow or loaded machine pass. It never shortens anything.
+`BG_TEST_BUDGET` (a number, default 1; below 1 or not a number counts as 1;
+above 1000 counts as 1000) multiplies every deadline and "must be fast" limit
+that means *patience*, so one variable lets a slow or loaded machine pass. It
+never shortens anything.
+
+**Two kinds of limit.** Of the 39 lines outside the kit that called `budget()`
+or `budget_kib()`, 27 are patience: waiting longer for something that will
+come (a deadline, a leak check, a perf ceiling of the scale tests, a sleep
+until a thing has happened), where a bigger number only makes the test more
+forgiving. 12 *race a product timer*: the limit says "this happens before
+timer X", and scaled past X the test passes whether the product is right or
+not. They go through `testkit::budget_below(d, timer)`: `d` times the
+multiplier, never above 95% of `timer`, never below `d`, with the timer named
+as a constant in the test file. They are the table below. Before adding a
+"must be fast" limit, ask what the next timer in the product above it is; if
+there is one, it is `budget_below`.
+
+**Not scaled past a timer** (`budget_below`: at any multiplier the limit stays
+under the timer it races; 13 calls: `frozen_with_calls` takes its deadline from its caller now, and two of its three callers race a timer):
+
+| Limit | Test | Stays under | What it tells apart |
+|---|---|---|---|
+| 12 s | `frozen` `a_pending_write_to_a_frozen_line_expires_on_time` | 20 s: hcclient's verdict (`BUSY_CAP`) | expired on `pending_expiry` (3 s) from hcclient's verdict |
+| 28 s | hcclient `slow::the_cap_lands_before_hcs_own_timeout` | 30 s: hc's own call timeout | b shown silent before hc answers its calls `unavailable` |
+| probe + 3 s | hcclient `local_answers_dont_hide_a_frozen_line` | 20 s: `BUSY_CAP` | silent well before the cap |
+| 4 s, twice | hcclient, a drop noticed (banner; poll) | 5 s: the probe and ping timeout | noticed by the line's own signal, not the probe |
+| 3 s | hcclient `hello_has_its_own_timeout` | 10 s: the default `hello_timeout` | the 300 ms option is used |
+| 8 s | `hc_facts` `terminal_list_and_a_machine_that_does_not_answer` | 30 s: hc's call timeout | a listing waits about 3 s, not a call timeout |
+| 15 s | `faults` `converges` | 30 s: the `pending_expiry` given to `State` | the retry writes; it does not wait for the write to expire |
+| 8 s | cli, `b is not answering` (three calls) | 30 s: hc's call timeout | says so fast (`ctx.rs` `LIVE` is 5 s) |
+| 1 s, twice | cli, a hook with b frozen; a hook on a stopped core | 4 s: the hook's `BUDGET` | it answers, not the hook's own give-up |
+| 1 s | cli, `bgr status` with b frozen | 5 s: `ctx.rs` `LIVE` | it does not wait on the frozen line |
+| 5 s | cli, "no hc" | 5 s: `ctx.rs` `HELLO` | already at the timer, so not scaled at all |
+
+Not scaled past a timer also means the timer's own value is in the test file
+as a constant with its source named, so a change to the timer shows up in a
+search.
 
 - The kit: `within`, `until` and the deadline of every child (`output`,
   `wait_output`, 120 s), so every `wait_for`, `expect` and `T` built on them.

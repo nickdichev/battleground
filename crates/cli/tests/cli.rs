@@ -16,8 +16,15 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use battleground_testkit::{Root, budget, skip, tool_str, wait_output, wait_output_as};
+use battleground_testkit::{Root, budget, budget_below, skip, tool_str, wait_output, wait_output_as};
 use serde_json::{Value, json};
+
+/// The hook's own budget (`BUDGET` in `crates/cli/src/hook.rs`): it gives up and returns at 4 s.
+const HOOK_BUDGET: Duration = Duration::from_secs(4);
+/// `LIVE` and `HELLO` in `crates/cli/src/ctx.rs`: how long `bgr` waits on a line or a core.
+const CTX_WAIT: Duration = Duration::from_secs(5);
+/// herdr-core's own timeout on a call it forwards.
+const HC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The directory of `PATH` with `hc` and `herdr-core`, or skip the test.
 macro_rules! need_hc {
@@ -1375,7 +1382,7 @@ fn a_silent_unreachable_or_lost_machine_is_said_so() {
         let took = started.elapsed();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
         assert!(err(&out).contains("b is not answering") && err(&out).contains("hc machine ls"), "{args:?}: {}", err(&out));
-        assert!(took < budget(Duration::from_secs(8)), "{args:?} took {took:?}");
+        assert!(took < budget_below(Duration::from_secs(8), HC_CALL_TIMEOUT), "{args:?} took {took:?}");
     }
     b.thaw();
 
@@ -1405,8 +1412,9 @@ fn slow_machine(tag: &str, hc: PathBuf) -> Option<(Core, Core, PathBuf, String)>
     assert!(out.status.success(), "machine add: {}", err(&out));
     wait_for("b connected", || a.machine_state("b") == "connected");
     let t = serde_json::from_str::<Value>(&a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", &tool_str("cat")])).unwrap()["id"].as_str().unwrap().to_string();
-    // a drops first, as when it was declared after b.
-    Some((a, b, delay, t))
+    // `(b, a, ..)`: the caller binds `(_b, a, ..)`, and bindings drop last-declared first, so a (the
+    // one that knows b) drops first and b after it, as in the old single test.
+    Some((b, a, delay, t))
 }
 
 /// R2: a machine that always answers, but after hc's ~3 s wait, is listed
@@ -1420,7 +1428,7 @@ fn slow_machine(tag: &str, hc: PathBuf) -> Option<(Core, Core, PathBuf, String)>
 #[test]
 fn a_machine_that_answers_within_hcs_wait_is_listed() {
     let hc = need_hc!();
-    let Some((a, _b, delay, t)) = slow_machine("slowok", hc) else { return };
+    let Some((_b, a, delay, t)) = slow_machine("slowok", hc) else { return };
     // 1 s a round trip: within hc's wait.
     std::fs::write(&delay, "0.5").unwrap();
     assert!(a.bgr(&["--host", "b", "list"]).contains("\"rb\""));
@@ -1440,7 +1448,7 @@ fn a_machine_that_answers_within_hcs_wait_is_listed() {
 #[test]
 fn a_parent_whose_worker_is_on_a_machine_too_slow_to_be_listed_is_not_done() {
     let hc = need_hc!();
-    let Some((a, _b, delay, _t)) = slow_machine("slowpar", hc) else { return };
+    let Some((_b, a, delay, _t)) = slow_machine("slowpar", hc) else { return };
     // A local parent, done by its hook, whose worker on b works.
     let orch = a.spawn(&["--name", "orch", "--", &tool_str("cat")]);
     let spawned = ok(a.run_as(&orch, &["--host", "b", "spawn", "--name", "w", "--", &tool_str("cat")]), &["spawn w"]);
@@ -1469,7 +1477,7 @@ mod slow {
     #[ignore = "slow: about 28 s, three calls that each wait out hc's 3 s listing wait and a 2 s probe on a 3.5 s line"]
     fn a_machine_too_slow_to_be_listed_is_said_so() {
         let hc = need_hc!();
-        let Some((a, _b, delay, _t)) = slow_machine("slow", hc) else { return };
+        let Some((_b, a, delay, _t)) = slow_machine("slow", hc) else { return };
         std::fs::write(&delay, "1.75").unwrap();
         for args in [&["--host", "b", "list"][..], &["--host", "b", "read", "rb"], &["--host", "b", "mail", "send", "rb", "hi", "--via", "inbox"]] {
             let out = a.run(args);
@@ -1487,7 +1495,7 @@ mod slow {
     #[ignore = "slow: about 29 s, one send by id takes 24 s on a 3.5 s line (hc's listing wait, the probe, then reads and a write)"]
     fn mail_by_id_to_a_machine_too_slow_to_be_listed_works() {
         let hc = need_hc!();
-        let Some((a, _b, delay, t)) = slow_machine("slowid", hc) else { return };
+        let Some((_b, a, delay, t)) = slow_machine("slowid", hc) else { return };
         std::fs::write(&delay, "1.75").unwrap();
         let out = a.run(&["--host", "b", "mail", "send", &t, "by id", "--via", "inbox"]);
         assert!(out.status.success(), "{}", err(&out));
@@ -1502,7 +1510,7 @@ mod slow {
     #[ignore = "slow: about 26 s, one `wait --timeout 1` takes 21 s on a 3.5 s line (its reads come before the timeout)"]
     fn a_wait_on_a_machine_too_slow_to_be_listed_says_why() {
         let hc = need_hc!();
-        let Some((a, _b, delay, t)) = slow_machine("slowwait", hc) else { return };
+        let Some((_b, a, delay, t)) = slow_machine("slowwait", hc) else { return };
         std::fs::write(&delay, "1.75").unwrap();
         let out = a.run(&["--host", "b", "wait", &t, "--until", "idle", "--timeout", "1"]);
         assert_eq!(out.status.code(), Some(1), "{}", err(&out));
@@ -1595,11 +1603,11 @@ fn a_hook_does_not_wait_for_a_silent_machine() {
     let (stdout, stderr, took) = hook(&a, &t, &post);
     eprintln!("PostToolUse: {warm:?} with b up, {took:?} with b frozen");
     assert!(stdout.contains("while b sleeps"), "{stdout} {stderr}");
-    assert!(took < budget(Duration::from_secs(1)), "the hook took {took:?} with b frozen: {stderr}");
+    assert!(took < budget_below(Duration::from_secs(1), HOOK_BUDGET), "the hook took {took:?} with b frozen: {stderr}");
     assert_eq!(a.json(&["mail", "read", "--on", &t, "--json"]).as_array().map(Vec::len), Some(0));
     let started = Instant::now();
     a.bgr_as(&t, &["status", "done", "-m", "ok"]);
-    assert!(started.elapsed() < budget(Duration::from_secs(1)), "bgr status took {:?}", started.elapsed());
+    assert!(started.elapsed() < budget_below(Duration::from_secs(1), CTX_WAIT), "bgr status took {:?}", started.elapsed());
     b.thaw();
 }
 
@@ -1644,7 +1652,7 @@ fn a_hook_does_not_start_a_stopped_core() {
     let (_, stderr, took) = hook(&c, &t, &json!({"hook_event_name": "SessionEnd", "reason": "other"}));
     std::thread::sleep(Duration::from_millis(500));
     assert!(std::os::unix::net::UnixStream::connect(&sock).is_err(), "the hook started the core ({stderr})");
-    assert!(took < budget(Duration::from_secs(1)), "{took:?}");
+    assert!(took < budget_below(Duration::from_secs(1), HOOK_BUDGET), "{took:?}");
 }
 
 /// A worker (spawned from another terminal) is told to act on Battleground
@@ -1714,7 +1722,7 @@ fn untrusted_strings_and_a_missing_core() {
     assert_eq!(out.status.code(), Some(1));
     let e = err(&out);
     assert!(e.contains("herdr-core isn't installed") && e.trim().lines().count() == 1, "{e}");
-    assert!(started.elapsed() < budget(Duration::from_secs(5)), "fast: {:?}", started.elapsed());
+    assert!(started.elapsed() < budget_below(Duration::from_secs(5), CTX_WAIT), "fast: {:?}", started.elapsed());
 }
 
 #[test]

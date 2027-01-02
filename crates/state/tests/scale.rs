@@ -234,16 +234,15 @@ fn ten_terminals_against_one_core_within_budget() {
     scale(10);
 }
 
+#[test]
+fn fifty_terminals_against_one_core_within_budget() {
+    scale(50);
+}
+
 /// The slow set: `#[ignore = "slow: …"]` in a module named `slow`
 /// (docs/testing.md, "Speed"; `just slow` runs them).
 mod slow {
     use super::*;
-
-    #[test]
-    #[ignore = "slow: 50 live terminals (about 3 s; the scale steps with their budgets)"]
-    fn fifty_terminals_against_one_core_within_budget() {
-        scale(50);
-    }
 
     #[test]
     #[ignore = "slow: 200 live terminals (about 10 s; needs 200 free ptys)"]
