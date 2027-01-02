@@ -2,7 +2,8 @@
 //! dropped inside its widget's frame keeps that place, as an offset from
 //! the widget's corner. What is written (`Unsent::Layout` with `ItemAt` or
 //! `ItemsCleared`), what a rebuild from the documents draws, the group
-//! rule, arranging, and the two menu rows.
+//! rule, arranging, several drops saved together, a refused pin write,
+//! and the two menu rows.
 
 use std::sync::Arc;
 
@@ -354,4 +355,58 @@ fn back_to_its_slot_and_drops_outside_the_frame(cx: &mut TestAppContext) {
     let (_, _, dr) = items(&mut h, "desk", "item/").into_iter().next().expect("a decision");
     h.click_world(dr.0 + 20., dr.1 + 6., Modifiers::default());
     assert_eq!(layout_writes(&mut h), vec![]);
+}
+
+/// Move node `id` as a drag would leave it: its top left at `to` (an
+/// agent: its middle).
+fn put(v: &mut crate::canvas::CanvasView, id: usize, agent: bool, to: (f32, f32)) {
+    let i = v.node_index(id).expect("the node");
+    let n = &mut v.nodes[i];
+    n.pos = if agent { gpui::point(to.0 - n.size.width / 2., to.1 - n.size.height / 2.) } else { gpui::point(to.0, to.1) };
+}
+
+fn placed(sent: &[Unsent], source: &str, path: &str) -> bool {
+    sent.iter().any(|u| matches!(u, Unsent::Place { node, .. } if *node == NodeRef::source(source, path)))
+}
+
+#[gpui::test]
+fn an_agent_placed_on_its_own_does_not_lose_the_drops_saved_after_it(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["portal", "desk"], &[]);
+    let (agent, a_id, ar) = items(&mut h, "portal", "agent/").into_iter().next().expect("an agent");
+    let (_, fd) = frame(&mut h, "desk");
+    let (item, d_id, dr) = items(&mut h, "desk", "item/").into_iter().next().expect("a decision");
+    let to = (fd.0 + fd.2 - dr.2 - 40., fd.1 + fd.3 - dr.3 - 40.);
+
+    // Dropped together, the agent first: out of every frame, and the
+    // decision lower and to the right inside its own.
+    h.update(|v, _| {
+        put(v, a_id, true, (575., middle(ar).1));
+        put(v, d_id, false, to);
+        v.save_layouts(&[a_id, d_id]);
+    });
+    let sent = h.take_unsent();
+    assert!(placed(&sent, "portal", &agent), "the agent placed on its own: {sent:?}");
+    let pinned = sent.iter().any(|u| {
+        matches!(u, Unsent::Layout { node, changes, .. } if *node == NodeRef::source("desk", "fleet")
+            && matches!(&changes[..], [LayoutChange::ItemAt { path, at: Some(_) }] if *path == item))
+    });
+    assert!(pinned, "the decision pinned too: {sent:?}");
+    let now = rect_of(&mut h, d_id);
+    assert!(near((now.0, now.1), to), "the decision stays where it was dropped: {now:?}, dropped at {to:?}");
+}
+
+#[gpui::test]
+fn two_agents_dragged_out_together_are_both_placed(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["portal", "desk"], &[]);
+    let agents = items(&mut h, "portal", "agent/");
+    let [(a1, id1, r1), (a2, id2, r2), ..] = &agents[..] else { panic!("two agents: {agents:?}") };
+    h.update(|v, _| {
+        put(v, *id1, true, (575., middle(*r1).1));
+        put(v, *id2, true, (575., middle(*r2).1 + 200.));
+        v.save_layouts(&[*id1, *id2]);
+    });
+    let sent = h.take_unsent();
+    assert!(placed(&sent, "portal", a1), "the first placed: {sent:?}");
+    assert!(placed(&sent, "portal", a2), "the second placed: {sent:?}");
+    assert!(h.read(|v| [*id1, *id2].iter().all(|&id| v.node_index(id).is_some_and(|i| v.nodes[i].in_widget.is_none()))), "both out of the widget");
 }

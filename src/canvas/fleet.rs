@@ -176,6 +176,11 @@ pub struct Fleet {
     /// Pins dropped while several nodes are saved together
     /// (`save_layouts`): written at the end, one write per widget.
     pub pin_batch: Option<Vec<super::widgets::PinWrite>>,
+    /// An agent was placed on its own or put back in its widgets during
+    /// `save_layouts`: the source nodes are rebuilt once at its end, not
+    /// at once, which would put the items not saved yet back in their
+    /// slots (and read them as clicks).
+    pub sync_after_batch: bool,
     /// Per fleet widget: its cluster boxes, as last drawn.
     pub cluster_boxes: HashMap<NodeAddr, Vec<ClusterBox>>,
     /// The widget the palette's filter line is for.
@@ -1020,7 +1025,7 @@ impl CanvasView {
                         #[cfg(not(test))]
                         None => {}
                     }
-                    self.sync_fleet_nodes();
+                    self.sync_fleet_nodes_after_save();
                 }
                 return true;
             }
@@ -1071,13 +1076,25 @@ impl CanvasView {
             if let Some(p) = unpin {
                 self.queue_pin(p);
             }
-            self.sync_fleet_nodes();
+            self.sync_fleet_nodes_after_save();
         }
         true
     }
 
+    /// Rebuild the source nodes after an agent left or rejoined its
+    /// widgets: now, or at the end of the `save_layouts` under way, so the
+    /// nodes after it in the batch are still where they were dropped.
+    fn sync_fleet_nodes_after_save(&mut self) {
+        if self.fleet.pin_batch.is_some() {
+            self.fleet.sync_after_batch = true;
+        } else {
+            self.sync_fleet_nodes();
+        }
+    }
+
     /// Save several nodes dropped or arranged together (`save_layout` for
-    /// each): pins among them are written at the end, one write per widget.
+    /// each): pins among them are written at the end, one write per
+    /// widget, and the source nodes rebuilt once after the last.
     pub(super) fn save_layouts(&mut self, ids: &[usize]) {
         let outer = self.fleet.pin_batch.is_none();
         if outer {
@@ -1090,6 +1107,9 @@ impl CanvasView {
         }
         if outer && let Some(pins) = self.fleet.pin_batch.take() {
             self.write_pins(pins);
+            if std::mem::take(&mut self.fleet.sync_after_batch) {
+                self.sync_fleet_nodes();
+            }
         }
     }
 

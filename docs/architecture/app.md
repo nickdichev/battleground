@@ -182,7 +182,9 @@ flowchart LR
   (`ItemAt` on the widget's entry, by `write_pins`, one write per widget
   for all the pins `save_layouts` gathered); an agent dragged out placed
   on its own (and its pin taken out), or one placed on its own dropped
-  back on a widget of its source unplaced; nothing for a run, an item
+  back on a widget of its source unplaced (inside `save_layouts`, the
+  source nodes are rebuilt once after the last node, so the ones not
+  saved yet are not put back in their slots first); nothing for a run, an item
   its widget carries, or a decision or deploy card dragged out (back to
   its slot, said on the status line). The table is
   [design/sources.md, "What `fleet_save` does"](../design/sources.md#what-fleet_save-does).
