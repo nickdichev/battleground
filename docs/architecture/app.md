@@ -33,7 +33,7 @@ attaches to them.
 
 | Module | Job |
 |---|---|
-| `hosts.rs` | Connection to herdr-core, the change-event loop, attaching terminals, creating terminals/agents/browsers/cards, ⌘ keys |
+| `hosts.rs`, `hosts_attach.rs`, `hosts_create.rs`, `hosts_keys.rs` | Plan item 6.3: `hosts.rs` is the connection to herdr-core, the change-event loop, machines, the camera and prefs writes, and the small lookups and pure decision functions other files use; `hosts_attach.rs` attaches terminals and handles their output; `hosts_create.rs` makes terminals, agents, browsers and cards; `hosts_keys.rs` has the ⌘ hotkeys and what they do to a terminal (seen, dismiss, resume, close) |
 | `transfer.rs` | ⌘V of an image or copied files: sends them beside the terminal (`terminal.put`) and pastes their paths |
 | `sync.rs` | Rebuilds nodes and regions from `State::canvas()`; writes moves and resizes back |
 | `writes.rs` | Ordered write lanes, in-flight counting, quit-waits-for-writes |
@@ -456,12 +456,19 @@ blocks in different files:
 
 | File | Lines | Takes |
 |---|---|---|
-| `canvas.rs` | 75 | The module list and the shared imports |
-| `canvas/model.rs` | 901 | Data types, the struct, constructors, lookups |
-| `canvas/render.rs` | 644 | Drawing |
+| `canvas.rs` | 78 | The module list and the shared imports |
+| `canvas/model.rs` | 947 | Data types, the struct, constructors, lookups |
+| `canvas/render.rs` | 663 | Drawing |
 | `canvas/input_mouse.rs` | 496 | Mouse, scroll, pinch |
 | `canvas/input_keys.rs` | 261 | Keys, IME |
 
 The scenes are out already (`canvas/scenes/`, plan item 5.7).
-`hosts.rs` (1,750 lines) splits the same way into connection and events,
-attach and output, creation, and keys.
+`hosts.rs` (2,206 lines) was split the same way in plan item 6.3, again with no
+behavior change:
+
+| File | Lines | Takes |
+|---|---|---|
+| `canvas/hosts.rs` | 1,039 | Connection and events; the machine rows; camera, prefs and quit writes; the lookups (`record_of`, `term_name`…) and the pure decision functions other files reach as `hosts::…` (`takes_keys`, `on_screen`, `card_color`…) |
+| `canvas/hosts_attach.rs` | 381 | Attach, the first paint, output, `body_seen`, the grid asked for; `output_needs_frame` |
+| `canvas/hosts_create.rs` | 610 | Shells, agents, browsers, cards; placing and focusing what was made; the machine a new thing goes on |
+| `canvas/hosts_keys.rs` | 228 | ⌘ hotkeys; mark seen, dismiss, resume, close |

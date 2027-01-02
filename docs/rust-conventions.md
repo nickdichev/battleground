@@ -110,8 +110,8 @@ the 2026-12-31 scan recommends adopting; those are proposals until decided
   warns on a bare one.*
 - **Pure decision functions with table tests** for stateful logic: a plain
   struct of observed facts, a function that decides, tests over cases (see
-  `attention.rs`, and `new_focus` / `takes_keys` at the end of
-  `src/canvas/hosts.rs`).
+  `attention.rs`, and `new_focus` (`src/canvas/hosts_create.rs`)
+  and `takes_keys` (`src/canvas/hosts.rs`)).
 
 ## Proposed
 
