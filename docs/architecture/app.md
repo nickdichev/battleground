@@ -11,9 +11,13 @@ attaches to them.
 |---|---|
 | `src/main.rs` | Starts gpui, opens one window holding one `CanvasView`, binds ⌘Q, hosts the screenshot runners |
 | `src/isolation.rs` | The screenshot build's guard: whether the environment names an isolated core and config (built for tests and the `screenshot` feature) |
-| `src/canvas.rs` | The view: data model (`Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`), the `CanvasView` struct, mouse/keyboard/IME input, and rendering |
+| `src/canvas.rs` | The module list and the imports the view files share (`use super::*`); nothing else |
+| `src/canvas/model.rs` | The view's data: `Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`, the `CanvasView` struct, its constructors and lookups (`node_at`, `zone`, `typing_terminal`) |
+| `src/canvas/render.rs` | Drawing: the `Render` impl, `render_pane`, `render_node`, `render_region`, envelopes, links, the dot grid |
+| `src/canvas/input_mouse.rs` | Mouse, scroll and pinch: `on_mouse_down`, `on_mouse_move`, `on_mouse_up`, `on_scroll` |
+| `src/canvas/input_keys.rs` | Keyboard and IME: `on_key_down`, camera and clipboard hotkeys, `TerminalInput` |
 | `src/canvas/scenes.rs`, `src/canvas/scenes/` | The screenshot scenes (`screenshot` feature only): `scene_step` picks the family file that runs the scene |
-| `src/canvas/*.rs` | 36 feature files, each an `impl CanvasView` block for one feature (table below), and `harness.rs`, `scenes.rs`, `tests.rs` |
+| `src/canvas/*.rs` | the feature files, each an `impl CanvasView` block for one feature (table below), and `harness.rs`, `scenes.rs`, `tests.rs` |
 | `src/terminal.rs` | One terminal: libghostty-vt state, key/mouse/paste encoding, selection, building a `TermFrame`, painting it |
 | `src/terminal/golden.rs` | Tests only: the frame goldens. `dump(frame)` prints a `TermFrame` as text; `insta` snapshots of offline terminals are in `src/terminal/snapshots/`, the raw byte streams they replay in `src/terminal/recordings/` |
 | `src/kitty.rs` | Kitty graphics protocol images to gpui images |
@@ -145,7 +149,7 @@ flowchart LR
   composition work.
 - Mouse positions go screen → split-local → world → grid-local before they
   reach a terminal.
-- **Hit-testing** (`src/canvas.rs`): `node_at` finds the topmost shown node
+- **Hit-testing** (`src/canvas/model.rs`): `node_at` finds the topmost shown node
   under a point (the end of `self.nodes` is the top), and `zone` says
   which part of it was hit: `Header` (grab, ⇧-click, right-click for its
   menu), `Grip` (the bottom-right corner of a terminal, a card or a
@@ -297,8 +301,8 @@ one lock is not, it recovers.
    `write_thread` with the right lanes, or quit will not wait for it and
    ordering is lost.
 4. **Submodules reach every field.** `canvas/*.rs` are child modules of
-   `canvas.rs`, so they see `CanvasView`'s private fields. Methods called
-   across siblings are `pub(super)`. Nothing but care keeps features apart.
+   `canvas.rs`. `CanvasView`'s fields and the methods called across siblings
+   are `pub(super)`, which is the whole `canvas` module tree and nothing wider. Nothing but care keeps features apart.
 5. **A new user-editable property goes in three places:** `Saved`,
    `sync_node` (respecting the hold) and `save_layout`; for cards,
    `card_from_data` (free and pinned cards alike) and `card_changes`.
@@ -443,14 +447,17 @@ core and run in `cargo test -p battleground`; see
 
 ## Where the size is
 
-`src/canvas.rs` is 2,300 lines and `CanvasView` has about 95 fields. A split
-that needs no behavior change (child modules keep field access):
+`CanvasView` has about 95 fields. Plan item 6.2 split the old `src/canvas.rs`
+(2,300 lines) with no behavior change; one type, several `impl CanvasView`
+blocks in different files:
 
-| New file | Takes |
-|---|---|
-| `canvas/model.rs` | `Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`, constants |
-| `canvas/render.rs` | The `Render` impl, `render_pane`, `render_node`, `render_region`, painting helpers |
-| `canvas/input_mouse.rs`, `canvas/input_keys.rs` | Mouse handlers; `on_key_down`, `TerminalInput` |
+| File | Lines | Takes |
+|---|---|---|
+| `canvas.rs` | 75 | The module list and the shared imports |
+| `canvas/model.rs` | 901 | Data types, the struct, constructors, lookups |
+| `canvas/render.rs` | 644 | Drawing |
+| `canvas/input_mouse.rs` | 496 | Mouse, scroll, pinch |
+| `canvas/input_keys.rs` | 261 | Keys, IME |
 
 The scenes are out already (`canvas/scenes/`, plan item 5.7).
 `hosts.rs` (1,750 lines) splits the same way into connection and events,
