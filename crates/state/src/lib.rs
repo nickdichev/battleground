@@ -125,6 +125,7 @@ pub mod resume;
 
 #[cfg(test)]
 mod proptests;
+mod relay;
 mod state;
 pub mod syncmodel;
 pub mod syncstore;

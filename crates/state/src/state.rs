@@ -17,6 +17,7 @@ use crate::engine::{Cached, Inner, Shared, now_ms, within};
 use crate::keys::{self, CardRef, Cores, NodeRef, RegionKey};
 use crate::labels::{self, Decl, Declaration, Hook, Restore};
 use crate::ops::{self, CardChange, Created, RegionChange};
+use crate::relay;
 use crate::syncstore::{self, SyncCopy};
 use crate::{Error, resume};
 
@@ -28,7 +29,7 @@ const UNLISTED_AFTER: Duration = Duration::from_millis(2500);
 const SLOW_PROBE: Duration = Duration::from_secs(2);
 
 /// Every future in `fs`, polled together; their outputs in order.
-async fn join_all<F: std::future::Future + Unpin>(mut fs: Vec<F>) -> Vec<F::Output> {
+pub(crate) async fn join_all<F: std::future::Future + Unpin>(mut fs: Vec<F>) -> Vec<F::Output> {
     let mut out: Vec<Option<F::Output>> = fs.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {
         let mut pending = false;
@@ -74,6 +75,16 @@ pub struct Options {
     /// and call their outcome unknown (as if the line went first).
     #[doc(hidden)]
     pub drop_writes: usize,
+    /// Run the relay ([`crate::relay`]) beside the watch loop: merge every
+    /// machine's copy of `bg-sync` and write back what each lacks. Only
+    /// the app sets it, and only [`State::watch`] reads it (`bgr` never
+    /// relays).
+    pub relay: bool,
+    /// Test hook: the relay, once it has merged and before it writes back,
+    /// creates `<path>.at` and waits while `path` exists (at most 60 s),
+    /// so a test can race it.
+    #[doc(hidden)]
+    pub relay_hold: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -87,6 +98,8 @@ impl Default for Options {
             halt_after_writes: None,
             lose_replies: 0,
             drop_writes: 0,
+            relay: false,
+            relay_hold: None,
         }
     }
 }
@@ -489,12 +502,19 @@ pub(crate) fn name_of(t: &TerminalInfo) -> String {
 }
 
 impl State {
-    async fn start(client: Arc<Client>, o: Options, watch: bool) -> Result<(State, Option<async_channel::Receiver<Change>>), Error> {
+    async fn start(client: Arc<Client>, o: Options, watch: bool) -> Result<(State, Option<async_channel::Receiver<Change>>, Option<async_channel::Receiver<()>>), Error> {
         let client = (*client).clone();
         let core = client.core().ok_or(Error::Client(hc::Error::NotConnected))?;
         let machines = client.machines().await.map_err(Error::Client)?;
         let (tx, rx) = if watch {
             let (tx, rx) = async_channel::unbounded();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        // One wake-up waiting is enough: a round reads every copy.
+        let (relay, relay_rx) = if watch && o.relay {
+            let (tx, rx) = async_channel::bounded(1);
             (Some(tx), Some(rx))
         } else {
             (None, None)
@@ -505,6 +525,7 @@ impl State {
             watch,
             st: Mutex::new(Shared { cores: Cores::new(core.id, machines), ..Shared::default() }),
             tx,
+            relay,
             writes: AtomicUsize::new(0),
             lose: AtomicUsize::new(o.lose_replies),
             drop: AtomicUsize::new(o.drop_writes),
@@ -512,22 +533,25 @@ impl State {
             closed: AtomicBool::new(false),
         });
         let state = State { _alive: Arc::new(Alive(inner.clone())), inner };
-        Ok((state, rx))
+        Ok((state, rx, relay_rx))
     }
 
     /// For the app: reads everything, keeps it current from hc's events,
     /// tells [`Change`]s, repairs and cleans up. The loop runs on a thread
     /// of its own (no runtime) until every handle is dropped.
     pub async fn watch(client: Arc<Client>, o: Options) -> Result<(State, Events), Error> {
-        let (state, rx) = Self::start(client, o, true).await?;
+        let (state, rx, relay) = Self::start(client, o, true).await?;
         crate::watch::start(state.inner.clone()).await?;
+        if let Some(relay) = relay {
+            crate::relay::start(state.inner.clone(), relay)?;
+        }
         Ok((state, Events { rx: rx.expect("watch has events") }))
     }
 
     /// For `bgr`: reads on demand, never cleans up or repairs. Terminals
     /// are read once here ([`State::refresh`] reads them again).
     pub async fn once(client: Arc<Client>, o: Options) -> Result<State, Error> {
-        let (state, _) = Self::start(client, o, false).await?;
+        let (state, _, _) = Self::start(client, o, false).await?;
         state.refresh().await?;
         Ok(state)
     }
@@ -540,7 +564,7 @@ impl State {
     /// ([`State::terminals`], [`State::attention`] and the canvas show only
     /// what was read).
     pub async fn bare(client: Arc<Client>, o: Options) -> Result<State, Error> {
-        let (state, _) = Self::start(client, o, false).await?;
+        let (state, _, _) = Self::start(client, o, false).await?;
         Ok(state)
     }
 
@@ -904,21 +928,42 @@ impl State {
 
     /// Every machine's `bg-sync` (this one first, then the machines added
     /// here by name), read now without writing: `bgr sync status`. A
-    /// machine that can't be read has its error in [`SyncCopy::read`].
+    /// machine that can't be read has its error in [`SyncCopy::read`]. The
+    /// copies read are merged as the app's relay would, without writing,
+    /// to say which it would leave out ([`SyncCopy::merge`]).
     pub async fn sync_status(&self) -> Vec<SyncCopy> {
         let names: Vec<String> = self.inner.lock().cores.machines().map(|m| m.name.clone()).collect();
         let mut out = Vec::new();
+        let mut values = Vec::new();
         for m in std::iter::once(Machine::Local).chain(names.into_iter().map(Machine::Named)) {
             let core = self.inner.lock().cores.core_of(&m).map(String::from);
             let peer = core.as_deref().and_then(syncstore::peer_of);
             let what = syncstore::what(&m);
             let read = match peer {
                 None => Err(Error::Unreadable { doc: format!("{what} (its core id isn't known)") }),
-                Some(p) => self.inner.read(&m, syncstore::NAME).await.map(|c| syncstore::Info::of(&what, c.version, &c.value, p)),
+                Some(p) => self.inner.read(&m, syncstore::NAME).await.map(|c| {
+                    values.push((out.len(), what.clone(), p, c.value.clone()));
+                    syncstore::Info::of(&what, c.version, &c.value, p)
+                }),
             };
-            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read });
+            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read, merge: None });
+        }
+        let inputs: Vec<relay::Input> = values.iter().map(|(_, what, peer, v)| relay::Input { what: what.clone(), peer: *peer, value: v }).collect();
+        let merged = relay::merge(&inputs);
+        for ((i, ..), r) in values.iter().zip(merged.copies) {
+            // Only what the read doesn't say already.
+            if let (Err(e @ Error::Unmergeable { .. }), Some(c)) = (r, out.get_mut(*i)) {
+                c.merge = Some(e);
+            }
         }
         out
+    }
+
+    /// Why the relay (the app's, [`Options::relay`]) left each machine's
+    /// copy of `bg-sync` out of its last round, or couldn't write it.
+    /// Empty when it doesn't run or all is well.
+    pub fn relay_problems(&self) -> BTreeMap<Machine, Error> {
+        self.inner.lock().relay.clone()
     }
 
     pub async fn cards(&self, on: &Machine, archived: bool) -> Result<Vec<CardView>, Error> {

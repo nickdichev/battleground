@@ -86,7 +86,9 @@ flowchart LR
    every 3 s on failure.
 4. `connected` lists this machine's terminals (so they can be shown before
    the documents are read), adds configured hosts as hc machines, starts
-   resource sampling and starts `State::watch`.
+   resource sampling and starts `State::watch` with the relay on
+   (`Options::relay`: the app is the one client that keeps every machine's
+   `bg-sync` the same; [state-layer.md](state-layer.md#the-relay)).
 5. `watching` stores the `State`, spawns the change-event loop, reads the
    `bg-view` document (camera, panels, theme, sources switched off).
 6. Sources start after `bg-view` is read, or after 3 s without it.

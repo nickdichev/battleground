@@ -242,13 +242,14 @@ pub fn region_json(r: &RegionView, canvas: &Canvas) -> Value {
 }
 
 /// What `bgr sync status` calls a copy's condition.
-fn sync_state(read: &Result<syncstore::Info, state::Error>) -> &'static str {
+fn sync_state(c: &SyncCopy) -> &'static str {
     use state::Error as E;
-    match read {
+    match &c.read {
         Err(E::DidNotHappen { .. }) => "unreachable",
         Err(E::Unreadable { .. }) => "unreadable",
         Err(_) => "error",
         Ok(i) => match &i.problem {
+            None if c.merge.is_some() => "unmergeable",
             None if i.absent => "absent",
             None => "ok",
             Some(E::ReadOnly { .. }) => "read-only",
@@ -260,10 +261,10 @@ fn sync_state(read: &Result<syncstore::Info, state::Error>) -> &'static str {
     }
 }
 
-fn sync_error(read: &Result<syncstore::Info, state::Error>) -> Option<String> {
-    match read {
+fn sync_error(c: &SyncCopy) -> Option<String> {
+    match &c.read {
         Err(e) => Some(clean(&e.to_string())),
-        Ok(i) => i.problem.as_ref().map(|e| clean(&e.to_string())),
+        Ok(i) => i.problem.as_ref().or(c.merge.as_ref()).map(|e| clean(&e.to_string())),
     }
 }
 
@@ -290,8 +291,8 @@ pub fn sync_json(copies: &[SyncCopy]) -> Value {
                 "machine": machine_name(&c.machine),
                 "host": clean(&c.host),
                 "core": c.core.as_deref().map(clean),
-                "state": sync_state(&c.read),
-                "error": sync_error(&c.read),
+                "state": sync_state(c),
+                "error": sync_error(c),
                 "version": i.map(|i| i.version),
                 "v": i.and_then(|i| i.v),
                 "lib": i.and_then(|i| i.lib.clone()),
@@ -315,7 +316,7 @@ pub fn sync_lines(copies: &[SyncCopy]) -> String {
     let mut s = String::new();
     for (c, lacks) in copies.iter().zip(&lacks) {
         let name = machine_name(&c.machine).unwrap_or_else(|| "local".into());
-        let mut l = format!("{name} ({}): {}", clean(&c.host), sync_state(&c.read));
+        let mut l = format!("{name} ({}): {}", clean(&c.host), sync_state(c));
         if let Ok(i) = &c.read {
             if !i.absent {
                 l.push_str(&format!(", version {}", i.version));
@@ -340,13 +341,44 @@ pub fn sync_lines(copies: &[SyncCopy]) -> String {
             Some(m) => l.push_str(&format!(", lacks {}", m.iter().map(|(p, n)| format!("{n} op{} of {}", if *n == 1 { "" } else { "s" }, who(p))).collect::<Vec<_>>().join(", "))),
             None => {}
         }
-        if let Some(e) = sync_error(&c.read) {
+        if let Some(e) = sync_error(c) {
             l.push_str(&format!(": {e}"));
         }
         s.push_str(&l);
         s.push('\n');
     }
     s
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    /// A copy the relay would leave out (`SyncCopy::merge`) whose read is
+    /// fine otherwise: `unmergeable`, with the reason.
+    #[test]
+    fn an_unmergeable_copy_is_said_so() {
+        let info = syncstore::Info {
+            version: 3,
+            absent: false,
+            v: Some(1),
+            lib: Some(syncstore::LIB.into()),
+            peer: Some(syncstore::peer_hex(7)),
+            bytes: Some(30),
+            base64: Some(40),
+            ops: Some([(7, 2)].into()),
+            problem: None,
+        };
+        let why = state::Error::Unmergeable { doc: "bg-sync on b".into(), why: "its core's peer id 0000000000000007 is also the one of bg-sync on this machine".into() };
+        let copy = |m: Machine, merge: Option<state::Error>| SyncCopy { machine: m, host: "h".into(), core: None, peer: Some(7), read: Ok(info.clone()), merge };
+        let copies = [copy(Machine::Local, None), copy(Machine::named("b"), Some(why))];
+        let j = sync_json(&copies);
+        assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("ok"), Value::Null));
+        assert_eq!(j["copies"][1]["state"].as_str(), Some("unmergeable"));
+        assert!(j["copies"][1]["error"].as_str().is_some_and(|e| e.contains("can't be merged") && e.contains("peer id")), "{j:#}");
+        let h = sync_lines(&copies);
+        assert!(h.lines().nth(1).is_some_and(|l| l.starts_with("b (h): unmergeable") && l.contains("can't be merged")), "{h}");
+    }
 }
 
 #[cfg(test)]

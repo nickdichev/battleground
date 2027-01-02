@@ -100,7 +100,7 @@ pub(crate) fn snap_of(what: &str, v: &Value) -> Result<Option<Vec<u8>>, Error> {
 }
 
 /// Untrusted text in an error: cleaned and cut to 64 characters.
-fn short(s: &str) -> String {
+pub(crate) fn short(s: &str) -> String {
     crate::clean(s).chars().take(64).collect()
 }
 
@@ -112,7 +112,7 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 
 /// `f` (the sync library loading or saving bytes), with a panic inside it
 /// turned into [`Error::Corrupt`].
-fn guarded<T>(what: &str, doing: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+pub(crate) fn guarded<T>(what: &str, doing: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => Err(Error::Corrupt { doc: what.into(), why: format!("the sync library panicked {doing}: {}", panic_text(&*p)) }),
@@ -256,6 +256,10 @@ pub struct SyncCopy {
     /// The document, or why it couldn't be read (unreachable, not
     /// answering, core id unknown).
     pub read: Result<Info, Error>,
+    /// Why the app's relay would leave this copy out of its merge, when
+    /// `read` doesn't say it already: [`Error::Unmergeable`] (its core's
+    /// peer id is another's too, or the sync library refuses its history).
+    pub merge: Option<Error>,
 }
 
 /// For each copy's ops per peer (`None`: not decoded), what it lacks

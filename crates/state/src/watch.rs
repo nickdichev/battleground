@@ -19,6 +19,7 @@ use crate::keys::{self, NodeRef, Reach, RegionKey};
 use crate::labels;
 use crate::ops;
 use crate::rank::{self, Cand};
+use crate::syncstore;
 use crate::{Change, Error, resume};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -167,6 +168,7 @@ async fn resync(inner: &Inner, tell: bool) {
     }
     recompute(inner, tell);
     inner.emit(Change::Resynced);
+    inner.wake_relay();
     look(inner, true).await;
 }
 
@@ -196,6 +198,11 @@ async fn load_machine(inner: &Inner, m: &Machine, tell: bool) {
     let _ = inner.read(m, keys::RESTORE).await;
     if m.is_local() {
         let _ = inner.read(m, keys::VIEW).await;
+    }
+    // The relay's copy: fresh, so a machine back is merged with what it
+    // did while away.
+    if inner.relay.is_some() {
+        let _ = inner.read(m, syncstore::NAME).await;
     }
     let ids: Vec<String> = inner.lock().terminals.keys().filter(|a| &a.machine == m).map(|a| a.id.clone()).collect();
     for id in ids {
@@ -264,6 +271,7 @@ async fn handle(inner: &Inner, e: Event) {
                     }
                 }
                 load_machine(inner, &m, false).await;
+                inner.wake_relay();
                 // A terminal removed while it was silent is asked about now.
                 inner.lock().look_gone = true;
                 look_soon(inner);
@@ -310,6 +318,7 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
             let id = name.strip_prefix("bg-mail-").unwrap_or(name).to_string();
             mailbox(inner, m, &id, true, false).await;
         }
+        Some(Kind::Sync) => inner.wake_relay(),
         Some(Kind::View) if m.is_local() => {
             if let Some(c) = inner.cached(m, name) {
                 inner.emit(Change::View { value: c.value.clone() });

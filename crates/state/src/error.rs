@@ -46,6 +46,14 @@ pub enum Error {
         doc: String,
         why: String,
     },
+    /// The relay can't merge this `bg-sync` with the other machines'
+    /// copies: its core's peer id is another core's too, or the sync
+    /// library refuses its history (ids already used for other changes,
+    /// history the others lack). Left out of the merge, never written over.
+    Unmergeable {
+        doc: String,
+        why: String,
+    },
     NotFound {
         what: String,
     },
@@ -99,6 +107,7 @@ impl Error {
                 | Error::Unreadable { .. }
                 | Error::OtherLib { .. }
                 | Error::Corrupt { .. }
+                | Error::Unmergeable { .. }
                 | Error::Client(battleground_hcclient::Error::MachineTooOld { .. })
         )
     }
@@ -115,6 +124,7 @@ impl fmt::Display for Error {
             Error::Unreadable { doc } => write!(f, "{doc} can't be read; it is left as it is"),
             Error::OtherLib { doc, lib } => write!(f, "{doc} was written with {lib}, not {}; it is left as it is (update every machine together)", crate::syncstore::LIB),
             Error::Corrupt { doc, why } => write!(f, "{doc} can't be decoded ({why}); it is left as it is"),
+            Error::Unmergeable { doc, why } => write!(f, "{doc} can't be merged with the other copies ({why}); it is left as it is"),
             Error::NotFound { what } => write!(f, "{what} not found"),
             Error::NameTaken => f.write_str("a region by that name is already there"),
             Error::Ambiguous { ids } => write!(f, "more than one region has that name: {}", ids.join(", ")),
