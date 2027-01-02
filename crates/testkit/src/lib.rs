@@ -16,6 +16,9 @@
 //!   child away from the user's core. Read the note on it before changing it.
 //! - [`output`] / [`wait_output`]: a child with a deadline, so a hang fails.
 //! - [`within`], [`until`]: a future or a condition with a deadline.
+//! - [`budget`], [`budget_kib`]: time and memory budgets scaled by
+//!   `BG_TEST_BUDGET`; [`Traces`], [`children`], [`rss_kib`]: what a test left
+//!   running or on disk, and how much memory a process holds.
 //! - [`tool`]: `ps`, `cat`, `script`, `zsh`, `perl` found on `PATH`, not at
 //!   `/bin/…`, so the tests can run in a Nix build (plan item 2.4).
 //! - [`need_hc!`], [`need_hc_dir!`], [`skip`]: a missing herdr-core is a skip
@@ -394,6 +397,120 @@ pub fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
 }
 
 // ---------------------------------------------------------------------------
+// Budgets and leaks (plan item 5.10)
+
+/// The variable that multiplies every time and memory budget of the scale
+/// and fault tests ([`budget`], [`budget_kib`]): a number, default 1. Set it
+/// for a slow or loaded machine (`BG_TEST_BUDGET=3`); plan item 5.9 sets it
+/// for its slow runs.
+pub const BUDGET_VAR: &str = "BG_TEST_BUDGET";
+
+/// [`BUDGET_VAR`] as read: a finite number of at least 1, else 1.
+pub fn budget_factor() -> f64 {
+    parse_budget(std::env::var(BUDGET_VAR).ok().as_deref())
+}
+
+fn parse_budget(v: Option<&str>) -> f64 {
+    v.and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite() && *f >= 1.0).unwrap_or(1.0)
+}
+
+/// A time budget, times [`budget_factor`].
+pub fn budget(d: Duration) -> Duration {
+    d.mul_f64(budget_factor())
+}
+
+/// A memory budget in KiB, times [`budget_factor`].
+pub fn budget_kib(kib: u64) -> u64 {
+    (kib as f64 * budget_factor()) as u64
+}
+
+/// Whether process `pid` exists (a zombie counts).
+pub fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the pid exists.
+    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+/// `ps -ax` as (pid, parent, state, command), without the `ps` itself.
+fn processes() -> Vec<(i32, i32, String, String)> {
+    let ps = tool("ps");
+    let out = output(Command::new(&ps).args(["-ax", "-o", "pid=,ppid=,stat=,command="]));
+    let ps = ps.display().to_string();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let pid = f.next()?.parse().ok()?;
+            let ppid = f.next()?.parse().ok()?;
+            let stat = f.next()?.to_string();
+            let cmd = f.collect::<Vec<_>>().join(" ");
+            (!cmd.starts_with(&ps)).then_some((pid, ppid, stat, cmd))
+        })
+        .collect()
+}
+
+/// This process's children, zombies included, as `pid stat command`: what
+/// a test started and has not stopped and reaped (an `hc connect`, its
+/// watchdog, a script). Other tests of the same binary have theirs too, so
+/// compare only while they are held off (a lock the tests share).
+pub fn children() -> Vec<String> {
+    let me = std::process::id() as i32;
+    processes().into_iter().filter(|p| p.1 == me).map(|(pid, _, stat, cmd)| format!("{pid} {stat} {cmd}")).collect()
+}
+
+/// Resident memory of `pid` in KiB (`ps -o rss=`), if it is running.
+pub fn rss_kib(pid: i32) -> Option<u64> {
+    let out = output(Command::new(tool("ps")).args(["-o", "rss=", "-p", &pid.to_string()]));
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// What a test must leave behind: nothing. Record what it made, then call
+/// [`Self::left`] once everything it holds has been dropped.
+#[derive(Debug, Default)]
+pub struct Traces {
+    /// This process's children before the test ([`children`]).
+    pub before: Vec<String>,
+    /// Its cores' processes ([`Core::pid`]).
+    pub cores: Vec<i32>,
+    /// Its temp dirs and sockets, and any process naming one.
+    pub paths: Vec<PathBuf>,
+}
+
+impl Traces {
+    pub fn new() -> Self {
+        Traces { before: children(), ..Traces::default() }
+    }
+
+    /// What is still there: children that weren't there before, a core
+    /// still running, a path that still exists or that a process names (a
+    /// core's holder, `herdr-core hold --socket DIR/…`).
+    pub fn now(&self) -> Vec<String> {
+        let mut left: Vec<String> = children().into_iter().filter(|c| !self.before.contains(c)).map(|c| format!("child {c}")).collect();
+        let me = std::process::id() as i32;
+        for (pid, _, _, cmd) in processes() {
+            if pid != me && self.paths.iter().any(|p| cmd.contains(&p.display().to_string())) {
+                left.push(format!("process {pid} {cmd}"));
+            }
+        }
+        left.extend(self.cores.iter().filter(|&&p| alive(p)).map(|p| format!("core process {p}")));
+        left.extend(self.paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).map(|p| format!("path {}", p.display())));
+        left
+    }
+
+    /// [`Self::now`], once it is empty or `d` has passed: stopping is not
+    /// instant (a closed connection gets a grace time before SIGKILL).
+    pub fn left(&self, d: Duration) -> Vec<String> {
+        let end = Instant::now() + d;
+        loop {
+            let left = self.now();
+            if left.is_empty() || Instant::now() >= end {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cores
 
 /// Whether `pid` is still a link (the via script execs into
@@ -453,6 +570,14 @@ impl Core {
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
         Core { dir, hc: hc.into(), session: format!("bgt{tag}"), id: String::new() }
+    }
+
+    /// Its server's pid (`hc server status`) while it runs, for
+    /// [`Traces::cores`].
+    pub fn pid(&self) -> Option<i32> {
+        let out = self.hc(&["server", "status"]);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        v.get("pid")?.as_i64().and_then(|p| i32::try_from(p).ok())
     }
 
     pub fn env(&self) -> Vec<(String, Option<String>)> {
@@ -916,6 +1041,26 @@ mod tests {
             panic!("the test failed");
         });
         assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "the test failed");
+    }
+
+    #[test]
+    fn a_budget_multiplier_is_a_number_of_at_least_one() {
+        assert_eq!(parse_budget(None), 1.0);
+        assert_eq!(parse_budget(Some("3")), 3.0);
+        assert_eq!(parse_budget(Some(" 2.5 ")), 2.5);
+        for bad in ["", "0", "0.5", "-2", "fast", "inf", "NaN"] {
+            assert_eq!(parse_budget(Some(bad)), 1.0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_child_left_running_is_seen_until_it_is_reaped() {
+        let t = Traces::new();
+        let mut c = Command::new(tool("sleep")).arg("30").spawn().unwrap();
+        assert!(t.now().iter().any(|l| l.starts_with(&format!("child {} ", c.id()))), "{:?}", t.now());
+        c.kill().unwrap();
+        c.wait().unwrap();
+        assert!(!t.now().iter().any(|l| l.starts_with(&format!("child {} ", c.id()))), "{:?}", t.now());
     }
 
     #[test]
