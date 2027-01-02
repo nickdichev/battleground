@@ -250,6 +250,7 @@ fn sync_state(c: &SyncCopy) -> &'static str {
         Err(_) => "error",
         Ok(i) => match &i.problem {
             None if c.merge.is_some() => "unmergeable",
+            None if c.apart => "apart",
             None if c.behind => "behind",
             None if i.absent => "absent",
             None => "ok",
@@ -302,6 +303,7 @@ pub fn sync_json(copies: &[SyncCopy]) -> Value {
                 "base64": i.and_then(|i| i.base64),
                 "ops": i.and_then(|i| i.ops.as_ref()).map(ops_json),
                 "lacks": lacks.as_ref().map(ops_json),
+                "dropped": i.and_then(|i| i.dropped).map(|d| json!({"at": d.at, "ops": d.ops})),
             })
         })
         .collect();
@@ -336,6 +338,9 @@ pub fn sync_lines(copies: &[SyncCopy]) -> String {
                 let n = ops.values().sum::<u64>();
                 l.push_str(&format!(", {n} op{}", if n == 1 { "" } else { "s" }));
             }
+            if let Some(d) = i.dropped {
+                l.push_str(&format!(", {} op{} dropped by the relay at {} ms", d.ops, if d.ops == 1 { "" } else { "s" }, d.at));
+            }
         }
         match lacks {
             Some(m) if m.is_empty() => l.push_str(", lacks nothing"),
@@ -369,9 +374,19 @@ mod sync_tests {
             base64: Some(40),
             ops: Some([(7, 2)].into()),
             problem: None,
+            dropped: None,
         };
         let why = state::Error::Unmergeable { doc: "bg-sync on b".into(), why: "its core's peer id 0000000000000007 is also the one of bg-sync on this machine".into() };
-        let copy = |m: Machine, merge: Option<state::Error>| SyncCopy { machine: m, host: "h".into(), core: None, peer: Some(7), read: Ok(info.clone()), merge, behind: false };
+        let copy = |m: Machine, merge: Option<state::Error>| SyncCopy {
+            machine: m,
+            host: "h".into(),
+            core: None,
+            peer: Some(7),
+            read: Ok(info.clone()),
+            merge,
+            behind: false,
+            apart: false,
+        };
         let copies = [copy(Machine::Local, None), copy(Machine::named("b"), Some(why))];
         let j = sync_json(&copies);
         assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("ok"), Value::Null));
@@ -386,6 +401,22 @@ mod sync_tests {
         let j = sync_json(std::slice::from_ref(&behind));
         assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone()), (Some("behind"), Value::Null));
         assert!(sync_lines(&[behind]).starts_with("b (h): behind,"));
+        // Trimmed apart, losing to a more recent trim: said so, no error.
+        let mut apart = copies[1].clone();
+        apart.merge = None;
+        apart.apart = true;
+        let j = sync_json(std::slice::from_ref(&apart));
+        assert_eq!((j["copies"][0]["state"].as_str(), j["copies"][0]["error"].clone(), j["copies"][0]["dropped"].clone()), (Some("apart"), Value::Null, Value::Null));
+        assert!(sync_lines(&[apart]).starts_with("b (h): apart,"));
+        // Written over since, its edits dropped: back to ok, the drop noted.
+        let mut was = copies[0].clone();
+        if let Ok(i) = &mut was.read {
+            i.dropped = Some(syncstore::Dropped { at: 1_800_000_000_000, ops: 3 });
+        }
+        let j = sync_json(std::slice::from_ref(&was));
+        assert_eq!(j["copies"][0]["state"].as_str(), Some("ok"));
+        assert_eq!(j["copies"][0]["dropped"], json!({"at": 1_800_000_000_000u64, "ops": 3}));
+        assert!(sync_lines(&[was]).contains(", 3 ops dropped by the relay at 1800000000000 ms"));
     }
 }
 

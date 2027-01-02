@@ -947,8 +947,9 @@ impl State {
     /// here by name), read now without writing: `bgr sync status`. A
     /// machine that can't be read has its error in [`SyncCopy::read`]. The
     /// copies read are merged as the app's relay would, without writing,
-    /// to say which it would leave out ([`SyncCopy::merge`]) and which are
-    /// behind the trim ([`SyncCopy::behind`]).
+    /// to say which it would leave out ([`SyncCopy::merge`]), which are
+    /// behind the trim ([`SyncCopy::behind`]), and which are trimmed apart
+    /// and lose to a more recent trim ([`SyncCopy::apart`]).
     pub async fn sync_status(&self) -> Vec<SyncCopy> {
         let names: Vec<String> = self.inner.lock().cores.machines().map(|m| m.name.clone()).collect();
         let mut out = Vec::new();
@@ -964,7 +965,7 @@ impl State {
                     syncstore::Info::of(&what, c.version, &c.value, p)
                 }),
             };
-            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read, merge: None, behind: false });
+            out.push(SyncCopy { host: self.inner.host_name(&m), machine: m, core, peer, read, merge: None, behind: false, apart: false });
         }
         let inputs: Vec<relay::Input> = values.iter().map(|(_, what, peer, v)| relay::Input { what: what.clone(), peer: *peer, value: v }).collect();
         let merged = relay::merge(&inputs, &relay::Rule::NEVER);
@@ -974,6 +975,7 @@ impl State {
                 // Only what the read doesn't say already.
                 Err(e @ Error::Unmergeable { .. }) => c.merge = Some(e),
                 Ok(relay::Fate::Replace { behind: true }) => c.behind = true,
+                Ok(relay::Fate::Drop(_)) => c.apart = true,
                 _ => {}
             }
         }
