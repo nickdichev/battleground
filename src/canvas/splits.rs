@@ -375,7 +375,14 @@ impl CanvasView {
     }
 
     pub(super) fn save_split(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            {
+                let v = self.split_json();
+                self.unsent.push(writes::Unsent::View { key: "split", value: v });
+            }
+            return;
+        };
         let v = self.split_json();
         if self.second_active() {
             self.view_saved = (self.camera, Instant::now());

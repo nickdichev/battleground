@@ -262,7 +262,19 @@ impl CanvasView {
     }
 
     pub(super) fn save_project_view(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            {
+                let cams: serde_json::Map<String, Value> = self.cameras.iter().map(|(k, c)| (k.clone(), hosts::camera_json(*c))).collect();
+                if !self.second_active() {
+                    let project = self.project.as_ref().map(|k| Value::from(key_str(k))).unwrap_or(Value::Null);
+                    self.unsent.push(writes::Unsent::View { key: "project", value: project });
+                    self.unsent.push(writes::Unsent::View { key: "camera", value: hosts::camera_json(self.camera) });
+                }
+                self.unsent.push(writes::Unsent::View { key: "cameras", value: Value::Object(cams) });
+            }
+            return;
+        };
         let cams: serde_json::Map<String, Value> = self.cameras.iter().map(|(k, c)| (k.clone(), hosts::camera_json(*c))).collect();
         // The second split's project and camera are in `split`.
         if self.second_active() {
@@ -299,6 +311,8 @@ impl CanvasView {
     /// A new project, saved on this computer, and onto its (empty) canvas.
     pub(super) fn create_project(&mut self, name: String, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Project { name: name.trim().to_string() });
             self.status = super::sync::STILL_READING.into();
             return;
         };
@@ -354,6 +368,13 @@ impl CanvasView {
     pub(super) fn move_node_to_project(&mut self, node_id: usize, project: Option<RegionKey>, cx: &mut Context<Self>) {
         let Some(ni) = self.node_index(node_id) else { return };
         let Some(s) = self.state.clone() else {
+            // Counted once it is known to go somewhere (below), as with a state.
+            #[cfg(test)]
+            if self.nodes[ni].project != project
+                && let Some(Key::Node(r)) = &self.nodes[ni].key
+            {
+                self.unsent.push(writes::Unsent::MoveToProject { node: r.clone(), project: project.clone() });
+            }
             self.status = super::sync::STILL_READING.into();
             return;
         };

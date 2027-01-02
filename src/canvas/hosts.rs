@@ -325,7 +325,7 @@ impl CanvasView {
     }
 
     /// The camera and panels from `bg-view`.
-    fn apply_view(&mut self, view: &Value) {
+    pub(super) fn apply_view(&mut self, view: &Value) {
         // These are the first split's (a split made before they were read
         // stays, on top).
         if self.second_active() {
@@ -407,6 +407,13 @@ impl CanvasView {
     /// minimap and sidebar into `bg-view`.
     pub(super) fn save_prefs(&mut self, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if self.second_active() {
+                self.save_split(cx);
+            } else {
+                self.unsent.push(writes::Unsent::View { key: "minimap", value: self.show_minimap.into() });
+                self.unsent.push(writes::Unsent::View { key: "sidebar", value: self.show_sidebar.into() });
+            }
             self.status = super::sync::STILL_READING.into();
             return;
         };

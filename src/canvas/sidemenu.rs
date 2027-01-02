@@ -192,6 +192,13 @@ impl CanvasView {
         }
     }
 
+    /// The open menu's rows, as worded (for the headless tests).
+    #[cfg(test)]
+    pub(super) fn side_menu_rows(&self) -> Option<Vec<String>> {
+        let m = self.side_menu.as_ref()?;
+        Some(self.side_acts(m).into_iter().map(|a| self.act_label(m, a).0).collect())
+    }
+
     /// ⋯ or right-click: the row's menu at `at` (again: closes it).
     pub(super) fn toggle_side_menu(&mut self, item: SideItem, at: Point<f32>, place: Option<SideDrag>) {
         if self.side_menu.as_ref().is_some_and(|m| m.item == item) {
@@ -251,6 +258,8 @@ impl CanvasView {
     /// Rename a project or workspace (the names on one machine are unique).
     pub(super) fn rename_region(&mut self, key: RegionKey, kind: &'static str, name: String, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Rename { key, kind, name });
             self.status = super::sync::STILL_READING.into();
             return;
         };
@@ -287,6 +296,8 @@ impl CanvasView {
             },
             SideItem::Project(key) => {
                 let Some(s) = self.state.clone() else {
+                    #[cfg(test)]
+                    self.unsent.push(writes::Unsent::DeleteRegion { key, kind: "project" });
                     self.status = super::sync::STILL_READING.into();
                     return;
                 };

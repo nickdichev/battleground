@@ -5,7 +5,7 @@ first page:
 grid 30x6, background bg, cell 16x34 px, exited no
 cursor at 8,5: block, cursor
 row 0 |Bold and under                |
-  seg 0..30: "Bold" fg bold, " and under                " fg
+  seg 0..30: "Bold" fg bold, " and " fg, "under" fg underline, [16 blank] fg
 row 1 |line 1                        |
   seg 0..30: "line 1                        " fg
 row 2 |line 2                        |

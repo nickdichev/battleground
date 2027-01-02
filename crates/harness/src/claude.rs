@@ -281,6 +281,9 @@ struct Place<'a> {
     dir: Option<&'a Path>,
 }
 
+/// The Claude setting for the dim "prompt suggestion" text in the input box.
+const SUGGESTION_KEY: &str = "promptSuggestionEnabled";
+
 /// The user's `--settings` value with Battleground's hooks added.
 ///
 /// What a "conflict" is:
@@ -288,11 +291,17 @@ struct Place<'a> {
 ///   groups stay first and ours follow, so both run. A group that already
 ///   runs our command is not added twice, so merging twice is the same as
 ///   once.
+/// - **`promptSuggestionEnabled`**: Battleground turns suggestions off (the
+///   ghost text reads as typed text in `bgr read`), unless the user's
+///   settings already say something, which then stays.
 /// - **Anything else** (`model`, `permissions`, `env`, …) is the user's:
-///   Battleground sets nothing but hooks.
+///   Battleground sets nothing but hooks and the line above.
 /// - If the user's `hooks` (or one event's list) is not the shape Claude
 ///   expects, the user's value stays and ours is left out for that part.
 pub(crate) fn merge_settings(mut merged: Value, ours: &Value) -> Value {
+    if let (Some(v), Some(root)) = (ours.get(SUGGESTION_KEY), merged.as_object_mut()) {
+        root.entry(SUGGESTION_KEY).or_insert_with(|| v.clone());
+    }
     let (Some(our_events), Some(root)) = (ours["hooks"].as_object(), merged.as_object_mut()) else { return merged };
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let Some(hooks) = hooks.as_object_mut() else { return merged };
@@ -494,7 +503,7 @@ impl Harness for Claude {
             let group = if matcher { json!({ "matcher": "*", "hooks": hooks }) } else { json!({ "hooks": hooks }) };
             map.insert(event.into(), json!([group]));
         }
-        Some(json!({ "hooks": map }))
+        Some(json!({ "hooks": map, SUGGESTION_KEY: false }))
     }
 
     fn mail(&self) -> MailPolicy {
@@ -590,6 +599,31 @@ mod tests {
         assert_eq!(bare.argv, s(&["claude"]));
         let own = LaunchRequest { argv: s(&["/opt/claude", "--settings=/x.json", "--append-system-prompt", "mine"]), ..Default::default() };
         assert_eq!(Claude.launch(&own).argv, s(&["/opt/claude", "--settings", "/x.json", "--append-system-prompt", "mine"]));
+    }
+
+    #[test]
+    fn launch_turns_prompt_suggestions_off() {
+        let req = LaunchRequest { argv: s(&["claude"]), hook_command: Some("/bin/bgr hook claude".into()), ..Default::default() };
+        let l = Claude.launch(&req);
+        let v: Value = serde_json::from_str(&l.argv[2]).unwrap();
+        assert_eq!(v[SUGGESTION_KEY], json!(false));
+        assert!(v["hooks"].is_object());
+    }
+
+    #[test]
+    fn users_inline_settings_merge_with_suggestions_off() {
+        let req = LaunchRequest { argv: s(&["claude", "--settings", r#"{"model":"opus"}"#]), hook_command: Some("/bin/bgr hook claude".into()), ..Default::default() };
+        let l = Claude.launch(&req);
+        let v: Value = serde_json::from_str(&l.argv[2]).unwrap();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v[SUGGESTION_KEY], json!(false));
+        assert!(v["hooks"].is_object());
+    }
+
+    #[test]
+    fn users_own_suggestion_choice_wins() {
+        let merged = merge_settings(json!({ SUGGESTION_KEY: true }), &ours());
+        assert_eq!(merged[SUGGESTION_KEY], json!(true));
     }
 
     fn ours() -> Value {

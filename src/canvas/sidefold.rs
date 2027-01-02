@@ -96,6 +96,8 @@ impl CanvasView {
             return;
         }
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::View { key: VIEW_KEY, value: self.side_fold.to_json() });
             self.status = super::sync::STILL_READING.into();
             return;
         };
