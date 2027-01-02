@@ -1,6 +1,9 @@
-//! The kit's cores against a real herdr-core.
+//! The kit against the real thing: its cores (herdr-core) and its leak probe
+//! (`ps`, which a Nix build doesn't have, so this is not a unit test).
 
-use battleground_testkit::{Core, Root, need_hc};
+use std::process::Command;
+
+use battleground_testkit::{Core, Root, Traces, need_hc, tool};
 
 /// What a terminal of `core` says of its `OSC7577_TOKEN`.
 fn token(core: &Core) -> String {
@@ -19,4 +22,16 @@ fn a_resumable_core_gives_its_terminals_a_token() {
     let resumable = Core::resumable(&root, &hc, "r");
     assert_eq!(token(&resumable), "token=set.");
     assert_eq!(token(&plain), "token=.");
+}
+
+/// `Traces` sees a child left running, and stops seeing it once reaped.
+#[test]
+fn a_child_left_running_is_seen_until_it_is_reaped() {
+    let t = Traces::new();
+    let mut c = Command::new(tool("sleep")).arg("30").spawn().unwrap();
+    let mine = format!("child {} ", c.id());
+    assert!(t.now().iter().any(|l| l.starts_with(&mine)), "{:?}", t.now());
+    c.kill().unwrap();
+    c.wait().unwrap();
+    assert!(!t.now().iter().any(|l| l.starts_with(&mine)), "{:?}", t.now());
 }

@@ -1054,16 +1054,6 @@ mod tests {
     }
 
     #[test]
-    fn a_child_left_running_is_seen_until_it_is_reaped() {
-        let t = Traces::new();
-        let mut c = Command::new(tool("sleep")).arg("30").spawn().unwrap();
-        assert!(t.now().iter().any(|l| l.starts_with(&format!("child {} ", c.id()))), "{:?}", t.now());
-        c.kill().unwrap();
-        c.wait().unwrap();
-        assert!(!t.now().iter().any(|l| l.starts_with(&format!("child {} ", c.id()))), "{:?}", t.now());
-    }
-
-    #[test]
     fn require_hc_is_on_only_when_non_empty_and_not_zero() {
         assert!(!hc_required(None));
         assert!(!hc_required(Some(OsStr::new(""))));

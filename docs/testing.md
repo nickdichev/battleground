@@ -51,7 +51,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
-| `crates/testkit` unit, `tests/core.rs` | 16, 1 | 0.3 s, 0.4 s | `sh`; hc for `core.rs` |
+| `crates/testkit` unit, `tests/core.rs` | 15, 2 | 0.3 s, 0.4 s | `sh`; hc and `ps` for `core.rs` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
 | App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 59 + 1 ignored | 2.5 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
