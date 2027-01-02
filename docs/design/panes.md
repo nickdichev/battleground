@@ -128,7 +128,7 @@ accept that. Either way, when `tree`'s root `dir` or `ratio` disagrees with `spl
 
 ## 4. Steps
 
-Each is one pull request with no behavior change for two panes; each runs `just lint` and
+Each is one pull request (step 2 several) with no behavior change for two panes; each runs `just lint` and
 `cargo test -p battleground`, and `just shot splits` must print the same `splits race:` line.
 
 1. **Teach the harness the view writes, then pin today's routing.** Today the harness has no
@@ -148,11 +148,16 @@ Each is one pull request with no behavior change for two panes; each runs `just 
    **What this proves:** which pane each route acts on, and which `bg-view` key it would write.
    **Not:** that the core accepts the write, or quit's timing under gpui's quit timeout; those
    stay with `just shot splits` and use.
-2. **Hold `PaneState` for real:** `CanvasView.pane: PaneState`, `Split::other: PaneState`,
-   `hud_rect` and `board.open` moved in, `swap_pane` is one swap. Mechanical (about 600 uses of
-   `self.camera`, `self.regions`, …; can go file by file). Rewrite rule 7 of
-   [app.md](../architecture/app.md) and the per-pane rule in [AGENTS.md](../../AGENTS.md). Item 6.1
-   is then unnecessary: one swap cannot miss a field. Proof: all of `src/canvas/tests/` (panes,
+2. **Hold `PaneState` for real, one field group per pull request.** Moving a field into
+   `self.pane` breaks every use of it at once (about 680 uses in about 50 files for all 18), so it
+   cannot go file by file. Instead: add `CanvasView.pane: PaneState` with one group (say `camera`
+   and `flight`), move that group's uses to `self.pane.…`, drop its lines from `swap_pane`; then
+   the next group (project; panels; regions and selection; glides and save marks; `hud_rect`;
+   `board.open`). Each pull request compiles alone. In the last, `swap_pane` is one swap, rule 7
+   of [app.md](../architecture/app.md) and the per-pane rule in [AGENTS.md](../../AGENTS.md)
+   become "if it can differ per pane, it goes in `PaneState`", and item 6.1's test
+   ([#107](https://github.com/nickdichev/battleground/pull/107)) is deleted: it guards scan R6
+   until then, and one swap cannot miss a field. Proof: all of `src/canvas/tests/` (panes,
    focus, layout, nav; dashboard for the HUD and the machine canvas).
 3. **Pane ids and a list:** `others: Vec<PaneState>`, `keyboard: PaneId`, `on_pane(PaneId)`, the
    "first, then second" loops as loops; `second_active`/`keyboard_second` gone. Proof: tests as
