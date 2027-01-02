@@ -217,6 +217,14 @@ fn the_rings_scene(cx: &mut TestAppContext) {
         assert!((mm.unwrap_or_default() - mem).abs() < 0.01, "{name}: memory {mm:?}");
         assert_eq!(d.is_some(), disk.is_some(), "{name}: a disk ring only with a disk");
     }
+    // Only a CPU sample (memory not read yet) is enough for the rings; an entry
+    // with nothing in it is not.
+    h.update(|v, _| {
+        v.board.stats.entry(Machine::named("cpu-only")).or_default().cpu = [0.3].into_iter().collect();
+        v.board.stats.entry(Machine::named("empty")).or_default();
+    });
+    assert!(h.read(|v| v.machine_meter(&Machine::named("cpu-only")).is_some()));
+    assert!(!h.read(|v| v.machine_meter(&Machine::named("empty")).is_some()));
     // A machine with no sample still has none.
     assert!(!h.read(|v| v.machine_meter(&Machine::named("unseen")).is_some()));
     h.draw();

@@ -344,14 +344,14 @@ so before anything connects) unless the environment names an isolated core
 and a config made for the run: `isolation::check` in `src/isolation.rs`, documented there and in
 [../development.md](../development.md).
 
-There are about 55 scenes, one file per family in `src/canvas/scenes/`
+There are about 43 scenes, one file per family in `src/canvas/scenes/`
 (`scene_step` in `scenes.rs` passes each scene to its family's `match (scene,
 step)`). They print reports to stderr; **nothing is asserted**. Scenes create
 and delete real projects, terminals and cards, so they must run against an
 isolated core: `just shot <scene>` makes one.
 
 The headless tests (`src/canvas/harness.rs`, `src/canvas/tests/`) are where
-scenes go to assert (`tests/nav.rs`, `tests/layout.rs`: scenes ported; every
+scenes go to assert (`tests/nav.rs`, `tests/layout.rs`, `tests/sidebar.rs`, `tests/panes.rs`: scenes ported; every
 scene's fate: [../testing.md](../testing.md#the-scenes)). They need no
 core and run in `cargo test -p battleground`; see
 [../testing.md](../testing.md#writing-a-harness-test).
