@@ -12,7 +12,7 @@
 //! by key (the library's rule decides between two writes of one key).
 //!
 //! ```text
-//! projects  <id>/name | color | created | by | core | op | deleted | meta/<k>
+//! projects  <id>/name | color | rect | created | by | core | op | deleted | meta/<k>
 //! regions   <id>/name | color | rect | project | created | by | core | op | deleted | meta/<k>
 //! place     <node>           -> {r?, x?, y?, at, h?}
 //! layout    <field>/<node>   -> value    cols rows min min_workers lock_workers font w h filter label
@@ -100,8 +100,9 @@ pub struct Area {
     /// Untrusted text.
     pub name: String,
     pub color: Option<String>,
-    /// A workspace's frame; `None` when absent or unusable (and always for
-    /// a project, whose nodes are placed absolutely).
+    /// The frame; `None` when absent or unusable. A workspace's nodes are
+    /// measured from it; a project's are placed absolutely, and its frame is
+    /// only what is listed (as the old documents have it).
     pub rect: Option<Rect>,
     /// A workspace's project: an id, or a name (as `meta.project` today).
     pub project: Option<String>,
@@ -470,9 +471,11 @@ pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> 
         let Some((machine, access)) = access_of(s, a.core.as_deref()) else { continue };
         let key = RegionKey::new(machine, id.clone());
         let mut meta = a.meta.clone();
-        let rect = if project {
+        // `rect` is where its nodes are measured from; `shown` is the frame it
+        // is listed with (a project's own, as `region list` prints it today).
+        let (rect, shown) = if project {
             meta.insert(META_KIND.into(), KIND_PROJECT.into());
-            Rect::HOME
+            (Rect::HOME, a.rect.unwrap_or(DEFAULT_RECT))
         } else {
             // A workspace may have another kind; never a project's.
             if meta.get(META_KIND).is_some_and(|k| k == KIND_PROJECT) {
@@ -482,12 +485,13 @@ pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> 
             if let Some(p) = &a.project {
                 meta.insert(META_PROJECT.into(), p.clone());
             }
-            a.rect.unwrap_or(DEFAULT_RECT)
+            let r = a.rect.unwrap_or(DEFAULT_RECT);
+            (r, r)
         };
         key_of.insert(id, (key.clone(), rect));
         views.insert(
             key.clone(),
-            RegionView { key, home: false, name: a.name.clone(), color: a.color.clone(), rect, meta, access, ms, created_by: a.by.clone(), nodes: Vec::new() },
+            RegionView { key, home: false, name: a.name.clone(), color: a.color.clone(), rect: shown, meta, access, ms, created_by: a.by.clone(), nodes: Vec::new() },
         );
     }
     // Deleted projects and workspaces: their nodes are in the Inbox, at their spot.

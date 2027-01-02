@@ -34,8 +34,9 @@
 //! schema this client reads ([`fresh`]); else from the old documents, as
 //! before. Only the cores read are shown, so both give the same canvas
 //! (the tests here check it). A record made by another core's import used
-//! that core's rank: it is used only when no node has entries on two
-//! cores, where the two ranks could differ.
+//! that core's rank, and possibly documents this client has not read: it is
+//! used only when this client's own ranking of each node's entries in the
+//! documents it read puts the node where the copy does ([`places_agree`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,20 +108,55 @@ pub(crate) fn old(st: &Shared) -> Old {
 /// documents.
 pub(crate) fn fresh(m: &Model, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -> Option<BTreeSet<String>> {
     let mut only = BTreeSet::new();
-    let mut ours = true;
     for (mach, d) in docs {
         let core = s.cores.core_of(mach)?;
         let rec = m.imported.get(core)?;
         if !d.usable || rec.partial || rec.docs != d.versions {
             return None;
         }
-        ours &= rec.by.as_deref() == Some(s.cores.local.as_str());
         only.insert(core.to_string());
     }
-    if only.is_empty() || (!ours && crossed(s)) {
+    if only.is_empty() || !places_agree(m, s) {
         return None;
     }
     Some(only)
+}
+
+/// Whether every node with usable entries in the documents read is placed
+/// in the copy where this client's own ranking of those entries puts it.
+/// A copy another core imported ranked them as that core, and with other
+/// documents (a region this client doesn't see, a machine since removed):
+/// it may have chosen an entry this client can't show, where the old
+/// documents show another.
+fn places_agree(m: &Model, s: &Snapshot) -> bool {
+    struct F<'a> {
+        core: &'a str,
+        doc: String,
+        home: bool,
+        id: &'a str,
+        placed: u64,
+    }
+    let mut by_node: BTreeMap<NodeRef, Vec<F>> = BTreeMap::new();
+    for src in &s.regions {
+        let Some(core) = s.cores.core_of(&src.key.machine) else { continue };
+        if doc::envelope(Kind::Region, &src.value) == Envelope::Unreadable {
+            continue;
+        }
+        for (key, e) in RegionData::parse(&src.value).nodes {
+            let r = NodeRef::parse(&key);
+            if let Some(e) = e.filter(|_| r.is_known()) {
+                by_node.entry(r).or_default().push(F { core, doc: src.key.doc(), home: src.key.is_home(), id: src.key.id.as_str(), placed: e.placed });
+            }
+        }
+    }
+    by_node.iter().all(|(r, found)| {
+        let cands: Vec<Cand> = found.iter().map(|f| Cand { core: f.core, doc: &f.doc, home: f.home, placed: f.placed }).collect();
+        let Some(w) = rank::winner(&s.cores.local, r.core().unwrap_or(""), &cands) else { return true };
+        let f = &found[w];
+        let Some(Some(p)) = m.place.get(&r.key()) else { return false };
+        let spot = if f.home { p.r.is_none() && p.home.as_deref() == Some(f.core) } else { p.r.as_deref() == Some(f.id) };
+        spot && p.at == f.placed
+    })
 }
 
 /// Whether the copy already holds every machine's documents as read (the
@@ -131,23 +167,6 @@ pub(crate) fn current(m: &Model, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
         // Not unique: never imported.
         None => true,
     })
-}
-
-/// Whether some node has usable entries in documents of two cores.
-fn crossed(s: &Snapshot) -> bool {
-    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
-    for src in &s.regions {
-        let Some(core) = s.cores.core_of(&src.key.machine) else { continue };
-        if doc::envelope(Kind::Region, &src.value) == Envelope::Unreadable {
-            continue;
-        }
-        for (key, e) in RegionData::parse(&src.value).nodes {
-            if e.is_some() && NodeRef::parse(&key).is_known() && *seen.entry(key).or_insert(core) != core {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// One usable known-kind entry, as [`crate::canvas::build`] ranks them.
@@ -343,7 +362,7 @@ fn write_region(d: &LoroDoc, id: &str, project: bool, data: &RegionData, was: Op
     let k = |f: &str| format!("{id}/{f}");
     sm::set(&map, &k("name"), data.name.as_str())?;
     put(&map, &k("color"), data.color.as_deref().map(LoroValue::from))?;
-    put(&map, &k("rect"), if project { None } else { data.rect.map(sm::rect_value) })?;
+    put(&map, &k("rect"), data.rect.map(sm::rect_value))?;
     let mut meta = data.meta.clone();
     if project {
         meta.remove(META_KIND);

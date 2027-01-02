@@ -442,18 +442,26 @@ when it provably holds what they hold.
   core's copy (`syncmodel::view`) when, for every machine whose region
   documents this client read, the copy's record names exactly the versions
   read, isn't `partial`, and every document read is of a schema this
-  client reads; and, when another core imported them, no node has entries
-  on two cores (where the two cores' ranks could differ). It shows only
-  the cores read. Else it builds from the region documents, as before;
+  client reads; and every node with entries in the documents read is
+  placed where this client's own ranking of those entries puts it
+  (`places_agree`: a copy another core imported ranked its own documents,
+  which may include a region or a machine this client doesn't have). It
+  shows only the cores read. Else it builds from the region documents, as before;
   the unit tests check both give the same `Canvas`. `bgr` reads this core's
   `bg-sync` with the region documents (`load_all`); the watch client
   reads it in `load_machine` and tells `Change::Regions` when it changes.
   The parsed copy is kept per version (`Shared::sync_model`).
-- **Where the two can differ**: a project whose frame isn't at the
-  origin (its nodes are where they were; its `RegionView.rect` is the
-  origin's; a test shows it); and, with two app computers importing the
+- **Where the two can differ**: with two app computers importing the
   same change at once, which of a node's entries on two cores wins can be
-  the other app's pick (untested, like every second-app case).
+  the other app's pick, when this client's ranking agrees with it
+  (untested, like every second-app case). A project's frame is copied
+  (`projects` `<id>/rect`), so `RegionView.rect` is what the documents
+  have; its nodes are still measured from the origin.
+- **Not waited for**: quit doesn't wait for an import write (it runs on
+  the relay thread, outside the write lanes); the next start imports again
+  (idempotent). `bg-sync` is decoded on the calling thread, once per new
+  version, so once per saved drag on the app's main thread (about 8 ms for
+  120 workspaces).
 
 Moving a node between regions has no transaction: `State::place` writes the
 target first with a `placed` stamp, then drops the source entry. A crash in

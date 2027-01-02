@@ -355,8 +355,8 @@ fn what_cant_be_imported_is_left_to_the_old_documents() {
 }
 
 /// (d) A project whose frame isn't at the origin: its nodes are made
-/// absolute, and show where they did; the project's own frame is the
-/// origin's now (a project is never drawn as a box).
+/// absolute, and show where they did; the project's own frame is still
+/// listed as it was (`region list`), and not used to place.
 #[test]
 fn a_projects_frame_is_made_absolute() {
     let p = region("alpha", json!({"kind": "project"}), Some((100.0, 50.0, 10.0, 10.0)), json!({lt("t1"): {"x": 5, "y": 6, "placed": 1}}));
@@ -365,10 +365,8 @@ fn a_projects_frame_is_made_absolute() {
     import(&d, &cores(), &srcs);
     assert_eq!(sm::read(&d).place[&lt("t1")].as_ref().and_then(|p| p.pos), Some((105.0, 56.0)));
     let (old, new) = both(&d, &cores(), &srcs);
-    let mut new = new.unwrap();
+    let new = new.unwrap();
     assert_eq!(new.node(&NodeRef::parse(&lt("t1"))).unwrap().pos, Some((105.0, 56.0)));
-    assert_eq!(new.regions[0].rect, Rect::HOME);
-    new.regions[0].rect = old.regions[0].rect;
     assert_eq!(new, old);
 }
 
@@ -470,4 +468,47 @@ fn relay_cost_of_an_imported_canvas() {
         m.updates.len().div_ceil(1024),
         canvas_ms,
     );
+}
+
+fn home_with(nodes: Value) -> Value {
+    json!({"bg": "region", "v": 1, "nodes": nodes})
+}
+
+/// The review's repro: a node whose winner (by this computer's rank) is in
+/// a workspace box doesn't see, with a lower-ranked entry in box's `home`.
+/// Box reading the copy this computer imported must not read it unplaced:
+/// it reads the documents it has.
+#[test]
+fn a_copy_imported_elsewhere_is_not_read_when_its_winner_is_out_of_sight() {
+    let t5 = lt("t5");
+    let ws = region("w", json!({}), Some((0.0, 0.0, 500.0, 500.0)), json!({t5.clone(): {"x": 1, "y": 1, "placed": 30}}));
+    let box_home = home_with(json!({t5.clone(): {"x": 2, "y": 2, "placed": 20}}));
+    let on_mac = vec![src(Machine::Local, "wwwwwwww", 1, 1, ws), src(boxm(), "home", 1, 0, box_home.clone())];
+    let d = copy(L);
+    import(&d, &cores(), &on_mac);
+    let m = sm::read(&d);
+    // Box reads its own documents only, and the copy the Mac imported.
+    let theirs = vec![src(Machine::Local, "home", 1, 0, box_home)];
+    let box_cores = Cores::new(B, []);
+    let snap = Snapshot { cores: box_cores, regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    assert!(fresh(&m, &snap, &docs_of(&theirs)).is_none());
+    // The Mac itself, with every document, still reads the copy.
+    assert!(both(&d, &cores(), &on_mac).1.is_some());
+}
+
+/// A machine that leaves `cores` after the import: the node it won is in
+/// another entry's spot now, and the copy isn't read.
+#[test]
+fn a_machine_removed_after_the_import_falls_back() {
+    let t5 = bt("t5");
+    let mac_home = home_with(json!({t5.clone(): {"x": 1, "y": 1, "placed": 20}}));
+    let box_home = home_with(json!({t5.clone(): {"x": 2, "y": 2, "placed": 30}}));
+    let both_read = vec![src(Machine::Local, "home", 1, 0, mac_home.clone()), src(boxm(), "home", 1, 0, box_home)];
+    let d = copy(L);
+    import(&d, &cores(), &both_read);
+    assert!(both(&d, &cores(), &both_read).1.is_some());
+    let alone = vec![src(Machine::Local, "home", 1, 0, mac_home)];
+    let m = sm::read(&d);
+    let snap = Snapshot { cores: Cores::new(L, []), regions: alone.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    assert!(fresh(&m, &snap, &docs_of(&alone)).is_none());
 }
