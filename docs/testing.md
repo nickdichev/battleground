@@ -64,7 +64,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
-| `crates/source` unit | 72 | 0.1 s | |
+| `crates/source` unit | 81 | 0.1 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
 | `crates/source/tests/replay.rs` (item 5.8) | 7 + 2 ignored | 1.8 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
 | `crates/state` unit | 55 | 0.0 s | |
@@ -400,9 +400,9 @@ fake's three recordings: each fake runs as a command source
 `recording::scrub`, rules version 3. **The model is default-deny.** A
 recording exists to replay the protocol's structure to the client; it does
 not need the real words. So every string value the source sent is replaced
-by a placeholder, unless its field is on a short keep-list of enum-like
-words the client branches on. What is written as it is must then pass the
-checks. An error names the line, the path of keys and the rule, never the
+by a placeholder, unless it is one of a fixed set of words the client
+branches on, at its exact place in the protocol's messages (the
+keep-list). What is written as it is must then pass the checks. An error names the line, the path of keys and the rule, never the
 value (never a key that is itself the problem, and a replaced key by its
 placeholder); what it prints from the source is cleaned of control
 characters first.
@@ -445,36 +445,72 @@ a real source):
   `private_key`, `sig`, `signature`, `jwt`; keys compared in lower case
   with `-`, `.` and camelCase turned into `_`) becomes `<scrubbed>`.
 
-**What is kept** (`recording::KEEP`, the one place that says it, each
-entry with its reason):
+**What is kept** (`recording::KEEP`, the one place that says it). Each
+entry is a field at its exact place in the protocol's messages, for one
+source kind, with the fixed set of values the client's models (and the
+app) match on, and where in the code they come from. A record's field is
+kept in the join's reply (`phx_reply`, `response.<list>[].<field>`) and in
+its push (event `<event>`, `<event>.<field>`); `[]` is an array's elements.
 
-| Source kind (topic) | Fields kept as sent | Why the client needs them |
-|---|---|---|
-| every kind | `status` | a reply's `ok` or `error` |
-| every kind | `state` | a record's state: whether it is active, what it waits on, its colour |
-| every kind | `kind` | an event's (`tool`, `turn`, `result`), a trigger's, a message's (`question`, `reply`) |
-| every kind | `actions` | which buttons and commands the client offers |
-| every kind | `reason` under `attention` | the canvas picks its words and its alert by it |
-| fleet (`fleet`) | `outcome`, `trigger_kind` | a run's outcome; `operator` marks a run someone asked for |
-| desk (`queue`) | `urgency` | the queue's order and its chip |
-| deploys (`deploys`) | `deployment_kind`, `request_kind`, `promotion_action`, `environment`, `category` | what a target shows, `production` drawn apart, `bookkeeping` steps left out of the progress |
+| Kind (topic) | Record (reply list / push) | Field | Values kept | From |
+|---|---|---|---|---|
+| every kind | the reply itself (`phx_reply`) | `status` | `ok`, `error` | `client.rs`: `ok` takes the reply, else it is an error |
+| fleet (`fleet`) | `runs` / `run` | `outcome` | `running`, `succeeded`, `success`, `ok`, `failed`, `error`, `timeout`, `timed_out`, `interrupted`, `cancelled`, `canceled` | `viz::class`, `Run::is_running` |
+| fleet | `agents` / `agent` | `last_run.outcome` | as `outcome` | as `outcome` |
+| fleet | `runs` / `run` | `trigger_kind` | `operator`, `timer`, `webhook` | `Run::trigger_kind`; the app's `operator` (`fleetviz.rs`) |
+| fleet | `runs` / `run` | `attention.reason` | `failed`, `interrupted` | `AttentionInfo` |
+| fleet | `runs` / `run` | `subjects[].kind` | `pr`, `pull_request` | `viz::subject_label` |
+| fleet | `agents` / `agent` | `actions[]` | `run_now`, `enqueue_job`, `step_in` | `ActionReply::job_id`; the app's `ask.rs`, `fleet.rs`, `fleetviz.rs`; `bgr`'s `main.rs` |
+| fleet | `agents` / `agent` | `trigger.kind` | `timer`, `webhook`, `manual` | `viz::trigger_label`, `viz::compute` |
+| fleet | `events` / `event` | `kind` | `init`, `turn`, `tool`, `tool_done`, `result`, `error` | `Event`, `Trace::fold` |
+| desk (`queue`) | `items` / `item` | `state` | `open`, `sent_back`, `answered`, `expired`, `withdrawn`, `closed` | `Item::state`, `is_active`, `needs_answer` |
+| desk | `items` / `item` | `urgency` | `low`, `normal`, `urgent` | `Item::urgency`, `urgency_rank` |
+| desk | `items` / `item` | `actions[]` | `answer`, `reply`, `enqueue_job`, `withdraw` | `Item::actions`, `needs_answer` |
+| desk | `items` / `item` | `attention.reason` | `urgent`, `blocks_orchestrator`, `deadline` | `Item::attention`, as `fakedesk::attention_for` sets it |
+| desk | `items` / `item` | `messages[].kind` | `question`, `reply` | `ItemMessage`; the app's `desk.rs` |
+| deploys (`deploys`) | `targets` / `target` | `environment` | `production`, `staging` | `Target::environment`, `is_production` |
+| deploys | `targets` / `target` | `actions[]` | `request_staging`, `release_start`, `promotion_prepare` | the app's target card (`src/canvas/deploys.rs`) |
+| deploys | `targets` / `target` | `observed.state` | `coherent`, `mixed`, `unknown` | `Observed::state`; the app's `target_tone` |
+| deploys | `targets` / `target` | `last_deployment.state` | as a deployment's `state` | as a deployment's `state` |
+| deploys | `targets` / `target` | `last_deployment.kind` | as `deployment_kind` | as `deployment_kind` |
+| deploys | `targets`, `deployments`, `promotions`, `requests` / `target`, `deployment`, `promotion`, `request` | `attention.reason` | `awaiting_approval`, `needs_operator`, `failed`, `refused` | the app's `deploy_attention`, `deploy_pressing` |
+| deploys | `deployments` / `deployment` | `state` | `queued`, `running`, `cancelling`, `reconciling`, `needs_operator`, `succeeded`, `failed`, `cancelled`, `restored`, `needs_revalidation` | `Deployment::state`, `DEPLOYMENT_FINAL`; the app's `deployment_tone` |
+| deploys | `deployments` / `deployment` | `deployment_kind` | `staging`, `promote`, `hotfix`, `redeploy`, `restore` | `Deployment::deployment_kind` |
+| deploys | `deployments` / `deployment` | `steps[].state` | `dispatched`, `running`, `succeeded`, `failed`, `skipped`, `uncertain`, `needs_operator` | `Deployment::current_step`; the app's `step_color` |
+| deploys | `deployments` / `deployment` | `steps[].category` | `execution`, `bookkeeping` | `Step::category`, `Deployment::progress` |
+| deploys | `deployments` / `deployment` | `actions[]` | `cancel` | the app's deployment card |
+| deploys | `promotions` / `promotion` | `state` | `open`, `approved`, `consumed`, `stale`, `declined`, `expired` | `Promotion::state`, `is_active`, `text::promotion_status` |
+| deploys | `promotions` / `promotion` | `promotion_action` | `promote`, `hotfix` | `Promotion::promotion_action` |
+| deploys | `promotions` / `promotion` | `actions[]` | `ship` | the app's target card |
+| deploys | `requests` / `request` | `state` | `requested`, `admitted`, `prepared`, `refused` | `Request::state`, `is_decided`; the app's `prepared` |
+| deploys | `requests` / `request` | `request_kind` | `staging`, `candidate`, `promotion` | `Request::request_kind` |
 
-A kept value is written only when it is a word (letters, digits,
-`_ - . :`, at most 64 characters) holding none of the recording computer's
-words (below); anything else in a kept field is replaced too. A test
+A value outside its entry's set, and the same key anywhere else (an
+item's `links[].state`, `form.status`, `options[].kind`, a push's own
+`status`), becomes a placeholder: there is no pattern that lets an unknown
+word through, so a name, a customer, a short secret or a token split by a
+dot is never written from a kept field. A kept value still passes the
+checks below. A test (`every_keep_list_entry_keeps_only_its_values_at_its_places`)
+puts each value, and an unknown word, at each place. Another
 (`a_recording_with_its_text_replaced_replays_to_the_same_shape`) replays
 each of the fake's recordings with its text replaced and checks that the
 model has as many records of each kind, in the same states, outcomes and
-kinds: the keep-list is enough for that. What replaced text does change:
-anything the client shows (titles, questions, names), and
-`viz::class`'s reading of a `failure_reason` (a timeout told by its words).
+kinds: the sets are enough for that. Words the fakes send that no code
+matches on (a step's `planned`, an output's `kind`, a run's `subjects`
+strings) become placeholders and change nothing the client does. What
+replaced text does change: anything the client shows (titles, questions,
+names, those words), and `viz::class`'s reading of a `failure_reason` (a
+timeout told by its words). A real service's value outside a set is lost
+to the replay, not leaked: if the client needs it, it goes in the set,
+with where the client matches on it.
 
 **Keeping the text**: `--keep-text` (`TextMode::Kept`) writes the text as
 it came, for **the fake's own recordings only**, so the committed three stay
 readable and their tests can assert the fake's titles. The recorder knows
-what it connected to: `--keep-text` works only for a command source whose
-program is `bg-fake-source` (playing, not replaying or recording;
-`recording::is_the_fake`). For anything else, a URL included (even on
+what it connected to: `--keep-text` works only for a command source that
+runs the fake exactly as `record-fakes.sh` does, `bg-fake-source
+[--desk | --deploys] [--play] --stdio`, with no other argument
+(`recording::is_the_fake`). For anything else, a URL included (even on
 `127.0.0.1`: a real service can be reached through a local port), it
 refuses before connecting, and `finish` refuses again what `record` did not
 mark as the fake (tests: `keep_text_is_refused_for_anything_but_the_fake`,
@@ -516,8 +552,8 @@ into fragments of the characters a token can hold (`A-Za-z0-9+/=_-`):
   upper- and a lower-case letter; a run of 32 or more hex digits; a run of
   24 or more letters and digits with both in it.
 
-Each stops the recording. **The endpoint's own token** stops it too,
-wherever it is: the recorder connects with that token and hands it to the
+Each stops the recording. **The endpoint's own token** stops it too: the
+recorder connects with that token and hands it to the
 scrubber (it stays in memory; the error says only "the endpoint's own token
 appears in message N"). It is looked for as it is, percent-encoded and in
 hex, each in any case, and in base64 (standard and URL-safe, also inside a
@@ -529,8 +565,11 @@ the start (above), so this check never runs on one that would match
 ordinary text.
 
 Scrubbing a scrubbed recording, in the mode its header names, changes
-nothing (placeholders already there are kept, and a new one is never one
-of them); a test checks that of every committed file, with a fixed set of
+nothing (in a recording whose `scrubbed` header names the current rules
+the placeholders already there are kept, and a new one is never one of
+them; in a fresh recording a text shaped like a placeholder,
+`text-15551234567`, is the source's and is replaced like any other:
+`finish` writes that header only after its scrub); a test checks that of every committed file, with a fixed set of
 made-up words of a computer to remove too (so it gives the same answer on
 every computer, whatever the user and host are called), and that each
 one's header is complete and names the current rules, that only a
@@ -539,12 +578,12 @@ recording of the fake keeps its text, and that its `>` frames are only
 
 **What can still go wrong.**
 
-- A kept field that turns out to carry something private: a real service
-  could put a customer's name in an `environment`, or a sentence in a
-  `state` (a sentence is replaced; a single word is not). The keep-list is
-  short so this is easy to check.
-- A number: numbers are all kept (a count, a cost, an amount, a number
-  under a secret-named key: `{"db_pass": 12345678}`).
+- A number: numbers are kept everywhere, under every key, replaced or not
+  (a count, a cost, an amount, a phone number sent as a number under an
+  unknown key, `{"key-1": 4155550123}`, a number under a secret-named key,
+  `{"db_pass": 12345678}`).
+- A kept field tells which of its fixed words the session had (a state,
+  an urgency): that is the point of keeping it.
 - The shape of the session: how many records, of which kinds and states,
   at what times, is the point of a recording and stays.
 - With `--keep-text` (the fake only), everything the checks cannot see: a
@@ -579,9 +618,10 @@ names the source (the names below are the config's; use yours):
    stops, it says where (the line and the keys) and which rule, never the
    value: decide whether it is a secret, and change the rules in
    `recording.rs` (with a unit test) rather than the file.
-3. Read the file: the kept fields, the numbers, and that nothing real is
-   left; if a kept field carries something private, take it off the
-   keep-list and record again. Set its header's `tried-against-real` to the
+3. Read the file: the kept words, the numbers, and that nothing real is
+   left. If the replay misses a value the client needs (a placeholder
+   where a state was), add it to its entry's set in `KEEP`, with where the
+   client matches on it, and record again. Set its header's `tried-against-real` to the
    date.
 4. In `crates/source/tests/replay.rs`, remove the `#[ignore]` on
    `the_real_desks_recording_replays` (or `the_real_deploys_recording_replays`)

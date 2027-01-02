@@ -243,8 +243,9 @@ There is no single registration point. All of these change:
 And a recording of the fake for it (`crates/source/tests/recordings/`, made
 by `record-fakes.sh`, with a test in `tests/replay.rs`), plus, in
 `recording.rs`, the kind's field names (`SourceKind`'s key and event lists:
-a field not listed is replaced in a recording), its enum-like fields the
-client branches on in `KEEP` (and only those), and its people, machines and
+a field not listed is replaced in a recording), its fields the
+client branches on in `KEEP` (each at its place, with the fixed set of
+values the client matches on), and its people, machines and
 times under keys the rules do not know (`docs/testing.md`, "Source
 recordings").
 
