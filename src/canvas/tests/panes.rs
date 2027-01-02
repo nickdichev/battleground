@@ -189,10 +189,10 @@ const WINDOW_W: f32 = crate::canvas::harness::WINDOW.0;
 
 /// `swap_pane` moves each per-pane field to the other split, each to the
 /// right place. `swap_pane` itself will not compile when `PaneState` has a
-/// field it does not name; this checks that the pairs are right. Three fields
-/// have private fields and no equality, so no test outside their modules can
-/// build or compare them (`maximized`, `minimap_xf`, `glides`); they rely on
-/// the compile check alone.
+/// field it does not name; this checks that the pairs are right, for all 18
+/// fields. `maximized`, `minimap_xf` and `glides` have no equality, so they
+/// are built through `toggle_maximize`, `render_minimap` and `glide_nodes`
+/// and compared by `Maximized::node`, `is_some()` and `len()`.
 #[gpui::test]
 fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
     use std::time::{Duration, Instant};
@@ -221,6 +221,9 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
         pane_origin: (f32, f32),
         hud: Option<((f32, f32), (f32, f32))>,
         board: Option<Machine>,
+        maximized: Option<usize>,
+        minimap_xf: bool,
+        glides: usize,
     }
     let cam = |x: f32| Camera { pos: point(x, x + 1.), zoom: 1. + x / 100. };
     let t0 = Instant::now();
@@ -243,6 +246,9 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
             pane_origin: (v.pane_origin.x, v.pane_origin.y),
             hud: v.fleet.hud_rect.map(|(p, s)| ((p.x, p.y), (s.width, s.height))),
             board: v.board.open.clone(),
+            maximized: v.maximized.as_ref().map(|m| m.node),
+            minimap_xf: v.minimap_xf.is_some(),
+            glides: v.glides.len(),
         }
     }
     // The other split's, read straight from `Split::other` (not through `swap_pane`).
@@ -264,12 +270,28 @@ fn swap_pane_exchanges_every_pane_field(cx: &mut TestAppContext) {
             pane_origin: (o.pane_origin.x, o.pane_origin.y),
             hud: o.hud_rect.map(|(p, s)| ((p.x, p.y), (s.width, s.height))),
             board: o.board_open.clone(),
+            maximized: o.maximized.as_ref().map(|m| m.node),
+            minimap_xf: o.minimap_xf.is_some(),
+            glides: o.glides.len(),
         }
     }
 
     let mut h = Harness::new(cx, alpha());
     h.keys("cmd-d");
-    let (a, b, a2, b2) = h.update(|v, _| {
+    let (a, b, a2, b2) = h.update(|v, cx| {
+        // Real values for the three fields with no equality: a minimap
+        // transform, a glide and a maximized node in the view; none in the other.
+        v.show_minimap = true;
+        assert!(v.render_minimap(cx).is_some());
+        let id = v.nodes[0].id;
+        v.glide_nodes(&[(id, point(500., 500.))]);
+        v.toggle_maximize(id);
+        {
+            let o = &mut v.split.as_mut().expect("split").other;
+            o.maximized = None;
+            o.minimap_xf = None;
+            o.glides.clear();
+        }
         // Distinct values in the view's own fields (1) and the other's (2).
         v.camera = cam(1.);
         v.flight = Some(CameraFlight::new(cam(1.), cam(2.)));
