@@ -1,0 +1,20 @@
+# Sync-engine spike (plan S0): Yrs against Loro. Its own workspace, so the root manifest and lockfile stay untouched.
+[package]
+name = "sync-engine-spike"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+# Pinned exactly: the library's encoding is a wire format shared by every machine.
+yrs = "=0.28.2"
+loro = "=1.21.4"
+serde_json = "1"
+
+[dev-dependencies]
+base64 = "0.22"
+proptest = "1"
+# Recompute Loro's blob checksum after a mutation, as a hostile peer would.
+xxhash-rust = { version = "0.8", features = ["xxh32"] }

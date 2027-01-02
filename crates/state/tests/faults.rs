@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use battleground_hcclient::fail::{Fault, Point};
 use battleground_hcclient::{Client, Machine, Options as HcOptions};
 use battleground_state::{Error, NewCard, NewRegion, Options, State};
-use battleground_testkit::{Traces, budget};
+use battleground_testkit::{Traces, budget, budget_below};
 use battleground_transport::{Target, Transports};
 use common::{Core, CoreExt, Root, T, need_hc, raw, within};
 
@@ -34,6 +34,9 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const CARDS: &str = "bg-cards";
 const TOKEN: &str = "fault-test-card";
+/// The `pending_expiry` the tests give `State` (`rig.state(30 s)`): a write that waited for it
+/// instead of retrying past its fault would end there.
+const PENDING_EXPIRY: Duration = Duration::from_secs(30);
 
 /// A client that can meet faults and a second, clean client to look with, on
 /// a core and a dir that [`Rig::run_checked`] owns: it drops the clients
@@ -163,7 +166,7 @@ fn converges(tag: &str, at: Point, fault: Fault) {
         let first = within(T, s.add_card(&Machine::Local, card(Some(TOKEN))));
         assert_eq!(rig.client.faults_met(), 1, "the write met its fault");
         let c = first.unwrap_or_else(|e| panic!("{fault:?} at {at:?}: {e}"));
-        assert!(started.elapsed() < budget(Duration::from_secs(15)), "took {:?}", started.elapsed());
+        assert!(started.elapsed() < budget_below(Duration::from_secs(15), PENDING_EXPIRY), "took {:?}", started.elapsed());
         let again = within(T, s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
         assert_eq!(again, c, "the same card");
         assert_eq!(rig.cards(), ["once"]);
@@ -331,19 +334,27 @@ fn a_delete_whose_reply_is_lost_is_resolved_by_reading() {
 /// (a client dropped mid-reconnect keeps its new child), which made it fail
 /// about one run in twenty before. The write's expiry plays no part: the
 /// timed-out future is dropped with the test.
+///
+/// It runs twice, to reach both branches on purpose: failing after 0.3 s,
+/// before the 1 s ping timeout, so the drop closes a child that is still
+/// live (stopped); and after 2 s, when the ping timeout has killed it. (On
+/// a machine loaded enough that the 0.3 s timer fires after the ping
+/// timeout, the first run takes the second branch; both must pass.)
 #[test]
 fn a_failing_fault_test_leaves_nothing_behind() {
     let hc = need_hc!();
-    let (r, left) = Rig::run_checked(&hc, "failing", |rig| {
-        let s = rig.state(Duration::from_secs(30));
-        rig.line_down(true);
-        rig.client.arm("doc.set", Point::Send, Fault::Frozen, usize::MAX);
-        // Fails (times out) with the write out and the child stopped.
-        within(Duration::from_secs(2), s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
-    });
-    let msg = *r.unwrap_err().downcast::<String>().unwrap();
-    assert!(msg.contains("timed out"), "{msg}");
-    assert!(left.is_empty(), "left behind: {left:#?}");
+    for (tag, fail_after) in [("failing-live", Duration::from_millis(300)), ("failing", Duration::from_secs(2))] {
+        let (r, left) = Rig::run_checked(&hc, tag, |rig| {
+            let s = rig.state(Duration::from_secs(30));
+            rig.line_down(true);
+            rig.client.arm("doc.set", Point::Send, Fault::Frozen, usize::MAX);
+            // Fails (times out) with the write out and the child stopped.
+            within(fail_after, s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
+        });
+        let msg = *r.unwrap_err().downcast::<String>().unwrap();
+        assert!(msg.contains("timed out"), "{tag}: {msg}");
+        assert!(left.is_empty(), "{tag}: left behind: {left:#?}");
+    }
 }
 
 /// The leak check itself: a client that is never dropped keeps its `hc

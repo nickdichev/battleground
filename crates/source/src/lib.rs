@@ -29,17 +29,24 @@
 //!   in-memory one for tests and screenshot scenes.
 //! - Records ([`model`]) keep unknown fields; [`text`] renders the plain
 //!   views `bgr read` prints when the source has no `read` of its own.
-//! - [`fake`] is a Fleet Channel server for tests and demos
-//!   (`bg-fake-fleet`).
+//! - With the `fake` feature (never in a shipped build): `fake` is a source
+//!   server for tests and demos (`bg-fake-source`), and `recording` records a
+//!   live source's session, scrubs it and replays it over the command
+//!   transport.
 
 pub mod addr;
 pub mod client;
 pub mod deploys;
+#[cfg(feature = "fake")]
 pub mod fake;
+#[cfg(feature = "fake")]
 pub mod fakedeploys;
+#[cfg(feature = "fake")]
 pub mod fakedesk;
 pub mod frame;
 pub mod model;
+#[cfg(feature = "fake")]
+pub mod recording;
 pub mod text;
 pub mod token;
 pub mod viz;

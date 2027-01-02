@@ -348,7 +348,15 @@ pub fn build(s: &Snapshot) -> Canvas {
     }
 
     let mut canvas = Canvas::default();
-    // Unplaced: Battleground's terminals and free cards with no entry.
+    unplaced_and_pinned(s, &placed_nodes, &mut canvas);
+    let mut regions: Vec<Option<RegionView>> = regions.into_iter().map(|(v, _)| Some(v)).collect();
+    canvas.regions = order.into_iter().filter_map(|i| regions[i].take()).collect();
+    canvas
+}
+
+/// Unplaced: Battleground's terminals and free cards not in `placed_nodes`
+/// (those drawn in a region). And every card pinned to a terminal.
+pub(crate) fn unplaced_and_pinned(s: &Snapshot, placed_nodes: &BTreeSet<NodeRef>, canvas: &mut Canvas) {
     for t in s.terminals.iter().filter(|t| t.labels.get(crate::labels::BG).is_some_and(|v| v == "1")) {
         let Some(r) = s.cores.node_of(&t.addr) else { continue };
         if !placed_nodes.contains(&r) {
@@ -371,12 +379,9 @@ pub fn build(s: &Snapshot) -> Canvas {
             }
         }
     }
-    let mut regions: Vec<Option<RegionView>> = regions.into_iter().map(|(v, _)| Some(v)).collect();
-    canvas.regions = order.into_iter().filter_map(|i| regions[i].take()).collect();
-    canvas
 }
 
-fn abs(rect: Rect, (x, y): (f64, f64)) -> (f64, f64) {
+pub(crate) fn abs(rect: Rect, (x, y): (f64, f64)) -> (f64, f64) {
     (doc::clamp_pos(rect.x + x), doc::clamp_pos(rect.y + y))
 }
 
@@ -386,7 +391,7 @@ fn view_raw<'a>(srcs: &[&'a RegionSrc], key: &RegionKey, node: &str) -> Option<&
 
 /// What a known-kind node is for this viewer; `None`: not drawn (a card
 /// that is gone, an archived one).
-fn what_of(s: &Snapshot, terminals: &BTreeMap<&Addr, &TerminalInfo>, r: &NodeRef) -> Option<NodeWhat> {
+pub(crate) fn what_of(s: &Snapshot, terminals: &BTreeMap<&Addr, &TerminalInfo>, r: &NodeRef) -> Option<NodeWhat> {
     if let NodeRef::Source { source, path } = r {
         return Some(NodeWhat::Source { source: source.clone(), path: path.clone() });
     }

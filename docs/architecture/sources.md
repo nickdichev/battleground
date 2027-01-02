@@ -17,7 +17,7 @@ Three sources exist, told apart by the channel topic they serve:
 | Records | `Agent`, `Run`, `Event`, history rows | `Item` | `Target`, `Deployment`, `Promotion`, `Request`, `fenced` |
 | Token | `?token=` | none for a person (Tailscale Serve identifies them) | `Authorization: Bearer` only |
 | Design note | `docs/design/sources.md`, `fleet-viz.md` | `docs/design/desk.md` | `docs/design/deploys.md` |
-| Tried against the real service | yes (`docs/fleet-demo.md`) | not recorded | not recorded |
+| Tried against the real service | yes (`docs/fleet-demo.md`); no recording | not yet (recording: plan 5.8 part 2) | not yet (recording: plan 5.8 part 2) |
 
 The wire contracts themselves are written down in the services' own
 repositories. Here, the fake is the only local copy.
@@ -35,8 +35,9 @@ repositories. Here, the fake is the only local copy.
 | `addr.rs` | Node addresses, and how `bgr` tells them from terminals |
 | `text.rs` | Plain-text views (`bgr read`'s fallback) and short status lines |
 | `viz.rs` | What the fleet visuals draw, computed from a `Model`. Pure functions |
-| `fake.rs`, `fakedesk.rs`, `fakedeploys.rs` | The fake server for all three topics, with demo data and players |
-| `bin/fake_fleet.rs` | `bg-fake-fleet`: the fake on a port or on stdio |
+| `fake.rs`, `fakedesk.rs`, `fakedeploys.rs` | The fake server for all three topics, with demo data and players (`fake` feature) |
+| `recording.rs` | Recorded sessions: the file format, the recorder, the scrubber, the replayer (`fake` feature; `docs/testing.md`, "Source recordings") |
+| `bin/fake_source.rs` | `bg-fake-source`: the fake on a port or on stdio, `--replay FILE`, `--record FILE` (`fake` feature) |
 
 Callers: `crates/cli/src/source.rs` for `bgr`; `src/canvas/fleet.rs`,
 `fleetviz.rs`, `desk.rs`, `deploys.rs`, `deploys_act.rs` in the app.
@@ -235,10 +236,30 @@ There is no single registration point. All of these change:
 6. `crates/cli/src/source.rs`: `list`, the `wait` kind lists, `action_on`,
    `no_node`.
 7. `crates/cli/src/main.rs` (`bgr open` kinds) and `src/canvas/fleet.rs`.
-8. `fake.rs`: `handle` and `FakeFleet::url`.
+8. `fake.rs`: `handle` and `FakeFleet::url` (behind the `fake` feature), and
+   `bin/fake_source.rs` if the fake should play it.
 9. `crates/cli/src/guide.md` and a design note.
 
+And a recording of the fake for it (`crates/source/tests/recordings/`, made
+by `record-fakes.sh`, with a test in `tests/replay.rs`), plus, in
+`recording.rs`, the kind's field names (`SourceKind`'s key and event lists:
+a field not listed is replaced in a recording), its fields the
+client branches on in `KEEP` (each at its place, with the fixed set of
+values the client matches on), and its people, machines and
+times under keys the rules do not know (`docs/testing.md`, "Source
+recordings").
+
 ## The fakes
+
+The fakes, the recorder and replayer, and `bg-fake-source` are behind the
+crate's `fake` feature (off by default), so a shipped `bgr` and the app do
+not compile them in. What uses them turns it on in its own manifest: the
+crate's own tests (it dev-depends on itself with `fake`), `battleground-cli`'s
+dev-dependencies, the app's dev-dependencies and its `screenshot` feature.
+`bg-fake-source` has `required-features = ["fake"]`: `cargo test
+--workspace` builds it, `cargo build` does not; `cargo build -p
+battleground-source --features fake --bin bg-fake-source` or the flake's
+`bg-fake-source` package (`nix run .#bg-fake-source -- …`) gives it.
 
 One fake server covers all three topics. `FakeState` is shared state behind
 a mutex: a `Model`, the expected token, switches, and a log of what it
@@ -247,9 +268,13 @@ received. It is served three ways:
 1. **In-process over a websocket**: `FakeFleet::serve("127.0.0.1:0", state)`,
    or `serve_tls`. Used by the crate's tests, the CLI's source tests and the
    app's screenshot scenes.
-2. **On stdio**: `bg-fake-fleet --stdio`, which exercises the command
+2. **On stdio**: `bg-fake-source --stdio`, which exercises the command
    transport.
-3. **As a demo server**: `bg-fake-fleet` on `127.0.0.1:4000`.
+3. **As a demo server**: `bg-fake-source` on `127.0.0.1:4000`.
+4. **A recording, replayed**: `bg-fake-source --replay FILE` plays a
+   session recorded from a source (the fake's, or later a real service's)
+   on stdio; `bg-fake-source --record` makes one. See `docs/testing.md`,
+   "Source recordings".
 
 Test hooks: `push_agent`, `push_run`, `push_event`, `remove_run`,
 `push_item`, `push_deploy`, `set_fence`, `drop_all` (hang up without a close
@@ -274,15 +299,16 @@ Demos:
 
 ```sh
 # Fleet: three agents, runs played in a loop, token "tok"
-cargo run -p battleground-source --bin bg-fake-fleet -- --token tok --play
+cargo run -p battleground-source --features fake --bin bg-fake-source -- --token tok --play
 printf 'source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"\n' > /tmp/bg-fleet.kdl
 BG_CONFIG=/tmp/bg-fleet.kdl BG_PORTAL_TOKEN=tok bgr source list
 
 # Desk
-cargo run -p battleground-source --bin bg-fake-fleet -- --desk --play --listen 127.0.0.1:4711
+cargo run -p battleground-source --features fake --bin bg-fake-source -- --desk --play --listen 127.0.0.1:4711
 # Deploys
-cargo run -p battleground-source --bin bg-fake-fleet -- --deploys --play --token dca_test
+cargo run -p battleground-source --features fake --bin bg-fake-source -- --deploys --play --token dca_test
 ```
 
-`bg-fake-fleet` is not installed by the Nix package; it exists only in a
-cargo `target/` directory.
+`bg-fake-source` is the flake's `bg-fake-source` package, apart from `bgr`
+and the app: `nix run .#bg-fake-source -- --desk --play`, or `nix profile
+install .#bg-fake-source`.

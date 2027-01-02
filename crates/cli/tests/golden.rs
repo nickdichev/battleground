@@ -1012,7 +1012,7 @@ fn the_portal_source_with_a_core() {
     // The spec's program is an absolute path in this test's temp dir (the fake is told to send it),
     // so no real launcher can run whatever the terminal's `PATH` is; the stand-in leaves a marker file.
     let marker = e.dir().join("stepped-in");
-    let launcher = e.root.script("step-in-stand-in", &format!("echo \"stepped in $*\"; echo ran > '{}'; exec cat", marker.display()));
+    let launcher = e.root.script("step-in-stand-in", &format!("echo ran > '{}'; echo \"stepped in $*\"; exec cat", marker.display()));
     s.fake.state.set_step_in_program(launcher.to_str().unwrap());
     e.note("step_in --open: the spec's host is not one of the core's machines");
     e.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
@@ -1021,6 +1021,13 @@ fn the_portal_source_with_a_core() {
     e.until_screen(&id, "stepped in --resume 5e55b2c3d4e5f6071829");
     assert!(marker.exists(), "the stand-in did not run");
     e.run(&["read", &id]);
+    // `list -H` cuts a title at 60 characters, and the stand-in's path holds the temp dir, whose
+    // length differs per computer: the cut title is recorded as the whole argv.
+    let argv = format!("{} --resume 5e55b2c3d4e5f6071829", launcher.display());
+    if let Some((i, _)) = argv.char_indices().nth(60) {
+        e.redact(&e.clean(&format!("{}…", &argv[..i])), "<DIR>/step-in-stand-in --resume 5e55b2c3d4e5f6071829");
+    }
+    e.note("list -H: the step-in terminal's title is shown whole here (bgr cuts it at 60 characters, a cut that depends on the temp dir's length)");
     e.run(&["list", "--all", "-H"]);
     e.snap("source_portal_with_a_core");
 }
@@ -1251,8 +1258,8 @@ fn filtered_fake(env: &Env, fake: &Path, at_action: &str) {
     env.config(&format!("source \"fake\" command=\"{}\"\n", script.display()));
 }
 
-fn the_fake_fleet_binary() -> Option<PathBuf> {
-    let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-fleet");
+fn the_fake_source_binary() -> Option<PathBuf> {
+    let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-source");
     if fake.is_file() {
         return Some(fake);
     }
@@ -1262,7 +1269,7 @@ fn the_fake_fleet_binary() -> Option<PathBuf> {
 
 #[test]
 fn a_source_action_whose_line_goes_or_reply_does_not_come_is_exit_75() {
-    let Some(fake) = the_fake_fleet_binary() else { return };
+    let Some(fake) = the_fake_source_binary() else { return };
     let e = Env::bare("src75");
     e.note("the line goes before the reply");
     filtered_fake(&e, &fake, "last;");

@@ -305,7 +305,10 @@ impl CanvasView {
                 continue;
             }
             let s = n.shown_size();
-            let c = point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.);
+            // Where its drop is decided: its centre; a source widget's
+            // corner, as `fleet_save` places it. The workspace grows to its
+            // whole frame.
+            let c = if self.is_widget_node(n) { n.pos } else { point(n.pos.x + s.width / 2., n.pos.y + s.height / 2.) };
             if let Some(k) = self.regions.iter().rposition(|r| contains(r, c)) {
                 self.fit_region(k, &[id], true);
             }

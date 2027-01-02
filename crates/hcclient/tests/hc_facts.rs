@@ -31,9 +31,11 @@ use battleground_transport::{Target, Transports};
 use futures_lite::future::block_on;
 use serde_json::{Value, json};
 
-use battleground_testkit::{Core, Root, need_hc, until, within};
+use battleground_testkit::{Core, Root, budget, budget_below, need_hc, until, within};
 
 const T: Duration = Duration::from_secs(15);
+/// herdr-core's own timeout on a call it forwards.
+const HC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Read when a test runs, not compiled in: the Nix build's source has no `docs/`
 /// (`flake.nix` `fileset`), and clippy there compiles this file.
 fn doc() -> String {
@@ -210,7 +212,7 @@ impl CoreExt for Core {
 
 /// The next event matching `want`, skipping others.
 fn expect(sub: &Subscription, d: Duration, what: &str, mut want: impl FnMut(&Event) -> bool) -> Event {
-    let until = Instant::now() + d;
+    let until = Instant::now() + budget(d);
     loop {
         let left = until.saturating_duration_since(Instant::now());
         assert!(!left.is_zero(), "no event: {what}");
@@ -370,7 +372,7 @@ fn events() {
         drop(direct);
         b.up();
         let mut missed = false;
-        let until_t = Instant::now() + Duration::from_secs(20);
+        let until_t = Instant::now() + budget(Duration::from_secs(20));
         while Instant::now() < until_t && !missed {
             let e = block_on(futures_lite::future::or(async { sub.recv().await }, async {
                 async_io::Timer::after(Duration::from_millis(200)).await;
@@ -788,7 +790,7 @@ fn notes_into_a_parent() {
 
 /// The child has reported `done` (so a note for it would have been typed by now).
 fn until_done(c: &Client, k: &TerminalInfo) -> bool {
-    let end = Instant::now() + T;
+    let end = Instant::now() + budget(T);
     while Instant::now() < end {
         if within(T, c.get(&k.addr)).unwrap().status.is_some_and(|s| s.state == "done") {
             std::thread::sleep(Duration::from_secs(2));
@@ -922,7 +924,7 @@ fn terminal_list_and_a_machine_that_does_not_answer() {
             listing.machines.iter().map(|m| (&m.name, &m.link)).collect::<Vec<_>>()
         );
         drop(frozen);
-        assert!(took >= Duration::from_millis(2000) && took < Duration::from_secs(8), "about 3 s, took {took:?}");
+        assert!(took >= Duration::from_millis(2000) && took < budget_below(Duration::from_secs(8), HC_CALL_TIMEOUT), "about 3 s, took {took:?}");
         let b = listing.machines.iter().find(|m| m.name == "b").expect("b is listed");
         assert_eq!(b.link, Link::Connected, "a machine that doesn't answer is listed as connected");
         assert!(!listing.terminals.iter().any(|t| t.addr.machine == bm), "...without its terminals");
@@ -1024,7 +1026,7 @@ $| = 1; print "\e]7577;$body:mac=$mac\a"; exec "cat";"#;
 
         // Recovery: watch both terminals until the resumed program runs.
         let (mut a, mut b): (Vec<Stage>, Vec<Stage>) = (Vec::new(), Vec::new());
-        let end = Instant::now() + Duration::from_secs(40);
+        let end = Instant::now() + budget(Duration::from_secs(40));
         let running = |s: &[Stage], name: &str| s.last().is_some_and(|s| s.2 == name && s.1 == s.0);
         while !(running(&a, "cat") && running(&b, "zsh")) {
             assert!(

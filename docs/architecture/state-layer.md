@@ -143,6 +143,7 @@ How it runs:
 | `keys.rs` | `NodeRef`, `RegionKey`, `CardRef`, document names, `Cores` (core id ↔ machine) |
 | `rank.rs` | Which of a node's entries shows it; which hidden entries repair may drop |
 | `canvas.rs` | `Canvas`: regions in drawing order, one `NodeView` per node, projects |
+| `syncmodel.rs` | The canvas document of the sync engine (not used yet; [the plan](../plans/sync-engine.md), S1): projects, workspaces, one `place` value per node and layout keys in a Loro document; its operations, and `canvas()`, today's `Canvas` built from it |
 | `attention.rs` | `attention()`: the pure "needs the user?" function |
 | `labels.rs` | The `bg.*` labels |
 | `resume.rs`, `watch.rs` | The resume fallback; the watch loop |
@@ -190,7 +191,11 @@ widget's corner, `at` is when it was pinned (ms). Rules:
   that edit. Unknown fields on the entry and inside a pin survive.
 - `place` copies the whole entry, so pins survive a move between regions.
 - `Layout.items` (`crates/state/src/canvas.rs`) carries them to the app,
-  beside `w`, `h` and `filter`.
+  beside `w`, `h` and `filter`. The app reads them into `WidgetCfg::items`
+  (`widget_cfg_from`), draws a pinned item at its pin, writes `ItemAt` when
+  an item is dropped inside its widget (several in one write for an
+  arrangement) and `ItemsCleared` for ⋯ → Reset layout
+  ([design/sources.md, Widgets](../design/sources.md#widgets)).
 
 A project is a region with `meta.kind = "project"`; a workspace joins it with
 `meta.project`.

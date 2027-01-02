@@ -61,7 +61,8 @@ CRDT library instead of hand-written conflict rules.
 ## Decisions
 
 The first five were answered by the owner on agent-desk on 2027-01-01, each
-with the recommended option; the sixth is settled after S0.
+with the recommended option; the sixth after S0
+([docs/design/sync.md](../design/sync.md)), also with the recommended option.
 
 | # | Question | Decided | Where |
 |---|---|---|---|
@@ -70,7 +71,7 @@ with the recommended option; the sixth is settled after S0.
 | 3 | Who wins when two machines move the same node at the same moment | The library's rule first; a wall-clock rule can be added later without a migration | answered, desk:item/4e301235-55c9-4e72-b6ae-1df14afc1eb4 |
 | 4 | Rollout | Update every machine together; an old `bgr` fails loudly (`ReadOnly`) instead of writing where nobody reads | answered, desk:item/f20536a0-5f81-4870-9caf-59d2263fb688 |
 | 5 | Scope | Projects, workspaces and placement only. Cards' text and `bg-view` stay per core; remote mail to the Mac is a separate follow-up (M1); a second app computer is tested with two cores but not by hand | answered, desk:item/4d538c30-d683-448c-a9cc-9fbf34020327 |
-| 6 | Library: Yrs or Loro | Yrs (smallest, drops overwritten values by itself, an old copy still merges), unless S0 finds panics on bad input or a format break between releases | after S0, escalated by the orchestrator |
+| 6 | Library: Yrs or Loro | **Loro**, pinned exactly: `loro = "=1.21.4"`, `loro-internal = "=1.21.4"`, `loro-common = "=1.21.2"`, `loro-kv-store = "=1.21.2"` (all four, or a release mismatch breaks the build). S0 found Yrs cannot trim, keeps about 200 B for every terminal that ever existed (past 1 MiB after about 5,000) and merges a peer-id collision silently; Loro trims and refuses a collision. A copy left behind a trim is S3's (below) | answered, desk:item/e3d83376-c2c2-4b6d-a8ba-f15e910bf0ec |
 
 ## Order, and why
 
@@ -97,7 +98,7 @@ owner for.
 | S0 | **Spike: Yrs against Loro** in `spikes/sync-engine/` (outside the workspace) | The data model above in both libraries. Must prove, with numbers written to `docs/design/sync.md`: (1) random interleavings of the model's operations on three copies, with duplicated and reordered delivery, always converge (`proptest`); (2) 100,000 realistic edits with one copy offline throughout, then merged, stay under 512 KiB of base64 (for Loro, with its trim rule, and what happens to a copy left behind); (3) truncated, corrupted and hostile bytes never panic, or the panic is contained and the document reloads; (4) bytes from the previous library release load in the current one, and the reverse; (5) with the fixed peer id, a writer that loses the version race leaks nothing, and a deliberate id collision is an error, not corruption; (6) it builds in the flake for x86_64-linux and aarch64-darwin, no tokio in a built target, and the size added to `bgr`. Ends with a recommendation; the orchestrator files decision 6. Linux, plus one Mac build |
 | S1 | **The canvas model**, pure: a module (or crate) with the model, its operations and a read view that produces today's `Canvas` | No herdr-core. Unit and property tests: every node in at most one region; applying twice equals once; unknown keys and fields survive; a reference to a deleted project or region resolves as today. Linux |
 | S2 | **Storage and writes**: `Kind::Sync`, the `bg-sync` envelope (`{"bg":"sync","v":1,"lib":…,"peer":…,"snap":…}`), the per-core peer id, load-apply-save inside `Inner::update`; `bgr sync status` (read-only: sizes, versions, what each machine lacks) | Tests against one isolated core: racing writers, an unknown outcome, a newer `"v"` is read-only. `guide.md` gains the command. Linux |
-| S3 | **The relay** in the watch client, on its own named thread | Two-core tests with `a` having added `b`: both edit while apart, then merge; a machine that comes back; a write that races the relay. Linux |
+| S3 | **The relay** in the watch client, on its own named thread, **and the trim** (decision 6): trim the document's history when it nears ~900 KiB or a machine has been away more than 7 days, at a one-headed version; a machine that returns behind the trim gets the trimmed copy and replays only its edits to keys nobody else changed since its last sync | Two-core tests with `a` having added `b`: both edit while apart, then merge; a machine that comes back; a write that races the relay; a trim, and a machine left behind it that returns (its edits to untouched keys kept, the rest lost to the newer ones). Linux |
 | S4 | **Import and read switch**: the app imports the old documents per core (idempotent; a core offline now is imported when it returns); `State::canvas()` is built from the canvas document when a core has one | `bgr` and the app above `Canvas` unchanged. Tests: importing twice gives the same document; a core imported later. Linux for state and CLI; Mac for a screenshot scene of an imported layout |
 | S5 | **Write switch**: `create_region`, `update_region`, `delete_region`, `place`, `set_layout` and child placement write the canvas document; old documents get `"v": 2` so an old client fails loudly | The test that matters, on Linux: project made on `a`, terminal on `b`, `a` stopped; on `b`, `bgr whoami`, `region list`, `region create --project alpha`, `region move` into a workspace made on `a` all work, and show on `a` when it returns. `bgr`'s JSON changes (a region's `machine`) listed in the PR and `guide.md` |
 | S6 | **The app**: projects, workspaces and drops use the new calls; regions are no longer dimmed with their host; edits to an unreachable machine's nodes are allowed (decision 2) | Mac only: `just check`, scenes, and a manual run with one remote: sleep the Mac, let a remote agent create a workspace and move workers, wake it, watch them appear |
@@ -107,7 +108,7 @@ owner for.
 
 | # | Item | When |
 |---|---|---|
-| S8 | An update-log document so a write sends a few hundred bytes instead of a whole snapshot; for Loro, trimming at a version every machine has | Only if S2–S6 measure whole-snapshot writes as too slow over ssh |
+| S8 | An update-log document so a write sends a few hundred bytes instead of a whole snapshot (trimming moved to S3) | Only if S2–S6 measure whole-snapshot writes as too slow over ssh |
 | M1 | Mail from a remote worker to a parent on the Mac: an outbox document on each core that the app delivers | Its own plan after S5 (decision 5) |
 | — | Cards' text and `bg-view` in the replicated document | If a second app computer becomes a real case |
 

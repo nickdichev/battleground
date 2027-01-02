@@ -124,7 +124,7 @@ that is not in the snapshot finished a while ago: `bgr read` says how.
 ## Try it
 
 ```sh
-devenv shell -- cargo run -p battleground-source --bin bg-fake-fleet -- --deploys --play --token dca_test
+devenv shell -- cargo run -p battleground-source --features fake --bin bg-fake-source -- --deploys --play --token dca_test
 printf 'source "deploy" url="ws://127.0.0.1:4000/deploy/socket/websocket" topic="deploys" token-env="DCK" token-in="header"\n' > /tmp/bg-deploys.kdl
 export BG_CONFIG=/tmp/bg-deploys.kdl DCK=dca_test
 bgr source list
