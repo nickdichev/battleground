@@ -426,3 +426,83 @@ fn a_client_dropped_while_it_dials_again_leaves_no_child() {
         // still there while the core runs.
     });
 }
+
+/// Plan 6.5, the start-up calls: a core that takes `events.subscribe` and
+/// never answers it doesn't hold the app's start. `State::watch` fails
+/// within the call timeout with "not answering" (a read: nothing changed,
+/// `bgr` exit 1), and works once the core answers again. It used to wait
+/// for ever.
+#[test]
+fn a_subscribe_never_answered_fails_the_watch_start_in_time() {
+    Rig::run("subscribe", |rig| {
+        let o = Options { call_timeout: Duration::from_millis(800), ..Options::default() };
+        rig.client.arm("events.subscribe", Point::Reply, Fault::Lost, 1);
+        let started = Instant::now();
+        let r = within(T, State::watch(rig.client.clone(), o.clone()));
+        let e = r.err().expect("the start fails");
+        assert_eq!(rig.client.faults_met(), 1);
+        assert!(started.elapsed() < budget(Duration::from_secs(5)), "took {:?}", started.elapsed());
+        assert!(e.did_not_happen() && matches!(e, Error::DidNotHappen { machine: Machine::Local, silent: true }), "{e:?}");
+        let (w, _e) = within(T, State::watch(rig.client.clone(), o)).unwrap();
+        drop(w);
+    });
+}
+
+/// Plan 6.5, the start-up timeouts: every `machine.list` reply is lost, so
+/// `State::watch`'s first call (the machines) fails within the call timeout
+/// with "not answering" (a read: exit 1), not a hang. The call timeout is
+/// well below the client's 1 s ping timeout, so the start's own timer
+/// decides, not a lost connection. Once the core answers again, the start
+/// works.
+#[test]
+fn a_machine_list_never_answered_fails_the_watch_start_in_time() {
+    Rig::run("machinelist", |rig| {
+        let o = Options { call_timeout: Duration::from_millis(300), ..Options::default() };
+        rig.client.arm("machine.list", Point::Reply, Fault::Lost, usize::MAX);
+        let started = Instant::now();
+        let e = within(T, State::watch(rig.client.clone(), o.clone())).err().expect("the start fails");
+        assert!(started.elapsed() < budget(Duration::from_secs(3)), "took {:?}", started.elapsed());
+        assert!(rig.client.faults_met() >= 1);
+        assert!(e.did_not_happen() && matches!(e, Error::DidNotHappen { machine: Machine::Local, silent: true }), "{e:?}");
+        rig.client.disarm();
+        // The client's own poll may have given the silent connection up meanwhile: wait for it to be back.
+        common::until(T, "the start works again", || within(T, State::watch(rig.client.clone(), o.clone())).is_ok());
+    });
+}
+
+/// Plan 6.5, the time-boxed listing: every `terminal.list` reply is lost.
+/// The watch still starts, within its listing timeout (no hang), and a
+/// listing that never came cleans nothing up: the placed terminal keeps
+/// its placement and its mailbox.
+#[test]
+fn a_listing_never_answered_does_not_hold_the_watch_start_or_clean_up() {
+    Rig::run("listlost", |rig| {
+        let s = rig.state(Duration::from_secs(30));
+        let spec =
+            battleground_hcclient::Spec { argv: vec!["sh".into(), "-c".into(), "exec cat".into()], labels: [("bg".to_string(), "1".to_string())].into(), ..Default::default() };
+        let t = within(T, rig.looker.create(&spec)).unwrap().addr;
+        common::until(T, "listed", || {
+            within(T, s.refresh()).unwrap();
+            s.terminals().iter().any(|x| x.addr == t)
+        });
+        let r = within(T, s.create_region(&Machine::Local, NewRegion { name: "here".into(), rect: (0.0, 0.0, 800.0, 600.0), ..NewRegion::default() })).unwrap();
+        let n = s.node_of(&t).unwrap();
+        within(T, s.place(&n, &r, Some((10.0, 10.0)))).unwrap();
+        let sent = within(T, s.send_mail(&Machine::Local, None, &battleground_state::Address::Terminal(t.id.clone()), "keep me", battleground_state::Delivery::Inbox)).unwrap();
+        assert!(sent.iter().all(|x| x.result.is_ok()), "{sent:?}");
+        drop(s);
+
+        rig.client.arm("terminal.list", Point::Reply, Fault::Lost, usize::MAX);
+        let o = Options { call_timeout: Duration::from_millis(800), list_timeout: Duration::from_secs(1), ..Options::default() };
+        let started = Instant::now();
+        let (w, _e) = within(T, State::watch(rig.client.clone(), o)).unwrap();
+        assert!(started.elapsed() < budget(Duration::from_secs(6)), "took {:?}", started.elapsed());
+        assert!(rig.client.faults_met() >= 1, "a listing was lost");
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(common::placed_in(&rig.looker, &r, &n), "its placement");
+        let (_, mail) = rig.doc(&format!("bg-mail-{}", t.id));
+        assert_eq!(mail["mail"].as_object().map(|m| m.len()), Some(1), "its mailbox: {mail}");
+        drop(w);
+        rig.client.disarm();
+    });
+}

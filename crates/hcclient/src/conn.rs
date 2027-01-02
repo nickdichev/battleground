@@ -405,11 +405,17 @@ impl Core {
     }
 
     /// Dial, say hello, start the conn thread, read the machines. The first
-    /// connect, before the client exists.
+    /// connect, before the client exists. A core that says hello and then
+    /// doesn't answer `machine.list` within `ping_timeout` fails it with
+    /// [`Error::HelloTimeout`]; the connection is closed when the caller
+    /// drops the core ([`crate::Client::connect`]'s `Keep`).
     pub async fn start(self: &Arc<Self>) -> Result<(), Error> {
         let s = self.establish().await?;
         let epoch = self.install(s);
-        self.poll_machines(epoch).await?;
+        match self.poll_within(epoch).await {
+            Some(r) => r?,
+            None => return Err(Error::HelloTimeout(self.opts.ping_timeout)),
+        }
         let me = self.clone();
         std::thread::Builder::new()
             .name("hcclient-supervisor".into())
@@ -783,6 +789,17 @@ impl Core {
         Ok(())
     }
 
+    /// [`Core::poll_machines`], given `ping_timeout` to answer: `None` when
+    /// it didn't (nothing changes on a timeout: it is a read).
+    async fn poll_within(&self, epoch: u64) -> Option<Result<(), Error>> {
+        let ping = self.opts.ping_timeout;
+        future::or(async { Some(self.poll_machines(epoch).await) }, async {
+            async_io::Timer::after(ping).await;
+            None
+        })
+        .await
+    }
+
     /// Wait until `until`, or less if closed or kicked. True when kicked.
     fn nap_until(&self, until: Instant, kickable: bool) -> bool {
         let d = until.saturating_duration_since(Instant::now());
@@ -887,12 +904,7 @@ impl Core {
                 break;
             }
             let started = Instant::now();
-            let ping = self.opts.ping_timeout;
-            let polled = future::block_on(future::or(async { Some(self.poll_machines(epoch).await) }, async {
-                async_io::Timer::after(ping).await;
-                None
-            }));
-            match polled {
+            match future::block_on(self.poll_within(epoch)) {
                 None => {
                     // No answer: a hung command or network. Drop it; the
                     // reader then ends and `lost` runs.
@@ -1016,7 +1028,9 @@ impl Core {
     /// After a reconnect: subscribe and attach again, at the sizes the
     /// terminals had.
     async fn restore(&self, epoch: u64) {
-        let _ = self.poll_machines(epoch).await;
+        // Timed, so a core that stopped answering can't hold the supervisor
+        // here: `watch` then polls again and closes the connection.
+        let _ = self.poll_within(epoch).await;
         self.resubscribe_missing(epoch).await;
         self.reattach_missing(epoch).await;
     }

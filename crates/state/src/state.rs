@@ -47,13 +47,17 @@ pub(crate) async fn join_all<F: std::future::Future + Unpin>(mut fs: Vec<F>) -> 
     out.into_iter().flatten().collect()
 }
 
-/// Timings. Defaults: a 10 s call timeout, a 5 s conflict budget, 30 s
-/// before a write whose outcome stays unknown is given up (`bgr`: 10 s),
-/// 60 s of `grace`.
+/// Timings. Defaults: a 10 s call timeout, a 6 s listing timeout, a 5 s
+/// conflict budget, 30 s before a write whose outcome stays unknown is given
+/// up (`bgr`: 10 s), 60 s of `grace`.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Every document call, plus a second per 64 KiB written.
     pub call_timeout: Duration,
+    /// hc's listing of every machine ([`Client::list_all`]). hc waits about
+    /// 3 s for a machine that doesn't answer, so this is longer; a listing
+    /// that takes longer than this is given up ("not answering").
+    pub list_timeout: Duration,
     /// Retrying version conflicts, then [`Error::Busy`].
     pub conflict_budget: Duration,
     /// Waiting for the line after a write that may have happened, then
@@ -95,6 +99,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             call_timeout: Duration::from_secs(10),
+            list_timeout: Duration::from_secs(6),
             conflict_budget: Duration::from_secs(5),
             pending_expiry: Duration::from_secs(30),
             grace: Duration::from_secs(60),
@@ -528,7 +533,9 @@ impl State {
     async fn start(client: Arc<Client>, o: Options, watch: bool) -> Result<(State, Option<async_channel::Receiver<Change>>, Option<async_channel::Receiver<()>>), Error> {
         let client = (*client).clone();
         let core = client.core().ok_or(Error::Client(hc::Error::NotConnected))?;
-        let machines = client.machines().await.map_err(Error::Client)?;
+        // A core that doesn't answer in time: "not answering" (a read; nothing changed), not a hang.
+        let machines = within(o.call_timeout, client.machines()).await.ok_or(Error::DidNotHappen { machine: Machine::Local, silent: true })?.map_err(Error::Client)?;
+        let core_ids = machines.iter().filter(|m| !m.id.is_empty()).map(|m| (m.name.clone(), m.id.clone())).collect();
         let (tx, rx) = if watch {
             let (tx, rx) = async_channel::unbounded();
             (Some(tx), Some(rx))
@@ -546,7 +553,7 @@ impl State {
             client,
             o: o.clone(),
             watch,
-            st: Mutex::new(Shared { cores: Cores::new(core.id, machines), ..Shared::default() }),
+            st: Mutex::new(Shared { cores: Cores::new(core.id, machines), core_ids, ..Shared::default() }),
             tx,
             relay,
             writes: AtomicUsize::new(0),
@@ -596,7 +603,7 @@ impl State {
     /// forwarded call takes 2 s or more), is [`State::unlisted`].
     pub async fn refresh(&self) -> Result<(), Error> {
         let started = Instant::now();
-        let l = self.inner.client.list_all().await.map_err(Error::Client)?;
+        let l = self.inner.list_all().await?;
         // hc answers at once when every machine did; it waits ~3 s for one
         // that doesn't, then lists it as connected with no terminals.
         let slow = started.elapsed() >= UNLISTED_AFTER;
@@ -711,15 +718,22 @@ impl State {
     /// error as any unreadable core): a canvas is never built from the
     /// frozen old documents because `bg-sync` could not be read.
     pub async fn load_all_checked(&self) -> Result<(), Error> {
+        // This core's copy first (`wanted` asks it); then every usable
+        // machine at once, each machine's cards and index together: one
+        // slow machine costs one call timeout, not one per document.
         self.inner.read(&Machine::Local, syncstore::NAME).await?;
         let machines = self.inner.usable_machines();
-        for m in machines {
-            let _ = self.inner.read(&m, keys::CARDS).await;
-            let Ok(ix) = self.inner.read(&m, keys::INDEX).await else { continue };
-            if crate::import::wanted(&self.inner, &m, &ix.value) {
-                let _ = self.inner.load_regions(&m).await;
-            }
-        }
+        let loads = machines.iter().map(|m| {
+            Box::pin(async move {
+                let (_, ix) = futures_lite::future::zip(self.inner.read(m, keys::CARDS), self.inner.read(m, keys::INDEX)).await;
+                if let Ok(ix) = ix
+                    && crate::import::wanted(&self.inner, m, &ix.value)
+                {
+                    let _ = self.inner.load_regions(m).await;
+                }
+            })
+        });
+        join_all(loads.collect()).await;
         Ok(())
     }
 
@@ -1412,18 +1426,22 @@ impl Inner {
         out
     }
 
-    /// Read a machine's index, its `home` and every listed region.
+    /// Read a machine's index, its `home` and every listed region: the
+    /// index and `home` together, then every listed region together, then
+    /// together those an earlier import recorded and the index dropped.
     pub(crate) async fn load_regions(&self, m: &Machine) -> Result<(), Error> {
-        let ix = self.read(m, keys::INDEX).await?;
-        let _ = self.read(m, &keys::region_doc(keys::HOME)).await;
+        let home = keys::region_doc(keys::HOME);
+        let (ix, _) = futures_lite::future::zip(self.read(m, keys::INDEX), self.read(m, &home)).await;
+        let ix = ix?;
         if doc::envelope(Kind::Regions, &ix.value) == doc::Envelope::Unreadable {
             return Ok(());
         }
-        for (id, _) in doc::index_entries(&ix.value) {
-            if id != keys::HOME {
+        let reads = doc::index_entries(&ix.value).into_iter().filter(|(id, _)| id != keys::HOME).map(|(id, _)| {
+            Box::pin(async move {
                 let _ = self.read(m, &keys::region_doc(&id)).await;
-            }
-        }
+            })
+        });
+        join_all(reads.collect()).await;
         // What an earlier import of this core brought in and the index no
         // longer lists: read itself, because a delete is seen in the
         // document (`null`), never in the listing's absence.
@@ -1434,11 +1452,12 @@ impl Inner {
             (Some(model), Some(core)) => model.imported.get(&core).map(|p| p.docs.keys().cloned().collect()).unwrap_or_default(),
             _ => Vec::new(),
         };
-        for name in recorded {
-            if name.strip_prefix("bg-r-").is_some_and(|id| id != keys::HOME && !listed.contains(id)) {
+        let reads = recorded.into_iter().filter(|name| name.strip_prefix("bg-r-").is_some_and(|id| id != keys::HOME && !listed.contains(id))).map(|name| {
+            Box::pin(async move {
                 let _ = self.read(m, &name).await;
-            }
-        }
+            })
+        });
+        join_all(reads.collect()).await;
         Ok(())
     }
 
