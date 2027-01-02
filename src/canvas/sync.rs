@@ -349,7 +349,7 @@ impl CanvasView {
                 out.extend(self.nodes.get(*index).map(|n| n.id));
                 out.extend(followers.iter().map(|f| f.0));
             }
-            Some(Drag::Resize { index }) => out.extend(self.nodes.get(*index).map(|n| n.id)),
+            Some(Drag::Resize { index, .. }) => out.extend(self.nodes.get(*index).map(|n| n.id)),
             Some(Drag::Group { nodes, .. } | Drag::Region { nodes, .. }) => out.extend(nodes.iter().copied()),
             _ => {}
         }

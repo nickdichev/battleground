@@ -136,6 +136,12 @@ pub enum Unsent {
     RenameTerminal { addr: battleground_hcclient::Addr, name: String },
     /// A terminal closed (`close_terminal`).
     Close(battleground_hcclient::Addr),
+    /// A widget's frame and filter written (`write_widget`): its size
+    /// (`Extent`, `None` if it has none) and its filter.
+    Widget { node: battleground_state::NodeRef, extent: Option<(f32, f32)>, filter: String },
+    /// A source node's place written (`fleet_save`: a widget or an agent
+    /// moved), at this point.
+    SourcePlace { node: battleground_state::NodeRef, at: (f32, f32) },
 }
 
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {

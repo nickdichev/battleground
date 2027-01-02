@@ -970,8 +970,8 @@ impl CanvasView {
     }
 
     /// A drop (or arrange) of a source node, instead of `save_layout`'s:
-    /// a widget is placed where it was dropped (or, let go from its
-    /// corner, its size written: `save_widget_size`); an agent dragged out of a
+    /// a widget is placed where it was dropped (its corner writes its size
+    /// instead: `save_widget_size`); an agent dragged out of a
     /// fleet widget is placed on its own, and one dropped onto a fleet
     /// widget of its source goes back (its entry removed). Anything else in
     /// a widget goes back to its slot; runs are never saved. True when it
@@ -982,14 +982,7 @@ impl CanvasView {
         if !widget && addr.kind() != "agent" {
             return true;
         }
-        if widget && self.nodes[ni].in_widget.is_none() && self.nodes[ni].user_sized {
-            self.save_widget_size(ni);
-            return true;
-        }
-        let Some(s) = self.state.clone() else {
-            self.status = super::sync::STILL_READING.into();
-            return true;
-        };
+        let state = self.state.clone();
         let r = NodeRef::source(addr.source.as_str(), addr.path.as_str());
         let n = &self.nodes[ni];
         let id = n.id;
@@ -1004,6 +997,10 @@ impl CanvasView {
                 // Dropped back inside: its slot again.
                 return true;
             }
+            let Some(s) = state else {
+                self.status = super::sync::STILL_READING.into();
+                return true;
+            };
             self.nodes[ni].hold_until = None;
             if let (true, Some(from)) = (placed, self.nodes[ni].region.clone()) {
                 self.fleet.unplacing.insert(r.clone(), Instant::now() + super::sync::HOLD);
@@ -1029,6 +1026,12 @@ impl CanvasView {
         if !moved {
             return true;
         }
+        let Some(s) = state else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::SourcePlace { node: r, at: (at.x, at.y) });
+            self.status = super::sync::STILL_READING.into();
+            return true;
+        };
         let target = match s.canvas().drop_target_in(at.x as f64, at.y as f64, self.project.as_ref()) {
             Some(k) if k.machine.is_local() => k,
             _ => self.project.clone().unwrap_or_else(|| RegionKey::home(Machine::Local)),

@@ -252,7 +252,10 @@ enum Drag {
     /// A button held inside a terminal's grid (selection, or mouse events for the app).
     Terminal { index: usize, button: MouseButton },
     /// Resizing a terminal, a card or a source widget by its corner grip.
-    Resize { index: usize },
+    /// `asked` is the size a widget's corner asks for (`asked_size`), set
+    /// only once the corner has moved: a click on it asks for nothing, and
+    /// a drag dropped midway (`self.drag = None`) leaves nothing behind.
+    Resize { index: usize, asked: Option<Size<f32>> },
     /// Moving the selected nodes together; `last` is the previous cursor point, in world units.
     Group { last: Point<f32>, nodes: Vec<usize> },
     /// ⌥-dragging a freehand lasso (world units).
@@ -1046,7 +1049,7 @@ impl CanvasView {
                 self.toggle_maximize(id);
             }
             (Zone::Header, MouseButton::Left) if !maximized => self.start_move(i, world, grab),
-            (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
+            (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i, asked: None }),
             (Zone::Header, MouseButton::Right) => self.toggle_node_menu(id),
             (Zone::Body, MouseButton::Left) if handle => {
                 // ⌘-click still opens a link: ⌘ says which you meant.
@@ -1175,11 +1178,14 @@ impl CanvasView {
                 }
                 cx.notify();
             }
-            Some(Drag::Resize { index }) => {
+            Some(Drag::Resize { index, .. }) => {
                 if self.is_widget_node(&self.nodes[index]) {
                     // A source widget: its contents reflow to the new frame now.
-                    if let Some(i) = self.resize_widget_to(index, world) {
-                        self.drag = Some(Drag::Resize { index: i });
+                    let n = &self.nodes[index];
+                    let asked = Some(widgets::asked_size(point(world.x - n.pos.x, world.y - n.pos.y)));
+                    self.drag = Some(Drag::Resize { index, asked });
+                    if let Some(i) = self.resize_widget_to(index) {
+                        self.drag = Some(Drag::Resize { index: i, asked });
                         self.fit_while_resizing(i);
                     }
                     cx.notify();
@@ -1242,20 +1248,30 @@ impl CanvasView {
                 // The workspace it lands in grows to hold it.
                 self.fit_after_drop(&dropped);
             }
-            Some(Drag::Resize { index }) => {
+            Some(Drag::Resize { index, asked }) => {
                 self.drag = None;
                 let id = self.nodes[index].id;
-                if self.is_widget_node(&self.nodes[index]) {
-                    // A widget saves the size asked for (`save_widget_size`);
-                    // its frame never drops below what its contents need.
-                    self.ask_widget_size(index, world);
+                // A widget writes the size its corner asked for, and only if
+                // the corner moved: a click on it writes nothing. Its frame
+                // never drops below what its contents need.
+                let changed = match (self.is_widget_node(&self.nodes[index]), asked) {
+                    (false, _) => {
+                        self.save_layout(index);
+                        true
+                    }
+                    (true, Some(want)) => {
+                        self.save_widget_size(index, want);
+                        true
+                    }
+                    (true, None) => false,
+                };
+                if changed {
+                    // Saving a widget lays it out again, which may remove nodes.
+                    if let Some(i) = self.node_index(id) {
+                        self.save_grown(i);
+                    }
+                    self.fit_after_drop(&[id]);
                 }
-                self.save_layout(index);
-                // Saving a widget lays it out again, which may remove nodes.
-                if let Some(i) = self.node_index(id) {
-                    self.save_grown(i);
-                }
-                self.fit_after_drop(&[id]);
             }
             Some(Drag::Region { index, ref nodes, .. }) => {
                 // Its members' positions are relative to it: one write moves them all.

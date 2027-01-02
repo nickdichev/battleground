@@ -161,10 +161,11 @@ flowchart LR
   on mouse-up): `Node` (a header; a locked orchestrator's workers ride
   along), `Group` (the selection, and what is in selected workspaces),
   `Resize` (a `Grip`: a terminal reflows to a grid, a card takes any
-  size, a source widget reflows its contents to the frame, and its
-  `Extent` is written on mouse-up through `save_layout` → `fleet_save`
-  → `save_widget_size`, the height as asked so the frame can shrink
-  back), `Region` and `RegionResize` (a workspace's label and corner),
+  size, a source widget reflows its contents to the frame: the size its
+  corner asks for is kept in the drag, `Resize { asked }`, set only once
+  it moves, and mouse-up passes it to `save_widget_size`, which writes
+  `Extent`, the height as asked so the frame can shrink back; a click on
+  the corner, or a drag dropped midway, writes nothing), `Region` and `RegionResize` (a workspace's label and corner),
   `Lasso`, `Wand`, `Pan`, `Terminal` (a button held in a terminal's
   grid), `Minimap` and `Divider`. Dropped nodes are saved by
   `save_layout` (source nodes by `fleet_save`), and `fit_after_drop`

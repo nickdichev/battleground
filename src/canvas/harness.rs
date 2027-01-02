@@ -28,7 +28,9 @@
 //! [`Harness::new_workspaces`] the workspaces it would make (`unsent`, a
 //! list only the tests keep, [`Harness::take_unsent`]); card writes are kept
 //! there too, and [`Harness::confirm_cards`] applies them to the scene's cards
-//! document as the core would. Other writes are not recorded yet.
+//! document as the core would; a widget's frame (`Unsent::Widget`) and a
+//! source node's place (`Unsent::SourcePlace`) are kept too. Other writes
+//! are not recorded yet.
 
 use std::sync::Arc;
 
@@ -494,13 +496,28 @@ impl<'a> Harness<'a> {
     /// window, as for [`Self::click_world`]. From the empty canvas it is
     /// the wand (with `Modifiers::alt()`, a lasso); from a header, a move.
     pub fn drag_world(&mut self, path: &[(f32, f32)], modifiers: Modifiers) {
+        let Some(&(x, y)) = path.last() else { return };
+        self.press_world(path, modifiers);
+        self.release_world(x, y, modifiers);
+    }
+
+    /// The first half of [`Self::drag_world`]: the left button down at the
+    /// first world point and moved to each of the others, still held (so a
+    /// test can do something midway). [`Self::release_world`] lets it go.
+    pub fn press_world(&mut self, path: &[(f32, f32)], modifiers: Modifiers) {
         let points: Vec<_> = path.iter().map(|&(x, y)| self.on_screen(x, y)).collect();
-        let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return };
+        let Some(&first) = points.first() else { return };
         self.cx.simulate_mouse_down(first, MouseButton::Left, modifiers);
         for &p in &points[1..] {
             self.cx.simulate_mouse_move(p, MouseButton::Left, modifiers);
         }
-        self.cx.simulate_mouse_up(last, MouseButton::Left, modifiers);
+        self.draw();
+    }
+
+    /// The left button let go at a world point (the end of [`Self::press_world`]).
+    pub fn release_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let p = self.on_screen(x, y);
+        self.cx.simulate_mouse_up(p, MouseButton::Left, modifiers);
         self.draw();
     }
 

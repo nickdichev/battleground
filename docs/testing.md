@@ -355,7 +355,9 @@ space-separated), `h.type_text("ls")` (key, then text input, as the
 platform sends it), `h.click(name)`, `h.click_header(name, modifiers)`,
 `h.click_world(x, y, modifiers)`, and `h.drag_world(&[(x, y), …],
 modifiers)`, a left-button drag through world points (from the empty
-canvas the wand, with `Modifiers::alt()` a lasso; from a header a move). A
+canvas the wand, with `Modifiers::alt()` a lasso; from a header a move);
+`h.press_world` and `h.release_world` are its two halves, for a step
+done with the button still held. A
 click or drag must land on the canvas part of the window: call
 `h.fit_all()` first when it may not. An open palette's rows and ask line:
 `titles()` and `ask_line()` on `v.palette`. `h.update(|v, cx| …)`
@@ -391,7 +393,8 @@ private fields can be read.
   or the view instead. Other writes are recorded where they find no
   `State` (`unsent`, a list only the tests keep, `writes::Unsent`): a
   workspace, a project made, renamed or deleted, a node moved to a project
-  or a workspace, a workspace to a project, and the `bg-view` fields (the
+  or a workspace, a workspace to a project, a widget's frame and filter
+  (`Widget`), a source node's place (`SourcePlace`), and the `bg-view` fields (the
   sidebar's folds and order, the project on screen and the cameras, the
   split, the panels). A test that needs another adds its kind there. What
   the view does to itself *after* the write starts (it leaves a deleted

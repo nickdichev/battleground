@@ -605,10 +605,11 @@ impl CanvasView {
     }
 
     /// The size asked for by the corner of widget `node_id`, while it is
-    /// being dragged (`Drag::Resize`, `ask_widget_size`).
+    /// being dragged and has moved (`Drag::Resize`'s `asked`). Only the drag
+    /// holds it: a drag dropped midway leaves the widget as saved.
     fn widget_resizing(&self, node_id: usize) -> Option<Size<f32>> {
         match self.drag {
-            Some(super::Drag::Resize { index }) => self.nodes.get(index).filter(|n| n.id == node_id && n.user_sized).map(|n| n.size),
+            Some(super::Drag::Resize { index, asked }) => asked.filter(|_| self.nodes.get(index).is_some_and(|n| n.id == node_id)),
             _ => None,
         }
     }
@@ -640,21 +641,11 @@ impl CanvasView {
         })
     }
 
-    /// The corner of widget node `ni` at `world`: the node takes the size
-    /// asked for (the frame is laid out from it, `layout_widgets`), marked
-    /// for `save_layout` to write.
-    pub(super) fn ask_widget_size(&mut self, ni: usize, world: Point<f32>) {
-        let n = &mut self.nodes[ni];
-        n.size = asked_size(point(world.x - n.pos.x, world.y - n.pos.y));
-        n.user_sized = true;
-    }
-
-    /// Dragging a widget's corner (`Drag::Resize`): its new frame, laid out
-    /// again now. Returns the node's index afterwards (laying out may
-    /// remove nodes before it).
-    pub(super) fn resize_widget_to(&mut self, ni: usize, world: Point<f32>) -> Option<usize> {
+    /// Dragging a widget's corner (`Drag::Resize`, whose `asked` is already
+    /// set): its new frame, laid out again now. Returns the node's index
+    /// afterwards (laying out may remove nodes before it).
+    pub(super) fn resize_widget_to(&mut self, ni: usize) -> Option<usize> {
         let id = self.nodes[ni].id;
-        self.ask_widget_size(ni, world);
         self.relayout_widgets();
         let i = self.node_index(id)?;
         if let Some(w) = self.widget_of_node(id) {
@@ -669,14 +660,12 @@ impl CanvasView {
         self.sync_fleet_nodes();
     }
 
-    /// `save_layout` of a widget the user sized (its corner let go): write
-    /// the size asked for as `Extent` (placing a stand-in first), then lay
-    /// the frame out from it. The height written is the one asked for, so
-    /// the frame shrinks again when its contents do.
-    pub(super) fn save_widget_size(&mut self, ni: usize) {
-        let n = &mut self.nodes[ni];
-        n.user_sized = false;
-        let (id, want) = (n.id, n.size);
+    /// A widget's corner let go after it moved: write `want`, the size it
+    /// asked for, as `Extent` (placing a stand-in first), then lay the
+    /// frame out from it. The height written is the one asked for, so the
+    /// frame shrinks again when its contents do.
+    pub(super) fn save_widget_size(&mut self, ni: usize, want: Size<f32>) {
+        let id = self.nodes[ni].id;
         let Some(w) = self.widget_of_node(id).cloned() else { return };
         let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
         let mut cfg = self.cfg_of(&r);
@@ -707,6 +696,12 @@ impl CanvasView {
     /// first (on the canvas it is on), which makes it a widget of its own.
     fn write_widget(&mut self, w: &Inst, cfg: WidgetCfg, what: String) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Widget {
+                node: NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str()),
+                extent: cfg.w.map(|ww| (ww, cfg.h.unwrap_or(0.))),
+                filter: cfg.filter.clone(),
+            });
             self.status = super::sync::STILL_READING.into();
             return;
         };

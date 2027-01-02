@@ -446,7 +446,7 @@ impl CanvasView {
         let accent = c(pal::accent());
         let mut out = Vec::new();
         let resizing = match self.drag {
-            Some(super::Drag::Resize { index }) => self.nodes.get(index).map(|n| n.id),
+            Some(super::Drag::Resize { index, .. }) => self.nodes.get(index).map(|n| n.id),
             _ => None,
         };
         for w in &self.fleet.widgets {

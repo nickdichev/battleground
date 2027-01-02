@@ -69,7 +69,9 @@ No format change. No behavior the documents can see.
   `Grip`. `node_at` does not hit a widget's body, so a click there pans,
   starts the wand or starts a lasso, as it does today.
 - `Drag::Resize` on a widget reflows it while dragging (what
-  `resize_widget_to` does) and `save_layout` writes `Extent` on mouse-up.
+  `resize_widget_to` does) and mouse-up writes `Extent` (`save_widget_size`),
+  only if the corner moved. The size asked for lives in the drag
+  (`Resize { asked }`), not in `Node::user_sized`.
   `Drag::WidgetResize`, `widget_grip_at`, `save_widget_extent` and
   `fleet.resizing` are deleted.
 - `select_in_lasso` and the wand test a widget by its strip, not its
