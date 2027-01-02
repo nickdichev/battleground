@@ -15,6 +15,11 @@ use battleground_hcclient::{Addr, Client, Machine, Reach};
 use battleground_state::*;
 use common::*;
 
+/// hcclient's verdict on a line that stays silent: `BUSY_CAP` in `crates/hcclient/src/conn.rs`
+/// (20 s; the test cannot import it, it is `pub(crate)`). A limit that means "before the
+/// verdict" goes through `budget_below(.., VERDICT)`, not `budget`.
+const VERDICT: Duration = Duration::from_secs(20);
+
 fn b() -> Machine {
     Machine::named("b")
 }
@@ -101,8 +106,9 @@ fn a_pending_write_to_a_frozen_line_expires_on_time() {
     let r = within(Duration::from_secs(60), s.add_card(&b(), card()));
     let took = t0.elapsed();
     assert!(matches!(r, Err(Error::MayNotHaveBeenSaved { .. })), "{r:?}");
-    // 3 s, and a call timeout or two; hcclient's verdict comes ~20 s in.
-    assert!(took < budget(Duration::from_secs(12)), "took {took:?}");
+    // 3 s, and a call timeout or two; hcclient's verdict comes ~20 s in (`VERDICT`), so this
+    // limit stays under it whatever `BG_TEST_BUDGET` is.
+    assert!(took < budget_below(Duration::from_secs(12), VERDICT), "took {took:?}");
 
     p.b.thaw();
     until(Duration::from_secs(40), "b answers", || ca.machine("b").is_some_and(|m| m.usable()) && within(Duration::from_secs(40), ca.doc_get(&b(), "bg-cards")).is_ok());

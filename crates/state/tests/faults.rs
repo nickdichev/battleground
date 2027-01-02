@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use battleground_hcclient::fail::{Fault, Point};
 use battleground_hcclient::{Client, Machine, Options as HcOptions};
 use battleground_state::{Error, NewCard, NewRegion, Options, State};
-use battleground_testkit::{Traces, budget};
+use battleground_testkit::{Traces, budget, budget_below};
 use battleground_transport::{Target, Transports};
 use common::{Core, CoreExt, Root, T, need_hc, raw, within};
 
@@ -34,6 +34,9 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const CARDS: &str = "bg-cards";
 const TOKEN: &str = "fault-test-card";
+/// The `pending_expiry` the tests give `State` (`rig.state(30 s)`): a write that waited for it
+/// instead of retrying past its fault would end there.
+const PENDING_EXPIRY: Duration = Duration::from_secs(30);
 
 /// A client that can meet faults and a second, clean client to look with, on
 /// a core and a dir that [`Rig::run_checked`] owns: it drops the clients
@@ -163,7 +166,7 @@ fn converges(tag: &str, at: Point, fault: Fault) {
         let first = within(T, s.add_card(&Machine::Local, card(Some(TOKEN))));
         assert_eq!(rig.client.faults_met(), 1, "the write met its fault");
         let c = first.unwrap_or_else(|e| panic!("{fault:?} at {at:?}: {e}"));
-        assert!(started.elapsed() < budget(Duration::from_secs(15)), "took {:?}", started.elapsed());
+        assert!(started.elapsed() < budget_below(Duration::from_secs(15), PENDING_EXPIRY), "took {:?}", started.elapsed());
         let again = within(T, s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
         assert_eq!(again, c, "the same card");
         assert_eq!(rig.cards(), ["once"]);

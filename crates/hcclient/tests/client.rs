@@ -14,7 +14,7 @@ use battleground_transport::{Target, Transports};
 use futures_lite::future::block_on;
 use serde_json::json;
 
-use battleground_testkit::{Core, Root, budget, need_hc, until, within};
+use battleground_testkit::{Core, Root, budget, budget_below, need_hc, until, within};
 
 /// What these tests ask of a core that needs the client.
 trait CoreExt {
@@ -103,6 +103,14 @@ fn next_signal(t: &Terminal, d: Duration) -> Output {
 }
 
 const T: Duration = Duration::from_secs(15);
+/// hcclient's `BUSY_CAP` (`crates/hcclient/src/conn.rs`, `pub(crate)`): the verdict on a silent line.
+const BUSY_CAP: Duration = Duration::from_secs(20);
+/// `Options::default().ping_timeout` and `probe_timeout`.
+const PROBE: Duration = Duration::from_secs(5);
+/// `Options::default().hello_timeout`.
+const HELLO: Duration = Duration::from_secs(10);
+/// herdr-core's own timeout on a call it forwards.
+const HC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn cat_on(machine: Machine, size: (u16, u16)) -> Spec {
     Spec { machine, argv: vec!["sh".into(), "-c".into(), "printf 'ready-%s\\n' mark; exec cat".into()], size: Some(size), ..Spec::default() }
@@ -267,7 +275,7 @@ fn a_machine_through_the_local_core() {
     expect(&sub, Duration::from_secs(5), "b unreachable", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && matches!(m.link, Link::Unreachable { .. })));
     let noticed = cut.elapsed();
     eprintln!("drop noticed after {noticed:?}");
-    assert!(noticed < budget(Duration::from_secs(4)), "{noticed:?}");
+    assert!(noticed < budget_below(Duration::from_secs(4), PROBE), "{noticed:?}");
     assert!(matches!(next_signal(&term, T), Output::LinkLost { .. }));
     // Input is refused, not swallowed.
     assert!(matches!(term.input(b"lost-keys\r"), Err(Error::MachineUnreachable { machine, .. }) if machine == "b"));
@@ -318,7 +326,7 @@ fn a_machine_through_the_local_core() {
     );
     let noticed = cut.elapsed();
     eprintln!("drop noticed by the poll after {noticed:?}");
-    assert!(noticed < budget(Duration::from_secs(4)), "{noticed:?}");
+    assert!(noticed < budget_below(Duration::from_secs(4), PROBE), "{noticed:?}");
     b.up();
     expect(&sub, Duration::from_secs(20), "b back again", |e| matches!(e, Event::Machine { name, after: Some(m) } if name == "b" && m.link == Link::Connected));
     drop(sub);
@@ -422,7 +430,7 @@ fn hello_has_its_own_timeout() {
     opts.hello_timeout = Duration::from_millis(300);
     let started = Instant::now();
     assert_eq!(within(T, Client::connect(opts)).err(), Some(Error::HelloTimeout(Duration::from_millis(300))));
-    assert!(started.elapsed() < budget(Duration::from_secs(3)));
+    assert!(started.elapsed() < budget_below(Duration::from_secs(3), HELLO));
 
     assert!(matches!(within(T, Client::connect(Options::new(t.clone(), target(&junk)))), Err(Error::Handshake(_))));
     let missing = within(T, Client::connect(Options::new(t, target(Path::new("/nonexistent/hc"))))).err().unwrap();
@@ -673,7 +681,7 @@ fn a_silent_line_is_noticed() {
     drop(p.cores.a);
 }
 
-/// Typing into `term` every 100 ms until `deadline` (times `BG_TEST_BUDGET`),
+/// Typing into `term` every 100 ms until `deadline` (the caller scales it: `budget`, or `budget_below` when it races a product timer),
 /// while `calls` keeps calls about b coming and going, from `froze`; once b
 /// is shown silent, on until `watch`. Returns when b was shown silent
 /// (`None`: never), and panics on a `LinkBack` or b shown usable.
@@ -690,7 +698,6 @@ fn frozen_with_calls(
         let (client, stop) = (p.client.clone(), stop.clone());
         std::thread::spawn(move || calls(client, stop))
     };
-    let deadline = budget(deadline);
     let mut silent_at = None;
     while (froze.elapsed() < watch || silent_at.is_none()) && (silent_at.is_some() || froze.elapsed() < deadline) {
         let _ = term.input(b"k");
@@ -731,7 +738,7 @@ fn calls_that_come_and_go_dont_hide_a_frozen_line() {
     let frozen = p.b.freeze_guard();
     let froze = Instant::now();
     // Each attempt gives up after 1 s, well inside the cap, and goes again.
-    let silent_at = frozen_with_calls(&p, &term, froze, cap + probe + Duration::from_secs(8), Duration::from_secs(15), move |client, stop| {
+    let silent_at = frozen_with_calls(&p, &term, froze, budget(cap + probe + Duration::from_secs(8)), Duration::from_secs(15), move |client, stop| {
         let b = Machine::named("b");
         while !stop.load(Ordering::SeqCst) {
             let get = client.doc_get(&b, "bg-x");
@@ -764,8 +771,8 @@ fn local_answers_dont_hide_a_frozen_line() {
     let addr = info.addr.to_string();
     let frozen = p.b.freeze_guard();
     let froze = Instant::now();
-    // Silent within probe + poll + slack, well before the 20 s cap.
-    let silent_at = frozen_with_calls(&p, &term, froze, probe + Duration::from_secs(3), Duration::from_secs(8), move |client, stop| {
+    // Silent within probe + poll + slack, well before the 20 s cap. (`BUSY_CAP`: the limit stays under it)
+    let silent_at = frozen_with_calls(&p, &term, froze, budget_below(probe + Duration::from_secs(3), BUSY_CAP), Duration::from_secs(8), move |client, stop| {
         let b = Machine::named("b");
         while !stop.load(Ordering::SeqCst) {
             let status = within(T, client.call_raw("server.status", json!({"on": "b"}), &b));
@@ -1062,7 +1069,8 @@ mod slow {
         let frozen = p.b.freeze_guard();
         let froze = Instant::now();
         // Watched to 36 s: past hc's 30 s timeout, before its own drop (~45 s).
-        let silent_at = frozen_with_calls(&p, &term, froze, Duration::from_secs(28), Duration::from_secs(36), move |client, stop| {
+        // The 28 s deadline is "silent before hc's 30 s timeout" (`HC_CALL_TIMEOUT`): never scaled past it.
+        let silent_at = frozen_with_calls(&p, &term, froze, budget_below(Duration::from_secs(28), HC_CALL_TIMEOUT), Duration::from_secs(36), move |client, stop| {
             let b = Machine::named("b");
             while !stop.load(Ordering::SeqCst) {
                 let _ = block_on(client.doc_get(&b, "bg-x"));

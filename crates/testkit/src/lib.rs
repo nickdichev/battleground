@@ -19,7 +19,8 @@
 //! - [`budget`], [`budget_kib`]: time and memory budgets scaled by
 //!   `BG_TEST_BUDGET`. Every deadline above is scaled too, so one variable
 //!   lets a slow or loaded machine pass (plan item 5.9); a test's own "must
-//!   be fast" limit goes through [`budget`]. [`Traces`], [`children`],
+//!   be fast" limit goes through [`budget`], or through [`budget_below`] when
+//!   it races a timer of the product's (it must stay under that timer). [`Traces`], [`children`],
 //!   [`rss_kib`]: what a test left running or on disk, and how much memory
 //!   a process holds.
 //! - [`tool`]: `ps`, `cat`, `script`, `zsh`, `perl` found on `PATH`, not at
@@ -414,18 +415,38 @@ pub fn until(d: Duration, what: &str, mut f: impl FnMut() -> bool) {
 /// would prove no more).
 pub const BUDGET_VAR: &str = "BG_TEST_BUDGET";
 
-/// [`BUDGET_VAR`] as read: a finite number of at least 1, else 1.
+/// The largest multiplier taken: a typo such as `1e300` must not overflow a
+/// `Duration` (or an `Instant` plus one) and panic.
+const MAX_FACTOR: f64 = 1000.0;
+
+/// [`BUDGET_VAR`] as read: a finite number of at least 1 (and at most 1000,
+/// which a huge one becomes), else 1.
 pub fn budget_factor() -> f64 {
     parse_budget(std::env::var(BUDGET_VAR).ok().as_deref())
 }
 
 fn parse_budget(v: Option<&str>) -> f64 {
-    v.and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite() && *f >= 1.0).unwrap_or(1.0)
+    v.and_then(|s| s.trim().parse::<f64>().ok()).filter(|f| f.is_finite() && *f >= 1.0).map_or(1.0, |f| f.min(MAX_FACTOR))
 }
 
 /// A time budget, times [`budget_factor`].
 pub fn budget(d: Duration) -> Duration {
     d.mul_f64(budget_factor())
+}
+
+/// A time budget for a limit that **races a product timer**: "this happens
+/// before `timer`". Scaling it past the timer would let the test pass whether
+/// or not the product is right. So it is `d` times [`budget_factor`], but
+/// never above 95% of `timer` (a margin for the scheduler) and never below
+/// `d`. Name the timer's constant at the call site. Panics when `d` is
+/// longer than `timer`: such a test could never tell the two apart.
+pub fn budget_below(d: Duration, timer: Duration) -> Duration {
+    scaled_below(d, timer, budget_factor())
+}
+
+fn scaled_below(d: Duration, timer: Duration, factor: f64) -> Duration {
+    assert!(d <= timer, "a limit of {d:?} is not below the timer it races ({timer:?})");
+    d.mul_f64(factor).min(timer - timer / 20).max(d)
 }
 
 /// A memory budget in KiB, times [`budget_factor`].
@@ -1080,6 +1101,37 @@ mod tests {
         for bad in ["", "0", "0.5", "-2", "fast", "inf", "NaN"] {
             assert_eq!(parse_budget(Some(bad)), 1.0, "{bad}");
         }
+        // A huge one is capped, not a panic in `Duration::mul_f64`.
+        for huge in ["1e9", "1e300", "1.7e308"] {
+            assert_eq!(parse_budget(Some(huge)), MAX_FACTOR, "{huge}");
+            assert!(Instant::now().checked_add(Duration::from_secs(120).mul_f64(parse_budget(Some(huge)))).is_some(), "{huge}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_races_a_product_timer_stays_under_it() {
+        let (d, timer) = (Duration::from_secs(12), Duration::from_secs(20));
+        let ceiling = Duration::from_secs(19);
+        // Factor 1 is the limit itself; a small one scales; a big one stops at 95% of the timer.
+        assert_eq!(scaled_below(d, timer, 1.0), d);
+        assert_eq!(scaled_below(d, timer, 1.5), Duration::from_secs(18));
+        assert_eq!(scaled_below(d, timer, 1.7), ceiling);
+        assert_eq!(scaled_below(d, timer, 4.4), ceiling);
+        assert_eq!(scaled_below(d, timer, MAX_FACTOR), ceiling);
+        // What the variable can make of garbage is a factor of 1 or the cap: never a way past the timer.
+        for v in [None, Some("0"), Some("-3"), Some("garbage"), Some("NaN"), Some("inf"), Some("1e300")] {
+            let got = scaled_below(d, timer, parse_budget(v));
+            assert!(got >= d && got <= ceiling, "{v:?}: {got:?}");
+        }
+        // Never below the limit itself, even when it is already inside the margin (28 s against 30 s).
+        assert_eq!(scaled_below(Duration::from_secs(29), Duration::from_secs(30), 3.0), Duration::from_secs(29));
+        assert_eq!(scaled_below(Duration::from_secs(5), Duration::from_secs(5), 3.0), Duration::from_secs(5));
+    }
+
+    #[test]
+    #[should_panic(expected = "is not below the timer")]
+    fn a_limit_longer_than_its_timer_is_refused() {
+        scaled_below(Duration::from_secs(21), Duration::from_secs(20), 1.0);
     }
 
     #[test]

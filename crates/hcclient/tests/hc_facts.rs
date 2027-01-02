@@ -31,9 +31,11 @@ use battleground_transport::{Target, Transports};
 use futures_lite::future::block_on;
 use serde_json::{Value, json};
 
-use battleground_testkit::{Core, Root, budget, need_hc, until, within};
+use battleground_testkit::{Core, Root, budget, budget_below, need_hc, until, within};
 
 const T: Duration = Duration::from_secs(15);
+/// herdr-core's own timeout on a call it forwards.
+const HC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Read when a test runs, not compiled in: the Nix build's source has no `docs/`
 /// (`flake.nix` `fileset`), and clippy there compiles this file.
 fn doc() -> String {
@@ -922,7 +924,7 @@ fn terminal_list_and_a_machine_that_does_not_answer() {
             listing.machines.iter().map(|m| (&m.name, &m.link)).collect::<Vec<_>>()
         );
         drop(frozen);
-        assert!(took >= Duration::from_millis(2000) && took < budget(Duration::from_secs(8)), "about 3 s, took {took:?}");
+        assert!(took >= Duration::from_millis(2000) && took < budget_below(Duration::from_secs(8), HC_CALL_TIMEOUT), "about 3 s, took {took:?}");
         let b = listing.machines.iter().find(|m| m.name == "b").expect("b is listed");
         assert_eq!(b.link, Link::Connected, "a machine that doesn't answer is listed as connected");
         assert!(!listing.terminals.iter().any(|t| t.addr.machine == bm), "...without its terminals");

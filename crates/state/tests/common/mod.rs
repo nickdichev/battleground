@@ -13,7 +13,7 @@ use battleground_transport::{Target, Transports};
 use futures_lite::future::block_on;
 use serde_json::Value;
 
-pub use battleground_testkit::{Core, Pair, Root, budget, need_hc, pair, tool_str, until, within};
+pub use battleground_testkit::{Core, Pair, Root, budget, budget_below, need_hc, pair, tool_str, until, within};
 
 pub const T: Duration = Duration::from_secs(20);
 
