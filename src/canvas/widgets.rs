@@ -25,9 +25,10 @@
 //!   Each sits in the slot the flow gives it until it is dropped somewhere
 //!   else inside the frame: then it is **pinned** there (`items` on the
 //!   widget's entry, an offset from its corner) and leaves the flow. What a
-//!   drop does is one pure function, [`drop_rule`]: an agent dragged out
-//!   of a fleet widget is placed on its own (its own entry, as before); a
-//!   decision or a deploy card dragged out goes back to its slot.
+//!   drop does is one pure function, [`drop_rule`]: an agent, a decision
+//!   or a deploy target dragged out of its widget is placed on its own (an
+//!   entry of its own, which the widgets of its source then leave out); a
+//!   deployment dragged out goes back to its slot.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -101,14 +102,22 @@ pub enum What {
     Agent,
     /// A decision card (`item/…`).
     Decision,
-    /// A deploy target's card or a deployment's (`target/…`, `deployment/…`).
-    Deploy,
+    /// A deploy target's card (`target/…`).
+    Target,
+    /// A deployment's card (`deployment/…`): shown beside its target while
+    /// it runs, so never placed on its own.
+    Deployment,
     Run,
     /// Anything else a source sent.
     Other,
 }
 
 impl What {
+    /// What may be placed on its own, outside every widget of its source.
+    pub fn can_be_loose(self) -> bool {
+        matches!(self, What::Agent | What::Decision | What::Target)
+    }
+
     pub fn of(a: &NodeAddr) -> What {
         if is_widget_path(&a.path) {
             return What::Widget;
@@ -116,7 +125,8 @@ impl What {
         match a.kind() {
             "agent" => What::Agent,
             "item" => What::Decision,
-            "target" | "deployment" => What::Deploy,
+            "target" => What::Target,
+            "deployment" => What::Deployment,
             "run" => What::Run,
             _ => What::Other,
         }
@@ -137,9 +147,9 @@ pub enum Landed {
 /// Why an item went back to its slot (said on the status line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// A decision or a deploy card can't be drawn outside its widget yet
-    /// (step 4 of `docs/plans/widget-containers.md`).
-    NotLooseYet,
+    /// A deployment stays beside its target in its widget (it goes when it
+    /// finishes, as a run does).
+    Deployment,
     /// Dropped on another widget of its source: an item is pinned only in
     /// its own.
     OtherWidget,
@@ -154,8 +164,8 @@ pub enum Drop {
     Place,
     /// Pinned where it is: `ItemAt` on its widget's entry.
     Pin,
-    /// Placed on its own: its own entry, and its pin (if any) taken out of
-    /// its widget's entry.
+    /// Placed on its own (an agent, a decision, a deploy target): its own
+    /// entry, and its pin (if any) taken out of its widget's entry.
     Loosen,
     /// A thing placed on its own, dropped on a widget of its source: its
     /// entry removed, so the widgets show it again.
@@ -176,15 +186,15 @@ pub fn drop_rule(what: What, in_widget: bool, landed: Landed, loose: bool, widge
         _ if in_widget => match landed {
             Landed::InItsFrame => Drop::Pin,
             Landed::OnAnother => Drop::Back(Why::OtherWidget),
-            Landed::Elsewhere if what == What::Agent => Drop::Loosen,
-            Landed::Elsewhere => Drop::Back(Why::NotLooseYet),
+            Landed::Elsewhere if what.can_be_loose() => Drop::Loosen,
+            Landed::Elsewhere => Drop::Back(Why::Deployment),
         },
         _ if loose => match landed {
             Landed::InItsFrame | Landed::OnAnother => Drop::Unplace,
             Landed::Elsewhere => Drop::Place,
         },
-        // An agent whose entry is on its way out (not yet read): placed.
-        What::Agent => Drop::Place,
+        // A thing whose entry is on its way out (not yet read): placed.
+        _ if what.can_be_loose() => Drop::Place,
         _ => Drop::Nothing,
     }
 }
@@ -458,14 +468,33 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, pi
     Laid { count: shown.len(), needs: kpis.needs, items, content, summary, kpis: Some(kpis), clusters, empty }
 }
 
+/// A decision card's colour: faint when sent back or decided (answered,
+/// withdrawn: only one placed on its own is drawn then), else its
+/// urgency's.
+fn decision_tone(it: &battleground_source::Item) -> Tone {
+    if it.state == "sent_back" || !it.is_active() { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) }
+}
+
+/// The size of a card that can be placed on its own (a decision, a deploy
+/// target): the size it has in its widget. `None` for anything else.
+pub fn loose_size(a: &NodeAddr) -> Option<Size<f32>> {
+    match a.kind() {
+        "item" => Some(size(desk::ITEM_W, desk::ITEM_H)),
+        "target" => Some(size(deploys::CARD_W, deploys::CARD_H)),
+        _ => None,
+    }
+}
+
 /// A desk widget: the open and sent-back decisions it shows, urgent first,
 /// in as many columns as fit (three with no width). A pinned one sits at
-/// its pin, and the rest close the gap.
-fn lay_desk(name: &str, m: &Model, f: &Filter, pins: &Pins, width: Option<f32>) -> Laid {
+/// its pin, and the rest close the gap. One placed on its own (in
+/// `placed`) is left out, as a fleet widget leaves out such an agent.
+fn lay_desk(name: &str, m: &Model, f: &Filter, placed: &HashSet<NodeRef>, pins: &Pins, width: Option<f32>) -> Laid {
     use desk::{GAP, ITEM_H, ITEM_W};
     let items_in: Vec<&battleground_source::Item> = m
         .active_items()
         .into_iter()
+        .filter(|it| !placed.contains(&NodeRef::source(name, it.id.as_str())))
         .filter(|it| {
             f.matches(
                 |k| match k {
@@ -486,7 +515,7 @@ fn lay_desk(name: &str, m: &Model, f: &Filter, pins: &Pins, width: Option<f32>) 
         off,
         size: Some(size(ITEM_W, ITEM_H)),
         title: crate::remote::clean(&it.title),
-        tone: if it.state == "sent_back" { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) },
+        tone: decision_tone(it),
         pinned,
     };
     let (pinned, flow): (Vec<&battleground_source::Item>, Vec<&battleground_source::Item>) = items_in.iter().copied().partition(|it| pins.contains_key(it.id.as_str()));
@@ -536,8 +565,10 @@ impl CanvasView {
     /// card then its deployments; with a width, the deployments wrap under
     /// one another beside the card. A pinned card (a target's or a
     /// deployment's) sits at its pin; a row keeps its place for what is
-    /// left in it, and goes when nothing is.
-    fn lay_deploys(&self, name: &str, m: &Model, f: &Filter, pins: &Pins, width: Option<f32>) -> Laid {
+    /// left in it, and goes when nothing is. A target placed on its own (in
+    /// `placed`) is left out (not drawn, not counted), as a pinned card is
+    /// left out of its row: its deployments stay in the widget.
+    fn lay_deploys(&self, name: &str, m: &Model, f: &Filter, placed: &HashSet<NodeRef>, pins: &Pins, width: Option<f32>) -> Laid {
         use deploys::{CARD_H, CARD_W, DEPLOY_H, DEPLOY_W, GAP};
         let mut targets: Vec<&Target> = m.targets.values().filter(|t| self.target_passes(f, m, t)).collect();
         targets.sort_by(|a, b| b.is_production().cmp(&a.is_production()).then_with(|| a.name.cmp(&b.name)));
@@ -546,11 +577,15 @@ impl CanvasView {
         let row_top = LABEL_H + 12.;
         let mut y = row_top;
         let mut items = Vec::new();
-        let (mut widest, mut deploying, mut flagged) = (0usize, 0usize, 0usize);
+        let (mut widest, mut deploying, mut flagged, mut count) = (0usize, 0usize, 0usize, 0usize);
         for t in &targets {
             let tone = self.target_tone(m, t);
-            if tone == Tone::Err {
-                flagged += 1;
+            let loose = placed.contains(&NodeRef::source(name, t.id.as_str()));
+            if !loose {
+                count += 1;
+                if tone == Tone::Err {
+                    flagged += 1;
+                }
             }
             let card = |off: Point<f32>, pinned: bool| ItemSpec {
                 addr: NodeAddr::new(name, t.id.as_str()),
@@ -577,14 +612,14 @@ impl CanvasView {
                 items.push(deployment(d, pins.get(d.id.as_str()).copied().unwrap_or_default(), true));
             }
             match target_pin {
-                Some(p) => {
-                    items.push(card(p, true));
-                    // Its row goes when nothing is left in it.
-                    if shown.is_empty() {
-                        continue;
-                    }
-                }
+                _ if loose => {}
+                Some(p) => items.push(card(p, true)),
                 None => items.push(card(point(PAD, y), false)),
+            }
+            // A row whose card is pinned or placed on its own goes when
+            // nothing is left in it.
+            if (loose || target_pin.is_some()) && shown.is_empty() {
+                continue;
             }
             let line = per_line.unwrap_or(shown.len().max(1));
             for (j, d) in shown.iter().enumerate() {
@@ -605,8 +640,17 @@ impl CanvasView {
         if m.fenced {
             summary.push(("restore fence holds".into(), super::fleetviz::pal::timeout()));
         }
-        let empty = targets.is_empty().then(|| if f.is_empty() { "No targets yet.".to_string() } else { "No target matches the filter.".to_string() });
-        Laid { count: targets.len(), needs: flagged, items, content, summary, kpis: None, clusters: Vec::new(), empty }
+        // Said only over an empty body (a loose target's deployments may be there).
+        let empty = (count == 0 && items.is_empty()).then(|| {
+            if !targets.is_empty() {
+                "Every target is placed on its own.".to_string()
+            } else if f.is_empty() {
+                "No targets yet.".to_string()
+            } else {
+                "No target matches the filter.".to_string()
+            }
+        });
+        Laid { count, needs: flagged, items, content, summary, kpis: None, clusters: Vec::new(), empty }
     }
 
     /// Which widgets each source has, from the canvas read: its entries
@@ -686,8 +730,8 @@ impl CanvasView {
                 let width = resizing.map(|s| s.width).or(cfg.w);
                 let laid = match kind {
                     WKind::Fleet => lay_fleet(&name, v.as_deref().expect("checked"), &f, &self.fleet.placed, &cfg.items, width),
-                    WKind::Desk => lay_desk(&name, &m, &f, &cfg.items, width),
-                    WKind::Deploys => self.lay_deploys(&name, &m, &f, &cfg.items, width),
+                    WKind::Desk => lay_desk(&name, &m, &f, &self.fleet.placed, &cfg.items, width),
+                    WKind::Deploys => self.lay_deploys(&name, &m, &f, &self.fleet.placed, &cfg.items, width),
                 };
                 let frame_w = width.unwrap_or(laid.content.width).max(MIN_W);
                 // Pins are drawn inside the frame (their saved offsets are
@@ -1257,8 +1301,43 @@ impl CanvasView {
         best.into_values().map(|(_, id)| id).collect()
     }
 
-    /// An agent in a fleet widget became a node of its own (dragged out):
-    /// it keeps this node, now keyed by its entry.
+    /// Decisions and deploy targets placed on their own take their title
+    /// and colour from the model, as they do in a widget. One the model no
+    /// longer lists keeps the last it had (its body says it is gone).
+    pub(super) fn look_of_loose_cards(&mut self) {
+        let mut looks = Vec::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.in_widget.is_some() {
+                continue;
+            }
+            let Some(a) = self.source_node_of(n) else { continue };
+            let Some(m) = self.fleet.models.get(&a.source) else { continue };
+            let look = match a.kind() {
+                // A decided one says so in its header: "<title> · answered".
+                "item" => m.items.get(&a.path).map(|it| {
+                    let title = crate::remote::clean(&it.title);
+                    let title = match desk::decided_word(it) {
+                        Some(w) => format!("{title} · {w}"),
+                        None => title,
+                    };
+                    (title, decision_tone(it))
+                }),
+                "target" => m.targets.get(&a.path).map(|t| (crate::remote::clean(&t.name), self.target_tone(m, t))),
+                _ => None,
+            };
+            if let Some(l) = look {
+                looks.push((i, l));
+            }
+        }
+        for (i, (title, tone)) in looks {
+            self.nodes[i].title = title;
+            self.nodes[i].accent = tone;
+        }
+    }
+
+    /// An item in a widget (an agent, a decision, a deploy target) became a
+    /// node of its own (dragged out): it keeps this node, now keyed by its
+    /// entry.
     pub(super) fn detach_from_widget(&mut self, ni: usize, r: &NodeRef) {
         let id = self.nodes[ni].id;
         if let Some(w) = self.nodes[ni].in_widget.take() {
@@ -1422,7 +1501,8 @@ mod tests {
     #[test]
     fn the_drop_table() {
         use Landed::*;
-        let items = [What::Agent, What::Decision, What::Deploy];
+        let items = [What::Agent, What::Decision, What::Target, What::Deployment];
+        let loosable = [What::Agent, What::Decision, What::Target];
         // A widget, anywhere: its entry's place.
         for l in [InItsFrame, OnAnother, Elsewhere] {
             assert_eq!(drop_rule(What::Widget, false, l, false, false), Drop::Place);
@@ -1432,21 +1512,27 @@ mod tests {
         for w in items {
             assert_eq!(drop_rule(w, true, InItsFrame, false, false), Drop::Pin, "{w:?}");
         }
-        // An item in a widget, outside it: an agent is placed on its own;
-        // a decision or a deploy card goes back to its slot (until step 4).
-        assert_eq!(drop_rule(What::Agent, true, Elsewhere, false, false), Drop::Loosen);
-        assert_eq!(drop_rule(What::Decision, true, Elsewhere, false, false), Drop::Back(Why::NotLooseYet));
-        assert_eq!(drop_rule(What::Deploy, true, Elsewhere, false, false), Drop::Back(Why::NotLooseYet));
+        // An item in a widget, outside it: an agent, a decision or a deploy
+        // target is placed on its own; a deployment goes back to its slot.
+        for w in loosable {
+            assert_eq!(drop_rule(w, true, Elsewhere, false, false), Drop::Loosen, "{w:?}");
+        }
+        assert_eq!(drop_rule(What::Deployment, true, Elsewhere, false, false), Drop::Back(Why::Deployment));
         // On another widget of its source: back to its slot, every kind.
         for w in items {
             assert_eq!(drop_rule(w, true, OnAnother, false, false), Drop::Back(Why::OtherWidget), "{w:?}");
         }
-        // A loose item on a widget of its source: its entry removed.
-        for l in [InItsFrame, OnAnother] {
-            assert_eq!(drop_rule(What::Agent, false, l, true, false), Drop::Unplace);
+        // A loose item on a widget of its source (its own kind's or
+        // another): its entry removed.
+        for w in loosable {
+            for l in [InItsFrame, OnAnother] {
+                assert_eq!(drop_rule(w, false, l, true, false), Drop::Unplace, "{w:?} {l:?}");
+            }
         }
         // A loose item elsewhere: its entry's place.
-        assert_eq!(drop_rule(What::Agent, false, Elsewhere, true, false), Drop::Place);
+        for w in loosable {
+            assert_eq!(drop_rule(w, false, Elsewhere, true, false), Drop::Place, "{w:?}");
+        }
         // An item whose widget moved with it: nothing, wherever it is.
         for w in items {
             for l in [InItsFrame, OnAnother, Elsewhere] {
@@ -1460,10 +1546,13 @@ mod tests {
             }
         }
         // Not in a widget and not placed on its own (an opened deployment,
-        // something unknown): nothing. An agent in that state is placed.
-        assert_eq!(drop_rule(What::Deploy, false, Elsewhere, false, false), Drop::Nothing);
+        // something unknown): nothing. What can be placed on its own is
+        // placed (its entry on its way out, not yet read).
+        assert_eq!(drop_rule(What::Deployment, false, Elsewhere, false, false), Drop::Nothing);
         assert_eq!(drop_rule(What::Other, false, InItsFrame, false, false), Drop::Nothing);
-        assert_eq!(drop_rule(What::Agent, false, Elsewhere, false, false), Drop::Place);
+        for w in loosable {
+            assert_eq!(drop_rule(w, false, Elsewhere, false, false), Drop::Place, "{w:?}");
+        }
     }
 
     #[test]
@@ -1473,8 +1562,8 @@ mod tests {
         assert_eq!(of("widget/ab12cd34"), What::Widget);
         assert_eq!(of("agent/x"), What::Agent);
         assert_eq!(of("item/01J"), What::Decision);
-        assert_eq!(of("target/prod"), What::Deploy);
-        assert_eq!(of("deployment/d1"), What::Deploy);
+        assert_eq!(of("target/prod"), What::Target);
+        assert_eq!(of("deployment/d1"), What::Deployment);
         assert_eq!(of("run/r1"), What::Run);
         assert_eq!(of("thing/1"), What::Other);
     }
@@ -1507,10 +1596,10 @@ mod tests {
         use battleground_source::fakedesk::{DeskActor, desk_items, desk_model};
         let m = desk_model(desk_items(), DeskActor::Person);
         let f = Filter::parse("");
-        let flow = lay_desk("desk", &m, &f, &Pins::new(), Some(900.));
+        let flow = lay_desk("desk", &m, &f, &HashSet::new(), &Pins::new(), Some(900.));
         assert!(flow.items.len() >= 3 && flow.items.iter().all(|it| !it.pinned), "{} items", flow.items.len());
         let (first, second) = (&flow.items[0], &flow.items[1]);
-        let pinned = lay_desk("desk", &m, &f, &pins(&[(first.addr.path.as_str(), 400., 700.)]), Some(900.));
+        let pinned = lay_desk("desk", &m, &f, &HashSet::new(), &pins(&[(first.addr.path.as_str(), 400., 700.)]), Some(900.));
         // Still shown and counted, at its pin.
         assert_eq!(pinned.count, flow.count);
         let p = at_of(&pinned, &first.addr.path).expect("the pinned one is still shown");
@@ -1518,9 +1607,27 @@ mod tests {
         // Left out of the flow: the next one takes its slot.
         assert_eq!(at_of(&pinned, &second.addr.path).map(|it| (it.off, it.pinned)), Some((first.off, false)));
         // A pin whose thing isn't listed is kept, not drawn.
-        let gone = lay_desk("desk", &m, &f, &pins(&[("item/not-there", 10., 10.)]), Some(900.));
+        let gone = lay_desk("desk", &m, &f, &HashSet::new(), &pins(&[("item/not-there", 10., 10.)]), Some(900.));
         assert_eq!(gone.items.len(), flow.items.len());
         assert!(gone.items.iter().all(|it| !it.pinned));
+    }
+
+    #[test]
+    fn a_decision_placed_on_its_own_leaves_the_desk_flow_and_its_count() {
+        use battleground_source::fakedesk::{DeskActor, desk_items, desk_model};
+        let m = desk_model(desk_items(), DeskActor::Person);
+        let f = Filter::parse("");
+        let flow = lay_desk("desk", &m, &f, &HashSet::new(), &Pins::new(), Some(900.));
+        let (first, second) = (&flow.items[0], &flow.items[1]);
+        let placed: HashSet<NodeRef> = [NodeRef::source("desk", first.addr.path.as_str())].into_iter().collect();
+        // Its pin, if it kept one, is kept and not drawn.
+        let laid = lay_desk("desk", &m, &f, &placed, &pins(&[(first.addr.path.as_str(), 400., 700.)]), Some(900.));
+        assert!(at_of(&laid, &first.addr.path).is_none(), "not in the widget");
+        assert_eq!(laid.count, flow.count - 1, "not counted");
+        assert_eq!(at_of(&laid, &second.addr.path).map(|it| it.off), Some(first.off), "the next takes its slot");
+        // Another source's entry of the same path changes nothing.
+        let other: HashSet<NodeRef> = [NodeRef::source("other", first.addr.path.as_str())].into_iter().collect();
+        assert_eq!(lay_desk("desk", &m, &f, &other, &Pins::new(), Some(900.)).count, flow.count);
     }
 
     #[test]

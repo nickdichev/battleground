@@ -1,9 +1,9 @@
 # Plan: widgets as containers
 
-Checked against `main` at `089aad9`. **Status: proposed, waiting for the
-owner's approval.** Steps 1 (the frame is the node), 2 (`items` in the
-state crate) and 3 (pins in the app) are built; step 4 has not been
-started. The design and its reasons are in
+Checked against `main` at `089aad9`. **Status: built.** All four steps
+are built: 1 (the frame is the node), 2 (`items` in the state crate), 3
+(pins in the app) and 4 (loose decisions and deploy targets, which the
+owner chose to build). The design and its reasons are in
 [design/sources.md, "Widgets as containers"](../design/sources.md#widgets-as-containers);
 this is the order of work.
 
@@ -26,7 +26,7 @@ that item keeps its place.
 | What is the widget's node? | Its whole frame, not its header strip |
 | How is a widget grabbed and selected? | By its header strip, as a workspace is by its label. Its body is canvas |
 | May an item keep a place inside its widget? | Yes, every kind: dropped inside the frame, it is pinned there |
-| An item dropped outside the frame | Placed on its own, as an agent is today. Decisions and deploy targets get this in step 4; until then they go back to their slot and the status line says so |
+| An item dropped outside the frame | Placed on its own, as an agent already was. Decisions and deploy targets got this in step 4 (before it, they went back to their slot); a deployment still goes back beside its target |
 | Where is a pin stored? | In `items` on the widget's entry, keyed by the item's path, as an offset from the widget's corner |
 | How many pins? | At most 200 per widget; the oldest is dropped |
 | A pin whose thing is not listed | Kept, not drawn |
@@ -35,7 +35,7 @@ that item keeps its place.
 ## Decisions that were open
 
 The owner answered the first three as proposed (2027-01-02), and step 3
-built them so. The last is still open.
+built them so. The owner then chose to build the last (step 4).
 
 | Question | Proposal | Needed by |
 |---|---|---|
@@ -140,18 +140,36 @@ restart against the same core and they are where they were; drag the
 widget and they follow; lasso three items and arrange them in a row;
 Reset layout puts all back.
 
-### 4. Loose decisions and deploy targets
+### 4. Loose decisions and deploy targets (built)
 
-After 3, and only if still wanted.
+After 3; the owner chose to build it. Built as below, with two choices
+made on the way: a **deployment** dragged out still goes back beside its
+target (`Why::Deployment`: it is shown only while it runs, like a run,
+so an entry of its own would outlive it), and dropped on **another**
+widget of its source an item still goes back to its slot
+(`Landed::OnAnother`, as step 3 built it; a loose item dropped on any
+widget of its source rejoins). No `widget-pins` scene: harness tests, as
+in step 3.
 
-- The app draws an `item/…` and a `target/…` entry outside a widget (it
-  draws only agents and opened runs and deployments there now).
-- The widgets of that source leave it out; dropping it on one removes the
-  entry. `drop_rule` loses its "goes back to its slot" arm.
+- The app draws an `item/…` and a `target/…` entry outside a widget, at
+  its corner, with the size, body, title and colour it has in a widget
+  (`widgets::loose_size`, `look_of_loose_cards`); kept, as a loose agent
+  is, when its source stops listing it.
+- The widgets of that source leave it out (`lay_desk`, `lay_deploys`
+  take `fleet.placed`, as `lay_fleet` does; a loose target's deployments
+  stay in its row); dropping it on one removes the entry. `drop_rule`
+  loses its "goes back to its slot" arm for decisions and targets
+  (`What::Deploy` is split into `Target` and `Deployment`).
 - `bgr` is not changed: it addresses source nodes, not where they are
-  drawn.
+  drawn. No state-crate format change: the entry is the one an agent
+  placed on its own already had.
 
-Tests: the `widget-pins` scene gains a decision dragged out and back.
+Tests: `drop_rule`'s table; a flow test that a loose decision leaves the
+desk flow and its count; harness tests in `src/canvas/tests/pins.rs`: a
+decision and a deploy target each dragged out (placed, left out of their
+widget, the same after opening again from the documents) and back (entry
+removed, back in the flow); a pinned decision dragged out loses its pin;
+a deployment dragged out goes back.
 
 ### 5. Docs
 
@@ -164,7 +182,8 @@ decided), `docs/architecture/state-layer.md` (`items`).
 
 `just lint`; `cargo test -p battleground-state` (steps 2 and 3);
 `cargo test -p battleground` and `just shot widgets` (steps 1, 3, 4;
-on the Mac); `just shot widget-pins` (steps 3, 4). Each pull request says
+on the Mac); `just shot widget-pins` (steps 3, 4; not made: both steps
+proved it by harness tests instead). Each pull request says
 what was run and what it printed, and that no test printed `skipped:`.
 
 ## Risks

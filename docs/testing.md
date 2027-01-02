@@ -1116,7 +1116,8 @@ scene's `bg-cards` document;
 `.source(Arc<StaticSource>)` (keep your own `Arc` to push updates with
 `StaticSource::apply`); `.entry(entry(source, path).on(project).at(x, y))`
 (also `.size(w, h)`, `.filter(f)`), a source's entry in the documents (a
-widget, or an agent placed on its own); `.show(project)` to open on that canvas;
+widget, or an agent, a decision or a deploy target placed on its own);
+`.show(project)` to open on that canvas;
 `.view(json)` to start with `bg-view` fields set, as a restart reads them
 (`h.written_view()` is what a run wrote: the way to test "the next start"). Terminals
 are found by name (`bg.name`) in every helper.

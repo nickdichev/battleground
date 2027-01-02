@@ -182,17 +182,28 @@ flowchart LR
   widget_moving) -> Drop`, and makes the one write it names: a widget's
   place; an item dropped inside its widget's frame pinned there
   (`ItemAt` on the widget's entry, by `write_pins`, one write per widget
-  for all the pins `save_layouts` gathered); an agent dragged out placed
-  on its own (and its pin taken out), or one placed on its own dropped
-  back on a widget of its source unplaced (inside `save_layouts`, the
-  source nodes are rebuilt once after the last node, so the ones not
-  saved yet are not put back in their slots first); nothing for a run, an item
-  its widget carries, or a decision or deploy card dragged out (back to
-  its slot, said on the status line). The table is
+  for all the pins `save_layouts` gathered); an agent, a decision or a
+  deploy target dragged out placed on its own (`State::place` of its own
+  entry, `s/<source>/<path>`, at an agent's middle or a card's corner,
+  in the workspace its middle is in; its pin taken out), or one placed on
+  its own dropped back on a widget of its source unplaced (`unplace`,
+  which ⋯ → Back in its widgets and its ⌘K entry also call, through
+  `back_in_widgets`; inside
+  `save_layouts`, the source nodes are rebuilt once after the last node,
+  so the ones not saved yet are not put back in their slots first);
+  nothing for a run, an item its widget carries, or a deployment dragged
+  out or any item dropped on another widget of its source (back to its
+  slot, said on the status line). The table is
   [design/sources.md, "What `fleet_save` does"](../design/sources.md#what-fleet_save-does).
   `layout_widgets` gives a pinned item its pin instead of a slot
   (`pin_drawn`), and keeps a held item's offset while its pin is on its
-  way.
+  way. The flows (`lay_fleet`, `lay_desk`, `lay_deploys`) leave out what
+  is placed on its own (`fleet.placed`); `sync_fleet_nodes` keeps a node
+  for each such entry, drawn by the same body as in a widget, with the
+  size (`widgets::loose_size`), title and colour (`look_of_loose_cards`)
+  it has there; a decision decided while on its own is faint, with its
+  state in its title (`desk::decided_word`) and in its body
+  (`desk::decided_text`).
 - The clipboard belongs to this Mac. ⌘C copies the selection and ⌘V pastes
   text. ⌘V of an image, or of files copied in Finder, sends them beside the
   terminal on its machine (`Client::put`, at most 8 MB each) and pastes

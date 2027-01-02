@@ -77,6 +77,8 @@ enum Item {
     WidgetReset,
     /// A pinned item's pin taken out.
     Unpin,
+    /// A thing placed on its own: its entry removed, back in its widgets.
+    Unplace,
     /// `None`: no workspace (the project on screen, or the node's
     /// machine's home on the Inbox).
     Region(Option<RegionKey>),
@@ -504,6 +506,9 @@ impl CanvasView {
                 if self.item_pin(n.id).is_some() {
                     out.push(row(Item::Unpin, "Back to its slot", ""));
                 }
+                if self.is_loose(n.id) {
+                    out.push(row(Item::Unplace, "Back in its widgets", ""));
+                }
                 if matches!(n.key, Some(Key::Node(_))) && self.state.is_some() {
                     out.push(row(Item::Move, "Move to workspace", "▸"));
                     out.push(row(Item::MoveProject, "Move to project", "▸"));
@@ -649,6 +654,10 @@ impl CanvasView {
             Item::Unpin => {
                 self.node_menu = None;
                 self.unpin_item(node);
+            }
+            Item::Unplace => {
+                self.node_menu = None;
+                self.back_in_widgets(node);
             }
             Item::Region(key) => {
                 self.node_menu = None;
