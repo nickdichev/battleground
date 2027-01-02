@@ -8,6 +8,16 @@ description = "Regions, layout, cards, mail and attention as herdr-core document
 [dependencies]
 battleground-hcclient.workspace = true
 battleground-harness.workspace = true
+base64.workspace = true
+# The replicated canvas document (`bg-sync`, docs/design/sync.md). A wire
+# format shared by every machine: pinned exactly, all four crates together
+# (Loro depends on its own crates with caret versions, so pinning `loro`
+# alone resolves a newer `loro-internal` and breaks the build). An upgrade is
+# a schema change: every machine first, after spikes/sync-engine/compat.
+loro = "=1.21.4"
+loro-internal = "=1.21.4"
+loro-common = "=1.21.2"
+loro-kv-store = "=1.21.2"
 # Runtime-neutral like hcclient: gpui's executor in the app, block_on in `bgr`.
 async-channel.workspace = true
 async-io.workspace = true

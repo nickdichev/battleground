@@ -1819,3 +1819,83 @@ fn spawn_merges_its_hooks_into_the_users_own_settings_and_prompt() {
     let got = std::fs::read_to_string(&args).unwrap();
     assert_eq!(got.lines().collect::<Vec<_>>(), ["--settings", bad.to_str().unwrap()], "{got}");
 }
+
+impl Core {
+    /// The state layer on this core, in the test process: a client whose
+    /// `hc connect` has this core's isolation.
+    fn state(&self) -> battleground_state::State {
+        use battleground_transport::{Target, Transports};
+        let t = Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() };
+        let o = battleground_hcclient::Options::new(t, Target::new("local", &format!("{} connect", self.hc_dir.join("hc").display())));
+        futures_lite::future::block_on(async {
+            let client = std::sync::Arc::new(battleground_hcclient::Client::connect(o).await.expect("connect"));
+            battleground_state::State::bare(client, battleground_state::Options::default()).await.expect("state")
+        })
+    }
+}
+
+/// Set key `k` of root map `t` (the trivial op; S1's model isn't used).
+fn sync_set(d: &battleground_state::loro::LoroDoc, k: &str, v: i64) -> Result<(), battleground_state::Error> {
+    d.get_map("t").insert(k, v).map_err(|e| battleground_state::Error::Invalid(e.to_string()))
+}
+
+/// `bgr sync status`: every machine's `bg-sync`, its envelope and size,
+/// and what each copy lacks compared with the others. Read-only, exit 0
+/// even for a copy it can't decode.
+#[test]
+fn sync_status_reads_every_copy() {
+    use battleground_hcclient::Machine;
+    use futures_lite::future::block_on;
+    let hc = need_hc!();
+    let (a, _b) = joined("sync", hc);
+    let st = a.json(&["sync", "status"]);
+    assert_eq!(st["lib"], "loro 1.21.4");
+    let copies = st["copies"].as_array().unwrap();
+    assert_eq!(copies.len(), 2, "{st:#}");
+    assert_eq!((copies[0]["machine"].clone(), copies[0]["state"].as_str(), copies[0]["version"].as_u64()), (Value::Null, Some("absent"), Some(0)), "{st:#}");
+    assert_eq!((copies[1]["machine"].as_str(), copies[1]["state"].as_str()), (Some("b"), Some("absent")));
+    assert_eq!(st["peers"].as_object().unwrap().len(), 2);
+
+    // One edit on a's copy, two on b's, through the state layer's write loop
+    // (no `bgr` command writes `bg-sync` yet).
+    let s = a.state();
+    let b = Machine::named("b");
+    block_on(s.sync_update(&Machine::Local, |d| sync_set(d, "x", 1))).unwrap();
+    block_on(s.sync_update(&b, |d| sync_set(d, "y", 2))).unwrap();
+    block_on(s.sync_update(&b, |d| sync_set(d, "z", 3))).unwrap();
+
+    let st = a.json(&["sync", "status"]);
+    let peer_of = |m: Value| st["peers"].as_object().unwrap().iter().find(|(_, v)| v["machine"] == m).map(|(k, _)| k.clone()).unwrap();
+    let (pa, pb) = (peer_of(Value::Null), peer_of(json!("b")));
+    assert_eq!(pa.len(), 16);
+    let c = &st["copies"];
+    for (i, me, ops, lacks) in [(0, &pa, json!({pa.as_str(): 1}), json!({pb.as_str(): 2})), (1, &pb, json!({pb.as_str(): 2}), json!({pa.as_str(): 1}))] {
+        let x = &c[i];
+        assert_eq!((x["state"].as_str(), x["error"].clone(), x["v"].as_u64(), x["lib"].as_str()), (Some("ok"), Value::Null, Some(1), Some("loro 1.21.4")), "{x:#}");
+        assert_eq!(x["peer"].as_str(), Some(me.as_str()));
+        assert_eq!((x["ops"].clone(), x["lacks"].clone()), (ops, lacks), "{x:#}");
+        let (bytes, b64) = (x["bytes"].as_u64().unwrap(), x["base64"].as_u64().unwrap());
+        assert!(bytes > 0 && b64 == bytes.div_ceil(3) * 4, "{x:#}");
+        assert_eq!(x["core"].as_str().map(str::len), Some(32));
+    }
+    assert_eq!((c[0]["version"].as_u64(), c[1]["version"].as_u64()), (Some(1), Some(2)));
+
+    let h = a.bgr(&["sync", "status", "--human"]);
+    let lines: Vec<&str> = h.lines().collect();
+    assert_eq!(lines.len(), 2, "{h}");
+    assert!(lines[0].starts_with("local (") && lines[0].contains(": ok, version 1, v1, loro 1.21.4") && lines[0].ends_with("1 op, lacks 2 ops of b"), "{h}");
+    assert!(lines[1].starts_with("b (") && lines[1].ends_with("2 ops, lacks 1 op of local"), "{h}");
+
+    // b's copy made unreadable: said so, still exit 0; a lacks nothing it
+    // can see now.
+    let d = block_on(s.client().doc_get(&b, "bg-sync")).unwrap();
+    let mut v = d.value.clone();
+    v["snap"] = json!("AAAA");
+    block_on(s.client().doc_set(&b, "bg-sync", &v, d.version)).unwrap();
+    let st = a.json(&["sync", "status"]);
+    let x = &st["copies"][1];
+    assert_eq!((x["state"].as_str(), x["ops"].clone(), x["lacks"].clone()), (Some("corrupt"), Value::Null, Value::Null), "{x:#}");
+    assert!(x["error"].as_str().is_some_and(|e| e.contains("can't be decoded")), "{x:#}");
+    assert_eq!(st["copies"][0]["lacks"], json!({}));
+    assert!(a.bgr(&["sync", "status", "-H"]).lines().nth(1).is_some_and(|l| l.contains(": corrupt") && l.contains("can't be decoded")));
+}

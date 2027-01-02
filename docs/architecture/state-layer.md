@@ -139,6 +139,7 @@ How it runs:
 | `engine.rs` | The cache and the write engine: `gate`, `read`, `update`, `set_at` |
 | `ops.rs` | The fixed list of operations, each a pure function from one document to an edit |
 | `doc.rs` | The document envelope, limits, read-only typed views |
+| `syncstore.rs` | `bg-sync`, the replicated canvas: its envelope, the core's peer id, load and save of a Loro snapshot, status |
 | `keys.rs` | `NodeRef`, `RegionKey`, `CardRef`, document names, `Cores` (core id ↔ machine) |
 | `rank.rs` | Which of a node's entries shows it; which hidden entries repair may drop |
 | `canvas.rs` | `Canvas`: regions in drawing order, one `NodeView` per node, projects |
@@ -159,6 +160,7 @@ All names start with `bg-`. Each is a JSON object with `"bg"` (its kind) and
 | `bg-mail-<terminal id>` | every core | One terminal's mailbox |
 | `bg-restore` | every core | Resume-fallback claims |
 | `bg-view` | local core | Camera, panels, current project, theme, source switches, `open` requests |
+| `bg-sync` | every core | The replicated canvas (a Loro snapshot); written by nothing yet but tests, read by `bgr sync status`. See [below](#the-replicated-canvas-bg-sync) |
 
 Node keys inside a region's `nodes`:
 
@@ -223,6 +225,38 @@ Every document change goes through `Inner::update(machine, name, f)`:
      gives up with `MayNotHaveBeenSaved` (exit 75 in `bgr`).
 
 This works only because every operation is safe to apply twice.
+
+### The replicated canvas (`bg-sync`)
+
+Item S2 of [the sync-engine plan](../plans/sync-engine.md); the model (S1),
+the relay (S3) and the switch of reads and writes to it (S4, S5) come later,
+so nothing reads it to draw the canvas yet. One document per core:
+
+```json
+{"bg": "sync", "v": 1, "lib": "loro 1.21.4", "peer": "<16 hex>", "snap": "<base64 Loro snapshot>"}
+```
+
+- `lib` must be exactly this client's (`syncstore::LIB`, equal to the pins
+  in `crates/state/Cargo.toml`); another is `Error::OtherLib`, never
+  decoded. A newer `v` is `ReadOnly` for writes and still decoded for reads.
+- Every client of a core edits with the same Loro peer id, derived from
+  that core's id (`syncstore::peer_of`: the two 64-bit halves XORed). A
+  write forwarded to `box` edits as `box`. The compare-and-swap is what
+  makes one id per core safe: a writer that loses the race throws its
+  bytes away, so no two operations share an id.
+- `Inner::update_sync` is `update` with load-apply-save in the middle: load
+  the snapshot into a fresh `LoroDoc` as the core's peer, run the caller's
+  `FnMut(&LoroDoc)`, and write a new snapshot only if the version vector
+  moved. An unknown outcome is decided by content: read again, run the
+  closure again; being idempotent, it changes nothing when its edit went
+  in. (The version vector can't decide it: another writer on the same core
+  may have used the same op ids, docs/design/sync.md §5.)
+- Bytes that don't decode, and a panic inside Loro while loading, editing
+  or saving (`catch_unwind`), are `Error::Corrupt`; the copy is dropped
+  and nothing is written. A write past 1 MiB is refused before it is sent.
+- Public calls: `State::sync_update`, `State::sync_doc` (read-only),
+  `State::sync_status` (`bgr sync status`). `battleground_state::loro` is
+  the pinned library for callers.
 
 Moving a node between regions has no transaction: `State::place` writes the
 target first with a `placed` stamp, then drops the source entry. A crash in
