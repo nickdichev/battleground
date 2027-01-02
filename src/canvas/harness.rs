@@ -752,8 +752,8 @@ impl<'a> Harness<'a> {
     /// `layout_write` it asks): each field where the canvas differs from
     /// the documents, in the order it writes them. `pos` is a move (see
     /// [`Self::move_target`]); then `min`, `min-workers`, `lock-workers`,
-    /// `font`, `grid` for a terminal; `size`, `pin` (a pinned card's
-    /// offset) and the others for a card.
+    /// `font`, `grid` for a terminal; for a card `min`, `size`, `font`, and
+    /// for a pinned one `pin` (its offset from the terminal) first of them.
     pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
         self.read(|v| {
             let i = Self::index(v, name);
@@ -1207,5 +1207,15 @@ impl Harness<'_> {
             }
             c.regions.iter_mut().find(|r| r.key == k).expect("the entry's region").nodes.push(node);
         });
+    }
+}
+
+impl Harness<'_> {
+    /// The pointer moved, no button down, to a world point of the canvas on
+    /// screen (with `Modifiers::command()`: hovering a link).
+    pub fn hover_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let p = self.on_screen(x, y);
+        self.cx.simulate_mouse_move(p, None, modifiers);
+        self.draw();
     }
 }

@@ -286,35 +286,6 @@ impl CanvasView {
                     self.fleet.makers.push(("deploy".into(), Arc::new(make)));
                 }
             }
-            Ok("desk") => {
-                // A fake agent-desk in-process, playing (an item filed every
-                // 20 s), reached over a websocket as the owner.
-                use battleground_source::fake::{FakeFleet, FakeState};
-                use battleground_source::fakedesk::{DeskActor, desk_items, play_desk};
-                let state = FakeState::desk(desk_items(), DeskActor::Person);
-                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
-                    play_desk(state, Duration::from_secs(20));
-                    let url = f.url();
-                    self.fleet.fake = Some(f);
-                    self.fleet.sources.push(Arc::new(source::Client::start_on("desk", source::Endpoint::Url { url, token: None, bearer: false }, "queue", None)));
-                }
-            }
-            Ok("ask") => {
-                // The roster fake with ask control on, three agents askable,
-                // quiet (no background runs): the scene plays the ask's run.
-                use battleground_source::fake::{Control, FakeFleet, FakeState, fleet_model};
-                let state = FakeState::new(fleet_model(now_secs() as u64, 20261225));
-                state.set_control(Control::Ask);
-                for a in battleground_source::fake::roster_agents() {
-                    state.set_askable(&a.name, matches!(a.name.as_str(), "o11y-triage" | "pr-review-risk" | "o11y-observer"));
-                }
-                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
-                    let url = f.url();
-                    self.fleet.fake = Some(f);
-                    let make = move || Arc::new(source::Client::start("portal", source::Endpoint::Url { url: url.clone(), token: None, bearer: false })) as Arc<dyn Source>;
-                    self.fleet.makers.push(("portal".into(), Arc::new(make)));
-                }
-            }
             Ok("fleetviz" | "widgets") => {
                 // The roster fake, in-process, playing; reached as a real
                 // source over a websocket (history request and all).

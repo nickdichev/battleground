@@ -163,6 +163,9 @@ pub enum Unsent {
     Layout { node: battleground_state::NodeRef, saved: bool, changes: Vec<battleground_state::LayoutChange> },
     /// A widget added (`add_widget`): its source, the canvas, where, and its filter.
     AddWidget { source: String, project: Option<battleground_state::RegionKey>, at: gpui::Point<f32>, filter: String },
+    /// A workspace's rect written (`write_region_rect`): moved or resized with its
+    /// members, or (`keep_members`) grown around them by `fit_region`. (x, y, w, h).
+    Region { key: battleground_state::RegionKey, keep_members: bool, rect: (f64, f64, f64, f64) },
 }
 
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {

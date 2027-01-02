@@ -1397,6 +1397,7 @@ mod tests {
 
     #[test]
     fn keys_and_colors_through_libghostty() {
+        let _scheme = crate::theme::switching_lock();
         let mut s = offline();
         for c in "echo $((6*7))".chars() {
             let k = match c {
@@ -1422,8 +1423,8 @@ mod tests {
         assert_eq!(color, crate::theme::c(t.ansi[1]));
         assert_eq!(frame.background, crate::theme::c(t.background));
 
-        // A new scheme recolors it (the one test that changes the scheme:
-        // it is global, and tests run at once).
+        // A new scheme recolors it (the scheme is global: this test and
+        // `the_themes_scene` hold `theme::switching_lock` for their whole body).
         let mut s = TerminalSession::offline(40, 5, 8., 17.).unwrap();
         s.feed(b"\x1b[34mBLUE\x1b[0m plain");
         let before = s.frame();

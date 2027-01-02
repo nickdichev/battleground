@@ -385,7 +385,8 @@ fn the_widgets_scene(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_prefs_scene(cx: &mut TestAppContext) {
     use battleground_config::settings::find;
-    // A reload refreshes the colour scheme: this thread's only.
+    // A reload refreshes the colour scheme, which is the process's: no other scheme test runs meanwhile.
+    let _scheme = crate::theme::switching_lock();
     crate::theme::pin_default_for_test();
     let file = "managed-by dir=\"~/src/nix-config\"\nterminal focus-new=#false\n";
     crate::settings::write_file_for_test(file);
