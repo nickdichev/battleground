@@ -1,0 +1,48 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr --help
+exit: 0
+stdout:
+Control Battleground terminals, regions, cards and mail
+
+Usage: bgr [OPTIONS] <COMMAND>
+
+Commands:
+  spawn       Start a terminal (an agent, by default the config's `agent`, `claude`). Prints {"id": "t7"}
+  browse      Open a web page in a terminal-browser node (a URL, or a port on this host). Drive it with `terminal-browser action ...`. Prints {"id": "t7"}
+  list        List terminals as JSON
+  read        Print a terminal's screen as plain text, or a source node's text view (`portal:agent/o11y-triage`, `portal:run/<id>`, `desk:item/<id>`)
+  send        Send a message to a node: a terminal gets mail (`bgr mail send`), a source's agent gets a job (its `enqueue_job` action), an item sent back to its agent gets that agent's reply
+  open        Show a source node in the app on this computer: a run opens its run node (trace, meters, Step in), an agent's card or an item's is flown to. A deploy node is shown too
+  action      Run an action on a source node (`run_now`, `enqueue_job`, `step_in`; an item's `answer --arg form=…`, `reply`, `withdraw`). Prints the reply; exit 1 when refused, 75 when no reply came
+  source      Sources: programs that own nodes (config `source` entries)
+  type        Type text into a terminal (raw terminal input). Types also into a blocked terminal (answering its dialog), and says so
+  set         Change a terminal's name, role or tags
+  region      Regions on the canvas
+  card        Cards on the canvas
+  mail        Messages between terminals
+  sync        The replicated canvas document (`bg-sync`) on each machine
+  kill        End a terminal and forget it
+  status      Report this terminal's state (for hooks and scripts)
+  need-user   I need the user, even while my workers run or I keep working. Counted at once; ends when my next turn begins
+  waiting     My turn ends, but I'm not done: I wait on something (run it as the last thing in a turn). Ends when my next turn begins, or after --for
+  offer       Offer the user files from this machine (a build, a log, a report): they show on my terminal in the app, and a click there saves them to the user's Downloads. Nothing is sent until that click. A new offer replaces the last one
+  on-restart  The command a lost terminal can be resumed with (on a click in the app, when hc can't resume it by itself). No command: forget it
+  config      The config file (~/.config/battleground/config.kdl)
+  hook        Handle an agent hook: reads the hook's JSON on stdin and reports the state. Never fails, so it can't break the agent
+  wait        Wait until a terminal is blocked or done, or a turn of it that ran while waiting ends (prints its info), until a source's run finishes / agent has no live run, or until an item is decided or changes state (sent back: reply to it)
+  seen        Mark a terminal as seen (a counted done becomes idle)
+  whoami      Print this terminal's info as JSON, with where the canvas shows it: `region` (null: in none) and `project` (null: the Inbox), read from every machine's regions
+  guide       How agents work with Battleground: workers, waiting, mail
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+  -V, --version      Print version
+
+Agents: `bgr guide` says how to work with Battleground.
+
+Exit codes: 0 ok, 1 failed (or a wait timed out), 2 usage, 3 `bgr wait` on a source run the source removed (it took no job), 75 a write whose outcome is unknown (run it again).
+stderr:

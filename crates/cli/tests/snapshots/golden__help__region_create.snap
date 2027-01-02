@@ -1,0 +1,21 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr region create --help
+exit: 0
+stdout:
+Make a region. Prints {"id": ..., "name": ..., "project": ...}
+
+Usage: bgr region create [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --color <COLOR>      #rrggbb
+      --host <HOST>        The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --rect <RECT>        X,Y,W,H on the canvas [default: 0,0,1400,900]
+      --meta <META>        KEY=VALUE (repeatable)
+      --project <PROJECT>  The project it belongs to: a project's name or id (on any machine), "self" (yours), or "inbox" (none). Default inside a terminal: yours; outside one: the Inbox
+  -h, --help               Print help
+stderr:

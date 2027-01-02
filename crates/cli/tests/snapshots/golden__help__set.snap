@@ -1,0 +1,22 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr set --help
+exit: 0
+stdout:
+Change a terminal's name, role or tags
+
+Usage: bgr set [OPTIONS] [TARGET]
+
+Arguments:
+  [TARGET]  Terminal: id, name, or "self" (default) [default: self]
+
+Options:
+      --host <HOST>     The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --name <NAME>     New name; the same rules as `spawn --name`
+      --role <ROLE>     
+      --no-role         
+      --tag <TAGS>      Add a tag (repeatable)
+      --untag <UNTAGS>  Remove a tag (repeatable)
+  -h, --help            Print help
+stderr:

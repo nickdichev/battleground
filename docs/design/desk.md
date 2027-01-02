@@ -116,9 +116,10 @@ bgr action desk:item/01JD8M3Q7Z answer --arg form=choose_option --arg option="Ke
 bgr wait desk:item/01JD8N0K2A --timeout 600     # answer it in the app meanwhile
 ```
 
-The screenshot scene (a fake desk in-process, the owner): `BG_SHOT_SCENE=desk`
-with the isolated-core environment of `sources.md`; shots: overview, cards,
-an answer held, answered, ⌘J to the next, the own-words ask line.
+The `desk` screenshot scene (a fake desk in-process, the owner) is now a
+headless test (`src/canvas/tests/sources.rs`, `the_desk_scene`): the cards, ⌘J to
+the urgent one, an answer held and sent after 5 s, Undo, the own-words ask line
+(docs/testing.md, "The scenes").
 
 Against a local agent-desk (`mix phx.server`): only as an agent, since its
 dev login covers the pages, not the Desk socket, which takes a token or

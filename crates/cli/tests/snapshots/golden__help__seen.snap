@@ -1,0 +1,17 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr seen --help
+exit: 0
+stdout:
+Mark a terminal as seen (a counted done becomes idle)
+
+Usage: bgr seen [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>  
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

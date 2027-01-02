@@ -1,0 +1,84 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr spawn --name sh -- /bin/sh -i
+exit: 0
+stdout:
+{
+  "id": "t1"
+}
+
+$ bgr spawn --name sender -- cat
+exit: 0
+stdout:
+{
+  "id": "t2"
+}
+
+## at the shell's prompt: nothing is typed, and the sender is told
+
+(in terminal t2) $ bgr mail send sh first
+exit: 0
+stdout:
+[
+  {
+    "address": "sh",
+    "delivery": "inbox",
+    "from": "t2",
+    "from_name": "sender",
+    "id": 1,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t1"
+  }
+]
+stderr:
+bgr: t1 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+## a claude-code that hc says is idle: the fixed line, without the sender's name
+
+(in terminal t2) $ bgr mail send sh second
+exit: 0
+stdout:
+[
+  {
+    "address": "sh",
+    "delivery": "inbox",
+    "from": "t2",
+    "from_name": "sender",
+    "id": 2,
+    "inbox_only": false,
+    "nudged": true,
+    "to": "t1"
+  }
+]
+
+## never typed in whole (--via inject is not done for a shell's claude)
+
+(in terminal t2) $ bgr mail send sh third --via inject
+exit: 0
+stdout:
+[
+  {
+    "address": "sh",
+    "delivery": "inbox",
+    "from": "t2",
+    "from_name": "sender",
+    "id": 3,
+    "inbox_only": true,
+    "nudged": false,
+    "to": "t1"
+  }
+]
+stderr:
+bgr: t1 has neither hooks nor a nudge: nothing will tell it of this mail, which waits until it runs `bgr mail read`
+
+$ bgr mail read --on sh
+exit: 0
+stdout:
+--- message 1 from sender (to sh)
+  first
+--- message 2 from sender (to sh)
+  second
+--- message 3 from sender (to sh)
+  third

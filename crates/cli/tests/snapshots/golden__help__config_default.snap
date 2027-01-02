@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr config default --help
+exit: 0
+stdout:
+Print a commented config with every setting at its default
+
+Usage: bgr config default [OPTIONS]
+
+Options:
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

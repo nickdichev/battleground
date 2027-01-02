@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr on-restart --help
+exit: 0
+stdout:
+The command a lost terminal can be resumed with (on a click in the app, when hc can't resume it by itself). No command: forget it
+
+Usage: bgr on-restart [OPTIONS] [ARGV]...
+
+Arguments:
+  [ARGV]...  
+
+Options:
+      --cwd <CWD>    
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --on <ON>      Terminal (default: self) [default: self]
+  -h, --help         Print help
+stderr:

@@ -1,0 +1,20 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr card add --help
+exit: 0
+stdout:
+Drop a card. Prints {"id": N}
+
+Usage: bgr card add [OPTIONS] <TEXT>
+
+Arguments:
+  <TEXT>  
+
+Options:
+  -c, --color <COLOR>  red (blocked), yellow (note), green (done), blue (todo) [default: yellow]
+      --host <HOST>    The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+      --on <ON>        Pin to this terminal's node (default: the calling terminal, if any)
+      --free           Free-floating, not pinned to any node
+  -h, --help           Print help
+stderr:
