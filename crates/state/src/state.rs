@@ -12,8 +12,8 @@ use serde_json::{Map, Value, json};
 
 use crate::attention::{self, Attention, Facts, Shown, Until, World};
 use crate::canvas::{self, Canvas, CardView, RegionView, Snapshot};
-use crate::doc::{self, Kind, Rect};
-use crate::engine::{Cached, Inner, Shared, now_ms, within};
+use crate::doc::{self, Kind};
+use crate::engine::{Inner, Shared, now_ms, within};
 use crate::keys::{self, CardRef, Cores, NodeRef, RegionKey};
 use crate::labels::{self, Decl, Declaration, Hook, Restore};
 use crate::ops::{self, CardChange, Created, RegionChange};
@@ -691,46 +691,52 @@ impl State {
 
     // ----- the canvas -----
 
-    /// One entry per node, from the documents read (from this core's
-    /// `bg-sync` when it holds what the region documents read hold: the
-    /// same canvas).
+    /// One entry per node, from this core's `bg-sync` (with the import of
+    /// the old documents still to be imported applied in memory,
+    /// `import.rs`); from the old documents only when that copy
+    /// wasn't read or doesn't load.
     pub fn canvas(&self) -> Canvas {
         self.inner.canvas()
     }
 
-    /// Test hook (S4's read switch): the canvas built from the region
-    /// documents read, and the one built from this core's `bg-sync` when
-    /// [`State::canvas`] reads it from there.
-    #[doc(hidden)]
-    pub fn canvas_both(&self) -> (Canvas, Option<Canvas>) {
-        self.inner.canvas_both()
+    /// Read what the canvas is built from (`once` clients, before a move
+    /// or a listing): this core's `bg-sync`, every usable machine's cards,
+    /// and each usable machine's old region documents while they are still
+    /// to be imported (their index, always, to know). Reads only.
+    pub async fn load_all(&self) {
+        let _ = self.load_all_checked().await;
     }
 
-    /// Read every machine's regions and cards (`once` clients, before a
-    /// move or a listing).
-    pub async fn load_all(&self) {
+    /// [`Self::load_all`], failing as a read of this core fails (the same
+    /// error as any unreadable core): a canvas is never built from the
+    /// frozen old documents because `bg-sync` could not be read.
+    pub async fn load_all_checked(&self) -> Result<(), Error> {
+        self.inner.read(&Machine::Local, syncstore::NAME).await?;
         let machines = self.inner.usable_machines();
         for m in machines {
-            let _ = self.inner.load_regions(&m).await;
             let _ = self.inner.read(&m, keys::CARDS).await;
+            let Ok(ix) = self.inner.read(&m, keys::INDEX).await else { continue };
+            if crate::import::wanted(&self.inner, &m, &ix.value) {
+                let _ = self.inner.load_regions(&m).await;
+            }
         }
-        // The canvas is read from it when it holds what those hold.
-        let _ = self.inner.read(&Machine::Local, syncstore::NAME).await;
+        Ok(())
     }
 
-    /// The regions saved on `on` (home included), as the canvas shows them.
+    /// The regions `bgr` lists for `on`: every project and workspace (each
+    /// is in every machine's copy) and `on`'s Inbox, when the canvas shows
+    /// one, as the canvas shows them.
     pub async fn regions(&self, on: &Machine) -> Result<Vec<RegionView>, Error> {
-        self.inner.gate(on, keys::INDEX)?;
-        if self.inner.watch {
-            self.inner.load_regions(on).await?;
-        } else {
-            self.load_all().await;
-            self.inner.load_regions(on).await?;
+        if !self.inner.watch {
+            self.load_all_checked().await?;
         }
-        Ok(self.canvas().regions.into_iter().filter(|r| &r.key.machine == on).collect())
+        Ok(self.canvas().regions.into_iter().filter(|r| !r.home || &r.key.machine == on).collect())
     }
 
-    /// A region on `on` by id or name.
+    /// A region by id or name: a project or workspace, or `on`'s Inbox
+    /// (`home`). Names can't be kept unique across copies edited apart: a
+    /// name that several have is [`Error::Ambiguous`] (their ids, oldest
+    /// first), the same on every machine.
     pub async fn find_region(&self, on: &Machine, name_or_id: &str) -> Result<RegionKey, Error> {
         let all = self.regions(on).await?;
         if let Some(r) = all.iter().find(|r| r.key.id == name_or_id) {
@@ -744,7 +750,11 @@ impl State {
         }
     }
 
-    pub async fn create_region(&self, on: &Machine, new: NewRegion) -> Result<RegionKey, Error> {
+    /// Make a project (`new.meta` has `kind = project`) or a workspace, in
+    /// this core's copy of `bg-sync` (every copy has it once relayed; `on`
+    /// is not where it is written and is kept for callers). A name another
+    /// project or workspace has: [`Error::NameTaken`].
+    pub async fn create_region(&self, _on: &Machine, new: NewRegion) -> Result<RegionKey, Error> {
         if new.name.is_empty() {
             return Err(Error::Invalid("a region needs a name".into()));
         }
@@ -753,40 +763,17 @@ impl State {
         {
             return Err(Error::Invalid(format!("not a #rrggbb color: {c:?}")));
         }
-        let existing = self.regions(on).await?;
-        let token = new.token.clone().unwrap_or_else(keys::new_token);
-        let (x, y, w, h) = new.rect;
-        let rect = Rect { x: doc::clamp_pos(x), y: doc::clamp_pos(y), w: w.clamp(1.0, doc::MAX_SIZE), h: h.clamp(1.0, doc::MAX_SIZE) };
-        let mut body = Map::new();
-        body.insert("name".into(), new.name.clone().into());
-        if let Some(c) = &new.color {
-            body.insert("color".into(), c.clone().into());
-        }
-        body.insert("rect".into(), rect.to_value());
-        body.insert("meta".into(), serde_json::to_value(&new.meta).unwrap_or(json!({})));
-        let mut created = json!({"ms": now_ms()});
-        if let Some(by) = &new.by {
-            created["by"] = by.clone().into();
-        }
-        body.insert("created".into(), created);
         let mut id = new.id.clone().unwrap_or_else(keys::new_region_id);
         if !keys::valid_region_id(&id) || id == keys::HOME {
             return Err(Error::Invalid(format!("not a region id: {id:?}")));
         }
-        // A retry of our own create may find its region already there.
-        if existing.iter().any(|r| r.name == new.name && !r.home && r.key.id != id) {
-            return Err(Error::NameTaken);
-        }
+        let token = new.token.clone().unwrap_or_else(keys::new_token);
+        let core = self.inner.local_core();
+        let ms = now_ms();
         for _ in 0..8 {
-            let name = keys::region_doc(&id);
-            let got = self.inner.update(on, &name, |c| Ok(ops::region_create(c, &body, &token))).await?;
+            let got = self.inner.write_canvas(|d| crate::syncmodel::create_region(d, &id, &token, &new, &core, ms)).await?;
             match got {
-                Created::Ours => {
-                    let ms = now_ms();
-                    let dead = self.inner.dead_regions(on);
-                    self.inner.update(on, keys::INDEX, |c| Ok(ops::index_add(c, &id, ms, &dead))).await?;
-                    return Ok(RegionKey::new(on.clone(), id));
-                }
+                Created::Ours => return Ok(RegionKey::new(Machine::Local, id)),
                 Created::Taken if new.id.is_some() => return Err(Error::NotFound { what: format!("region id {id} (taken)") }),
                 Created::Taken => id = keys::new_region_id(),
             }
@@ -794,130 +781,45 @@ impl State {
         Err(Error::Busy)
     }
 
+    /// Change a project's or a workspace's own fields, in this core's copy
+    /// ([`crate::syncmodel::update_region`]). The Inbox has none.
     pub async fn update_region(&self, r: &RegionKey, c: RegionChange) -> Result<(), Error> {
-        if let RegionChange::Name(n) = &c {
-            let all = self.regions(&r.machine).await?;
-            if all.iter().any(|g| &g.key != r && !g.home && &g.name == n) {
-                return Err(Error::NameTaken);
-            }
+        if r.is_home() {
+            return Err(Error::Invalid("the Inbox (home) has no name, frame, color or meta".into()));
         }
-        self.inner.update(&r.machine, &r.doc(), |cur| ops::region_set(cur, r.is_home(), &c)).await
+        self.inner.write_canvas(|d| crate::syncmodel::update_region(d, &r.id, &c)).await
     }
 
-    /// Delete a region (never `home`): every node it shows goes into its
-    /// core's `home` at its absolute position, then the region is `null`ed
-    /// at the version read, then unlisted.
+    /// Delete a project or a workspace (never `home`): one write, its
+    /// `deleted`. Every node in it then shows in its Inbox at the same spot.
     pub async fn delete_region(&self, r: &RegionKey) -> Result<(), Error> {
         if r.is_home() {
             return Err(Error::Invalid("home can't be deleted".into()));
         }
-        let home = RegionKey::home(r.machine.clone());
-        self.inner.precheck(&r.machine, &r.doc()).await?;
-        self.inner.precheck(&home.machine, &home.doc()).await?;
-        if !self.inner.watch {
-            self.load_all().await;
-        }
-        let now = now_ms();
-        let started = Instant::now();
-        loop {
-            // 1. One write to home, for the nodes R shows now.
-            let cur = self.inner.read(&r.machine, &r.doc()).await?;
-            if cur.value.is_null() {
-                break;
-            }
-            Inner::check_envelope(Kind::Region, &r.doc(), &cur.value)?;
-            let entries = self.inner.home_entries(r, &cur, now);
-            if !entries.is_empty() {
-                self.inner.update(&home.machine, &home.doc(), |c| Ok(ops::home_put_many(c, &entries))).await?;
-            }
-            // 2. null at the version read.
-            if self.inner.set_at(&r.machine, &r.doc(), &Value::Null, cur.version).await? {
-                break;
-            }
-            if started.elapsed() > self.inner.o.conflict_budget {
-                return Err(Error::Busy);
-            }
-        }
-        // 3.
-        let id = r.id.clone();
-        let dead = self.inner.dead_regions(&r.machine);
-        self.inner.update(&r.machine, keys::INDEX, |c| Ok(ops::index_remove(c, &id, &dead))).await
+        let ms = now_ms();
+        self.inner.write_canvas(|d| crate::syncmodel::delete_region(d, &r.id, ms)).await
     }
 
-    /// Move a node into a region, at an absolute point (`None`: automatic
-    /// placement inside it). Writes the target, then removes the source.
+    /// Move a node into a project or workspace, or the Inbox (`home`: its
+    /// own machine's, whichever `home` is named), at an absolute point
+    /// (`None`: automatic placement inside it). One write of its placement,
+    /// stamped past the one shown.
     pub async fn place(&self, n: &NodeRef, into: &RegionKey, at: Option<(f64, f64)>) -> Result<(), Error> {
         if !self.inner.watch {
-            self.load_all().await;
+            self.load_all_checked().await?;
         }
-        let key = n.key();
-        let canvas = self.canvas();
-        let shown = canvas.node(n).filter(|v| v.region.is_some()).cloned();
-        let source = shown.as_ref().and_then(|v| {
-            let r = v.region.clone()?;
-            let raw = self.inner.cached(&r.machine, &r.doc())?.value.get("nodes")?.get(&key).cloned();
-            Some((r, v.placed, raw))
-        });
-        let s = source.as_ref().map_or(0, |x| x.1);
-        let stamp = now_ms().max(s + 1).min(doc::MAX_STAMP);
-        // Both documents are checked before the first write, except an
-        // unreachable source when the target is near.
-        self.inner.precheck(&into.machine, &into.doc()).await?;
-        let (local, t_core) = {
-            let st = self.inner.lock();
-            (st.cores.local.clone(), st.cores.core_of(&into.machine).map(String::from))
-        };
-        let t_near = t_core.as_deref().is_some_and(|c| c == local || Some(c) == n.core());
-        if let Some((sr, ..)) = source.as_ref().filter(|(sr, ..)| sr != into) {
-            match self.inner.precheck(&sr.machine, &sr.doc()).await {
-                Ok(()) => {}
-                // A too-old machine is unreachable too, for a drag out.
-                Err(Error::DidNotHappen { .. } | Error::Client(hc::Error::MachineTooOld { .. })) if t_near => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let rect = self.inner.rect_of(into);
-        let mut entry = source.as_ref().and_then(|s| s.2.as_ref()).and_then(Value::as_object).cloned().unwrap_or_default();
-        entry.remove("placed");
-        match at {
-            Some((x, y)) => {
-                entry.insert("x".into(), doc::clamp_pos(x - rect.x).into());
-                entry.insert("y".into(), doc::clamp_pos(y - rect.y).into());
-            }
-            None => {
-                entry.remove("x");
-                entry.remove("y");
-            }
-        }
-        if let Some(l) = self.inner.label_for(n) {
-            entry.insert("label".into(), l.into());
-        }
-        if n.is_known() {
-            self.inner.update(&into.machine, &into.doc(), |c| ops::node_put(c, into.is_home(), &key, &entry, stamp)).await?;
-        } else {
-            let mut e = entry.clone();
-            e.remove("label");
-            self.inner.update(&into.machine, &into.doc(), |c| ops::node_put(c, into.is_home(), &key, &e, stamp)).await?;
-        }
-        if let Some((sr, s, _)) = source.filter(|(sr, ..)| sr != into) {
-            let r = if n.is_known() {
-                self.inner.update(&sr.machine, &sr.doc(), |c| Ok(ops::node_drop(c, &key, s))).await
-            } else {
-                self.inner.update(&sr.machine, &sr.doc(), |c| Ok(ops::node_remove(c, &key))).await
-            };
-            // Stays pending: repair finishes it.
-            if let Err(Error::Halted) = r {
-                return Err(Error::Halted);
-            }
-        }
-        Ok(())
+        let shown = self.canvas().node(n).map_or(0, |v| v.placed);
+        let stamp = now_ms().max(shown.saturating_add(1)).min(doc::MAX_STAMP);
+        let label = self.inner.label_for(n);
+        let into = (!into.is_home()).then_some(into.id.as_str());
+        self.inner.write_canvas(|d| crate::syncmodel::place(d, n, into, at, label.as_deref(), stamp)).await
     }
 
-    /// Remove a node's entry from one region (`bgr region`, for members it
-    /// can't reach): it shows wherever its other entries say, else unplaced.
+    /// Take a node's placement out when it is shown in `from` (`bgr region
+    /// remove`): it shows unplaced.
     pub async fn remove_entry(&self, n: &NodeRef, from: &RegionKey) -> Result<(), Error> {
-        let key = n.key();
-        self.inner.update(&from.machine, &from.doc(), |c| Ok(ops::node_remove(c, &key))).await
+        let from = (!from.is_home()).then_some(from.id.as_str());
+        self.inner.write_canvas(|d| crate::syncmodel::unplace_from(d, n, from)).await
     }
 
     /// Queue a layout change; written once quiet ([`Options::debounce`]),
@@ -1495,14 +1397,6 @@ impl State {
 }
 
 impl Inner {
-    /// Listed regions whose document was read as `null` (deleted): dropped
-    /// by the next index write.
-    pub(crate) fn dead_regions(&self, m: &Machine) -> Vec<String> {
-        let st = self.lock();
-        let ix = st.docs.get(&(m.clone(), keys::INDEX.to_string())).map(|c| doc::index_entries(&c.value)).unwrap_or_default();
-        ix.into_iter().map(|(id, _)| id).filter(|id| st.docs.get(&(m.clone(), keys::region_doc(id))).is_some_and(|c| c.value.is_null() && c.version > 0)).collect()
-    }
-
     /// A terminal call, inside the call timeout.
     pub(crate) async fn term<T>(&self, t: &Addr, f: impl std::future::Future<Output = Result<T, hc::Error>>) -> Result<T, Error> {
         match within(self.o.call_timeout, f).await {
@@ -1530,41 +1424,54 @@ impl Inner {
                 let _ = self.read(m, &keys::region_doc(&id)).await;
             }
         }
+        // What an earlier import of this core brought in and the index no
+        // longer lists: read itself, because a delete is seen in the
+        // document (`null`), never in the listing's absence.
+        let listed: std::collections::BTreeSet<String> = doc::index_entries(&ix.value).into_iter().map(|(id, _)| id).collect();
+        let model = crate::import::sync_model(self);
+        let core = self.lock().cores.core_of(m).map(str::to_string);
+        let recorded: Vec<String> = match (model, core) {
+            (Some(model), Some(core)) => model.imported.get(&core).map(|p| p.docs.keys().cloned().collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for name in recorded {
+            if name.strip_prefix("bg-r-").is_some_and(|id| id != keys::HOME && !listed.contains(id)) {
+                let _ = self.read(m, &name).await;
+            }
+        }
         Ok(())
     }
 
-    /// The canvas from what was read: from this core's `bg-sync` when it
-    /// holds what the region documents read hold ([`crate::import`]), else
-    /// from those documents.
+    /// The canvas from what was read: from this core's `bg-sync`
+    /// ([`crate::import::sync_model`]), else (it wasn't read, or doesn't
+    /// load) from the old documents.
     pub(crate) fn canvas(&self) -> Canvas {
         let model = crate::import::sync_model(self);
         let st = self.lock();
         let old = crate::import::old(&st);
         let snap = Snapshot { cores: st.cores.clone(), regions: old.srcs.iter().collect(), terminals: st.terminals.values().collect(), cards: old.cards };
-        if let Some(m) = &model
-            && let Some(only) = crate::import::fresh(m, &snap, &old.docs)
-        {
-            return crate::syncmodel::view(m, &snap, Some(&only));
+        match &model {
+            Some(m) => crate::syncmodel::canvas(m, &snap),
+            None => canvas::build(&snap),
         }
-        canvas::build(&snap)
     }
 
-    /// The canvas from the region documents, and from this core's
-    /// `bg-sync` when [`Self::canvas`] would read it from there.
-    pub(crate) fn canvas_both(&self) -> (Canvas, Option<Canvas>) {
-        let model = crate::import::sync_model(self);
-        let st = self.lock();
-        let old = crate::import::old(&st);
-        let snap = Snapshot { cores: st.cores.clone(), regions: old.srcs.iter().collect(), terminals: st.terminals.values().collect(), cards: old.cards };
-        let new = model.as_deref().and_then(|m| Some(crate::syncmodel::view(m, &snap, Some(&crate::import::fresh(m, &snap, &old.docs)?))));
-        (canvas::build(&snap), new)
-    }
-
-    pub(crate) fn rect_of(&self, r: &RegionKey) -> Rect {
-        if r.is_home() {
-            return Rect::HOME;
+    /// A canvas write: on this core's copy of `bg-sync`, with the import
+    /// of the old documents still to be imported carried in first, in the
+    /// same save ([`crate::import::Carry`]), so what the write acts on is
+    /// there. `f` may run more than once ([`Self::update_sync`]).
+    pub(crate) async fn write_canvas<R>(&self, mut f: impl FnMut(&loro::LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+        // A `once` client's copy may be as old as its first read: an
+        // operation that finds nothing to do on it would write nothing.
+        if !self.watch {
+            self.read(&Machine::Local, syncstore::NAME).await?;
         }
-        self.cached(&r.machine, &r.doc()).and_then(|c| c.value.get("rect").and_then(Rect::parse)).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1000.0, h: 640.0 })
+        let carry = crate::import::Carry::of(&self.lock());
+        self.update_sync(&Machine::Local, |d| {
+            carry.apply(d)?;
+            f(d)
+        })
+        .await
     }
 
     /// A node entry's `label`: `bg.name` or the program, then the machine.
@@ -1587,33 +1494,6 @@ impl Inner {
         };
         let l = format!("{what} · {}", clean(&self.host_name(&m)));
         Some(l.chars().take(doc::MAX_LABEL).collect())
-    }
-
-    /// A delete's step 1: each node `r` shows, at its absolute position,
-    /// with a fresh stamp; unknown kinds whole.
-    pub(crate) fn home_entries(&self, r: &RegionKey, cur: &Cached, now: u64) -> Vec<(String, Map<String, Value>)> {
-        let canvas = self.canvas();
-        let rect = cur.value.get("rect").and_then(Rect::parse).unwrap_or(Rect::HOME);
-        let shown: BTreeSet<String> = canvas.region(r).map(|v| v.nodes.iter().map(|n| n.r.key()).collect()).unwrap_or_default();
-        let mut out = Vec::new();
-        for (key, raw) in cur.value.get("nodes").and_then(Value::as_object).into_iter().flatten() {
-            let Some(e) = raw.as_object() else { continue };
-            let node = NodeRef::parse(key);
-            if node.is_known() && !shown.contains(key) {
-                continue;
-            }
-            let mut e = e.clone();
-            if let (Some(x), Some(y)) = (e.get("x").and_then(Value::as_f64), e.get("y").and_then(Value::as_f64)) {
-                e.insert("x".into(), doc::clamp_pos(rect.x + x).into());
-                e.insert("y".into(), doc::clamp_pos(rect.y + y).into());
-            }
-            if node.is_known() {
-                let s = e.get("placed").and_then(Value::as_u64).unwrap_or(0);
-                e.insert("placed".into(), now.max(s + 1).min(doc::MAX_STAMP).into());
-            }
-            out.push((key.clone(), e));
-        }
-        out
     }
 
     /// The world attention is computed over.
@@ -1651,73 +1531,10 @@ impl Inner {
     }
 
     async fn write_layout(&self, n: &NodeRef, changes: &[LayoutChange]) -> Result<(), Error> {
-        let canvas = self.canvas();
-        let shown = canvas.node(n).and_then(|v| v.region.clone());
-        let (region, unplaced) = match shown {
-            Some(r) => (r, false),
-            None => {
-                // A source's node has no machine: this computer's home.
-                let m = match n {
-                    NodeRef::Source { .. } => Machine::Local,
-                    _ => n.core().and_then(|c| self.lock().cores.machine_of(c)).ok_or(Error::NotFound { what: format!("the machine of {n}") })?,
-                };
-                (RegionKey::home(m), true)
-            }
-        };
-        let rect = self.rect_of(&region);
-        let mut set = Map::new();
-        for c in changes {
-            match c {
-                LayoutChange::Pos { x, y } => {
-                    set.insert("x".into(), doc::clamp_pos(x - rect.x).into());
-                    set.insert("y".into(), doc::clamp_pos(y - rect.y).into());
-                }
-                LayoutChange::Size { cols, rows } => {
-                    set.insert("cols".into(), (*cols).clamp(2, 1000).into());
-                    set.insert("rows".into(), (*rows).clamp(2, 500).into());
-                }
-                LayoutChange::Min(b) => {
-                    set.insert("min".into(), (*b).into());
-                }
-                LayoutChange::MinWorkers(b) => {
-                    set.insert("min_workers".into(), (*b).into());
-                }
-                LayoutChange::LockWorkers(b) => {
-                    set.insert("lock_workers".into(), (*b).into());
-                }
-                LayoutChange::Font(f) => {
-                    set.insert("font".into(), f.map(|f| f.clamp(4.0, 72.0)).map(Value::from).unwrap_or(Value::Null));
-                }
-                LayoutChange::Extent { w, h } => {
-                    let dim = |v: f64| if v.is_finite() { v.round().clamp(1.0, doc::MAX_SIZE) } else { 1.0 };
-                    set.insert("w".into(), dim(*w).into());
-                    set.insert("h".into(), dim(*h).into());
-                }
-                LayoutChange::Filter(f) => {
-                    let f: Option<String> = f.as_deref().map(str::trim).filter(|f| !f.is_empty()).map(|f| f.chars().take(doc::MAX_FILTER).collect());
-                    set.insert("filter".into(), f.map(Value::from).unwrap_or(Value::Null));
-                }
-                // Written below, all in one edit.
-                LayoutChange::ItemAt { .. } | LayoutChange::ItemsCleared => {}
-            }
-        }
-        let key = n.key();
-        if unplaced {
-            if let Some(l) = self.label_for(n) {
-                set.insert("label".into(), l.into());
-            }
-            self.update(&region.machine, &region.doc(), |c| ops::node_put_if_absent(c, true, &key, &set)).await?;
-        }
-        let items: Vec<LayoutChange> = changes.iter().filter(|c| c.is_item()).cloned().collect();
-        if !set.is_empty() || items.is_empty() {
-            self.update(&region.machine, &region.doc(), |c| Ok(ops::node_layout(c, &key, &set))).await?;
-        }
-        if !items.is_empty() {
-            // The time is read once, here: a retry after a conflict runs the edit again with the same one.
-            let ms = crate::engine::now_ms();
-            self.update(&region.machine, &region.doc(), |c| Ok(ops::node_items(c, &key, &items, ms))).await?;
-        }
-        Ok(())
+        let label = self.label_for(n);
+        // The time is read once, here: a retry runs the edit again with the same one.
+        let ms = crate::engine::now_ms();
+        self.write_canvas(|d| crate::syncmodel::set_layout(d, n, changes, label.as_deref(), ms)).await
     }
 }
 

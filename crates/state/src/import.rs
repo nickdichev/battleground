@@ -1,64 +1,79 @@
-//! The import and the read switch (`docs/plans/sync-engine.md`, item S4).
+//! The import of the old region documents into `bg-sync`
+//! (`docs/plans/sync-engine.md`, items S4 and S5).
 //!
-//! **The import** writes today's region documents, as this client read
-//! them, into the canvas document (`bg-sync`, [`crate::syncmodel`]): each
+//! **The import** writes today's region documents, as a client read them,
+//! into the canvas document (`bg-sync`, [`crate::syncmodel`]): each
 //! project and workspace with its fields, and each node once, where
 //! today's canvas shows it ([`crate::rank`] picks among its entries, with
 //! the importing core as "here"), with its layout fields, label and pins.
-//! It is [`apply`], pure and safe to apply twice. Until S5 every write
-//! still goes to the old documents, so the import is kept up: only the
-//! app runs it (like the relay: [`crate::Options::relay`]), into its own
-//! core's copy, at the start of each relay round, whenever what it read of
-//! the old documents isn't what that copy says it imported; the relay
-//! then carries it to every machine. A machine not read yet (offline when
-//! the app started) is imported once it is read.
+//! It is [`apply`], pure and safe to apply twice.
+//!
+//! **Only what the copy doesn't have yet.** Since S5 every write goes to
+//! `bg-sync`, so the copy may already be newer than the old documents: a
+//! project or workspace already in it is left as it is; a node's
+//! placement is written only on its core's first import (no record yet),
+//! and only when the copy has none or an older one (its `at` below the
+//! entry's `placed`); layout fields, labels and pins only where the copy
+//! has none. Nothing the copy holds is taken out, with one exception: a
+//! project or workspace that an earlier import of its core brought in, and
+//! whose own document now reads as deleted (`null`, version above 0, read
+//! from its reachable core), is marked deleted. A listing never deletes: a
+//! stale or unreadable index leaves every region as it is (AGENTS.md: only
+//! a read of the document itself proves it gone).
 //!
 //! **What it records**, per core, in `imported` (S1's model): the version
 //! of each document it imported (`bg-regions`, `home`, each listed region),
-//! the importing core, and whether something of them couldn't be imported
+//! the importing core, whether something of them couldn't be imported
 //! (`partial`: a region id another core has, a region whose kind changed,
-//! one unknown-kind key in two regions).
+//! one unknown-kind key in two regions, a document of a newer schema or not
+//! ours), and that core's `home`.
 //!
-//! **It deletes nothing a listing leaves out.** A core not read keeps all
-//! it has. A node placed by a document that was read, and that no longer
-//! has it (and no other read document has it either), is unplaced, as
-//! today's canvas shows it. A region whose document reads `null` is marked
-//! deleted; one no longer listed stays, and isn't shown ([`syncmodel`]'s
-//! read view shows only the regions a core's record names). The old
-//! documents are only read.
+//! **Once per core, by the app.** The app (the client that relays,
+//! [`crate::Options::relay`]) imports a machine's old documents into its
+//! own core's copy, at the start of a relay round, while its copy has no
+//! record for that core or the documents aren't frozen yet ([`round`]); a
+//! core whose old documents were never written is left alone. It freezes
+//! them first ([`doc::FROZEN`]: `"v": 2`, written at the version read,
+//! region documents before the index), then imports what it froze: after
+//! the freeze an older client's write is refused loudly. The relay carries
+//! the copy to every machine. A machine not reachable yet is imported once
+//! it is.
 //!
-//! **The read switch**: [`crate::State::canvas`] is built from this
-//! core's copy ([`syncmodel::view`]) when, for every machine whose region
-//! documents this client read, the copy's record names exactly the
-//! versions read, nothing of them was left out, and every one is of a
-//! schema this client reads ([`fresh`]); else from the old documents, as
-//! before. Only the cores read are shown, so both give the same canvas
-//! (the tests here check it). A record made by another core's import used
-//! that core's rank, and possibly documents this client has not read: it is
-//! used only when this client's own ranking of each node's entries in the
-//! documents it read puts the node where the copy does ([`places_agree`]).
+//! **Reading never writes it.** A client reading the canvas applies the
+//! import of every machine still to be imported (as above) to its copy in
+//! memory, never saved ([`sync_model`]): so `bgr`'s read-only commands
+//! stay read-only, and the canvas shows the old documents' content until
+//! the app has imported it. **A canvas write carries it** ([`Carry`]):
+//! the same import goes into the copy with the write, in one save, so a
+//! region `bgr` acts on is there; it freezes nothing (only the app does).
+//! What an older client writes to the old documents before the freeze is
+//! kept where the rules above allow (a new region; a move, while its core
+//! had no record), and lost where they don't (a region's fields, a move
+//! once its core was imported, a layout field already there).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use battleground_hcclient::Machine;
 use loro::{LoroDoc, LoroMapValue, LoroValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::canvas::{KIND_PROJECT, META_KIND, META_PROJECT, RegionSrc, Snapshot};
 use crate::doc::{self, CardData, Envelope, Kind, Rect, RegionData};
-use crate::engine::{Inner, Shared};
-use crate::keys::{self, NodeRef};
+use crate::engine::{Cached, Inner, Shared};
+use crate::keys::{self, Cores, NodeRef};
 use crate::rank::{self, Cand};
 use crate::syncmodel::{self as sm, Model};
 use crate::{Error, syncstore};
 
 /// One machine's old documents as read: each that its regions were built
 /// from (`bg-regions`, `home`, every listed region read), by name, with
-/// its version; and whether every one is of a schema this client reads.
+/// its version; and the ids its index lists, when it was read and is a
+/// listing this client reads (ours, or frozen).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Docs {
     pub versions: BTreeMap<String, u64>,
-    pub usable: bool,
+    pub listed: Option<BTreeSet<String>>,
 }
 
 /// What [`crate::State::canvas`] and the import read out of the cache.
@@ -74,11 +89,14 @@ pub(crate) fn old(st: &Shared) -> Old {
     let mut machines: Vec<Machine> = vec![Machine::Local];
     machines.extend(st.cores.machines().map(|m| Machine::Named(m.name.clone())));
     for m in &machines {
-        let mut d = Docs { versions: BTreeMap::new(), usable: true };
+        let mut d = Docs::default();
         let ix = st.docs.get(&(m.clone(), keys::INDEX.to_string()));
         if let Some(c) = ix {
             d.versions.insert(keys::INDEX.into(), c.version);
-            d.usable &= matches!(doc::envelope(Kind::Regions, &c.value), Envelope::Ok | Envelope::Absent);
+            if matches!(doc::envelope(Kind::Regions, &c.value), Envelope::Ok | Envelope::Absent | Envelope::Newer(doc::FROZEN)) {
+                let ids = c.value.get("regions").and_then(Value::as_object).map(|r| r.keys().cloned().collect()).unwrap_or_default();
+                d.listed = Some(ids);
+            }
         }
         let listed: Vec<(String, u64)> = ix.map(|c| doc::index_entries(&c.value)).unwrap_or_default();
         let mut ids: Vec<(String, u64)> = listed.into_iter().filter(|(id, _)| id != keys::HOME).collect();
@@ -87,9 +105,21 @@ pub(crate) fn old(st: &Shared) -> Old {
             let name = keys::region_doc(&id);
             if let Some(c) = st.docs.get(&(m.clone(), name.clone())) {
                 d.versions.insert(name, c.version);
-                d.usable &= matches!(doc::envelope(Kind::Region, &c.value), Envelope::Ok | Envelope::Absent);
                 out.srcs.push(RegionSrc { key: keys::RegionKey::new(m.clone(), id), version: c.version, value: c.value.clone(), ms });
             }
+        }
+        // A region an older client deleted reads `null` (written before it
+        // is unlisted): read even though the index no longer lists it, so the
+        // delete is seen. Never a listing's absence: a live document the
+        // index leaves out (a stale index) is not used.
+        let listed_names: BTreeSet<String> = d.versions.keys().cloned().collect();
+        for ((cm, name), c) in st.docs.iter() {
+            let Some(id) = name.strip_prefix("bg-r-") else { continue };
+            if cm != m || listed_names.contains(name) || id == keys::HOME || !c.value.is_null() || c.version == 0 {
+                continue;
+            }
+            d.versions.insert(name.clone(), c.version);
+            out.srcs.push(RegionSrc { key: keys::RegionKey::new(m.clone(), id.to_string()), version: c.version, value: Value::Null, ms: 0 });
         }
         if !d.versions.is_empty() {
             out.docs.insert(m.clone(), d);
@@ -103,70 +133,31 @@ pub(crate) fn old(st: &Shared) -> Old {
     out
 }
 
-/// The cores whose regions the canvas document may show in place of the
-/// old documents (see the module's notes), or `None`: build from the old
+/// Whether an index, as read, is frozen ([`doc::FROZEN`]) or isn't one
+/// this client can import: nothing more comes from that core's old
 /// documents.
-pub(crate) fn fresh(m: &Model, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -> Option<BTreeSet<String>> {
-    let mut only = BTreeSet::new();
-    for (mach, d) in docs {
-        let core = s.cores.core_of(mach)?;
-        let rec = m.imported.get(core)?;
-        if !d.usable || rec.partial || rec.docs != d.versions {
-            return None;
-        }
-        only.insert(core.to_string());
-    }
-    if only.is_empty() || !places_agree(m, s) {
-        return None;
-    }
-    Some(only)
+pub(crate) fn settled(index: &Value) -> bool {
+    matches!(doc::envelope(Kind::Regions, index), Envelope::Newer(_) | Envelope::Unreadable)
 }
 
-/// Whether every node with usable entries in the documents read is placed
-/// in the copy where this client's own ranking of those entries puts it.
-/// A copy another core imported ranked them as that core, and with other
-/// documents (a region this client doesn't see, a machine since removed):
-/// it may have chosen an entry this client can't show, where the old
-/// documents show another.
-fn places_agree(m: &Model, s: &Snapshot) -> bool {
-    struct F<'a> {
-        core: &'a str,
-        doc: String,
-        home: bool,
-        id: &'a str,
-        placed: u64,
-    }
-    let mut by_node: BTreeMap<NodeRef, Vec<F>> = BTreeMap::new();
-    for src in &s.regions {
-        let Some(core) = s.cores.core_of(&src.key.machine) else { continue };
-        if doc::envelope(Kind::Region, &src.value) == Envelope::Unreadable {
+/// The machines read whose old documents are still to be imported into
+/// `m` (no record for their core, or their index isn't frozen), with their
+/// core ids. A machine whose core id isn't unique here is never imported.
+pub(crate) fn pending(m: Option<&Model>, cores: &Cores, docs: &BTreeMap<Machine, Docs>, index: impl Fn(&Machine) -> Option<Value>) -> BTreeMap<Machine, String> {
+    let mut out = BTreeMap::new();
+    for (mach, d) in docs {
+        let Some(core) = cores.core_of(mach) else { continue };
+        // Never written (by an older client): nothing to import or freeze.
+        if d.versions.values().all(|v| *v == 0) {
             continue;
         }
-        for (key, e) in RegionData::parse(&src.value).nodes {
-            let r = NodeRef::parse(&key);
-            if let Some(e) = e.filter(|_| r.is_known()) {
-                by_node.entry(r).or_default().push(F { core, doc: src.key.doc(), home: src.key.is_home(), id: src.key.id.as_str(), placed: e.placed });
-            }
+        let recorded = m.is_some_and(|m| m.imported.contains_key(core));
+        let frozen = index(mach).is_some_and(|v| settled(&v));
+        if !(recorded && frozen) {
+            out.insert(mach.clone(), core.to_string());
         }
     }
-    by_node.iter().all(|(r, found)| {
-        let cands: Vec<Cand> = found.iter().map(|f| Cand { core: f.core, doc: &f.doc, home: f.home, placed: f.placed }).collect();
-        let Some(w) = rank::winner(&s.cores.local, r.core().unwrap_or(""), &cands) else { return true };
-        let f = &found[w];
-        let Some(Some(p)) = m.place.get(&r.key()) else { return false };
-        let spot = if f.home { p.r.is_none() && p.home.as_deref() == Some(f.core) } else { p.r.as_deref() == Some(f.id) };
-        spot && p.at == f.placed
-    })
-}
-
-/// Whether the copy already holds every machine's documents as read (the
-/// app's import has nothing to do).
-pub(crate) fn current(m: &Model, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -> bool {
-    docs.iter().all(|(mach, d)| match s.cores.core_of(mach) {
-        Some(core) => m.imported.get(core).is_some_and(|r| r.docs == d.versions),
-        // Not unique: never imported.
-        None => true,
-    })
+    out
 }
 
 /// One usable known-kind entry, as [`crate::canvas::build`] ranks them.
@@ -185,14 +176,16 @@ struct Src<'a> {
     /// A project's frame: its entries are measured from it in the old
     /// documents, and are absolute in the canvas document.
     frame: Option<Rect>,
-    /// `Some(id)`: written (a project or workspace); `None`: `home`, or not imported.
+    /// `Some(id)`: a project or workspace in the copy (written now, or
+    /// already); `None`: `home`, or not imported.
     id: Option<&'a str>,
 }
 
 /// Import this client's read of the old documents (`s.regions`, grouped
 /// by machine in `docs`; `s.cores.local` is the importing core) into the
-/// canvas document. Pure, and safe to apply twice: every key is written
-/// only when it doesn't hold its value already.
+/// canvas document: only what the copy doesn't have yet (see the module's
+/// notes). Pure, and safe to apply twice: every key is written only when
+/// it doesn't hold its value already.
 pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -> Result<(), Error> {
     let me = s.cores.local.as_str();
     let cur = sm::read(d);
@@ -200,13 +193,19 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
 
     // 1. Projects and workspaces.
     let mut srcs: Vec<Src> = Vec::new();
-    // Ids written in this pass, by core: the first core read keeps one two cores have.
+    // Ids taken in this pass, by core: the first core read keeps one two cores have.
     let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
     for src in &s.regions {
         let Some(core) = s.cores.core_of(&src.key.machine) else { continue };
-        let readable = doc::envelope(Kind::Region, &src.value) != Envelope::Unreadable && !src.value.is_null();
+        // Ours, or frozen (`null`, unreadable and newer schemas: not imported).
+        let readable = matches!(doc::envelope(Kind::Region, &src.value), Envelope::Ok | Envelope::Newer(doc::FROZEN));
         let data = readable.then(|| RegionData::parse(&src.value));
         let mut out = Src { src, core, data, frame: None, id: None };
+        // Another machine's, read only to rank its entries (step 2).
+        if !docs.contains_key(&src.key.machine) {
+            srcs.push(out);
+            continue;
+        }
         if !src.key.is_home() {
             let id = src.key.id.as_str();
             let mine = |a: &sm::Area| a.core.as_deref() == Some(core);
@@ -214,28 +213,32 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
                 Some(data) => {
                     let project = data.meta.get(META_KIND).is_some_and(|k| k == KIND_PROJECT);
                     let (same, other) = if project { (&cur.projects, &cur.regions) } else { (&cur.regions, &cur.projects) };
-                    let taken = other.get(id).is_some_and(|a| a.created.is_some() || a.deleted) || same.get(id).is_some_and(|a| a.deleted || (a.created.is_some() && !mine(a)));
-                    let clash = claimed.get(id).is_some_and(|c| *c != core);
-                    if taken || clash || !keys::valid_region_id(id) {
+                    let taken = |a: &&sm::Area| a.created.is_some() || a.deleted;
+                    let there = same.get(id).filter(taken);
+                    let clash =
+                        other.get(id).filter(taken).is_some() || there.is_some_and(|a| !mine(a)) || claimed.get(id).is_some_and(|c| *c != core) || !keys::valid_region_id(id);
+                    if clash {
                         partial.insert(core);
                     } else {
                         if project {
                             out.frame = Some(data.rect.unwrap_or(sm::DEFAULT_RECT));
                         }
-                        write_region(d, id, project, data, same.get(id), core, src.ms)?;
+                        // In the copy already (an earlier import, edited since
+                        // or not): left as it is.
+                        if there.is_none() {
+                            write_region(d, id, project, data, core, src.ms)?;
+                        }
                         claimed.insert(id, core);
                         out.id = Some(id);
                     }
                 }
                 // Deleted: its document reads `null` (a read, not a listing).
-                None if src.value.is_null() && src.version > 0 => {
-                    for (map, areas) in [(sm::PROJECTS, &cur.projects), (sm::REGIONS, &cur.regions)] {
-                        if areas.get(id).is_some_and(|a| a.live() && mine(a)) {
-                            sm::set(&d.get_map(map), &format!("{id}/deleted"), sm::ms_value(src.ms.max(1)))?;
-                        }
-                    }
+                None if src.value.is_null() && src.version > 0 => mark_deleted(d, &cur, id, core, src.ms)?,
+                None if src.value.is_null() => {}
+                // A newer schema, or not ours: not imported.
+                None => {
+                    partial.insert(core);
                 }
-                None => {}
             }
         }
         srcs.push(out);
@@ -243,7 +246,13 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
     // A project's entries, made absolute.
     let spot = |x: &Src, p: (f64, f64)| x.frame.map_or(p, |r| crate::canvas::abs(r, p));
 
-    // 2. Each node's entries, as `canvas::build` ranks them.
+    // 2. Each node's entries, ranked as `canvas::build` ranks them (every
+    // document read), written only when the winner is on a core imported
+    // for the first time (no record yet). After that the copy is where
+    // nodes are moved, placed and taken out (a node taken out must stay
+    // out), so an older client's moves on the old documents since are not
+    // imported (decision 4 of the plan: every machine is updated together).
+    let first: BTreeSet<&str> = docs.keys().filter_map(|m| s.cores.core_of(m)).filter(|c| !cur.imported.contains_key(*c)).collect();
     let mut by_node: BTreeMap<NodeRef, Vec<Found>> = BTreeMap::new();
     let mut unknown: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
     for (i, x) in srcs.iter().enumerate() {
@@ -253,7 +262,9 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
             match (&r, entry) {
                 (NodeRef::Other(_), _) => {
                     let raw = x.src.value.get("nodes").and_then(|n| n.get(key)).cloned().unwrap_or(Value::Null);
-                    unknown.entry(key.clone()).or_default().push((i, raw));
+                    if first.contains(x.core) {
+                        unknown.entry(key.clone()).or_default().push((i, raw));
+                    }
                 }
                 (_, Some(e)) => by_node.entry(r).or_default().push(Found { src: i, core: x.core, doc: x.src.key.doc(), entry: e.clone() }),
                 (_, None) => {}
@@ -261,14 +272,15 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
         }
     }
     let place = d.get_map(sm::PLACE);
-    let mut done: BTreeSet<String> = BTreeSet::new();
     for (r, found) in &by_node {
         let cands: Vec<Cand> = found.iter().map(|f| Cand { core: f.core, doc: &f.doc, home: srcs[f.src].src.key.is_home(), placed: f.entry.placed }).collect();
         let Some(w) = rank::winner(me, r.core().unwrap_or(""), &cands) else { continue };
         let f = &found[w];
         let x = &srcs[f.src];
+        if !first.contains(x.core) {
+            continue;
+        }
         let key = r.key();
-        done.insert(key.clone());
         let into = match (x.src.key.is_home(), x.id) {
             (true, _) => None,
             (false, Some(id)) => Some(id),
@@ -278,11 +290,16 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
                 continue;
             }
         };
-        let pos = f.entry.pos.map(|p| spot(x, p));
-        write_spot(&place, &key, into, pos, f.entry.placed, into.is_none().then_some(x.core))?;
-        write_fields(d, &key, &f.entry)?;
+        // The copy's placement is as new or newer (a move since, or this import already).
+        let newer = |p: &sm::Place| p.at >= f.entry.placed;
+        if !cur.place.get(&key).is_some_and(|p| p.as_ref().is_some_and(newer)) {
+            let pos = f.entry.pos.map(|p| spot(x, p));
+            write_spot(&place, &key, into, pos, f.entry.placed, into.is_none().then_some(x.core))?;
+        }
+        fill_fields(d, &key, &f.entry)?;
     }
     // Unknown kinds: today each entry is drawn; here the first, in drawing order.
+    let layout = d.get_map(sm::LAYOUT);
     for (key, mut at) in unknown {
         at.sort_by(|a, b| {
             let (x, y) = (&srcs[a.0].src, &srcs[b.0].src);
@@ -301,30 +318,19 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
                 continue;
             }
         };
-        done.insert(key.clone());
+        if cur.place.contains_key(&key) {
+            continue;
+        }
         let pos = raw.get("x").and_then(Value::as_f64).zip(raw.get("y").and_then(Value::as_f64)).map(|(x, y)| (doc::clamp_pos(x), doc::clamp_pos(y)));
         let pos = pos.map(|p| spot(x, p));
         write_spot(&place, &key, into, pos, 0, into.is_none().then_some(x.core))?;
         let label: Option<String> = raw.get("label").and_then(Value::as_str).map(|l| l.chars().take(doc::MAX_LABEL).collect());
-        put(&d.get_map(sm::LAYOUT), &format!("label/{key}"), label.map(LoroValue::from))?;
-    }
-
-    // 3. Placements the documents read no longer hold: unplaced.
-    let read: BTreeSet<(&str, String)> = srcs.iter().filter(|x| x.data.is_some() || x.src.value.is_null()).map(|x| (x.core, x.src.key.doc())).collect();
-    for (key, p) in &cur.place {
-        let Some(p) = p.as_ref().filter(|_| !done.contains(key)) else { continue };
-        let from = match (&p.r, &p.home) {
-            (Some(id), _) => cur.projects.get(id).or_else(|| cur.regions.get(id)).and_then(|a| a.core.as_deref()).map(|c| (c, keys::region_doc(id))),
-            (None, Some(h)) => Some((h.as_str(), keys::region_doc(keys::HOME))),
-            // Not the import's.
-            (None, None) => None,
-        };
-        if from.is_some_and(|(c, name)| read.contains(&(c, name))) {
-            sm::del(&place, key)?;
+        if let Some(l) = label {
+            fill(&layout, &format!("label/{key}"), l.into())?;
         }
     }
 
-    // 4. What was read, per core.
+    // 3. What was read, per core.
     let imported = d.get_map(sm::IMPORTED);
     for (mach, dd) in docs {
         let Some(core) = s.cores.core_of(mach) else { continue };
@@ -348,6 +354,16 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
     Ok(())
 }
 
+/// Mark a live project or workspace made on `core` deleted.
+fn mark_deleted(d: &LoroDoc, cur: &Model, id: &str, core: &str, ms: u64) -> Result<(), Error> {
+    for (map, areas) in [(sm::PROJECTS, &cur.projects), (sm::REGIONS, &cur.regions)] {
+        if areas.get(id).is_some_and(|a| a.live() && a.core.as_deref() == Some(core)) {
+            sm::set(&d.get_map(map), &format!("{id}/deleted"), sm::ms_value(ms.max(1)))?;
+        }
+    }
+    Ok(())
+}
+
 /// Set a key, or remove it (`None`).
 fn put(m: &loro::LoroMap, key: &str, v: Option<LoroValue>) -> Result<(), Error> {
     match v {
@@ -356,8 +372,13 @@ fn put(m: &loro::LoroMap, key: &str, v: Option<LoroValue>) -> Result<(), Error> 
     }
 }
 
+/// Set a key the copy doesn't have.
+fn fill(m: &loro::LoroMap, key: &str, v: LoroValue) -> Result<(), Error> {
+    if m.get(key).is_none() { sm::set(m, key, v) } else { Ok(()) }
+}
+
 /// A project's or workspace's own keys, as its document has them.
-fn write_region(d: &LoroDoc, id: &str, project: bool, data: &RegionData, was: Option<&sm::Area>, core: &str, ms: u64) -> Result<(), Error> {
+fn write_region(d: &LoroDoc, id: &str, project: bool, data: &RegionData, core: &str, ms: u64) -> Result<(), Error> {
     let map = d.get_map(if project { sm::PROJECTS } else { sm::REGIONS });
     let k = |f: &str| format!("{id}/{f}");
     sm::set(&map, &k("name"), data.name.as_str())?;
@@ -368,9 +389,6 @@ fn write_region(d: &LoroDoc, id: &str, project: bool, data: &RegionData, was: Op
         meta.remove(META_KIND);
     } else {
         put(&map, &k("project"), meta.remove(META_PROJECT).map(LoroValue::from))?;
-    }
-    for old in was.map(|a| a.meta.keys()).into_iter().flatten().filter(|m| !meta.contains_key(*m)) {
-        sm::del(&map, &k(&format!("meta/{old}")))?;
     }
     for (mk, mv) in &meta {
         sm::set(&map, &k(&format!("meta/{mk}")), mv.as_str())?;
@@ -402,10 +420,14 @@ fn write_spot(place: &loro::LoroMap, key: &str, into: Option<&str>, pos: Option<
     })
 }
 
-/// A node's layout fields, label and pins, as its entry has them.
-fn write_fields(d: &LoroDoc, key: &str, e: &doc::Entry) -> Result<(), Error> {
+/// A node's layout fields, label and pins, as its entry has them, where
+/// the copy has none.
+fn fill_fields(d: &LoroDoc, key: &str, e: &doc::Entry) -> Result<(), Error> {
     let layout = d.get_map(sm::LAYOUT);
-    let f = |field: &str, v: Option<LoroValue>| put(&layout, &format!("{field}/{key}"), v);
+    let f = |field: &str, v: Option<LoroValue>| match v {
+        Some(v) => fill(&layout, &format!("{field}/{key}"), v),
+        None => Ok(()),
+    };
     f("cols", e.cols.map(LoroValue::from))?;
     f("rows", e.rows.map(LoroValue::from))?;
     f("min", e.min.map(LoroValue::from))?;
@@ -418,69 +440,224 @@ fn write_fields(d: &LoroDoc, key: &str, e: &doc::Entry) -> Result<(), Error> {
     f("label", e.label.as_deref().map(LoroValue::from))?;
     let pins = d.get_map(sm::PINS);
     let before = sm::pins_of(&pins, key);
-    for (path, (k, _)) in &before {
-        if !e.items.contains_key(path) {
-            sm::del(&pins, k)?;
-        }
-    }
     for (path, p) in &e.items {
-        let k = before.get(path).map(|(k, _)| k.clone()).unwrap_or_else(|| sm::pin_key(key, path));
+        if before.contains_key(path) {
+            continue;
+        }
         let v = LoroValue::Map(LoroMapValue::from(vec![("x".to_string(), p.x.into()), ("y".to_string(), p.y.into()), ("at".to_string(), sm::ms_value(p.at))]));
-        sm::set(&pins, &k, v)?;
+        sm::set(&pins, &sm::pin_key(key, path), v)?;
     }
     Ok(())
 }
 
-// ----- the app's import -----
+// ----- the app's import, and the freeze -----
 
-/// The app's import, at the start of each relay round: when what this
-/// client read of the old documents isn't what this core's copy says it
-/// imported, import it into that copy. A failure is logged when it
-/// changes, and tried again on the next round.
-pub(crate) async fn round(inner: &Inner) {
-    let model = sync_model(inner);
-    let (old, cores) = {
-        let st = inner.lock();
-        (old(&st), st.cores.clone())
-    };
-    // Nothing was ever written: nothing to import.
-    if old.docs.values().all(|d| d.versions.values().all(|v| *v == 0)) {
-        return;
+/// The value that freezes an old document, or `None` when there is nothing
+/// to freeze: one of our schema gets `"v": 2`; an absent index or `home`
+/// gets an empty frozen one (so an older client can't make it either); a
+/// deleted region (`null`), one frozen already or newer, and one not ours
+/// are left as they are.
+pub(crate) fn frozen_value(name: &str, v: &Value) -> Option<Value> {
+    let kind = Kind::of_name(name).filter(|k| matches!(k, Kind::Regions | Kind::Region))?;
+    match doc::envelope(kind, v) {
+        Envelope::Ok => {
+            let mut o = doc::begin(kind, v);
+            o.insert("v".into(), doc::FROZEN.into());
+            Some(Value::Object(o))
+        }
+        Envelope::Absent if name == keys::INDEX || name == keys::region_doc(keys::HOME) => Some(json!({"bg": kind.as_str(), "v": doc::FROZEN})),
+        _ => None,
     }
-    let snap = Snapshot { cores, regions: old.srcs.iter().collect(), terminals: Vec::new(), cards: BTreeMap::new() };
-    if model.as_deref().is_some_and(|m| current(m, &snap, &old.docs)) {
-        return;
+}
+
+impl Inner {
+    /// Freeze one old document at the version read now.
+    async fn freeze_doc(&self, m: &Machine, name: &str, started: Instant) -> Result<(), Error> {
+        loop {
+            let c = self.read(m, name).await?;
+            let Some(v) = frozen_value(name, &c.value) else { return Ok(()) };
+            if self.set_at(m, name, &v, c.version).await? {
+                return Ok(());
+            }
+            if started.elapsed() >= self.o.conflict_budget {
+                return Err(Error::Busy);
+            }
+        }
     }
-    let r = inner.update_sync(&Machine::Local, |d| apply(d, &snap, &old.docs)).await;
-    let now = r.err();
-    let before = std::mem::replace(&mut inner.lock().import, now.clone());
-    if now != before {
-        match &now {
-            Some(e) => eprintln!("bg import: {}", crate::clean(&e.to_string())),
-            None => eprintln!("bg import: the old documents are imported again"),
+
+    /// Freeze a machine's old documents: each listed region and `home`,
+    /// then the index at the version whose listing was frozen (a region an
+    /// older client lists meanwhile makes that a conflict: again).
+    pub(crate) async fn freeze(&self, m: &Machine) -> Result<(), Error> {
+        let started = Instant::now();
+        loop {
+            self.load_regions(m).await?;
+            let ix: Cached = self.cached(m, keys::INDEX).ok_or_else(|| Error::NotFound { what: format!("{} on {m}", keys::INDEX) })?;
+            let Some(v) = frozen_value(keys::INDEX, &ix.value) else { return Ok(()) };
+            let mut names: Vec<String> = doc::index_entries(&ix.value).into_iter().map(|(id, _)| keys::region_doc(&id)).collect();
+            names.push(keys::region_doc(keys::HOME));
+            for name in names {
+                self.freeze_doc(m, &name, started).await?;
+            }
+            if self.set_at(m, keys::INDEX, &v, ix.version).await? {
+                return Ok(());
+            }
+            if started.elapsed() >= self.o.conflict_budget {
+                return Err(Error::Busy);
+            }
         }
     }
 }
 
-/// This core's `bg-sync`, parsed, if it was read and loads; kept per
-/// version, so it is decoded once.
-pub(crate) fn sync_model(inner: &Inner) -> Option<std::sync::Arc<Model>> {
-    let (value, version, peer) = {
+/// The old documents a client has read, owned: what the import still to
+/// be done is applied from ([`Carry::apply`]).
+#[derive(Clone)]
+pub(crate) struct Carry {
+    cores: Cores,
+    srcs: Vec<RegionSrc>,
+    docs: BTreeMap<Machine, Docs>,
+    /// Each machine's index as read.
+    indexes: BTreeMap<Machine, Value>,
+}
+
+impl Carry {
+    /// Everything read, from the cache.
+    pub(crate) fn of(st: &Shared) -> Carry {
+        let old = old(st);
+        let indexes = old.docs.keys().filter_map(|m| Some((m.clone(), st.docs.get(&(m.clone(), keys::INDEX.to_string()))?.value.clone()))).collect();
+        Carry { cores: st.cores.clone(), srcs: old.srcs, docs: old.docs, indexes }
+    }
+
+    /// Importing only these machines' (every region read still ranks).
+    fn only(mut self, keep: &BTreeSet<Machine>) -> Carry {
+        self.docs.retain(|m, _| keep.contains(m));
+        self
+    }
+
+    /// The machines still to be imported into `d` ([`pending`]).
+    fn pending(&self, d: &Model) -> BTreeMap<Machine, String> {
+        pending(Some(d), &self.cores, &self.docs, |m| self.indexes.get(m).cloned())
+    }
+
+    /// Import into `d` the old documents of every machine still to be
+    /// imported into it. Pure, safe to apply twice.
+    pub(crate) fn apply(&self, d: &LoroDoc) -> Result<(), Error> {
+        let todo = self.pending(&sm::read(d));
+        self.apply_to(d, |m| todo.contains_key(m))
+    }
+
+    /// Import into `d` every machine's old documents held here (the
+    /// app's import, of what it just froze: recorded again at the frozen
+    /// versions, with what an older client wrote before the freeze).
+    fn apply_all(&self, d: &LoroDoc) -> Result<(), Error> {
+        self.apply_to(d, |_| true)
+    }
+
+    fn apply_to(&self, d: &LoroDoc, take: impl Fn(&Machine) -> bool) -> Result<(), Error> {
+        let todo: BTreeSet<&Machine> = self.docs.keys().filter(|m| take(m)).collect();
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let docs: BTreeMap<Machine, Docs> = self.docs.iter().filter(|(m, _)| todo.contains(m)).map(|(m, x)| (m.clone(), x.clone())).collect();
+        // Every region read ranks (as `canvas::build`); only these machines' are imported.
+        let srcs: Vec<&RegionSrc> = self.srcs.iter().collect();
+        let snap = Snapshot { cores: self.cores.clone(), regions: srcs, terminals: Vec::new(), cards: BTreeMap::new() };
+        apply(d, &snap, &docs)
+    }
+}
+
+/// This core's copy as stored (no import applied), if it loads.
+fn stored(inner: &Inner) -> Option<Model> {
+    let (value, peer) = {
         let st = inner.lock();
         let c = st.docs.get(&(Machine::Local, syncstore::NAME.to_string()))?;
-        if let Some((v, m)) = &st.sync_model
-            && *v == c.version
+        (c.value.clone(), syncstore::peer_of(&st.cores.local)?)
+    };
+    if !matches!(doc::envelope(Kind::Sync, &value), Envelope::Ok | Envelope::Absent) {
+        return None;
+    }
+    syncstore::load(&syncstore::what(&Machine::Local), &value, peer).ok().map(|d| sm::read(&d))
+}
+
+/// Whether `m`'s old documents are to be read: its index isn't frozen, or
+/// this core's copy (as stored) has no record of it, or the copy doesn't
+/// load (the canvas is then built from them).
+pub(crate) fn wanted(inner: &Inner, m: &Machine, index: &Value) -> bool {
+    let core = inner.lock().cores.core_of(m).map(String::from);
+    let recorded = core.is_some_and(|c| stored(inner).is_some_and(|s| s.imported.contains_key(&c)));
+    !(recorded && settled(index))
+}
+
+/// The app's import, at the start of each relay round: each usable machine
+/// still to be imported ([`pending`]) is frozen, then what was frozen is
+/// imported into this core's copy. A failure is logged when it changes,
+/// and tried again on the next round.
+pub(crate) async fn round(inner: &Inner) {
+    let Some(model) = stored(inner) else { return };
+    let todo: Vec<Machine> = {
+        let st = inner.lock();
+        let all = Carry::of(&st);
+        all.pending(&model).into_keys().filter(|m| st.cores.reach(m) == keys::Reach::Usable).collect()
+    };
+    if todo.is_empty() {
+        return;
+    }
+    let mut first: Option<Error> = None;
+    let mut frozen: BTreeSet<Machine> = BTreeSet::new();
+    for m in todo {
+        match inner.freeze(&m).await {
+            Ok(()) => {
+                frozen.insert(m);
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    if !frozen.is_empty() {
+        let carry = Carry::of(&inner.lock()).only(&frozen);
+        if let Err(e) = inner.update_sync(&Machine::Local, |d| carry.apply_all(d)).await {
+            first.get_or_insert(e);
+        }
+    }
+    let before = std::mem::replace(&mut inner.lock().import, first.clone());
+    if first != before {
+        match &first {
+            Some(e) => eprintln!("bg import: {}", crate::clean(&e.to_string())),
+            None => eprintln!("bg import: the old documents are imported"),
+        }
+    }
+}
+
+/// This core's `bg-sync`, parsed, with the import of every machine read
+/// that is still to be imported ([`pending`]) applied in memory, never
+/// saved; `None` when it wasn't read, or doesn't load (written by a newer
+/// schema, another library, bytes that don't decode): the canvas is then
+/// built from the old documents. Kept per version of the copy and of the
+/// documents read, so it is decoded once.
+pub(crate) fn sync_model(inner: &Inner) -> Option<std::sync::Arc<Model>> {
+    let (value, key, peer, carry) = {
+        let st = inner.lock();
+        let c = st.docs.get(&(Machine::Local, syncstore::NAME.to_string()))?;
+        let carry = Carry::of(&st);
+        let key: crate::engine::SyncKey = (c.version, carry.docs.iter().map(|(m, d)| (m.clone(), d.versions.clone())).collect());
+        if let Some((k, m)) = &st.sync_model
+            && *k == key
         {
             return m.clone();
         }
-        (c.value.clone(), c.version, syncstore::peer_of(&st.cores.local)?)
+        (c.value.clone(), key, syncstore::peer_of(&st.cores.local)?, carry)
     };
     // A newer schema may mean something else by the same keys: not read.
-    let m = (doc::envelope(Kind::Sync, &value) == Envelope::Ok)
+    let m = matches!(doc::envelope(Kind::Sync, &value), Envelope::Ok | Envelope::Absent)
         .then(|| syncstore::load(&syncstore::what(&Machine::Local), &value, peer).ok())
         .flatten()
-        .map(|d| std::sync::Arc::new(sm::read(&d)));
-    inner.lock().sync_model = Some((version, m.clone()));
+        .map(|d| {
+            // An import that fails shows the copy as it is.
+            let _ = syncstore::guarded("the import", "applying it", || carry.apply(&d));
+            std::sync::Arc::new(sm::read(&d))
+        });
+    inner.lock().sync_model = Some((key, m.clone()));
     m
 }
 

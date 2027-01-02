@@ -59,6 +59,24 @@ stdout:
 [
   {
     "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
     "color": "#ff0000",
     "created_by": null,
     "home": false,
@@ -101,6 +119,24 @@ $ bgr region list --all
 exit: 0
 stdout:
 [
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
   {
     "access": "write",
     "color": "#ff0000",
@@ -179,6 +215,24 @@ $ bgr region list
 exit: 0
 stdout:
 [
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
   {
     "access": "write",
     "color": "#00ff00",

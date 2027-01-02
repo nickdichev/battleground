@@ -358,7 +358,7 @@ enum Cmd {
     Seen { target: String },
     /// Print this terminal's info as JSON, with where the canvas shows it:
     /// `region` (null: in none) and `project` (null: the Inbox), read from
-    /// every machine's regions.
+    /// this machine's copy of the canvas every machine shares.
     Whoami,
     /// How agents work with Battleground: workers, waiting, mail.
     Guide,
@@ -366,7 +366,8 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum RegionCmd {
-    /// Make a region. Prints {"id": ..., "name": ..., "project": ...}.
+    /// Make a workspace (a project with --meta kind=project), in the canvas
+    /// every machine shares. Prints {"id": ..., "name": ..., "project": ...}.
     Create {
         name: String,
         /// #rrggbb.
@@ -384,15 +385,17 @@ enum RegionCmd {
         #[arg(long)]
         project: Option<String>,
     },
-    /// List regions and their members as JSON (home included), each with
-    /// the project it is in (null: the Inbox). Members this machine can't
-    /// reach are placeholders with their label.
+    /// List projects and workspaces (every machine has them all) and this
+    /// machine's Inbox ("home") as JSON, with their members, each with the
+    /// project it is in (null: the Inbox). Members this machine can't reach
+    /// are placeholders with their label.
     List {
-        /// Every machine's regions, not only this one's.
+        /// Every machine's Inbox too (one with a node in it).
         #[arg(long)]
         all: bool,
     },
-    /// Change a region.
+    /// Change a project or workspace (the Inbox has no name, color, frame
+    /// or meta; a project's frame and a region's meta.kind don't change).
     Set {
         /// Region name or id.
         region: String,
@@ -420,10 +423,10 @@ enum RegionCmd {
         #[arg(long)]
         at: Option<String>,
     },
-    /// Remove a node's entry from a region (for a member this machine can't
-    /// reach): it shows where its other entries say, else in no region.
+    /// Take a node out of a region (for a member this machine can't
+    /// reach): it shows in no region.
     Remove { node: String, from: String },
-    /// Delete a region; its nodes stay where they are, in no region.
+    /// Delete a region; its nodes stay where they are, in the Inbox.
     Delete { region: String },
 }
 
@@ -1149,7 +1152,7 @@ fn run(cli: Cli) -> Result<()> {
             let t = c.get(&me)?;
             let unread = block(c.state.read_mail(&me, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0);
             let mut v = out::terminal_json(&t, &c.state.attention_of(&t, now_ms()), unread);
-            block(c.state.load_all());
+            block(c.state.load_all_checked())?;
             let canvas = c.state.canvas();
             let node = c.state.node_of(&me);
             let region = node.as_ref().and_then(|n| canvas.node(n)).and_then(|n| n.region.clone());
@@ -1488,7 +1491,7 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
         }
         RegionCmd::List { all } => {
             let rs = if all {
-                block(c.state.load_all());
+                block(c.state.load_all_checked())?;
                 c.state.canvas().regions
             } else {
                 block(c.state.regions(&c.machine))?
@@ -1563,7 +1566,7 @@ fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<(String, Value
     if asked.is_empty() || asked.eq_ignore_ascii_case("inbox") {
         return Ok(None);
     }
-    block(c.state.load_all());
+    block(c.state.load_all_checked())?;
     let canvas = c.state.canvas();
     if asked == "self" {
         let me = need_me()?;

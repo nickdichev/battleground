@@ -12,6 +12,13 @@ use serde_json::{Map, Value};
 /// The schema version this client writes.
 pub const V: u64 = 1;
 
+/// The `v` the old region documents (`bg-regions`, `bg-r-<id>`) are
+/// frozen at once the app has imported them into `bg-sync` (S5 of
+/// docs/plans/sync-engine.md): a client that still writes them (older
+/// than S5) then fails loudly ([`crate::Error::ReadOnly`]) instead of
+/// writing where nobody reads.
+pub const FROZEN: u64 = 2;
+
 /// Numbers are clamped when used.
 pub const MAX_POS: f64 = 1e7;
 pub const MAX_SIZE: f64 = 1e6;

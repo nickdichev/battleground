@@ -4,7 +4,7 @@ source: crates/cli/tests/golden.rs
 $ bgr whoami --help
 exit: 0
 stdout:
-Print this terminal's info as JSON, with where the canvas shows it: `region` (null: in none) and `project` (null: the Inbox), read from every machine's regions
+Print this terminal's info as JSON, with where the canvas shows it: `region` (null: in none) and `project` (null: the Inbox), read from this machine's copy of the canvas every machine shares
 
 Usage: bgr whoami [OPTIONS]
 

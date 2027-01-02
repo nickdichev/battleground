@@ -22,21 +22,30 @@
 //!
 //! - `<id>` is a region id (8 of `[a-z0-9]`), `<node>` a [`NodeRef`] key,
 //!   which holds core ids, never a machine name. A project and a workspace
-//!   never share an id.
+//!   never share an id. `core` is the core it was made on; it owns nothing
+//!   (every machine may change it, decision 1 of the plan).
+//! - `rect` is `{x, y, w, h}`, the frame; a workspace's may also hold
+//!   `ox`, `oy`, the origin its nodes are measured from when that isn't
+//!   the frame's corner (a frame grown to the left or up around its
+//!   members moves the corner, not the origin: one write of one key). A
+//!   project's is only listed: its nodes are placed absolutely.
 //! - **A node's placement is one value**, `place[node]`: its region `r`
 //!   (absent: the Inbox), its spot `x`, `y` relative to that region's
-//!   corner (absent: automatic), and `at`, when the move was made (`0`: an
+//!   origin (absent: automatic), and `at`, when the move was made (`0`: an
 //!   automatic placement). A move is one write of one key, so a node is
 //!   never in two regions.
 //! - Each layout field is a key of its own, field first (a node key may
 //!   hold `/`). A source widget's pins are keyed by `[node, path]` as JSON.
-//! - `imported` and `h` are the import's (S4, `import.rs`): what it
-//!   read of each core's old documents (their versions, the core that
-//!   imported them, whether any of it couldn't be, and that core's `home`),
-//!   and, on a placement it wrote into the Inbox, the core whose `home` held
-//!   the node (`h`). A move drops `h`.
-//! - Deleting a project or a workspace sets its `deleted`; its keys stay,
-//!   so a rename racing the delete doesn't bring it back.
+//! - `imported` and `h` are the import's (`import.rs`): what it read of
+//!   each core's old documents (their versions, the core that imported
+//!   them, whether any of it couldn't be, and that core's `home`), and, on
+//!   a placement it wrote into the Inbox, the core whose `home` held the
+//!   node (`h`). A move drops `h`.
+//! - Deleting a project or a workspace sets its `deleted`, and nothing
+//!   else: its keys stay, so a rename racing the delete doesn't bring it
+//!   back, and its nodes keep their placement, which then reads as the
+//!   Inbox at the same spot (so a move into it racing the delete, or
+//!   replayed after a trim, lands there too).
 //! - Every operation writes only the keys, and inside a value only the
 //!   fields, that it owns: keys and fields a newer client wrote survive.
 //!   Operations commit their own change and are idempotent: applied again
@@ -55,9 +64,8 @@
 //! today (a workspace in a deleted project is on the Inbox; a node placed
 //! in an unknown region is as if it had no entry, so unplaced). A node
 //! placed in a deleted project or workspace is in the Inbox at its spot,
-//! as `bgr region delete` says. A region made on a core that is no
-//! machine here isn't shown (today's canvas can't read it), nor are the
-//! nodes placed in it.
+//! as `bgr region delete` says. Every project and workspace is shown,
+//! whatever core made it, as this computer's: it is in every copy.
 //!
 //! # Failure
 //!
@@ -101,9 +109,14 @@ pub struct Area {
     pub name: String,
     pub color: Option<String>,
     /// The frame; `None` when absent or unusable. A workspace's nodes are
-    /// measured from it; a project's are placed absolutely, and its frame is
-    /// only what is listed (as the old documents have it).
+    /// measured from its [`Area::origin`]; a project's are placed
+    /// absolutely, and its frame is only what is listed.
     pub rect: Option<Rect>,
+    /// Where a workspace's nodes are measured from, when it isn't the
+    /// frame's corner (`rect`'s `ox`, `oy`): a frame change that keeps the
+    /// members where they are moves the corner, not the origin, so it is
+    /// one write of one key.
+    pub origin: Option<(f64, f64)>,
     /// A workspace's project: an id, or a name (as `meta.project` today).
     pub project: Option<String>,
     /// Other `meta` keys (untrusted).
@@ -120,6 +133,19 @@ pub struct Area {
 }
 
 impl Area {
+    /// Where its nodes are measured from: a project's are absolute; a
+    /// workspace's from its origin (its frame's corner unless moved apart).
+    pub fn origin_rect(&self, project: bool) -> Rect {
+        if project {
+            return Rect::HOME;
+        }
+        let r = self.rect.unwrap_or(DEFAULT_RECT);
+        match self.origin {
+            Some((x, y)) => Rect { x, y, ..r },
+            None => r,
+        }
+    }
+
     pub fn live(&self) -> bool {
         self.created.is_some() && !self.deleted
     }
@@ -199,8 +225,16 @@ impl Model {
     fn origin(&self, r: Option<&str>) -> Option<Rect> {
         match r {
             None => Some(Rect::HOME),
-            Some(id) => self.area(id).map(|(a, project)| if project { Rect::HOME } else { a.rect.unwrap_or(DEFAULT_RECT) }),
+            Some(id) => self.area(id).map(|(a, project)| a.origin_rect(project)),
         }
+    }
+
+    /// A project or workspace made and deleted since, with where its nodes
+    /// were measured from: they read as in the Inbox at that spot.
+    fn deleted(&self, id: &str) -> Option<Rect> {
+        let gone = |a: &&Area| a.deleted && a.created.is_some();
+        let p = self.projects.get(id).filter(gone).map(|a| a.origin_rect(true));
+        p.or_else(|| self.regions.get(id).filter(gone).map(|a| a.origin_rect(false)))
     }
 }
 
@@ -258,7 +292,24 @@ fn parse_rect(v: &LoroValue) -> Option<Rect> {
 }
 
 pub(crate) fn rect_value(r: Rect) -> LoroValue {
-    LoroValue::Map(LoroMapValue::from(vec![("x".to_string(), r.x.into()), ("y".to_string(), r.y.into()), ("w".to_string(), r.w.into()), ("h".to_string(), r.h.into())]))
+    rect_with_origin(r, None)
+}
+
+/// A frame, with the origin its nodes are measured from when that isn't
+/// its corner.
+fn rect_with_origin(r: Rect, origin: Option<(f64, f64)>) -> LoroValue {
+    let mut v = vec![("x".to_string(), r.x.into()), ("y".to_string(), r.y.into()), ("w".to_string(), r.w.into()), ("h".to_string(), r.h.into())];
+    if let Some((ox, oy)) = origin.filter(|o| *o != (r.x, r.y)) {
+        v.push(("ox".to_string(), ox.into()));
+        v.push(("oy".to_string(), oy.into()));
+    }
+    LoroValue::Map(LoroMapValue::from(v))
+}
+
+/// A frame's origin (`ox`, `oy`), when it has a usable one.
+fn parse_origin(v: &LoroValue) -> Option<(f64, f64)> {
+    let m = as_map(v)?;
+    Some((doc::clamp_pos(m.get("ox").and_then(num)?), doc::clamp_pos(m.get("oy").and_then(num)?)))
 }
 
 /// A project or workspace id this client accepts in the document.
@@ -279,7 +330,10 @@ fn read_areas(m: &LoroMap) -> BTreeMap<String, Area> {
         match field {
             "name" => a.name = s().unwrap_or_default(),
             "color" => a.color = s().filter(|c| doc::valid_color(c)),
-            "rect" => a.rect = parse_rect(&v),
+            "rect" => {
+                a.rect = parse_rect(&v);
+                a.origin = parse_origin(&v);
+            }
             "project" => a.project = s(),
             "created" => a.created = stamp(&v),
             "by" => a.by = s(),
@@ -408,18 +462,6 @@ pub fn read(d: &LoroDoc) -> Model {
 
 // ----- the canvas -----
 
-/// The machine a region made on `core` is drawn on, and what this client
-/// may do with it. Until the writes move to this document (S5) a region is
-/// written where it was made, so its access is its machine's, as today.
-/// `None`: its core is no machine here (not added, or its id isn't
-/// unique): today's canvas can't read its documents, so it isn't shown.
-fn access_of(s: &Snapshot, core: Option<&str>) -> Option<(Machine, Access)> {
-    let Some(core) = core else { return Some((Machine::Local, Access::Write)) };
-    let m = s.cores.machine_of(core)?;
-    let a = reach_access(s, &m);
-    Some((m, a))
-}
-
 fn reach_access(s: &Snapshot, m: &Machine) -> Access {
     match s.cores.reach(m) {
         Reach::Usable => Access::Write,
@@ -430,26 +472,24 @@ fn reach_access(s: &Snapshot, m: &Machine) -> Access {
     }
 }
 
-/// Today's [`Canvas`] from the document: the live projects and workspaces
-/// and an Inbox (`home`) for this computer and for each machine with a node
-/// there, in drawing order (`home` first, then by creation); each node
-/// once, where its `place` says; then what [`canvas::build`] adds
-/// (unplaced terminals and cards, pinned cards). `s.regions` is not used.
+/// Today's [`Canvas`] from the document (S5: the one every client reads
+/// and writes, in its own core's copy).
+///
+/// - Every live project and workspace, whatever core made it. Each is in
+///   every copy and written in this client's own (decision 1: every
+///   machine has the same authority over it), so it is keyed as this
+///   computer's (`RegionKey.machine` is [`Machine::Local`]) and its access
+///   is [`Access::Write`]; the core it was made on is only its `core`.
+/// - An Inbox (`home`) for this computer, and for each machine with a node
+///   there; its access is its machine's reach (the app dims an unreachable
+///   machine's terminals), but a write to it is this copy's like any other.
+/// - Drawing order: `home` first, then by creation, then id.
+/// - Each node once, where its `place` says; a node placed in a deleted
+///   project or workspace is in its Inbox at its spot; one placed in an
+///   unknown region is as if it had no entry (unplaced).
+/// - Then what [`canvas::build`] adds (unplaced terminals and cards, pinned
+///   cards). `s.regions` is not used.
 pub fn canvas(m: &Model, s: &Snapshot) -> Canvas {
-    view(m, s, None)
-}
-
-/// [`canvas()`], showing only what came from the cores in `only` when it
-/// is `Some` (S4's read switch, `import.rs`: the cores whose old
-/// documents this client read, at the versions imported): a region made on
-/// core C only if C is in `only` and C's `imported` record names its
-/// document, and C's Inbox only if C is in `only`. Without `only`, every
-/// region made on a machine here. An Inbox is shown for this computer
-/// (unless the import found none in its old documents), for each core whose
-/// old documents had one, and for each machine with a node placed there.
-pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> Canvas {
-    let local = s.cores.local.as_str();
-    let shown = |core: &str| only.is_none_or(|o| o.contains(core));
     let mut views: BTreeMap<RegionKey, RegionView> = BTreeMap::new();
     // Ids to keys; at most `MAX_REGIONS`, the oldest.
     let mut live: Vec<(u64, &String, &Area, bool)> = m
@@ -458,24 +498,16 @@ pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> 
         .map(|(id, a)| (id, a, true))
         .chain(m.regions.iter().map(|(id, a)| (id, a, false)))
         .filter(|(_, a, _)| a.live())
-        .filter(|(id, a, _)| {
-            let core = a.core.as_deref().unwrap_or(local);
-            only.is_none() || (shown(core) && m.imported.get(core).is_some_and(|i| i.docs.contains_key(&keys::region_doc(id))))
-        })
         .map(|(id, a, p)| (a.created.unwrap_or(0), id, a, p))
         .collect();
     live.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     live.truncate(doc::MAX_REGIONS);
     let mut key_of: BTreeMap<&str, (RegionKey, Rect)> = BTreeMap::new();
     for (ms, id, a, project) in live {
-        let Some((machine, access)) = access_of(s, a.core.as_deref()) else { continue };
-        let key = RegionKey::new(machine, id.clone());
+        let key = RegionKey::new(Machine::Local, id.clone());
         let mut meta = a.meta.clone();
-        // `rect` is where its nodes are measured from; `shown` is the frame it
-        // is listed with (a project's own, as `region list` prints it today).
-        let (rect, shown) = if project {
+        if project {
             meta.insert(META_KIND.into(), KIND_PROJECT.into());
-            (Rect::HOME, a.rect.unwrap_or(DEFAULT_RECT))
         } else {
             // A workspace may have another kind; never a project's.
             if meta.get(META_KIND).is_some_and(|k| k == KIND_PROJECT) {
@@ -485,24 +517,15 @@ pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> 
             if let Some(p) = &a.project {
                 meta.insert(META_PROJECT.into(), p.clone());
             }
-            let r = a.rect.unwrap_or(DEFAULT_RECT);
-            (r, r)
-        };
-        key_of.insert(id, (key.clone(), rect));
+        }
+        // Where its nodes are measured from, and the frame it is listed with.
+        key_of.insert(id, (key.clone(), a.origin_rect(project)));
+        let rect = a.rect.unwrap_or(DEFAULT_RECT);
         views.insert(
             key.clone(),
-            RegionView { key, home: false, name: a.name.clone(), color: a.color.clone(), rect: shown, meta, access, ms, created_by: a.by.clone(), nodes: Vec::new() },
+            RegionView { key, home: false, name: a.name.clone(), color: a.color.clone(), rect, meta, access: Access::Write, ms, created_by: a.by.clone(), nodes: Vec::new() },
         );
     }
-    // Deleted projects and workspaces: their nodes are in the Inbox, at their spot.
-    let gone: BTreeMap<&str, Rect> = m
-        .projects
-        .iter()
-        .map(|(id, a)| (id, a, true))
-        .chain(m.regions.iter().map(|(id, a)| (id, a, false)))
-        .filter(|(_, a, _)| a.deleted && a.created.is_some())
-        .map(|(id, a, p)| (id.as_str(), if p { Rect::HOME } else { a.rect.unwrap_or(DEFAULT_RECT) }))
-        .collect();
     let home = |views: &mut BTreeMap<RegionKey, RegionView>, mach: &Machine| {
         let key = RegionKey::home(mach.clone());
         let h = s.cores.core_of(mach).and_then(|c| m.imported.get(c)).and_then(|i| i.home.clone()).unwrap_or_default();
@@ -519,25 +542,13 @@ pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> 
             nodes: Vec::new(),
         });
     };
-    if shown(local) && m.imported.get(local).is_none_or(|i| i.home.is_some()) {
-        home(&mut views, &Machine::Local);
-    }
-    for (core, _) in m.imported.iter().filter(|(c, i)| i.home.is_some() && shown(c)) {
-        if let Some(mach) = s.cores.machine_of(core) {
-            home(&mut views, &mach);
-        }
-    }
+    home(&mut views, &Machine::Local);
     // The Inbox a node placed there shows in: the core the import found it
     // in, else its own machine's (this computer's for a source's node, an
     // unknown kind, or a node whose core is no machine here).
-    let inbox = |n: &NodeRef, h: Option<&str>| -> Option<Machine> {
-        match h {
-            Some(c) => s.cores.machine_of(c).filter(|_| shown(c)),
-            None => {
-                let mach = n.core().and_then(|c| s.cores.machine_of(c)).unwrap_or(Machine::Local);
-                s.cores.core_of(&mach).is_some_and(shown).then_some(mach)
-            }
-        }
+    let inbox = |n: &NodeRef, h: Option<&str>| -> Machine {
+        let own = || n.core().and_then(|c| s.cores.machine_of(c)).unwrap_or(Machine::Local);
+        h.and_then(|c| s.cores.machine_of(c)).unwrap_or_else(own)
     };
 
     let terminals: BTreeMap<&Addr, &TerminalInfo> = s.terminals.iter().map(|t| (&t.addr, *t)).collect();
@@ -548,18 +559,18 @@ pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> 
     let none = Fields::default();
     for (r, (key, p)) in by_node {
         let (rkey, rect) = match &p.r {
-            Some(id) => match (key_of.get(id.as_str()), gone.get(id.as_str())) {
+            Some(id) => match (key_of.get(id.as_str()), m.deleted(id)) {
                 (Some(x), _) => x.clone(),
                 (None, Some(rect)) => {
-                    let Some(mach) = inbox(&r, None) else { continue };
+                    let mach = inbox(&r, None);
                     home(&mut views, &mach);
-                    (RegionKey::home(mach), *rect)
+                    (RegionKey::home(mach), rect)
                 }
-                // Unknown, or not shown here: as if it had no entry.
+                // Unknown (or past `MAX_REGIONS`): as if it had no entry.
                 (None, None) => continue,
             },
             None => {
-                let Some(mach) = inbox(&r, p.home.as_deref()) else { continue };
+                let mach = inbox(&r, p.home.as_deref());
                 home(&mut views, &mach);
                 (RegionKey::home(mach), Rect::HOME)
             }
@@ -638,7 +649,7 @@ fn checked_rect(x: f64, y: f64, w: f64, h: f64) -> Result<Rect, Error> {
 /// Make a project (`new.meta` has `kind = project`) or a workspace (its
 /// project, if any, in `meta.project`: an id or a name) with this id, made
 /// on `core` at `ms` by operation `op`. Seen again, an id whose `op` is
-/// ours is ours; one made or deleted by anyone else is [`Created::Taken`].
+/// ours is ours (even if deleted since); one made or deleted by anyone else is [`Created::Taken`].
 /// Another live project or workspace with the name: [`Error::NameTaken`].
 /// `new.id` and `new.token` are not read: pass the resolved ones.
 pub fn create_region(d: &LoroDoc, id: &str, op: &str, new: &NewRegion, core: &str, ms: u64) -> Result<Created, Error> {
@@ -655,7 +666,9 @@ pub fn create_region(d: &LoroDoc, id: &str, op: &str, new: &NewRegion, core: &st
     }
     let m = read(d);
     if let Some(a) = m.projects.get(id).or_else(|| m.regions.get(id)).filter(|a| a.taken()) {
-        let ours = !a.deleted && a.op.as_deref() == Some(op);
+        // Ours even when deleted since: a retry after an unknown outcome
+        // must not make a second region (the id and `op` are chosen once).
+        let ours = a.op.as_deref() == Some(op);
         return Ok(if ours { Created::Ours } else { Created::Taken });
     }
     if name_taken(&m, &new.name, id) {
@@ -670,9 +683,7 @@ pub fn create_region(d: &LoroDoc, id: &str, op: &str, new: &NewRegion, core: &st
     if let Some(c) = &new.color {
         set(&map, &k("color"), c.as_str())?;
     }
-    if !project {
-        set(&map, &k("rect"), rect_value(rect))?;
-    }
+    set(&map, &k("rect"), rect_value(rect))?;
     for (mk, mv) in &new.meta {
         match mk.as_str() {
             META_KIND => {}
@@ -695,9 +706,13 @@ pub(crate) fn ms_value(ms: u64) -> LoroValue {
 
 /// A change to a project's or a workspace's own fields, as
 /// [`crate::ops::region_set`] makes it today, except: the Inbox (`home`)
-/// has no fields here; a project has no frame (its nodes are placed
-/// absolutely); `kind` can't change. A workspace's `meta.project` is its
-/// `project`. A new name another live one has: [`Error::NameTaken`].
+/// has no fields here; a project's frame is only listed, never changed
+/// (its nodes are placed absolutely); `kind` can't change. A workspace's
+/// `meta.project` is its `project`. A new name another live one has:
+/// [`Error::NameTaken`]. Each change is one write of one key: a frame
+/// change that keeps the members where they are (`Frame`) keeps the
+/// origin they are measured from ([`Area::origin`]); a move (`Rect`)
+/// moves the origin with the corner.
 pub fn update_region(d: &LoroDoc, id: &str, c: &RegionChange) -> Result<(), Error> {
     if id == keys::HOME {
         return Err(Error::Invalid("the Inbox has no name, frame, color or meta".into()));
@@ -707,6 +722,7 @@ pub fn update_region(d: &LoroDoc, id: &str, c: &RegionChange) -> Result<(), Erro
     let map = d.get_map(if project { PROJECTS } else { REGIONS });
     let k = |f: &str| format!("{id}/{f}");
     match c {
+        RegionChange::Name(n) if n.is_empty() => return Err(Error::Invalid("a region needs a name".into())),
         RegionChange::Name(n) => {
             if name_taken(&m, n, id) {
                 return Err(Error::NameTaken);
@@ -715,26 +731,19 @@ pub fn update_region(d: &LoroDoc, id: &str, c: &RegionChange) -> Result<(), Erro
         }
         RegionChange::Color(c) if !doc::valid_color(c) => return Err(Error::Invalid(format!("not a #rrggbb color: {c:?}"))),
         RegionChange::Color(c) => set(&map, &k("color"), c.as_str())?,
-        RegionChange::Rect { .. } | RegionChange::Frame { .. } if project => return Err(Error::Invalid("a project has no frame".into())),
-        RegionChange::Rect { x, y, w, h } => set(&map, &k("rect"), rect_value(checked_rect(*x, *y, *w, *h)?))?,
+        RegionChange::Rect { .. } | RegionChange::Frame { .. } if project => {
+            return Err(Error::Invalid("a project has no frame to change (its nodes are placed on the canvas itself)".into()));
+        }
+        RegionChange::Rect { x, y, w, h } => {
+            let r = checked_rect(*x, *y, *w, *h)?;
+            let (old, o) = (a.rect.unwrap_or(DEFAULT_RECT), a.origin_rect(false));
+            let origin = (doc::clamp_pos(o.x + r.x - old.x), doc::clamp_pos(o.y + r.y - old.y));
+            set(&map, &k("rect"), rect_with_origin(r, Some(origin)))?;
+        }
         RegionChange::Frame { x, y, w, h } => {
             let r = checked_rect(*x, *y, *w, *h)?;
-            let old = a.rect.unwrap_or(DEFAULT_RECT);
-            let (dx, dy) = (old.x - r.x, old.y - r.y);
-            set(&map, &k("rect"), rect_value(r))?;
-            if dx != 0.0 || dy != 0.0 {
-                // Members stay where they are on the canvas.
-                let place = d.get_map(PLACE);
-                for (node, p) in &m.place {
-                    let Some(Place { r: Some(r), pos: Some((x, y)), .. }) = p else { continue };
-                    if r == id {
-                        write_place(&place, node, |v| {
-                            v.insert("x".into(), doc::clamp_pos(x + dx).into());
-                            v.insert("y".into(), doc::clamp_pos(y + dy).into());
-                        })?;
-                    }
-                }
-            }
+            let o = a.origin_rect(false);
+            set(&map, &k("rect"), rect_with_origin(r, Some((o.x, o.y))))?;
         }
         RegionChange::Meta(mk, _) if mk == META_KIND => return Err(Error::Invalid("a region's kind can't change".into())),
         RegionChange::Meta(mk, v) => {
@@ -756,33 +765,20 @@ pub(crate) fn write_place(place: &LoroMap, node: &str, f: impl FnOnce(&mut BTree
     set(place, node, LoroValue::Map(LoroMapValue::from(v.into_iter().collect::<Vec<_>>())))
 }
 
-/// Delete a project or a workspace (never `home`): each node placed in it
-/// goes to the Inbox at the same spot on the canvas, stamped `ms` (or one
-/// past its own stamp), then it is marked deleted. A project's workspaces
-/// stay and show on the Inbox. Already deleted, or never made: nothing.
+/// Delete a project or a workspace (never `home`): one write, its
+/// `deleted`. Each node placed in it then reads as in its Inbox at the same
+/// spot on the canvas ([`canvas()`]), so a move into it racing the delete
+/// (or replayed after a trim) lands there too, and nothing needs
+/// rewriting. A project's workspaces stay and show on the Inbox. Already
+/// deleted, or never made: nothing.
 pub fn delete_region(d: &LoroDoc, id: &str, ms: u64) -> Result<(), Error> {
     if id == keys::HOME {
         return Err(Error::Invalid("home can't be deleted".into()));
     }
     let m = read(d);
     let Some((_, project)) = m.area(id) else { return Ok(()) };
-    let rect = m.origin(Some(id)).unwrap_or(Rect::HOME);
-    let place = d.get_map(PLACE);
-    for (node, p) in &m.place {
-        let Some(p) = p.as_ref().filter(|p| p.r.as_deref() == Some(id)) else { continue };
-        let at = ms.max(p.at.saturating_add(1)).min(doc::MAX_STAMP);
-        write_place(&place, node, |v| {
-            v.remove("r");
-            if let Some(q) = p.pos {
-                let (x, y) = canvas::abs(rect, q);
-                v.insert("x".into(), x.into());
-                v.insert("y".into(), y.into());
-            }
-            v.insert("at".into(), ms_value(at));
-        })?;
-    }
     let map = d.get_map(if project { PROJECTS } else { REGIONS });
-    set(&map, &format!("{id}/deleted"), ms_value(ms))?;
+    set(&map, &format!("{id}/deleted"), ms_value(ms.max(1)))?;
     commit(d, ())
 }
 
@@ -898,7 +894,14 @@ pub fn set_layout(d: &LoroDoc, node: &NodeRef, changes: &[LayoutChange], label: 
                 }
             }
         }
-        // Unplaced, or in a region that is gone: an automatic Inbox entry.
+        // In a deleted project or workspace: it reads as in the Inbox at its
+        // spot ([`delete_region`]), so a new spot is an Inbox one.
+        (None, Some(c)) if c.r.as_deref().is_some_and(|r| m.deleted(r).is_some()) => {
+            if let Some((x, y)) = pos {
+                write_place(&place, &key, |v| put_spot(v, None, Some((doc::clamp_pos(x), doc::clamp_pos(y)))))?;
+            }
+        }
+        // Unplaced, or in a region unknown here: an automatic Inbox entry.
         _ => {
             write_place(&place, &key, |v| {
                 put_spot(v, None, pos.map(|(x, y)| (doc::clamp_pos(x), doc::clamp_pos(y))));
@@ -1019,6 +1022,19 @@ fn write_pins(d: &LoroDoc, node: &str, edits: &[&LayoutChange], ms: u64) -> Resu
 /// reach): it shows unplaced.
 pub fn unplace(d: &LoroDoc, node: &NodeRef) -> Result<(), Error> {
     del(&d.get_map(PLACE), &node.key())?;
+    commit(d, ())
+}
+
+/// Take a node's placement out when it is shown in `from` (`None`: the
+/// Inbox, where a node placed in a deleted region shows): `bgr region
+/// remove`. Shown elsewhere: nothing.
+pub fn unplace_from(d: &LoroDoc, node: &NodeRef, from: Option<&str>) -> Result<(), Error> {
+    let m = read(d);
+    let Some(Some(p)) = m.place.get(&node.key()) else { return Ok(()) };
+    let shown_in = p.r.as_deref().filter(|r| m.deleted(r).is_none());
+    if shown_in == from {
+        del(&d.get_map(PLACE), &node.key())?;
+    }
     commit(d, ())
 }
 

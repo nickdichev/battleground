@@ -141,10 +141,10 @@ How it runs:
 | `doc.rs` | The document envelope, limits, read-only typed views |
 | `syncstore.rs` | `bg-sync`, the replicated canvas: its envelope, the core's peer id, load and save of a Loro snapshot, status |
 | `keys.rs` | `NodeRef`, `RegionKey`, `CardRef`, document names, `Cores` (core id ↔ machine) |
-| `rank.rs` | Which of a node's entries shows it; which hidden entries repair may drop |
+| `rank.rs` | Which of a node's entries in the old region documents shows it (the import, and the canvas built from them when `bg-sync` can't be read) |
 | `canvas.rs` | `Canvas`: regions in drawing order, one `NodeView` per node, projects |
-| `syncmodel.rs` | The canvas document of the sync engine ([the plan](../plans/sync-engine.md), S1): projects, workspaces, one `place` value per node and layout keys in a Loro document; its operations (not used for writes until S5), and `canvas()`, today's `Canvas` built from it |
-| `import.rs` | The app's import of the region documents into `bg-sync` (pure, S4), and the read switch: when `State::canvas` reads `bg-sync` |
+| `syncmodel.rs` | The canvas document of the sync engine ([the plan](../plans/sync-engine.md), S1): projects, workspaces, one `place` value per node and layout keys in a Loro document; its operations (every canvas write, since S5), and `canvas()`, today's `Canvas` built from it |
+| `import.rs` | The import of the old region documents into `bg-sync` (pure): applied in memory for reads, carried by writes, and frozen and written once per core by the app (S4, S5) |
 | `attention.rs` | `attention()`: the pure "needs the user?" function |
 | `labels.rs` | The `bg.*` labels |
 | `resume.rs`, `watch.rs` | The resume fallback; the watch loop |
@@ -158,13 +158,13 @@ All names start with `bg-`. Each is a JSON object with `"bg"` (its kind) and
 
 | Document | On | Holds |
 |---|---|---|
-| `bg-regions` | every core | The index of region ids and creation times |
-| `bg-r-<id>` | every core | One region: `name`, `color`, `rect`, `meta`, `created`, `nodes` |
+| `bg-regions` | every core | The old index of region ids and creation times: only read (imported into `bg-sync`), frozen at `"v": 2` by the app ([below](#writes-s5-the-import-and-the-freeze)) |
+| `bg-r-<id>` | every core | One old region: `name`, `color`, `rect`, `meta`, `created`, `nodes`; only read, frozen like the index |
 | `bg-cards` | every core | That core's cards |
 | `bg-mail-<terminal id>` | every core | One terminal's mailbox |
 | `bg-restore` | every core | Resume-fallback claims |
 | `bg-view` | local core | Camera, panels, current project, theme, source switches, `open` requests |
-| `bg-sync` | every core | The replicated canvas (a Loro snapshot); written by the app's import and relay (and tests), read by `State::canvas` when it holds what the region documents hold, and by `bgr sync status`. See [below](#the-replicated-canvas-bg-sync) |
+| `bg-sync` | every core | The replicated canvas (a Loro snapshot): projects, workspaces, placement and layout. Every canvas write goes to the writer's own core's copy; the app relays and imports; `State::canvas` and `bgr sync status` read it. See [below](#the-replicated-canvas-bg-sync) |
 
 Node keys inside a region's `nodes`:
 
@@ -210,7 +210,7 @@ program offers the user: `bgr offer`).
 
 ### Three kinds of client
 
-| Constructor | For | At start | Cleans up and repairs? |
+| Constructor | For | At start | Cleans up? |
 |---|---|---|---|
 | `State::watch` | the app | Subscribes, reads every machine's documents and terminals, starts `bg-state-watch` | Yes |
 | `State::once` | `bgr` commands that list | One listing of every machine | No |
@@ -250,7 +250,7 @@ no shipped build turns on ([testing.md](../testing.md#scale-and-fault-tests)).
 
 Item S2 of [the sync-engine plan](../plans/sync-engine.md); the model is S1,
 the relay S3 ([below](#the-relay)), the import and the read switch S4
-([below](#the-import-and-the-read-switch)); writes move to it in S5. One
+and the writes S5 ([below](#writes-s5-the-import-and-the-freeze)). One
 document per core:
 
 ```json
@@ -290,8 +290,8 @@ document per core:
   closure is `Error::Refused`, not `Corrupt`. A write past 1 MiB is refused
   before it is sent (`Error::Refused`, which counts as
   `did_not_happen()`; `Invalid` does not, as `type_resume` returns it after a write). After an
-  unknown outcome, a refusal on the read-again (`ReadOnly`, `Unreadable`,
-  `OtherLib`, `Corrupt`, `Refused`) is `MayNotHaveBeenSaved` for `bg-sync`.
+  unknown outcome, any refusal on the read-again, the copy's or the
+  operation's own, is `MayNotHaveBeenSaved` for `bg-sync` ([below](#writes-s5-the-import-and-the-freeze)).
 - Public calls: `State::sync_update`, `State::sync_doc` (read-only),
   `State::sync_status` (`bgr sync status`), `State::relay_problems`.
   `battleground_state::loro` is the pinned library for callers.
@@ -424,65 +424,92 @@ the option doesn't either.
   `behind`, and one trimmed apart whose trim loses `apart`; each copy's
   `dropped` is shown as read.
 
-### The import and the read switch
+### Writes (S5), the import and the freeze
 
-Item S4 of [the sync-engine plan](../plans/sync-engine.md), in `import.rs`.
-Until S5 every write still goes to the region documents, so the import
-keeps `bg-sync` up with them, and `State::canvas` reads `bg-sync` only
-when it provably holds what they hold.
+Items S4 and S5 of [the sync-engine plan](../plans/sync-engine.md), in
+`state.rs` and `import.rs`.
 
-- **The import** (`import::apply`, pure, safe to apply twice) writes what
-  this client read of the region documents into a copy of `bg-sync`: each
-  project and workspace with its fields (its index time as `created`, its
-  core as `core`; a project's nodes made absolute, its frame dropped), and
-  each node once, at the entry today's canvas shows (`rank.rs`, the
-  importing core as "here"), with its layout fields, label and pins; a
-  node in a `home` gets `h`, the core whose `home` it was. Per core it
-  records, in the `imported` root map, the version of every document read
-  (`bg-regions`, `home`, each listed region), the importing core, that
-  core's `home` (color, meta) if it has one, and `partial` when something
-  couldn't be imported (a region id another core has, a region whose kind
-  changed, an unknown-kind key in two regions).
-- **It never deletes what a listing leaves out.** A core not read keeps
-  everything. A node a read document placed, and that no read document
-  has any more, is unplaced. A region whose document reads `null` is
-  marked deleted; one no longer listed stays, unshown (the switch shows
-  only the regions a record names). The region documents are only read.
-- **Only the app imports**, like the relay: at the start of each relay
-  round, into this core's copy, when what it read isn't what the copy's
-  records say (so once per change to a region document; the watch loop
-  wakes the relay for those too). A machine not read yet (away when the
-  app started) is imported once it is. Failures are logged when they
-  change (`bg import: …`) and tried again next round.
-- **The read switch** (`import::fresh`): `State::canvas` builds from this
-  core's copy (`syncmodel::view`) when, for every machine whose region
-  documents this client read, the copy's record names exactly the versions
-  read, isn't `partial`, and every document read is of a schema this
-  client reads; and every node with entries in the documents read is
-  placed where this client's own ranking of those entries puts it
-  (`places_agree`: a copy another core imported ranked its own documents,
-  which may include a region or a machine this client doesn't have). It
-  shows only the cores read. Else it builds from the region documents, as before;
-  the unit tests check both give the same `Canvas`. `bgr` reads this core's
-  `bg-sync` with the region documents (`load_all`); the watch client
-  reads it in `load_machine` and tells `Change::Regions` when it changes.
-  The parsed copy is kept per version (`Shared::sync_model`).
-- **Where the two can differ**: with two app computers importing the
-  same change at once, which of a node's entries on two cores wins can be
-  the other app's pick, when this client's ranking agrees with it
-  (untested, like every second-app case). A project's frame is copied
-  (`projects` `<id>/rect`), so `RegionView.rect` is what the documents
-  have; its nodes are still measured from the origin.
-- **Not waited for**: quit doesn't wait for an import write (it runs on
-  the relay thread, outside the write lanes); the next start imports again
-  (idempotent). `bg-sync` is decoded on the calling thread, once per new
-  version, so once per saved drag on the app's main thread (about 8 ms for
-  120 workspaces).
-
-Moving a node between regions has no transaction: `State::place` writes the
-target first with a `placed` stamp, then drops the source entry. A crash in
-between leaves two entries. Readers show one, chosen by `rank::compare`, and
-the watch client's repair later removes the loser.
+- **Every canvas write goes to this core's `bg-sync`** (`Inner::write_canvas`,
+  through `update_sync` on `Machine::Local`): `create_region`,
+  `update_region`, `delete_region`, `place`, `remove_entry`, the layout
+  flush, a child placed by its parent (`watch::place_child`) and the
+  cleanup of a node proved gone (`syncmodel::forget`). Each is one of
+  `syncmodel`'s operations. `bgr` writes its own core's copy and never
+  relays or trims; the app's relay carries it to the others. Every
+  machine has the same authority over every project and workspace
+  (decision 1), so a write is never refused because the machine a region
+  was made on, or a node runs on, is away (decision 2); only that
+  machine's own documents (cards, mail) are. The `on` of `create_region`
+  is kept for callers and not used.
+- **One key each.** A move is one write of the node's `place`; a delete is
+  one write of the region's `deleted` (its members keep their placement,
+  which then reads as the Inbox at the same spot); a frame change that
+  keeps the members where they are (`RegionChange::Frame`) is one write of
+  the `rect`, which keeps the origin they are measured from (`ox`, `oy`).
+  So a crash can't leave a node in two places, and a move racing a delete
+  (or replayed after a trim) lands in the Inbox. `rank.rs`, placement
+  repair and put-then-drop are no longer used for writes (S7 deletes them).
+- **The read view** (`syncmodel::canvas`): every live project and workspace
+  in the copy, whatever core made it, keyed as this computer's
+  (`RegionKey.machine` is `Local`: it is in every copy) and writable; an
+  Inbox (`home`) for this computer and for each machine with a node in it
+  (its access is its machine's reach). `State::regions(on)` is every
+  project and workspace and `on`'s Inbox. Names can't be kept unique
+  across copies edited apart: `find_region` refuses a name two share
+  (`Ambiguous`, ids oldest first), and a workspace naming its project by
+  name is in the oldest of that name (`Canvas::project_of`).
+- **After an unknown outcome** any refusal on `bg-sync`, the copy's
+  (`ReadOnly`, `OtherLib`, `Corrupt`, …) or the operation's own (a region
+  deleted meanwhile, a name taken meanwhile), is `MayNotHaveBeenSaved`
+  (exit 75): the operation sees the copy after its own write may have gone
+  in, so it can't say that write didn't. A refusal on the first attempt
+  depends only on what was sent before anything was (exit 1).
+- **The import** (`import::apply`, pure, safe to apply twice) writes what a
+  client read of the old region documents into a copy, **only what the
+  copy doesn't have**: a project or workspace not in it (its index time as
+  `created`, its core as `core`; a project's nodes made absolute, its
+  frame listed); each node's placement, ranked over every document read as
+  today's canvas does (`rank.rs`, the importing core as "here"), only on
+  its core's first import (no record yet) and only over a placement with
+  an older `at` (a node in a `home` gets `h`); layout fields, labels and
+  pins where the copy has none. Per core it records, in `imported`, the
+  version of each document read, the importing core, that core's `home`
+  (color, meta), and `partial` when something couldn't be imported (a
+  region id another core has, a region whose kind changed, an unknown kind
+  in two regions, a document of a newer schema or not ours). It takes
+  nothing out, except a project or workspace an earlier import of its core
+  brought in whose own document now reads `null` (version above 0: deleted
+  by an older client, read even when the index no longer lists it): marked
+  deleted. A listing never deletes (a stale or `null` index leaves regions
+  as they are). A region document that is frozen (below) is
+  imported like one of ours; one of any other newer schema is not.
+- **Reading never writes it.** `State::canvas` is this core's copy with the
+  import of every machine still to be imported applied in memory
+  (`import::sync_model`, kept per version of the copy and of the documents
+  read): a machine read whose old documents were written and whose core has
+  no record in the copy, or whose index isn't frozen yet. So `bgr`'s
+  read-only commands stay read-only. `load_all` reads every usable
+  machine's index, and the rest of its old documents only while it is still
+  to be imported. The canvas is built from the old documents only when the
+  copy wasn't read or doesn't load (another library, bytes that don't
+  decode, a newer `v`).
+- **A write carries it** (`import::Carry`): the same import goes into the
+  copy in the same save as the write, so what the write acts on is there.
+  It freezes nothing.
+- **The app freezes, then imports, once per core** (`import::round`, at the
+  start of each relay round, for each usable machine still to be
+  imported): every listed region document and `home`, then the index at
+  the version whose listing it froze, are written with `"v": 2`
+  (`doc::FROZEN`, content kept; an absent index or `home` becomes an empty
+  frozen one), so a client older than S5 fails loudly (`ReadOnly`) instead
+  of writing where nobody reads; then what it froze is imported. A machine
+  away is imported when it is back; a core whose old documents were never
+  written is left alone. Failures are logged when they change
+  (`bg import: …`) and tried again next round.
+- **What an older client writes before the freeze** is kept where the
+  import's rules allow (a new region; a move, on a core's first import)
+  and lost where they don't (a region's fields, or a move, once its core
+  was imported). Decision 4 of the plan: every machine is updated together.
 
 ### The watch loop
 
@@ -491,7 +518,7 @@ events (reading a document unless the cache already has that version, which
 is how our own writes are skipped), keeps terminal records current, places a
 new child terminal in its parent's region, recomputes attention and resume
 offers, flushes queued layout, and, once documents have been quiet 500 ms,
-repairs and cleans up.
+cleans up (a node proved gone leaves `bg-sync`).
 
 **Its end is told.** The thread ends quietly when the last `State` handle
 goes, and after telling `Change::Failed`. Otherwise (it panicked, caught

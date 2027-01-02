@@ -99,21 +99,20 @@ fn a_project_and_its_workspace_as_todays_canvas() {
     assert_eq!(create_region(&d, "aaaaaaaa", "op2", &workspace("in alpha", Some("pppppppp"), (100.0, 50.0, 400.0, 300.0)), B, 20), Ok(Created::Ours));
     assert_eq!(create_region(&d, "bbbbbbbb", "op3", &workspace("loose", None, (0.0, 0.0, 10.0, 10.0)), "9".repeat(32).as_str(), 5), Ok(Created::Ours));
     let c = view(&d);
-    // Home first, then by creation.
-    assert_eq!(c.regions.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(), ["home", "pppppppp", "aaaaaaaa"]);
+    // Home first, then by creation; every one shown, whatever core made it.
+    assert_eq!(c.regions.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(), ["home", "bbbbbbbb", "pppppppp", "aaaaaaaa"]);
     let alpha = c.region(&key("pppppppp")).expect("the project");
     assert!(alpha.is_project());
-    assert_eq!((alpha.name.as_str(), alpha.color.as_deref(), alpha.rect, alpha.ms), ("alpha", Some("#aabbcc"), DEFAULT_RECT, 10));
+    // Its frame is what it was made with (only listed: its nodes are absolute).
+    assert_eq!((alpha.name.as_str(), alpha.color.as_deref(), alpha.rect, alpha.ms), ("alpha", Some("#aabbcc"), Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, 10));
     assert_eq!(alpha.meta, BTreeMap::from([("kind".to_string(), "project".to_string()), ("note".to_string(), "x".to_string())]));
     assert_eq!(alpha.created_by.as_deref(), Some("t9"));
-    // A workspace made on box: box's key and box's access, as today.
-    let ws = RegionKey::new(Machine::named("box"), "aaaaaaaa");
-    let w = c.region(&ws).expect("the workspace");
+    // A workspace made on box: this computer's key (it is in every copy), writable.
+    let w = c.region(&key("aaaaaaaa")).expect("the workspace");
     assert_eq!((w.rect, w.access.clone()), (Rect { x: 100.0, y: 50.0, w: 400.0, h: 300.0 }, Access::Write));
-    assert_eq!(c.project_of(&ws), Some(key("pppppppp")));
-    // Made on a core that is no machine here: not shown, as today (its
-    // documents can't be read here), under no machine's key.
-    assert!(c.regions.iter().all(|r| r.key.id != "bbbbbbbb"));
+    assert_eq!(c.project_of(&key("aaaaaaaa")), Some(key("pppppppp")));
+    // Made on a core that is no machine here: shown too, the same.
+    assert_eq!(c.region(&key("bbbbbbbb")).map(|r| r.access.clone()), Some(Access::Write));
 }
 
 #[test]
@@ -127,7 +126,8 @@ fn create_is_idempotent_and_refuses_taken_ids_and_names() {
     assert_eq!(create_region(&d, "pppppppp", "other", &project("beta"), L, 2), Ok(Created::Taken));
     assert_eq!(create_region(&d, "qqqqqqqq", "op2", &workspace("alpha", None, (0.0, 0.0, 1.0, 1.0)), L, 2), Err(Error::NameTaken));
     assert_eq!(delete_region(&d, "pppppppp", 3), Ok(()));
-    assert_eq!(create_region(&d, "pppppppp", "op1", &p, L, 4), Ok(Created::Taken), "deleted since");
+    assert_eq!(create_region(&d, "pppppppp", "op1", &p, L, 4), Ok(Created::Ours), "our own, deleted since: a retry makes no second region");
+    assert_eq!(create_region(&d, "pppppppp", "other", &p, L, 4), Ok(Created::Taken), "deleted, and not ours");
     assert_eq!(create_region(&d, "qqqqqqqq", "op2", &project("alpha"), L, 5), Ok(Created::Ours), "a deleted one's name is free");
     for (id, new) in [("home", project("x")), ("BAD", project("x")), ("rrrrrrrr", project("")), ("rrrrrrrr", NewRegion { color: Some("red".into()), ..project("x") })] {
         assert!(matches!(create_region(&d, id, "op", &new, L, 6), Err(Error::Invalid(_))), "{id} {new:?}");
@@ -155,8 +155,12 @@ fn region_changes() {
     // Rect: members come along.
     update_region(&d, "aaaaaaaa", &RegionChange::Rect { x: 200.0, y: 100.0, w: 500.0, h: 500.0 }).unwrap();
     assert_eq!(at(&view(&d), &n), Some(("aaaaaaaa".into(), Some((250.0, 160.0)))));
-    // Frame: members stay where they are; again is nothing.
+    // Frame: members stay where they are, by one write (the rect keeps the
+    // origin); again is nothing.
+    let before = read(&d).place;
     update_region(&d, "aaaaaaaa", &RegionChange::Frame { x: 0.0, y: 0.0, w: 900.0, h: 900.0 }).unwrap();
+    assert_eq!(read(&d).place, before);
+    assert_eq!(read(&d).regions["aaaaaaaa"].origin, Some((200.0, 100.0)));
     assert_eq!(at(&view(&d), &n), Some(("aaaaaaaa".into(), Some((250.0, 160.0)))));
     let vv = d.oplog_vv();
     update_region(&d, "aaaaaaaa", &RegionChange::Frame { x: 0.0, y: 0.0, w: 900.0, h: 900.0 }).unwrap();
@@ -236,6 +240,53 @@ fn child_placement_is_automatic_and_only_when_absent() {
     assert_eq!(place_if_absent(&d, &t(L, "t1"), Some("zzzzzzzz"), None), Err(Error::NotFound { what: "region zzzzzzzz".into() }));
 }
 
+/// (S5) A workspace grown around its members (`Frame`) keeps them by
+/// moving its corner, not its origin; a move of the box (`Rect`) after it
+/// takes them along; each is one write of the `rect`.
+#[test]
+fn frame_then_move_keeps_then_carries_the_members() {
+    let d = doc(1);
+    create_region(&d, "aaaaaaaa", "o", &workspace("ws", None, (100.0, 100.0, 500.0, 500.0)), L, 1).unwrap();
+    let n = t(L, "t1");
+    place(&d, &n, Some("aaaaaaaa"), Some((150.0, 160.0)), None, 2).unwrap();
+    update_region(&d, "aaaaaaaa", &RegionChange::Frame { x: 50.0, y: 60.0, w: 600.0, h: 600.0 }).unwrap();
+    assert_eq!(at(&view(&d), &n), Some(("aaaaaaaa".into(), Some((150.0, 160.0)))));
+    let w = view(&d).region(&key("aaaaaaaa")).unwrap().rect;
+    assert_eq!((w.x, w.y), (50.0, 60.0), "the frame is listed where it is");
+    update_region(&d, "aaaaaaaa", &RegionChange::Rect { x: 150.0, y: 60.0, w: 600.0, h: 600.0 }).unwrap();
+    assert_eq!(at(&view(&d), &n), Some(("aaaaaaaa".into(), Some((250.0, 160.0)))));
+    let vv = d.oplog_vv();
+    update_region(&d, "aaaaaaaa", &RegionChange::Rect { x: 150.0, y: 60.0, w: 600.0, h: 600.0 }).unwrap();
+    assert_eq!(d.oplog_vv(), vv, "again: nothing");
+    // Back to its corner: the origin goes from the value.
+    update_region(&d, "aaaaaaaa", &RegionChange::Frame { x: 200.0, y: 100.0, w: 600.0, h: 600.0 }).unwrap();
+    assert_eq!(read(&d).regions["aaaaaaaa"].origin, None);
+    assert_eq!(at(&view(&d), &n), Some(("aaaaaaaa".into(), Some((250.0, 160.0)))));
+}
+
+/// (S5) A node in a deleted workspace reads as the Inbox at its spot: a
+/// layout change leaves its placement alone, a new spot makes it an Inbox
+/// one; taking it out of "home" (where it shows) unplaces it, out of the
+/// deleted workspace does nothing.
+#[test]
+fn a_node_in_a_deleted_workspace_is_in_the_inbox() {
+    let d = doc(1);
+    create_region(&d, "aaaaaaaa", "o", &workspace("ws", None, (100.0, 100.0, 500.0, 500.0)), L, 1).unwrap();
+    let n = t(L, "t1");
+    place(&d, &n, Some("aaaaaaaa"), Some((150.0, 160.0)), None, 2).unwrap();
+    delete_region(&d, "aaaaaaaa", 3).unwrap();
+    let before = read(&d).place[&n.key()].clone();
+    set_layout(&d, &n, &[LayoutChange::Size { cols: 90, rows: 30 }], None, 4).unwrap();
+    assert_eq!(read(&d).place[&n.key()], before, "a size alone: its placement stays");
+    assert_eq!(at(&view(&d), &n), Some(("home".into(), Some((150.0, 160.0)))));
+    unplace_from(&d, &n, Some("aaaaaaaa")).unwrap();
+    assert!(view(&d).node(&n).is_some_and(|v| v.region.is_some()), "not shown there: nothing");
+    set_layout(&d, &n, &[LayoutChange::Pos { x: 7.0, y: 8.0 }], None, 5).unwrap();
+    assert_eq!(read(&d).place[&n.key()], Some(Place { r: None, pos: Some((7.0, 8.0)), at: 2, home: None }));
+    unplace_from(&d, &n, None).unwrap();
+    assert!(!read(&d).place.contains_key(&n.key()), "shown in the Inbox: taken out");
+}
+
 #[test]
 fn delete_sends_members_to_the_inbox_where_they_are() {
     let d = doc(1);
@@ -251,7 +302,9 @@ fn delete_sends_members_to_the_inbox_where_they_are() {
     let c = view(&d);
     assert!(c.region(&key("aaaaaaaa")).is_none());
     assert_eq!(at(&c, &n1), Some(("home".into(), Some((150.0, 160.0)))));
-    assert_eq!((c.node(&n1).unwrap().placed, c.node(&n2).unwrap().placed), (40, 51), "a fresh stamp, past its own");
+    // One write: the members' placements are as they were, read as the Inbox.
+    assert_eq!((c.node(&n1).unwrap().placed, c.node(&n2).unwrap().placed), (10, 50));
+    assert_eq!(read(&d).place[&n1.key()].as_ref().and_then(|p| p.r.as_deref()), Some("aaaaaaaa"));
     assert_eq!(at(&c, &n2), Some(("home".into(), None)));
     let vv = d.oplog_vv();
     delete_region(&d, "aaaaaaaa", 41).unwrap();
@@ -767,13 +820,16 @@ proptest! {
     }
 }
 
-/// Today's view of an unreachable machine's region: dimmed, as before S6.
+/// A region made on an unreachable machine stays writable (it is in this
+/// copy: decision 2 of the plan); that machine's Inbox is dimmed.
 #[test]
-fn a_region_made_on_an_unreachable_machine_is_dimmed() {
+fn a_region_made_on_an_unreachable_machine_stays_writable() {
     let d = doc(1);
     create_region(&d, "aaaaaaaa", "o", &workspace("ws", None, (0.0, 0.0, 5.0, 5.0)), B, 1).unwrap();
     let mut down = test_machine("box", B);
     down.link = Link::Unreachable { since_ms: None, why: None };
+    place(&d, &t(B, "t3"), None, None, None, 2).unwrap();
     let c = canvas(&read(&d), &Snapshot { cores: Cores::new(L, [down]), ..Snapshot::default() });
-    assert_eq!(c.region(&RegionKey::new(Machine::named("box"), "aaaaaaaa")).unwrap().access, Access::Dimmed(Why::Unreachable { silent: false }));
+    assert_eq!(c.region(&key("aaaaaaaa")).unwrap().access, Access::Write);
+    assert_eq!(c.region(&RegionKey::home(Machine::named("box"))).unwrap().access, Access::Dimmed(Why::Unreachable { silent: false }));
 }
