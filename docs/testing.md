@@ -46,14 +46,14 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    clicks in, focus, layout and what a terminal was sent out. See
    [Writing a harness test](#writing-a-harness-test).
 4. **Screenshot scenes** (`--features screenshot`) drive the real app
-   through 36 scripted scenes and save PNGs. They are not tests: nothing
+   through 36 scripted scenes (after item 5.7's ports; the last two families take 7 more away) and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
 | `crates/testkit` unit | 11 | 0.6 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
-| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 53 + 1 ignored | 2 s | nothing (gpui's test platform) |
+| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 50 | 0.6 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
@@ -361,7 +361,7 @@ space-separated), `h.type_text("ls")` (key, then text input, as the
 platform sends it), `h.click(name)`, `h.click_header(name, modifiers)`,
 `h.click_world(x, y, modifiers)`, and `h.drag_world(&[(x, y), …],
 modifiers)`, a left-button drag through world points (from the empty
-canvas the wand, with `Modifiers::alt()` a lasso; from a header a move). A
+canvas the wand, with `Modifiers::alt()` a lasso; from a header a move). `h.hover_world(x, y, modifiers)` moves the pointer with no button (⌘ over a link). A
 click or drag must land on the canvas part of the window: call
 `h.fit_all()` first when it may not. An open palette's rows and ask line:
 `titles()` and `ask_line()` on `v.palette`. `h.update(|v, cx| …)`
@@ -410,11 +410,11 @@ private fields can be read.
   or the view instead. Other writes are recorded where they find no
   `State` (`unsent`, a list only the tests keep, `writes::Unsent`): a
   workspace, a project made, renamed or deleted, a node moved to a project
-  or a workspace, a workspace to a project, cards, a terminal renamed,
+  or a workspace, a workspace to a project, a workspace's rect (`Region`: moved, or grown around its members), cards, a terminal renamed,
   closed or started, a resume, a `done` seen, a source's entry placed or
   taken back, a widget's frame and filter, a widget added, and the
   `bg-view` fields (the sidebar's folds and order, the project on screen
-  and the cameras, the split, the panels, the sources turned off, the HUD,
+  and the cameras, the split, the panels, the color scheme, the sources turned off, the HUD,
   new terminals' machine, the settings changed here). A test that needs
   another adds its kind there. What
   the view does to itself *after* the write starts (it leaves a deleted
@@ -472,22 +472,23 @@ check the real thing end to end. This is every scene and its fate.
 | `splits`, `splits2` | panes | Ported in PR #91 (`tests/panes.rs`, one test for both). `splits` keeps only its ⌘T race (it needs a spawn: until phase 6), now three steps of its own; `splits2` is gone |
 | `cards`, `cards2`, `cardtext`, `cardtext2`, `flat`, `nodemenu` | nodes | Ported in PR #93 (https://github.com/nickdichev/battleground/pull/93) (PR 3): `tests/nodes.rs`, `the_cards_scene`, `the_cards2_scene`, `the_cardtext_scene` (which also holds `cardtext2`: the documents read again), `the_flat_scene`, `the_nodemenu_scene`, and `the_tools_card_step`; the scenes file is deleted. `flat`'s "needs you" step is ported in PR #98 (https://github.com/nickdichev/battleground/pull/98), `the_flat_scene_needs_you_step` in `tests/focus.rs`. Not ported: `nodemenu`'s Inbox document read back from the core (the move is asserted as the write it makes). Also dropped: the `create_session` spawns (`flat` 0, `nodemenu` 1, `cards2` 0, `cardtext` 0: a spawn needs a core, so they are `Scene` fixtures until phase 6), and where a new card lands (a free card mid-view, a pin fanned above the terminal's corner: `add_card_then`'s `State` branch, unreachable here; the test hardcodes the pin) |
 | `newfocus`, `attention`, `attn`, `mail` | focus | Ported in PR #98 (https://github.com/nickdichev/battleground/pull/98) (PR 4): `tests/focus.rs`, `the_newfocus_scene` (with `a_new_terminal_listed_before_its_place_lands_takes_the_focus_on_the_inbox`, the other order of the race, and the same on a project, `#[ignore]`d: scan bug 27), `the_attention_scene`, `the_attn_scene`, `the_mail_scene`; `scenes/focus.rs` is deleted. Dropped: `newfocus`' project made first (the sidebar's test; it starts on the project), `attn`'s "Resuming in …" status (set once the write is sent), `mail`'s `send_mail` (only the scene called it: deleted; the test hands the view the state's `Mail` and `Mailbox` events) and its envelope's flight (a wall-clock picture: the envelopes are asserted as data) |
-| `ask`, `desk` | sources | To port (PR 5) |
+| `ask`, `desk` | sources | Ported in PR PRPLACEHOLDER (`tests/sources.rs`, `the_ask_scene`, `the_desk_scene`), arms and the scenes' fakes in `fleet.rs` deleted. `ask`: the list, the ask line, the request the source gets and the run that opens for its job id, with the answer's rows; what it does not reach is the fake's own playing of the run (the source is a `StaticSource` with a recording action). `desk`: the cards, the flight from the sidebar's row, ⌘J's order (urgent first, then the oldest), the hold (5 s on the test executor's clock), Undo, a number key, own words. ⌘J is called as `jump_to_next_attention` (the key needs a core) |
 | `fleet`, `fleetviz`, `fleetlive`, `deploys` | sources | Stay PNG generators for the docs (`docs/fleet/`, `docs/fleet/viz/`, `docs/fleet/live/`, `docs/deploys/`) |
 | `fleetvizlive` | sources | Stays a scene: it shows a real console, which a test cannot have |
 | `widgets`, `widgets2`, `prefs` | dashboard | Ported in PR #98 (https://github.com/nickdichev/battleground/pull/98) (PR 6): `tests/dashboard.rs`, `the_widgets_scene` (which holds `widgets2`: a `Scene` of the entries and `bg-view` fields it wrote) and `the_prefs_scene` (the file given to `settings.rs`, read by the watch on the test's clock). **`widgets` stays, cut down to its last step**: a machine's menu (New terminal here, Start agent here…) offers them only when connected to herdr-core. Dropped: the project made first (the sidebar's test) and the zoomed picture of the agent placed |
 | `themes`, `textsize` | looks | To port (PR 7): the scheme's tokens and the text sizes and grids are data; the no-op text system gives a fixed cell, so assert sizes relative to it |
 | `glyphs` | looks | Stays a scene: it is a look at real fonts (Nerd Font, emoji, CJK widths), which the no-op text system doesn't have; cell widths are the frame goldens' (5.4) |
-| `links` | io | To port (PR 8): an OSC 8 link fed to an offline terminal, ⌘ over it |
+| `links` | io | Ported in PR PRPLACEHOLDER (`tests/io.rs`, `the_links_scene`): the scene set the hover by hand; the test moves the pointer with ⌘ over a link fed to an offline terminal (`hover_world`), and clicks it (the opened URL is the test platform's) |
 | `clipboard`, `offer` | io | Stay scenes: end-to-end checks of this Mac's clipboard and of `bgr offer` and its fetch through herdr-core (they print PASS or what failed) |
 | `browser` | io | Stays a scene: it needs `terminal-browser` running in a terminal |
-| `failed` | lifecycle | To port (PR 9): `Change::Failed` handed to `on_changes`, as the state tells it |
+| `failed` | lifecycle | Ported in PR PRPLACEHOLDER (`tests/lifecycle.rs`): `Change::Failed` handed to `on_changes`: the status, the canvas drawn again from the last read with every region dimmed (the harness's fixed canvas becomes `last_canvas` on a failure, `cfg(test)`). Not reached: the state and `hc` going (there are none), a reconnect (its 3 s retry would start a real `connect`, so no test moves the clock) |
 | `state`, `restored`, `ops`, `quitmove`, `quitcheck`, `dockquit`, `dockcheck`, `pickgone`, `nudge`, `fixcheck`, `quitslow`, `placeb`, `restart`, `watch`, `link` | lifecycle | Wait for phase 6 (or 5.10's fault tests): they check the write engine, quitting with writes in flight, slow and lost machines and a restart, against a real core, several driven by a script from outside (`BG_SCENE_GO`, `hc machine rm`). The harness has no core by design |
 
-**The follow-up pull requests**, one family each, so they touch disjoint
-files (one scenes file, one test file, and a line in `tests.rs`) and can be
-done in parallel; each may add to `harness.rs` and `writes::Unsent`, at the
-end of the file, which merges cleanly:
+**The follow-up pull requests**, one family each: one scenes file, one test
+file and a line in `tests.rs`. They were planned to merge cleanly in parallel;
+they did not, because they also share `scenes.rs` (the dispatch lines),
+`harness.rs`, `writes.rs` (`Unsent`), this file and `docs/plan.md`: two in
+flight at once meant a rebase for the second:
 
 | PR | Scenes file | Test file | Scenes to port |
 |---|---|---|---|
@@ -495,11 +496,11 @@ end of the file, which merges cleanly:
 | 2 | `scenes/panes.rs` | `tests/panes.rs` | 2 (done) |
 | 3 | `scenes/nodes.rs` | `tests/nodes.rs` | 6 (and `tools`' card step) |
 | 4 | `scenes/focus.rs` | `tests/focus.rs` | 4 (and `wand`'s ⌘T step, `flat`'s "needs you"; done) |
-| 5 | `scenes/sources.rs` | `tests/sources.rs` | 2 (4 stay for the docs, 1 stays) |
+| 5 | `scenes/sources.rs` | `tests/sources.rs` | 2 (4 stay for the docs, 1 stays): done in PR PRPLACEHOLDER |
 | 6 | `scenes/dashboard.rs` | `tests/dashboard.rs` | 3 (done, `widgets` cut down) |
-| 7 | `scenes/looks.rs` | `tests/looks.rs` | 2 (1 stays) |
-| 8 | `scenes/io.rs` | `tests/io.rs` | 1 (3 stay) |
-| 9 | `scenes/lifecycle.rs` | `tests/lifecycle.rs` | 1 (15 wait for phase 6) |
+| 7 | `scenes/looks.rs` | `tests/looks.rs` | 2 (1 stays): done in PR PRPLACEHOLDER |
+| 8 | `scenes/io.rs` | `tests/io.rs` | 1 (3 stay): done in PR PRPLACEHOLDER |
+| 9 | `scenes/lifecycle.rs` | `tests/lifecycle.rs` | 1 (15 wait for phase 6): done in PR PRPLACEHOLDER |
 
 **What the harness lacks, and what each gap holds up:**
 
@@ -523,9 +524,13 @@ end of the file, which merges cleanly:
 - **Attention** comes from the state: PR 4 feeds the view what the pure
   `attention` function says about the records (`h.attend`), not a stand-in.
 - **The wall clock**: flights and glides end with `h.land()` and
-  `h.settle()`. Holds (`desk::HOLD`, a node's `hold_until`) and the fleet's
-  start time and time zone (`init_fleet`, which the harness doesn't run:
-  they start at zero) are set by the test that needs them (PR 5).
+  `h.settle()`. gpui's timers (the desk's 5 s hold, `later`) run on the test
+  executor's clock: `h.cx.executor().advance_clock(d)` moves them, and `desk`
+  does. `Instant::now()` (a node's `hold_until`, the desk's `due`) is the real
+  one. The fleet's start time and time zone (`init_fleet`, which the harness
+  doesn't run) start at zero. **Never move the clock past a timer that
+  reconnects** (`Change::Failed`'s 3 s `connect`): it would start a real
+  connection.
 - **No `init_hosts`** (no machines, no sampling): `rings` fakes its rows
   and samples as the scene does; `machine`'s unreachable step needs only a
   configured row. Reconnecting (`restart`, `watch`, `link`) waits for
@@ -533,6 +538,31 @@ end of the file, which merges cleanly:
 - **The no-op text system** (no fonts): sizes are in the fixed cell it
   gives, so a test asserts relations (smaller, the same, fits), not pixel
   counts; glyph widths stay `glyphs`' picture and 5.4's goldens.
+
+**What phase 6 needs for the rest** (the 15 `lifecycle` scenes, `splits`'
+⌘T race, `wand`'s ⌘T in a folder, `nudge`, the attention scenes that declare
+through the core, and the parts of `sidemenu`, `sidefold` and `projects` that
+run after a write is sent):
+
+- **An injectable write engine, or a `State` stand-in.** What the view does
+  after it sends a write (leave a deleted project, drop a moved node, hold a
+  node while its write is in flight, quit when the writes are done) is behind
+  `State` and `run_write`. A stand-in that takes the write, applies it to the
+  fixed canvas and answers would replace both the `unsent` list and the
+  tests' own `add_project` / `move_terminal` answers, and let `quitmove`,
+  `quitcheck`, `dockquit`, `pickgone` and `fixcheck` be tests.
+- **A movable clock.** gpui's timers already follow the test executor, but
+  the code also reads `Instant::now()` (`hold_until`, the desk's `due`,
+  `project_set_at`, glides and flights) and `now_secs()`. A clock the view is
+  given would make `quitslow`, `restart`, `watch`, `link` and the flights
+  testable without `land()` and `settle()`, and would let a test run the
+  reconnect timer safely.
+- **Real spawns.** `create_session` and ⌘T need a core (or a fake that makes
+  a record and a session): `newfocus`'s race, `wand`'s ⌘T, the `create_session`
+  steps the node scenes dropped, `try_focus_new`, offered files and the typing
+  holds (`nudge`). Offline terminals need to be in `links` for this.
+- **Fault injection in a core** (`hc machine rm`, a frozen line) for `quitslow`,
+  `placeb` and the machine scenes: plan item 5.10.
 
 ## Rules for tests
 
