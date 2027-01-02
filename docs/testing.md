@@ -384,42 +384,88 @@ never an `action`, never a `read`. On a websocket it sends a heartbeat every
 scrubber stops on is not written. `crates/source/tests/recordings/record-fakes.sh`
 re-makes the fake's three recordings this way.
 
-**Scrubbing** (`recording::scrub`, rules version 1), for every object key at
-any depth of a payload:
+**Scrubbing** (`recording::scrub`, rules version 2). It fails closed: when
+in doubt it stops, and nothing is written. An error names the line, the
+path of keys and the rule, never the value (and never a key that is itself
+the problem); what it prints from the source is cleaned of control
+characters first. Keys are compared in lower case with `-`, `.` and
+camelCase turned into `_` (`X-Api-Key`, `xApiKey` and `x_api_key` are one
+key). For every object key at any depth of a payload:
 
 | Rule | Keys | What happens |
 |---|---|---|
-| Secrets it knows | `token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `password`, `secret`, `client_secret`, `authorization`, `cookie`, `set-cookie`, `private_key` | the value becomes `"<scrubbed>"` |
-| People | `author`, `by`, `filer`, `owner`, `queue_owner`, `acting_for`, `askers`, `requested_by`, `requested_by_id`, `user`, `username`, `login`, `email`, `person`, `actor`, any `*_by` | each different text becomes `person-N` (the same text, the same N), except a role (`agent`, `person`, `owner`, `operator`, `service`, `system`, `human`, `user`, `you`, `me`, `deploy_control`, `policy`) |
+| The key itself | every key | checked by the text rules below, and scrubbed as text is (a host name or a person used as a map key is replaced) |
+| Secrets it knows | `token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `x_api_key`, `key`, `password`, `passwd`, `pwd`, `passphrase`, `secret`, `client_secret`, `authorization`, `cookie`, `set_cookie`, `private_key`, `sig`, `signature`, `jwt` | the value becomes `"<scrubbed>"` (except agent-desk's `links[].key`, a link's label, whose text is checked) |
+| People | `author`, `by`, `filer`, `owner`, `queue_owner`, `acting_for`, `askers`, `requested_by`, `requested_by_id`, `user`, `username`, `login`, `email`, `person`, `actor`, any `*_by` | each different text becomes `person-N` (the same text in any case, the same N), except a role (`agent`, `person`, `owner`, `operator`, `service`, `system`, `human`, `user`, `you`, `me`, `deploy_control`, `policy`) |
 | Machines | `host`, `hostname`, `machine`, `origin` | each different text becomes `host-N` |
 | Per-run values | the time keys above; `pid`, `ppid` | times moved to `time-base`; pids become 0 |
-| **Fail closed** | any other key containing `token`, `secret`, `passw`, `credential`, `auth`, `cookie`, `bearer`, `apikey`, `api_key`, `private_key`, `signature` or `signing` | when its value is anything but numbers, booleans and null (token *counts* pass): **the recording stops**, and the error names the line and the key, never the value |
+| **Fail closed** | any other key containing `token`, `secret`, `passw`, `passphrase`, `pwd`, `credential`, `auth`, `cookie`, `bearer`, `apikey`, `privatekey`, `signature`, `signing` or `jwt` (with the `_` taken out), or with `key`, `sig` or `pass` as a whole part (`sort_key`, `url_sig`) | when its value is anything but numbers, booleans and null (token *counts* pass): **the recording stops**. This holds under a person's key too |
 
-And for every text value (and the header's `from`):
+And for every text value and key (and topics and events), split into
+fragments of the characters a token can hold (`A-Za-z0-9+/=_-`), so that a
+token inside a URL, after a `:` or in quotes is a fragment of its own:
 
-- **Fail closed**: a word starting like a well-known token (`ghp_`, `gho_`,
-  `github_pat_`, `glpat-`, `sk-`, `xoxb-`, `AKIA`, `tskey-`, `dca_`, `eyJ` for
-  a JWT, `Bearer `, `Basic `, `-----BEGIN`, …), a URL with a user or password
-  in it, or, outside id fields (`id`, `*_id`, `sha`, `*_sha`, `commit`,
-  `release`, `digest`, `ref`, `version`), a word of 20 or more of
-  `A-Za-z0-9+/=_-` with a digit, an upper- and a lower-case letter: **the
-  recording stops**. Topics and events are checked too.
+- **Fail closed**, the recording stops on:
+  - a well-known token prefix (`ghp_`, `gho_`, `github_pat_`, `glpat-`,
+    `sk-`, `xoxb-`, `AKIA`, `tskey-`, `dca_`, `eyJ` for a JWT, …) at the
+    start of a fragment or after a `=`, `/`, `+`, `-` or `_` inside it
+    (`?x=ghp_…`);
+  - `Bearer ` or `Basic ` before a credential, anywhere in a text; a PEM
+    block (`-----BEGIN`); a URL with a user or password in it;
+  - a `name=value` or `name: value` (a URL's query parameter too, and
+    `"name": "value"` written in a text) whose name is named like a secret
+    by the rule in the table, whatever its value unless it is a number
+    (`?token=abc`, `&access_token=…`, `password: …`; `max_tokens=5` passes);
+  - outside the id fields (listed one by one: `id`, `sha`, `commit`,
+    `commit_sha`, `source_sha`, `release`, `digest`, `ref`, `version`,
+    `record_id`, `item_id`, `run_id`, `job_id`, `agent_id`, `target_id`,
+    `deployment_id`, `promotion_id`, `request_id`, `candidate_id`,
+    `session_id`): a fragment of 20 or more with a digit, an upper- and a
+    lower-case letter; a run of 32 or more hex digits (a commit sha in a
+    deploy message stops too); a run of 24 or more letters and digits with
+    both in it;
+  - **the endpoint's own token**, anywhere in what would be written: as it
+    is, percent-encoded (as the client puts it in a URL, in either case of
+    hex), or in base64 (standard and URL-safe, also inside a longer base64
+    text such as `Basic` credentials). The recorder connects with that
+    token and hands it to the scrubber; it stays in memory, and the error
+    says only "the endpoint's own token appears in message N".
 - The people and machines found by the keyed rules, wherever they appear as
-  whole words; so do the words of the recording computer: ``,
-  ``, `` (and its last part), the host name (from `hostname`,
-  whole and short), and each `--name` (words under 3 characters are left
-  alone).
+  whole words in any case; so do the words of the recording computer:
+  `$USER`, `$LOGNAME`, `$HOME` (and its last part), the host name (from
+  `hostname`, whole and short), and each `--name` (words under 3 characters
+  are left alone). `Nick`, `nick` and `NICK` are one word; `nickel` is
+  another.
 - Paths: `/Users/<name>` and `/home/<name>` become `/home/user`; `/tmp/…`,
   `/private/…` and `/var/folders/…` become `/tmp/scrubbed`.
 - `127.0.0.1:<port>` and `localhost:<port>` become `:0`; `<name>.<tailnet>.ts.net`
   becomes `host.example.ts.net`; an e-mail address becomes
-  `person.com`.
+  `person@example.com`.
+- Two keys of one object that would become the same key stop the
+  recording (rather than lose a value).
 
 Scrubbing a scrubbed recording changes nothing; a test checks that of every
-committed file, and that each one's header is complete and its `>` frames
-are only `phx_join` and `history`. The scrubber cannot know every name in
-free text (an item's question can name anyone): **read a recording before
-committing it**, and add a `--name` for what it missed.
+committed file (with this computer's user, home and host names as words to
+remove too), and that each one's header is complete and its `>` frames are
+only `phx_join` and `history`.
+
+**What the rules cannot catch.** They look at shapes and names, not
+meaning. These pass:
+
+- a short secret (a password, a PIN, a code of a few characters) under a
+  key that is not named like a secret, or in a text without a `name=` or
+  `name:` before it;
+- a secret written as prose ("the password is hunter2"), or a long one
+  with no digit in it;
+- anything personal in the free text of desk items (questions, replies,
+  context) and deploy messages and notes: names the recorder was not
+  given, customers, internal hosts, ticket numbers;
+- a secret under one of the id fields above that has no token prefix.
+
+So **the owner must read a real recording, all of it, before committing
+it**, add a `--name` for what it missed and record again, or change the
+rules in `recording.rs` (with a unit test) when a shape should have
+stopped it.
 
 ### Per source
 
@@ -440,8 +486,9 @@ names the source (the names below are the config's; use yours):
 2. `target/debug/bg-fake-source --record crates/source/tests/recordings/desk-real.rec --source desk --for 60 --from "the real agent-desk"`
    (and `deploys-real.rec`, `--source deploy`, `--from "the real deploy-control"`).
    It reads the source's token the way `bgr` does and never prints it. If the
-   scrubber stops, it says which key: decide whether it is a secret, and
-   change the rules in `recording.rs` (with a unit test) rather than the file.
+   scrubber stops, it says where (the line and the keys) and which rule,
+   never the value: decide whether it is a secret, and change the rules in
+   `recording.rs` (with a unit test) rather than the file.
 3. Read the file; add a `--name` and record again for anything personal left.
    Set its header's `tried-against-real` to the date.
 4. In `crates/source/tests/replay.rs`, remove the `#[ignore]` on
