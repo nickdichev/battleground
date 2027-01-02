@@ -50,7 +50,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
-| `crates/testkit` unit | 5 | 0.3 s | `sh` |
+| `crates/testkit` unit | 11 | 0.6 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
 | App headless tests (`src/canvas/tests/`, item 5.6) | 20 | 0.4 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
@@ -206,7 +206,8 @@ flowchart LR
   `hc machine add --via SCRIPT`. The script records its pid, so a test can
   freeze the line (`SIGSTOP`) or cut it (`SIGKILL`). A slow machine is the
   same script behind a Python relay that delays every chunk.
-- `Drop` thaws the line, stops the core and removes the directory.
+- `Drop` thaws the line, stops the core and its systemd units, and removes
+  the directory (see "Teardown" below).
 
 The recipe lives once, in `crates/testkit` (`Root`, `Core`, `Pair`, `via`,
 `slow_via`, `isolate`, `within`, `until`, `output` and `wait_output` with a
@@ -227,6 +228,31 @@ on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. Absolute paths
 cli's test `PATH`, and in the no-`hc` tests; the search list in
 `transport/tests/connect.rs`; and `testkit::system_tool`, which prefers
 `/bin/sleep` and `/bin/cat` (see above).
+
+### Teardown
+
+On Linux with a systemd user manager, herdr-core runs each core as user
+units made with `systemd-run`: `hc-serve-…` (the server), `hc-hold-…` (the
+holder of its terminals, which starts the server again while it has
+terminals to hold) and `hc-shutdown-<16 hex>`, an empty oneshot that orders
+the other two at logout and that herdr-core itself never stops (its name is
+the 64-bit FNV-1a hash of the core's session directory,
+`$XDG_STATE_HOME/herdr-core/$HC_SESSION`). `hc server stop` stops the first
+two when all goes well; nothing stops the third.
+
+So `testkit::Core`'s drop, after `hc server stop`, and `testkit::Root`'s
+drop, before it removes the directory, call `testkit::stop_units`: it stops
+every serve and hold unit whose process has an `HC_SOCKET` inside that
+directory (looking again, up to three times, for a server a holder started
+again), and the `hc-shutdown-…` unit of each core session directory in it.
+`Root` catches what a `Core` could not: a server that a still-open client
+started again after the core's drop (`drop(p.cores.a)` in the hcclient
+tests), and a core started without a `Core` (`transport/tests/connect.rs`).
+It never touches a unit it cannot tie to the test's own directory, so the
+user's own core and other runs' cores are safe. Like the rest of a drop, it
+runs under `best_effort`: a panic there would abort the test binary and
+leave every core in it running. A test binary killed from outside (Ctrl-C,
+a signal) still leaves its cores behind.
 
 ## Writing a harness test
 
