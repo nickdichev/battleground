@@ -750,10 +750,12 @@ impl<'a> Harness<'a> {
 
     /// What `save_layout` would write for the named terminal (the same
     /// `layout_write` it asks): each field where the canvas differs from
-    /// the documents, in the order it writes them. `pos` is a move (see
-    /// [`Self::move_target`]); then `min`, `min-workers`, `lock-workers`,
-    /// `font`, `grid` for a terminal; for a card `min`, `size`, `font`, and
-    /// for a pinned one `pin` (its offset from the terminal) first of them.
+    /// the documents, in the order it writes them. For a terminal or a free
+    /// card, `pos` is a move (see [`Self::move_target`]); then `min`,
+    /// `min-workers`, `lock-workers`, `font`, `grid` for a terminal, or
+    /// `min`, `size`, `font` for a card. A pinned card never has `pos`: its
+    /// place is `pin` (its offset from the terminal), first, then `min`,
+    /// `size`, `font`.
     pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
         self.read(|v| {
             let i = Self::index(v, name);

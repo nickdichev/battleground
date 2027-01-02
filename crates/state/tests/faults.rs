@@ -331,19 +331,27 @@ fn a_delete_whose_reply_is_lost_is_resolved_by_reading() {
 /// (a client dropped mid-reconnect keeps its new child), which made it fail
 /// about one run in twenty before. The write's expiry plays no part: the
 /// timed-out future is dropped with the test.
+///
+/// It runs twice, to reach both branches on purpose: failing after 0.3 s,
+/// before the 1 s ping timeout, so the drop closes a child that is still
+/// live (stopped); and after 2 s, when the ping timeout has killed it. (On
+/// a machine loaded enough that the 0.3 s timer fires after the ping
+/// timeout, the first run takes the second branch; both must pass.)
 #[test]
 fn a_failing_fault_test_leaves_nothing_behind() {
     let hc = need_hc!();
-    let (r, left) = Rig::run_checked(&hc, "failing", |rig| {
-        let s = rig.state(Duration::from_secs(30));
-        rig.line_down(true);
-        rig.client.arm("doc.set", Point::Send, Fault::Frozen, usize::MAX);
-        // Fails (times out) with the write out and the child stopped.
-        within(Duration::from_secs(2), s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
-    });
-    let msg = *r.unwrap_err().downcast::<String>().unwrap();
-    assert!(msg.contains("timed out"), "{msg}");
-    assert!(left.is_empty(), "left behind: {left:#?}");
+    for (tag, fail_after) in [("failing-live", Duration::from_millis(300)), ("failing", Duration::from_secs(2))] {
+        let (r, left) = Rig::run_checked(&hc, tag, |rig| {
+            let s = rig.state(Duration::from_secs(30));
+            rig.line_down(true);
+            rig.client.arm("doc.set", Point::Send, Fault::Frozen, usize::MAX);
+            // Fails (times out) with the write out and the child stopped.
+            within(fail_after, s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
+        });
+        let msg = *r.unwrap_err().downcast::<String>().unwrap();
+        assert!(msg.contains("timed out"), "{tag}: {msg}");
+        assert!(left.is_empty(), "{tag}: left behind: {left:#?}");
+    }
 }
 
 /// The leak check itself: a client that is never dropped keeps its `hc
