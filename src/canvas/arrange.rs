@@ -140,7 +140,8 @@ impl CanvasView {
     }
 
     /// Nodes that move when the selection moves: the selected ones and
-    /// everything inside a selected workspace (pinned cards follow their node).
+    /// everything inside a selected workspace (pinned cards follow their
+    /// node; an item follows its widget, when that moves too).
     pub(super) fn selection_movers(&self) -> Vec<usize> {
         let mut out: Vec<usize> = self.selected.clone();
         for &k in &self.selected_regions {
@@ -149,7 +150,18 @@ impl CanvasView {
         out.sort_unstable();
         out.dedup();
         out.retain(|&id| self.node_index(id).is_some_and(|i| self.nodes[i].pin.is_none()));
+        let riding = self.riding_items(&out);
+        out.retain(|id| !riding.contains(id));
         out
+    }
+
+    /// Of `ids`, the items in a widget that is among them too: they are
+    /// carried by it (their places are offsets from its corner), not moved
+    /// or dropped on their own.
+    pub(super) fn riding_items(&self, ids: &[usize]) -> Vec<usize> {
+        let nodes = || ids.iter().filter_map(|&id| self.node_index(id)).map(|i| &self.nodes[i]);
+        let widgets: Vec<&battleground_source::NodeAddr> = nodes().filter(|n| self.is_widget_node(n)).filter_map(|n| self.source_node_of(n)).collect();
+        nodes().filter(|n| n.in_widget.as_ref().is_some_and(|w| widgets.contains(&w))).map(|n| n.id).collect()
     }
 
     /// Select the nodes (and loose cards) the lasso touches: its line passes
@@ -200,9 +212,12 @@ impl CanvasView {
     }
 
     /// The selection as things to arrange: selected workspaces, and selected
-    /// nodes that aren't inside one of them (those move with their workspace).
+    /// nodes that aren't inside one of them (those move with their
+    /// workspace), nor items of a widget that moves (they ride with it).
     fn selected_items(&self) -> Vec<Item> {
-        let carried: Vec<usize> = self.selected_regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
+        let mut carried: Vec<usize> = self.selected_regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
+        let all: Vec<usize> = carried.iter().chain(&self.selected).copied().collect();
+        carried.extend(self.riding_items(&all));
         let regions = self.selected_regions.iter().filter(|&&k| k < self.regions.len()).map(|&k| Item::Region(k));
         let nodes = self.selected.iter().filter(|&&id| self.node_index(id).is_some() && !carried.contains(&id)).map(|&id| Item::Node(id));
         regions.chain(nodes).collect()
@@ -291,11 +306,8 @@ impl CanvasView {
             // Members move with their workspace: nothing of theirs to write.
             riders.extend(g.riders.iter().map(|r| r.0));
         }
-        for &id in &landed {
-            if let Some(i) = self.node_index(id) {
-                self.save_layout(i);
-            }
-        }
+        // Items landing in their widget are pinned in one write per widget.
+        self.save_layouts(&landed);
         self.fit_after_drop(&landed);
         for k in regions {
             self.save_region(k);

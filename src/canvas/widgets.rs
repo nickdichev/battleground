@@ -21,11 +21,15 @@
 //!   ([`part_at`]). Arrange, selection bounds and workspace fitting read
 //!   the node's size, which is the frame.
 //! - Items in a widget are nodes of their own (one per widget they are in),
-//!   placed from the widget's corner each frame, so they follow a drag. An
-//!   agent dragged out of a fleet widget is placed on its own (its own
-//!   entry, as before); other items go back to their slot.
+//!   placed from the widget's corner each frame, so they follow a drag.
+//!   Each sits in the slot the flow gives it until it is dropped somewhere
+//!   else inside the frame: then it is **pinned** there (`items` on the
+//!   widget's entry, an offset from its corner) and leaves the flow. What a
+//!   drop does is one pure function, [`drop_rule`]: an agent dragged out
+//!   of a fleet widget is placed on its own (its own entry, as before); a
+//!   decision or a deploy card dragged out goes back to its slot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use battleground_hcclient::Machine;
@@ -89,6 +93,133 @@ pub fn asked_size(corner: Point<f32>) -> Size<f32> {
     size(corner.x.max(MIN_W), corner.y.max(LABEL_H + MIN_BODY))
 }
 
+/// What was dropped, for [`drop_rule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    /// A widget (its frame).
+    Widget,
+    Agent,
+    /// A decision card (`item/…`).
+    Decision,
+    /// A deploy target's card or a deployment's (`target/…`, `deployment/…`).
+    Deploy,
+    Run,
+    /// Anything else a source sent.
+    Other,
+}
+
+impl What {
+    pub fn of(a: &NodeAddr) -> What {
+        if is_widget_path(&a.path) {
+            return What::Widget;
+        }
+        match a.kind() {
+            "agent" => What::Agent,
+            "item" => What::Decision,
+            "target" | "deployment" => What::Deploy,
+            "run" => What::Run,
+            _ => What::Other,
+        }
+    }
+}
+
+/// Where a dragged source node was let go (its middle), for [`drop_rule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landed {
+    /// Inside the frame of the widget it is in. For a thing placed on its
+    /// own (no widget): on a widget of its source.
+    InItsFrame,
+    /// On another widget of its source, not its own.
+    OnAnother,
+    Elsewhere,
+}
+
+/// Why an item went back to its slot (said on the status line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// A decision or a deploy card can't be drawn outside its widget yet
+    /// (step 4 of `docs/plans/widget-containers.md`).
+    NotLooseYet,
+    /// Dropped on another widget of its source: an item is pinned only in
+    /// its own.
+    OtherWidget,
+}
+
+/// The one write a drop makes (`fleet_save` makes it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drop {
+    /// Nothing: a run, or an item its widget carries.
+    Nothing,
+    /// Its entry's place: a widget, or a thing placed on its own.
+    Place,
+    /// Pinned where it is: `ItemAt` on its widget's entry.
+    Pin,
+    /// Placed on its own: its own entry, and its pin (if any) taken out of
+    /// its widget's entry.
+    Loosen,
+    /// A thing placed on its own, dropped on a widget of its source: its
+    /// entry removed, so the widgets show it again.
+    Unplace,
+    /// Back to its slot (or its pin); nothing is written.
+    Back(Why),
+}
+
+/// What a drop of a source node does (`docs/design/sources.md`, "What
+/// `fleet_save` does"): `what` it is, whether it is an item `in_widget`,
+/// where it `landed`, whether it is `loose` (placed on its own: an entry
+/// of its own), and whether its widget moves with it (`widget_moving`).
+pub fn drop_rule(what: What, in_widget: bool, landed: Landed, loose: bool, widget_moving: bool) -> Drop {
+    match what {
+        What::Run => Drop::Nothing,
+        What::Widget => Drop::Place,
+        _ if in_widget && widget_moving => Drop::Nothing,
+        _ if in_widget => match landed {
+            Landed::InItsFrame => Drop::Pin,
+            Landed::OnAnother => Drop::Back(Why::OtherWidget),
+            Landed::Elsewhere if what == What::Agent => Drop::Loosen,
+            Landed::Elsewhere => Drop::Back(Why::NotLooseYet),
+        },
+        _ if loose => match landed {
+            Landed::InItsFrame | Landed::OnAnother => Drop::Unplace,
+            Landed::Elsewhere => Drop::Place,
+        },
+        // An agent whose entry is on its way out (not yet read): placed.
+        What::Agent => Drop::Place,
+        _ => Drop::Nothing,
+    }
+}
+
+/// Half an agent's slot: how far a pinned agent's middle stays from the
+/// frame's sides, and how much below it the frame's height covers.
+const AGENT_HALF: (f32, f32) = (UX / 2. - 6., UY / 2. - 6.);
+
+/// Where a pin is drawn in a frame `width` wide: inside it and below its
+/// strip (the saved offset is kept). `size`: `None` for an agent, whose
+/// offset is its middle.
+pub fn pin_drawn(off: Point<f32>, size: Option<Size<f32>>, width: f32) -> Point<f32> {
+    match size {
+        None => point(off.x.min(width - AGENT_HALF.0).max(AGENT_HALF.0), off.y.max(LABEL_H + AGENT_HALF.1)),
+        Some(s) => point(off.x.min(width - s.width).max(0.), off.y.max(LABEL_H)),
+    }
+}
+
+/// How far down its frame a pin drawn at `off` reaches.
+pub fn pin_bottom(off: Point<f32>, size: Option<Size<f32>>) -> f32 {
+    match size {
+        None => off.y + AGENT_HALF.1,
+        Some(s) => off.y + s.height,
+    }
+}
+
+/// A pin to write: on `widget`'s entry, for the item at `path`, at an
+/// offset from the widget's corner (`None`: taken out).
+#[derive(Clone, Debug)]
+pub struct PinWrite {
+    pub widget: NodeAddr,
+    pub path: String,
+    pub at: Option<Point<f32>>,
+}
+
 /// Space between widgets stacked on the Inbox.
 const STACK_GAP: f32 = 80.;
 
@@ -133,12 +264,15 @@ pub fn is_widget_path(path: &str) -> bool {
     path == FLEET_PATH || path.starts_with("widget/")
 }
 
-/// A saved widget's frame and filter, as its entry says.
+/// A saved widget's frame, filter and pins, as its entry says.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WidgetCfg {
     pub w: Option<f32>,
     pub h: Option<f32>,
     pub filter: String,
+    /// Pinned items, by path: offsets from the frame's corner (an agent:
+    /// its middle). Kept whether or not the thing is listed.
+    pub items: BTreeMap<String, Point<f32>>,
 }
 
 /// A cluster of agents in a fleet widget: its label, counts and members.
@@ -188,7 +322,12 @@ struct ItemSpec {
     size: Option<Size<f32>>,
     title: String,
     tone: Tone,
+    /// At its pin, not in the flow.
+    pinned: bool,
 }
+
+/// The pins a widget's layout is given: offsets by item path.
+type Pins = BTreeMap<String, Point<f32>>;
 
 /// What a kind's layout gives back.
 struct Laid {
@@ -247,8 +386,9 @@ fn kpis_of(agents: &[&AgentViz]) -> Kpis {
 /// A fleet widget: its agents in clusters (by host, then a shared name
 /// prefix). With no width, the clusters sit in one row, one or two columns
 /// each (as the first fleet block did); with a width, clusters take as many
-/// columns as fit and wrap onto new rows.
-fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, width: Option<f32>) -> Laid {
+/// columns as fit and wrap onto new rows. A pinned agent sits at its pin,
+/// out of the flow and out of its cluster's box.
+fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, pins: &Pins, width: Option<f32>) -> Laid {
     let row_top = LABEL_H + KPI_H + 16.;
     let mut items = Vec::new();
     let mut clusters = Vec::new();
@@ -256,7 +396,13 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, wi
     let avail = width.map(|w| (w - 2. * PAD).max(UX + 2. * CPAD));
     let (mut x, mut y, mut shelf, mut right) = (PAD, row_top, 0f32, PAD);
     for c in &v.clusters {
-        let members: Vec<&AgentViz> = c.agents.iter().map(|&i| &v.agents[i]).filter(|a| !placed.contains(&NodeRef::source(name, a.path.as_str())) && agent_passes(f, a)).collect();
+        let listed = c.agents.iter().filter_map(|&i| v.agents.get(i)).filter(|a| !placed.contains(&NodeRef::source(name, a.path.as_str())) && agent_passes(f, a));
+        let (pinned, members): (Vec<&AgentViz>, Vec<&AgentViz>) = listed.partition(|a| pins.contains_key(a.path.as_str()));
+        for a in &pinned {
+            let off = pins.get(a.path.as_str()).copied().unwrap_or_default();
+            items.push(ItemSpec { addr: NodeAddr::new(name, a.path.as_str()), off, size: None, title: a.name.clone(), tone: super::fleetviz::state_tone(a.state), pinned: true });
+        }
+        shown.extend(pinned);
         if members.is_empty() {
             continue;
         }
@@ -285,7 +431,7 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, wi
         for (k, a) in members.iter().enumerate() {
             let off = point(x + CPAD + UX * ((k % cols) as f32 + 0.5), y + CLABEL + UY * ((k / cols) as f32 + 0.5));
             let addr = NodeAddr::new(name, a.path.as_str());
-            items.push(ItemSpec { addr: addr.clone(), off, size: None, title: a.name.clone(), tone: super::fleetviz::state_tone(a.state) });
+            items.push(ItemSpec { addr: addr.clone(), off, size: None, title: a.name.clone(), tone: super::fleetviz::state_tone(a.state), pinned: false });
             agents.push(addr);
         }
         clusters.push(ClusterSpec {
@@ -313,8 +459,9 @@ fn lay_fleet(name: &str, v: &FleetViz, f: &Filter, placed: &HashSet<NodeRef>, wi
 }
 
 /// A desk widget: the open and sent-back decisions it shows, urgent first,
-/// in as many columns as fit (three with no width).
-fn lay_desk(name: &str, m: &Model, f: &Filter, width: Option<f32>) -> Laid {
+/// in as many columns as fit (three with no width). A pinned one sits at
+/// its pin, and the rest close the gap.
+fn lay_desk(name: &str, m: &Model, f: &Filter, pins: &Pins, width: Option<f32>) -> Laid {
     use desk::{GAP, ITEM_H, ITEM_W};
     let items_in: Vec<&battleground_source::Item> = m
         .active_items()
@@ -334,19 +481,19 @@ fn lay_desk(name: &str, m: &Model, f: &Filter, width: Option<f32>) -> Laid {
         .collect();
     let cols = width.map_or(desk::COLS, |w| (((w - 2. * PAD + GAP) / (ITEM_W + GAP)).floor() as usize).max(1));
     let row_top = LABEL_H + 12.;
-    let items = items_in
-        .iter()
-        .enumerate()
-        .map(|(k, it)| ItemSpec {
-            addr: NodeAddr::new(name, it.id.as_str()),
-            off: point(PAD + (k % cols) as f32 * (ITEM_W + GAP), row_top + (k / cols) as f32 * (ITEM_H + GAP)),
-            size: Some(size(ITEM_W, ITEM_H)),
-            title: crate::remote::clean(&it.title),
-            tone: if it.state == "sent_back" { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) },
-        })
-        .collect();
-    let rows = items_in.len().div_ceil(cols).max(1);
-    let used = items_in.len().clamp(1, cols);
+    let spec = |it: &battleground_source::Item, off: Point<f32>, pinned: bool| ItemSpec {
+        addr: NodeAddr::new(name, it.id.as_str()),
+        off,
+        size: Some(size(ITEM_W, ITEM_H)),
+        title: crate::remote::clean(&it.title),
+        tone: if it.state == "sent_back" { Tone::TextFaint } else { desk::urgency_tone(&it.urgency) },
+        pinned,
+    };
+    let (pinned, flow): (Vec<&battleground_source::Item>, Vec<&battleground_source::Item>) = items_in.iter().copied().partition(|it| pins.contains_key(it.id.as_str()));
+    let mut items: Vec<ItemSpec> = pinned.iter().map(|it| spec(it, pins.get(it.id.as_str()).copied().unwrap_or_default(), true)).collect();
+    items.extend(flow.iter().enumerate().map(|(k, it)| spec(it, point(PAD + (k % cols) as f32 * (ITEM_W + GAP), row_top + (k / cols) as f32 * (ITEM_H + GAP)), false)));
+    let rows = flow.len().div_ceil(cols).max(1);
+    let used = flow.len().clamp(1, cols);
     let content = size(width.unwrap_or(2. * PAD + used as f32 * ITEM_W + (used - 1) as f32 * GAP).max(560.), row_top + rows as f32 * (ITEM_H + GAP) - GAP + PAD);
     let to_answer = items_in.iter().filter(|i| i.needs_answer()).count();
     let mut summary = vec![(format!("{} open", items_in.len()), super::fleetviz::pal::dim())];
@@ -387,8 +534,10 @@ impl CanvasView {
 
     /// A deploys widget: a row per target it shows (production first), its
     /// card then its deployments; with a width, the deployments wrap under
-    /// one another beside the card.
-    fn lay_deploys(&self, name: &str, m: &Model, f: &Filter, width: Option<f32>) -> Laid {
+    /// one another beside the card. A pinned card (a target's or a
+    /// deployment's) sits at its pin; a row keeps its place for what is
+    /// left in it, and goes when nothing is.
+    fn lay_deploys(&self, name: &str, m: &Model, f: &Filter, pins: &Pins, width: Option<f32>) -> Laid {
         use deploys::{CARD_H, CARD_W, DEPLOY_H, DEPLOY_W, GAP};
         let mut targets: Vec<&Target> = m.targets.values().filter(|t| self.target_passes(f, m, t)).collect();
         targets.sort_by(|a, b| b.is_production().cmp(&a.is_production()).then_with(|| a.name.cmp(&b.name)));
@@ -403,7 +552,15 @@ impl CanvasView {
             if tone == Tone::Err {
                 flagged += 1;
             }
-            items.push(ItemSpec { addr: NodeAddr::new(name, t.id.as_str()), off: point(PAD, y), size: Some(size(CARD_W, CARD_H)), title: crate::remote::clean(&t.name), tone });
+            let card = |off: Point<f32>, pinned: bool| ItemSpec {
+                addr: NodeAddr::new(name, t.id.as_str()),
+                off,
+                size: Some(size(CARD_W, CARD_H)),
+                title: crate::remote::clean(&t.name),
+                tone,
+                pinned,
+            };
+            let target_pin = pins.get(t.id.as_str()).copied();
             let shown: Vec<&Deployment> = m
                 .deployments_of(&t.name)
                 .into_iter()
@@ -411,17 +568,35 @@ impl CanvasView {
                 .filter(|d| kinds.is_empty() || kinds.matches(|k| (k == Some("kind")).then(|| vec![d.deployment_kind.clone()]), &[]))
                 .collect();
             deploying += shown.iter().filter(|d| !d.is_final()).count();
+            let deployment = |d: &Deployment, off: Point<f32>, pinned: bool| {
+                let title = crate::remote::clean(&format!("{} {} · {}", d.deployment_kind, t.name, d.commit.as_deref().map(battleground_source::deploys::short).unwrap_or("")));
+                ItemSpec { addr: NodeAddr::new(name, d.id.as_str()), off, size: Some(size(DEPLOY_W, DEPLOY_H)), title, tone: deploys::deployment_tone(d), pinned }
+            };
+            let (pinned, shown): (Vec<&Deployment>, Vec<&Deployment>) = shown.into_iter().partition(|d| pins.contains_key(d.id.as_str()));
+            for d in &pinned {
+                items.push(deployment(d, pins.get(d.id.as_str()).copied().unwrap_or_default(), true));
+            }
+            match target_pin {
+                Some(p) => {
+                    items.push(card(p, true));
+                    // Its row goes when nothing is left in it.
+                    if shown.is_empty() {
+                        continue;
+                    }
+                }
+                None => items.push(card(point(PAD, y), false)),
+            }
             let line = per_line.unwrap_or(shown.len().max(1));
             for (j, d) in shown.iter().enumerate() {
                 let at = point(PAD + CARD_W + GAP + (j % line) as f32 * (DEPLOY_W + GAP), y + (j / line) as f32 * (DEPLOY_H + GAP));
-                let title = crate::remote::clean(&format!("{} {} · {}", d.deployment_kind, t.name, d.commit.as_deref().map(battleground_source::deploys::short).unwrap_or("")));
-                items.push(ItemSpec { addr: NodeAddr::new(name, d.id.as_str()), off: at, size: Some(size(DEPLOY_W, DEPLOY_H)), title, tone: deploys::deployment_tone(d) });
+                items.push(deployment(d, at, false));
             }
             widest = widest.max(shown.len().min(line));
             let lines = shown.len().div_ceil(line).max(1);
             y += (lines as f32 * (DEPLOY_H + GAP) - GAP).max(CARD_H) + GAP;
         }
-        let bottom = if targets.is_empty() { row_top + 60. } else { y - GAP };
+        // No row (no targets, or every one pinned): room for the empty line.
+        let bottom = if y <= row_top { row_top + 60. } else { y - GAP };
         let content = size(width.unwrap_or(2. * PAD + CARD_W + widest as f32 * (DEPLOY_W + GAP)).max(560.), bottom + PAD);
         let mut summary = vec![(format!("{deploying} deploying"), super::fleetviz::pal::dim())];
         if flagged > 0 {
@@ -445,7 +620,8 @@ impl CanvasView {
                 && is_widget_path(path)
             {
                 let l = &n.layout;
-                cfg.insert(n.r.clone(), WidgetCfg { w: l.w.map(|v| v as f32), h: l.h.map(|v| v as f32), filter: l.filter.clone().unwrap_or_default() });
+                let items = l.items.iter().map(|(p, at)| (p.clone(), point(at.x as f32, at.y as f32))).collect();
+                cfg.insert(n.r.clone(), WidgetCfg { w: l.w.map(|v| v as f32), h: l.h.map(|v| v as f32), filter: l.filter.clone().unwrap_or_default(), items });
             }
         }
         self.fleet.widget_cfg = cfg;
@@ -468,7 +644,8 @@ impl CanvasView {
         let moving = self.fleet_moving();
         let mut y = origin.y;
         let mut insts = Vec::new();
-        self.fleet.item_offsets.clear();
+        // A held item (its pin on its way) keeps the offset it was given.
+        let before = std::mem::take(&mut self.fleet.item_offsets);
         for src in self.fleet.sources.clone() {
             let name = src.name().to_string();
             let Some(kind) = WKind::of_topic(src.topic()) else { continue };
@@ -506,12 +683,18 @@ impl CanvasView {
                 let resizing = self.widget_resizing(hid);
                 let width = resizing.map(|s| s.width).or(cfg.w);
                 let laid = match kind {
-                    WKind::Fleet => lay_fleet(&name, v.as_deref().expect("checked"), &f, &self.fleet.placed, width),
-                    WKind::Desk => lay_desk(&name, &m, &f, width),
-                    WKind::Deploys => self.lay_deploys(&name, &m, &f, width),
+                    WKind::Fleet => lay_fleet(&name, v.as_deref().expect("checked"), &f, &self.fleet.placed, &cfg.items, width),
+                    WKind::Desk => lay_desk(&name, &m, &f, &cfg.items, width),
+                    WKind::Deploys => self.lay_deploys(&name, &m, &f, &cfg.items, width),
                 };
-                let min_h = laid.content.height;
-                let frame = size(width.unwrap_or(laid.content.width).max(MIN_W), resizing.map(|s| s.height).or(cfg.h).unwrap_or(0.).max(min_h));
+                let frame_w = width.unwrap_or(laid.content.width).max(MIN_W);
+                // Pins are drawn inside the frame (their saved offsets are
+                // kept), and the frame is never shorter than the flow and
+                // every pin drawn.
+                let offs: Vec<Point<f32>> = laid.items.iter().map(|it| if it.pinned { pin_drawn(it.off, it.size, frame_w) } else { it.off }).collect();
+                let pins_h = laid.items.iter().zip(&offs).filter(|(it, _)| it.pinned).map(|(it, off)| pin_bottom(*off, it.size) + PAD).fold(0f32, f32::max);
+                let min_h = laid.content.height.max(pins_h);
+                let frame = size(frame_w, resizing.map(|s| s.height).or(cfg.h).unwrap_or(0.).max(min_h));
                 if let Some(i) = self.node_index(hid) {
                     let n = &mut self.nodes[i];
                     n.title = label.clone();
@@ -527,10 +710,12 @@ impl CanvasView {
                         y += frame.height + STACK_GAP;
                     }
                 }
-                for it in &laid.items {
+                for (it, off) in laid.items.iter().zip(offs) {
                     let id = self.ensure_item_node(&addr, it);
                     keep.insert(id);
-                    self.fleet.item_offsets.insert(id, it.off);
+                    let held = self.node_index(id).is_some_and(|i| self.nodes[i].held(now));
+                    let off = before.get(&id).copied().filter(|_| held).unwrap_or(off);
+                    self.fleet.item_offsets.insert(id, off);
                 }
                 insts.push(Inst {
                     addr,
@@ -632,15 +817,6 @@ impl CanvasView {
         }
     }
 
-    /// The fleet widget of a source on this canvas under a point.
-    pub(super) fn fleet_widget_at(&self, source: &str, at: Point<f32>) -> Option<&Inst> {
-        self.fleet.widgets.iter().find(|w| {
-            w.kind == WKind::Fleet
-                && w.addr.source == source
-                && self.widget_rect(w).is_some_and(|(p, s, project)| project == self.project && at.x >= p.x && at.x <= p.x + s.width && at.y >= p.y && at.y <= p.y + s.height)
-        })
-    }
-
     /// Dragging a widget's corner (`Drag::Resize`, whose `asked` is already
     /// set): its new frame, laid out again now. Returns the node's index
     /// afterwards (laying out may remove nodes before it).
@@ -696,17 +872,48 @@ impl CanvasView {
     /// first (on the canvas it is on), which makes it a widget of its own.
     fn write_widget(&mut self, w: &Inst, cfg: WidgetCfg, what: String) {
         let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
-        let changes = [
+        let changes: Vec<LayoutChange> = [
             cfg.w.map(|ww| LayoutChange::Extent { w: ww as f64, h: cfg.h.unwrap_or(0.).max(1.) as f64 }),
             Some(LayoutChange::Filter(Some(cfg.filter.clone()).filter(|f| !f.is_empty()))),
-        ];
-        let Some(s) = self.state.clone() else {
-            #[cfg(test)]
-            self.unsent.push(writes::Unsent::Layout { node: r, saved: w.saved, changes: changes.into_iter().flatten().collect() });
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if self.state.is_none() {
+            self.write_entry(w, changes, what);
             self.status = super::sync::STILL_READING.into();
             return;
+        }
+        self.fleet.cfg_pending.insert(r, (cfg, Instant::now() + super::sync::HOLD * 2));
+        self.write_entry(w, changes, what);
+    }
+
+    /// Whether a widget's entry can be written now: the documents are read
+    /// (the headless tests: theirs, and the writes are kept in `unsent`).
+    /// Else says so.
+    fn can_write_widgets(&mut self) -> bool {
+        #[cfg(test)]
+        let fixed = self.fixed_canvas.is_some();
+        #[cfg(not(test))]
+        let fixed = false;
+        if self.state.is_none() && !fixed {
+            self.status = super::sync::STILL_READING.into();
+            return false;
+        }
+        true
+    }
+
+    /// Write `changes` to a widget's entry, on its lane; a stand-in is
+    /// placed first (where it is, on the canvas it is on), which makes it
+    /// a widget of its own. With no `State` (the headless tests) the write
+    /// is kept in `unsent`.
+    fn write_entry(&mut self, w: &Inst, changes: Vec<LayoutChange>, what: String) {
+        let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Layout { node: r, saved: w.saved, changes });
+            return;
         };
-        self.fleet.cfg_pending.insert(r.clone(), (cfg.clone(), Instant::now() + super::sync::HOLD * 2));
         let Some(i) = self.node_index(w.node) else { return };
         let n = &self.nodes[i];
         let at = (n.pos.x as f64, n.pos.y as f64);
@@ -731,11 +938,142 @@ impl CanvasView {
                 let _ = tx.send((Some(id), format!("Not saved: {}", crate::remote::clean(&e.to_string())))).await;
                 return;
             }
-            for c in changes.into_iter().flatten() {
+            for c in changes {
                 s.set_layout(&r2, c);
             }
         });
         self.flush_layout_soon(what, vec![writes::node_lane(&r)]);
+    }
+
+    /// How many pins a widget keeps (drawn or not).
+    pub(super) fn widget_pins(&self, w: &Inst) -> usize {
+        self.cfg_of(&NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str())).items.len()
+    }
+
+    /// The item node `node_id` and the path it is pinned by in its widget,
+    /// if it is pinned there.
+    pub(super) fn item_pin(&self, node_id: usize) -> Option<(Inst, String)> {
+        let n = &self.nodes[self.node_index(node_id)?];
+        let w = self.widget_by_addr(n.in_widget.as_ref()?)?;
+        let path = self.source_node_of(n)?.path.clone();
+        let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
+        self.cfg_of(&r).items.contains_key(&path).then(|| (w.clone(), path))
+    }
+
+    /// Where a source node dropped with its middle at `at` landed: inside
+    /// its own widget's frame (`home`), on another widget of its source
+    /// (for a thing with no widget: on any of them), or elsewhere.
+    pub(super) fn landed(&self, source: &str, home: Option<&NodeAddr>, at: Point<f32>) -> Landed {
+        let inside =
+            |w: &Inst| self.widget_rect(w).is_some_and(|(p, s, project)| project == self.project && at.x >= p.x && at.x <= p.x + s.width && at.y >= p.y && at.y <= p.y + s.height);
+        match home {
+            Some(h) if self.widget_by_addr(h).is_some_and(inside) => Landed::InItsFrame,
+            Some(h) if self.fleet.widgets.iter().any(|w| w.addr.source == source && &w.addr != h && inside(w)) => Landed::OnAnother,
+            None if self.fleet.widgets.iter().any(|w| w.addr.source == source && inside(w)) => Landed::InItsFrame,
+            _ => Landed::Elsewhere,
+        }
+    }
+
+    /// Item `ni` dropped inside its widget's frame: pinned where it is (as
+    /// it is drawn there), held until its write lands.
+    pub(super) fn pin_item(&mut self, ni: usize) {
+        let n = &self.nodes[ni];
+        let (Some(home), Some(addr)) = (n.in_widget.clone(), self.source_node_of(n).cloned()) else { return };
+        let Some((wp, ws, _)) = self.widget_by_addr(&home).and_then(|w| self.widget_rect(w)) else { return };
+        let agent = addr.kind() == "agent";
+        let p = if agent { Self::center(n) } else { n.pos };
+        let off = pin_drawn(point(p.x - wp.x, p.y - wp.y), (!agent).then_some(n.size), ws.width);
+        let (id, name) = (n.id, crate::remote::clean(&n.title));
+        self.fleet.item_offsets.insert(id, off);
+        self.nodes[ni].hold_until = Some(Instant::now() + super::sync::HOLD);
+        self.queue_pin(PinWrite { widget: home, path: addr.path.clone(), at: Some(off) });
+        self.status = format!("{name} pinned here (⋯ → Back to its slot)");
+    }
+
+    /// A pin to write now, or with the others of the drop or arrangement
+    /// being saved (`save_layouts`): one write per widget.
+    pub(super) fn queue_pin(&mut self, p: PinWrite) {
+        match &mut self.fleet.pin_batch {
+            Some(b) => b.push(p),
+            None => self.write_pins(vec![p]),
+        }
+    }
+
+    /// Write pins, one write of `ItemAt`s per widget (placing a stand-in
+    /// first), shown at once (`cfg_pending`), then lay the widgets out.
+    pub(super) fn write_pins(&mut self, pins: Vec<PinWrite>) {
+        if pins.is_empty() || !self.can_write_widgets() {
+            return;
+        }
+        let mut by: Vec<(NodeAddr, Vec<PinWrite>)> = Vec::new();
+        for p in pins {
+            match by.iter_mut().find(|(w, _)| *w == p.widget) {
+                Some((_, g)) => g.push(p),
+                None => by.push((p.widget.clone(), vec![p])),
+            }
+        }
+        for (widget, group) in by {
+            let Some(w) = self.widget_by_addr(&widget).cloned() else { continue };
+            let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
+            let mut cfg = self.cfg_of(&r);
+            let mut changes = Vec::new();
+            for p in &group {
+                match p.at {
+                    Some(a) => cfg.items.insert(p.path.clone(), a),
+                    None => cfg.items.remove(&p.path),
+                };
+                changes.push(LayoutChange::ItemAt { path: p.path.clone(), at: p.at.map(|a| (a.x as f64, a.y as f64)) });
+            }
+            self.fleet.cfg_pending.insert(r, (cfg, Instant::now() + super::sync::HOLD * 2));
+            let what = match group.len() {
+                1 => format!("a pin in {}", w.label),
+                k => format!("{k} pins in {}", w.label),
+            };
+            self.write_entry(&w, changes, what);
+        }
+        self.relayout_widgets();
+    }
+
+    /// ⋯ → Back to its slot on a pinned item: its pin taken out.
+    pub(super) fn unpin_item(&mut self, node_id: usize) {
+        let Some((w, path)) = self.item_pin(node_id) else {
+            self.status = "Not pinned: it is in its slot already".into();
+            return;
+        };
+        let Some(i) = self.node_index(node_id) else { return };
+        if !self.can_write_widgets() {
+            return;
+        }
+        self.nodes[i].hold_until = None;
+        let name = crate::remote::clean(&self.nodes[i].title);
+        self.write_pins(vec![PinWrite { widget: w.addr.clone(), path, at: None }]);
+        self.status = format!("{name}: back in its slot in {}", w.label);
+    }
+
+    /// ⋯ → Reset layout on a widget (or on something in it): every pin
+    /// taken out, its items back in their slots.
+    pub(super) fn reset_widget_layout(&mut self, node_id: usize) {
+        let Some(w) = self.widget_for_node(node_id).cloned() else {
+            self.status = "Focus a widget (its header) or something in one first".into();
+            return;
+        };
+        if !self.can_write_widgets() {
+            return;
+        }
+        let r = NodeRef::source(w.addr.source.as_str(), w.addr.path.as_str());
+        let mut cfg = self.cfg_of(&r);
+        let k = std::mem::take(&mut cfg.items).len();
+        self.fleet.cfg_pending.insert(r, (cfg, Instant::now() + super::sync::HOLD * 2));
+        for n in self.nodes.iter_mut().filter(|n| n.in_widget.as_ref() == Some(&w.addr)) {
+            n.hold_until = None;
+        }
+        self.write_entry(&w, vec![LayoutChange::ItemsCleared], format!("the layout of {}", w.label));
+        self.relayout_widgets();
+        self.status = match k {
+            0 => format!("{}: nothing was pinned", w.label),
+            1 => format!("{}: layout reset, 1 item back in its slot", w.label),
+            k => format!("{}: layout reset, {k} items back in their slots", w.label),
+        };
     }
 
     /// A new widget of a source on the canvas on screen (top left of the
@@ -769,7 +1107,7 @@ impl CanvasView {
         let at = self.free_widget_spot(source);
         let target = self.project.clone().unwrap_or_else(|| RegionKey::home(Machine::Local));
         let until = Instant::now() + super::sync::HOLD;
-        self.fleet.cfg_pending.insert(r.clone(), (WidgetCfg { w: None, h: None, filter: filter.clone() }, until + super::sync::HOLD));
+        self.fleet.cfg_pending.insert(r.clone(), (WidgetCfg { filter: filter.clone(), ..WidgetCfg::default() }, until + super::sync::HOLD));
         self.fleet.placing.insert(r.clone(), until);
         self.fleet.placed.insert(r.clone());
         let id = self.ensure_source_node(&r, &addr, format!("{source} · {}", kind.title()), Tone::Info);
@@ -1075,6 +1413,131 @@ mod tests {
         assert_eq!(asked_size(point(900., 400.)), size(900., 400.));
         assert_eq!(asked_size(point(10., 10.)), size(MIN_W, LABEL_H + MIN_BODY));
         assert_eq!(asked_size(point(-50., 700.)), size(MIN_W, 700.));
+    }
+
+    /// The design note's table ("What `fleet_save` does"), row by row,
+    /// with every kind where the row is about any item.
+    #[test]
+    fn the_drop_table() {
+        use Landed::*;
+        let items = [What::Agent, What::Decision, What::Deploy];
+        // A widget, anywhere: its entry's place.
+        for l in [InItsFrame, OnAnother, Elsewhere] {
+            assert_eq!(drop_rule(What::Widget, false, l, false, false), Drop::Place);
+            assert_eq!(drop_rule(What::Widget, false, l, true, false), Drop::Place);
+        }
+        // An item in a widget, inside its frame: pinned, every kind.
+        for w in items {
+            assert_eq!(drop_rule(w, true, InItsFrame, false, false), Drop::Pin, "{w:?}");
+        }
+        // An item in a widget, outside it: an agent is placed on its own;
+        // a decision or a deploy card goes back to its slot (until step 4).
+        assert_eq!(drop_rule(What::Agent, true, Elsewhere, false, false), Drop::Loosen);
+        assert_eq!(drop_rule(What::Decision, true, Elsewhere, false, false), Drop::Back(Why::NotLooseYet));
+        assert_eq!(drop_rule(What::Deploy, true, Elsewhere, false, false), Drop::Back(Why::NotLooseYet));
+        // On another widget of its source: back to its slot, every kind.
+        for w in items {
+            assert_eq!(drop_rule(w, true, OnAnother, false, false), Drop::Back(Why::OtherWidget), "{w:?}");
+        }
+        // A loose item on a widget of its source: its entry removed.
+        for l in [InItsFrame, OnAnother] {
+            assert_eq!(drop_rule(What::Agent, false, l, true, false), Drop::Unplace);
+        }
+        // A loose item elsewhere: its entry's place.
+        assert_eq!(drop_rule(What::Agent, false, Elsewhere, true, false), Drop::Place);
+        // An item whose widget moved with it: nothing, wherever it is.
+        for w in items {
+            for l in [InItsFrame, OnAnother, Elsewhere] {
+                assert_eq!(drop_rule(w, true, l, false, true), Drop::Nothing, "{w:?} {l:?}");
+            }
+        }
+        // A run: nothing, ever.
+        for (inw, loose, moving) in [(false, false, false), (true, false, false), (false, true, false), (true, false, true)] {
+            for l in [InItsFrame, OnAnother, Elsewhere] {
+                assert_eq!(drop_rule(What::Run, inw, l, loose, moving), Drop::Nothing);
+            }
+        }
+        // Not in a widget and not placed on its own (an opened deployment,
+        // something unknown): nothing. An agent in that state is placed.
+        assert_eq!(drop_rule(What::Deploy, false, Elsewhere, false, false), Drop::Nothing);
+        assert_eq!(drop_rule(What::Other, false, InItsFrame, false, false), Drop::Nothing);
+        assert_eq!(drop_rule(What::Agent, false, Elsewhere, false, false), Drop::Place);
+    }
+
+    #[test]
+    fn what_a_path_is() {
+        let of = |p: &str| What::of(&NodeAddr::new("s", p));
+        assert_eq!(of("fleet"), What::Widget);
+        assert_eq!(of("widget/ab12cd34"), What::Widget);
+        assert_eq!(of("agent/x"), What::Agent);
+        assert_eq!(of("item/01J"), What::Decision);
+        assert_eq!(of("target/prod"), What::Deploy);
+        assert_eq!(of("deployment/d1"), What::Deploy);
+        assert_eq!(of("run/r1"), What::Run);
+        assert_eq!(of("thing/1"), What::Other);
+    }
+
+    #[test]
+    fn a_pin_is_drawn_inside_its_frame_and_the_frame_covers_it() {
+        let card = Some(size(100., 50.));
+        // Inside already: where it was pinned.
+        assert_eq!(pin_drawn(point(200., 120.), card, 600.), point(200., 120.));
+        // A narrower frame: pushed in from the right; never over the strip.
+        assert_eq!(pin_drawn(point(580., 10.), card, 600.), point(500., LABEL_H));
+        assert_eq!(pin_drawn(point(-30., 90.), card, 600.), point(0., 90.));
+        // An agent by its middle.
+        assert_eq!(pin_drawn(point(0., 0.), None, 600.), point(AGENT_HALF.0, LABEL_H + AGENT_HALF.1));
+        assert_eq!(pin_drawn(point(900., 300.), None, 600.), point(600. - AGENT_HALF.0, 300.));
+        assert_eq!(pin_bottom(point(0., 300.), card), 350.);
+        assert_eq!(pin_bottom(point(0., 300.), None), 300. + AGENT_HALF.1);
+    }
+
+    fn pins(paths: &[(&str, f32, f32)]) -> Pins {
+        paths.iter().map(|(p, x, y)| (p.to_string(), point(*x, *y))).collect()
+    }
+
+    fn at_of<'a>(laid: &'a Laid, path: &str) -> Option<&'a ItemSpec> {
+        laid.items.iter().find(|it| it.addr.path == path)
+    }
+
+    #[test]
+    fn a_pinned_decision_leaves_the_desk_flow_and_the_rest_close_the_gap() {
+        use battleground_source::fakedesk::{DeskActor, desk_items, desk_model};
+        let m = desk_model(desk_items(), DeskActor::Person);
+        let f = Filter::parse("");
+        let flow = lay_desk("desk", &m, &f, &Pins::new(), Some(900.));
+        assert!(flow.items.len() >= 3 && flow.items.iter().all(|it| !it.pinned), "{} items", flow.items.len());
+        let (first, second) = (&flow.items[0], &flow.items[1]);
+        let pinned = lay_desk("desk", &m, &f, &pins(&[(first.addr.path.as_str(), 400., 700.)]), Some(900.));
+        // Still shown and counted, at its pin.
+        assert_eq!(pinned.count, flow.count);
+        let p = at_of(&pinned, &first.addr.path).expect("the pinned one is still shown");
+        assert!(p.pinned && p.off == point(400., 700.));
+        // Left out of the flow: the next one takes its slot.
+        assert_eq!(at_of(&pinned, &second.addr.path).map(|it| (it.off, it.pinned)), Some((first.off, false)));
+        // A pin whose thing isn't listed is kept, not drawn.
+        let gone = lay_desk("desk", &m, &f, &pins(&[("item/not-there", 10., 10.)]), Some(900.));
+        assert_eq!(gone.items.len(), flow.items.len());
+        assert!(gone.items.iter().all(|it| !it.pinned));
+    }
+
+    #[test]
+    fn a_pinned_agent_leaves_the_flow_and_its_cluster() {
+        let m = battleground_source::fake::demo_model();
+        let v = battleground_source::viz::compute(&m, 1_800_000_000., 0, |_| false);
+        let f = Filter::parse("");
+        let none = HashSet::new();
+        let flow = lay_fleet("portal", &v, &f, &none, &Pins::new(), Some(1200.));
+        let first = flow.clusters.iter().find(|c| c.agents.len() >= 2).expect("a cluster of two or more");
+        let (a, b) = (first.agents[0].path.clone(), first.agents[1].path.clone());
+        let slot_a = at_of(&flow, &a).expect("a").off;
+        let pinned = lay_fleet("portal", &v, &f, &none, &pins(&[(a.as_str(), 50., 900.)]), Some(1200.));
+        let p = at_of(&pinned, &a).expect("the pinned agent is still shown");
+        assert!(p.pinned && p.off == point(50., 900.));
+        assert_eq!(pinned.count, flow.count, "still counted");
+        // Out of its cluster's box, and the next one takes its slot.
+        assert!(pinned.clusters.iter().all(|c| !c.agents.iter().any(|x| x.path == a)), "left out of its cluster");
+        assert_eq!(at_of(&pinned, &b).map(|it| it.off), Some(slot_a));
     }
 
     #[test]

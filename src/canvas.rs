@@ -1321,11 +1321,7 @@ impl CanvasView {
                 }
                 self.hold_nodes(&carried);
                 let loose: Vec<usize> = nodes.into_iter().filter(|id| !carried.contains(id)).collect();
-                for &id in &loose {
-                    if let Some(i) = self.node_index(id) {
-                        self.save_layout(i);
-                    }
-                }
+                self.save_layouts(&loose);
                 self.fit_after_drop(&loose);
             }
             Some(_) => self.drag = None,
