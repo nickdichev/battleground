@@ -138,9 +138,9 @@ Each is one pull request (step 2 several) with no behavior change for two panes;
    `save_split` and `save_prefs` do); start the camera timer and let a test advance the clock;
    answer `create_project` as the core would; add scroll, pinch and drop helpers (gpui's
    `simulate_event`). Then tests in `tests/panes.rs`: scroll and pinch over the other pane move
-   its camera; a drop there moves the keyboard; output seen only there asks for a frame; a camera
+   its camera and not the keyboard; a drop there moves the keyboard; output seen only there asks for a frame; a camera
    timer or new project started in one pane lands there after the keyboard moves; a project
-   deleted while shown in both; its glides survive a sync; closing pane 1 writes the top-level
+   deleted while shown in both; glides in the other pane survive a sync; closing pane 1 writes the top-level
    keys; quit writes each moved camera. **Proves:** which pane each route acts on and which
    `bg-view` key it would write. **Not:** that the core accepts the write, or quit's timing under
    gpui's quit timeout; those stay unproved by step 1 and are checked by use (the `splits` scene
