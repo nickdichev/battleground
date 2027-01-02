@@ -187,13 +187,13 @@ fn a_new_terminal_listed_before_its_place_lands_takes_the_focus_on_the_inbox(cx:
 }
 
 /// The same on a project's canvas: it should be drawn on that canvas and
-/// take the focus once placed. It isn't (scan bug 22): the place it was asked
+/// take the focus once placed. It isn't (scan bug 27): the place it was asked
 /// for holds it (`pending_pos` sets `hold_until`), so it stays on the Inbox
 /// for the hold (`inherit_projects` and `sync_node` leave a held node's
 /// project alone), and when its place lands `try_focus_new` finds it not
 /// shown and gives the focus up.
 #[gpui::test]
-#[ignore = "scan bug 22: a new terminal listed before its place lands stays on the Inbox and loses the focus"]
+#[ignore = "scan bug 27: a new terminal listed before its place lands stays on the Inbox and loses the focus"]
 fn a_new_terminal_listed_before_its_place_lands_takes_the_focus_on_a_project(cx: &mut TestAppContext) {
     let mut h = Harness::new(cx, Scene::new().project("alpha").show("alpha"));
     let (cx0, cy0) = center(&mut h);
