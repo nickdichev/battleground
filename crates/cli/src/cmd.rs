@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use crate::ctx::Start;
+
 #[derive(Parser)]
 #[command(
     name = "bgr",
@@ -508,4 +510,112 @@ pub(super) enum ConfigCmd {
     Default,
     /// Write the default config, unless there already is one.
     Init,
+}
+
+impl Cmd {
+    /// What the command reads before it starts: commands about one terminal
+    /// (by address) list nothing (`Bare`); every other one lists every
+    /// machine's terminals (`Listed`).
+    pub(super) fn start(&self) -> Start {
+        match self {
+            Cmd::Status { .. }
+            | Cmd::NeedUser { .. }
+            | Cmd::Waiting { .. }
+            | Cmd::Offer { .. }
+            | Cmd::OnRestart { .. }
+            | Cmd::Mail(MailCmd::Read { .. })
+            | Cmd::Type { .. }
+            | Cmd::Read { .. }
+            | Cmd::Kill { .. }
+            // Machines, not terminals: no listing (hc waits ~3 s for a slow one).
+            | Cmd::Sync(_) => Start::Bare,
+            _ => Start::Listed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every command and subcommand, with the start it needs. A new command
+    /// must be added here (the match below has no wildcard).
+    #[test]
+    fn each_command_says_which_start_it_needs() {
+        let bare = ["status working", "need-user why", "waiting what", "offer f", "on-restart", "mail read", "type t1 x", "read t1", "kill t1"];
+        let listed = [
+            "spawn",
+            "browse 3000",
+            "list",
+            "list --every-machine",
+            "send t1 hi",
+            "open portal:run/1",
+            "action portal:agent/x run_now",
+            "source list",
+            "set",
+            "region create r",
+            "region list",
+            "region set r",
+            "region move n r",
+            "region remove n r",
+            "region delete r",
+            "card add x",
+            "card list",
+            "card check 1 1",
+            "card add-item 1 x",
+            "card archive 1",
+            "card restore 1",
+            "card rm 1",
+            "mail send t1 hi",
+            "config path",
+            "config check",
+            "config default",
+            "config init",
+            "hook claude",
+            "wait t1",
+            "seen t1",
+            "whoami",
+            "guide",
+        ];
+        let start_of = |line: &str| {
+            let argv = std::iter::once("bgr").chain(line.split(' '));
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{line}: {e}")).cmd.start()
+        };
+        for line in bare {
+            assert!(start_of(line) == Start::Bare, "{line} should start bare");
+        }
+        for line in listed {
+            assert!(start_of(line) == Start::Listed, "{line} should start listed");
+        }
+        // A new `Cmd` variant does not compile here until it is named: add it to a list above.
+        let covered = |c: &Cmd| match c {
+            Cmd::Spawn { .. }
+            | Cmd::Browse { .. }
+            | Cmd::List { .. }
+            | Cmd::Read { .. }
+            | Cmd::Send { .. }
+            | Cmd::Open { .. }
+            | Cmd::Action { .. }
+            | Cmd::Source(_)
+            | Cmd::Type { .. }
+            | Cmd::Set { .. }
+            | Cmd::Region(_)
+            | Cmd::Card(_)
+            | Cmd::Mail(_)
+            | Cmd::Sync(_)
+            | Cmd::Kill { .. }
+            | Cmd::Status { .. }
+            | Cmd::NeedUser { .. }
+            | Cmd::Waiting { .. }
+            | Cmd::Offer { .. }
+            | Cmd::OnRestart { .. }
+            | Cmd::Config { .. }
+            | Cmd::Hook { .. }
+            | Cmd::Wait { .. }
+            | Cmd::Seen { .. }
+            | Cmd::Whoami
+            | Cmd::Guide => true,
+        };
+        assert!(covered(&Cli::try_parse_from(["bgr", "guide"]).unwrap().cmd));
+    }
 }

@@ -132,21 +132,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => {}
     }
-    // Commands about one terminal (by address) don't list every machine.
-    let start = match &cli.cmd {
-        Cmd::Status { .. }
-        | Cmd::NeedUser { .. }
-        | Cmd::Waiting { .. }
-        | Cmd::Offer { .. }
-        | Cmd::OnRestart { .. }
-        | Cmd::Mail(MailCmd::Read { .. })
-        | Cmd::Type { .. }
-        | Cmd::Read { .. }
-        | Cmd::Kill { .. }
-        // Machines, not terminals: no listing (hc waits ~3 s for a slow one).
-        | Cmd::Sync(_) => ctx::Start::Bare,
-        _ => ctx::Start::Listed,
-    };
+    // What the command reads first: see `Cmd::start`.
+    let start = cli.cmd.start();
     // `list --every-machine` is about all machines: `--host` (or BG_HOST)
     // must not make it fail on one of them.
     let every = matches!(cli.cmd, Cmd::List { every_machine: true, .. });
