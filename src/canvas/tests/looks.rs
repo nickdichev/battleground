@@ -85,9 +85,9 @@ fn the_textsize_scene(cx: &mut TestAppContext) {
     assert_eq!(h.sent("sh"), b"", "none of it was typed");
 }
 
-/// Puts the default scheme back when a test that switched schemes ends, even by a panic
+/// Holds [`crate::theme::switching_lock`] and puts the default scheme back when a test that switched schemes ends, even by a panic
 /// (the scheme on screen is the process's: other tests read it).
-struct Scheme;
+struct Scheme(#[allow(dead_code, reason = "held for the test, never read")] std::sync::MutexGuard<'static, ()>);
 
 impl Drop for Scheme {
     fn drop(&mut self) {
@@ -107,11 +107,11 @@ fn terminal_background(h: &mut Harness, name: &str) -> u32 {
 }
 
 /// The `themes` scene: ⌘K → Color scheme…, each scheme shown as the
-/// cursor moves over it (the canvas and a terminal take its colors), Esc puts
+/// cursor moves over it (a terminal's frame takes its background; the canvas's own colors are not read by any test), Esc puts
 /// the first back, Enter keeps one and writes it to `bg-view`.
 #[gpui::test]
 fn the_themes_scene(cx: &mut TestAppContext) {
-    let _restore = Scheme;
+    let _restore = Scheme(crate::theme::switching_lock());
     let first = battleground_config::theme::DEFAULT_SCHEME;
     crate::theme::set(first);
     let mut h = Harness::new(cx, Scene::new().terminal(term("sh").at(0., 0.)));

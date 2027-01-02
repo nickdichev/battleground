@@ -93,6 +93,7 @@ fn the_ask_scene(cx: &mut TestAppContext) {
     assert!(h.status().contains("the run of your ask opened"), "status: {}", h.status());
     assert!(h.read(|v| v.fleet.asks.is_empty()), "the ask is forgotten once its run is open");
     assert!(h.read(|v| v.fleet.open_runs.iter().any(|o| o.pinned)), "it stays open");
+    assert!(h.read(|v| v.flight.is_some()), "and the camera flies to it");
 
     // Step 5: the run ends with an answer: its rows are drawn whole, wrapped to the box.
     let mut done = h.read(|v| v.fleet_model("portal").and_then(|m| m.runs.get("run/job-run").cloned())).expect("the run in the model");
