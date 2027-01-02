@@ -109,6 +109,21 @@ pub(super) fn card_changes(n: &Node) -> Vec<CardChange> {
     ch
 }
 
+/// What `save_layout` writes for a node ([`CanvasView::layout_write`]).
+#[derive(Default)]
+pub(super) struct LayoutWrite {
+    /// Its place changed: written as a move into the region under it.
+    pub moved: bool,
+    /// A terminal's layout: minimized, its workers minimized or locked,
+    /// its text size, its grid.
+    pub layout: Vec<LayoutChange>,
+    /// A card's changes, with a pinned card's offset from its terminal.
+    pub card: Option<(st::CardRef, Vec<CardChange>)>,
+    /// A pinned card's place as an offset from its terminal, kept on the
+    /// node as the write goes.
+    pub pin: Option<Pin>,
+}
+
 fn to_point(p: (f64, f64)) -> Point<f32> {
     point(p.0 as f32, p.1 as f32)
 }
@@ -705,6 +720,69 @@ impl CanvasView {
         self.canvas_dirty = true;
     }
 
+    /// What [`Self::save_layout`] writes for node `ni` (its document key
+    /// `key`): each thing where the canvas differs from the documents.
+    /// Pure: it reads the view and changes nothing, so the headless tests
+    /// ask it too (`Harness::unsaved`).
+    pub(super) fn layout_write(&self, ni: usize, key: &Key) -> LayoutWrite {
+        let n = &self.nodes[ni];
+        let mut w = LayoutWrite::default();
+        match key {
+            Key::Node(_) => {
+                w.moved = if n.auto { n.pos != n.auto_at } else { n.saved.pos != Some(n.pos) };
+                match (&n.card, n.addr.is_some()) {
+                    (Some(c), _) => {
+                        let ch = card_changes(n);
+                        if !ch.is_empty() {
+                            w.card = Some((c.clone(), ch));
+                        }
+                    }
+                    (None, true) => {
+                        if n.minimized != n.saved.minimized {
+                            w.layout.push(LayoutChange::Min(n.minimized));
+                        }
+                        if n.minimize_workers != n.saved.minimize_workers {
+                            w.layout.push(LayoutChange::MinWorkers(n.minimize_workers));
+                        }
+                        if n.lock_workers != n.saved.lock_workers {
+                            w.layout.push(LayoutChange::LockWorkers(n.lock_workers));
+                        }
+                        if n.font != n.saved.font {
+                            w.layout.push(LayoutChange::Font(n.font.map(f64::from)));
+                        }
+                        if let NodeKind::Terminal { session } = n.kind
+                            && self.maximized.as_ref().is_none_or(|m| m.node != n.id)
+                        {
+                            let (cols, rows) = self.terminals[session].grid_size();
+                            if n.saved.grid != Some((cols, rows)) {
+                                w.layout.push(LayoutChange::Size { cols, rows });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Key::Pinned(c) => {
+                let mut ch = Vec::new();
+                if let Some(p) = n.pin
+                    && let Some(ai) = self.node_index(p.anchor)
+                {
+                    let a = self.nodes[ai].pos;
+                    let offset = point(n.pos.x - a.x, n.pos.y - a.y);
+                    if n.saved.pin_offset != Some(offset) {
+                        ch.push(CardChange::PinOffset { dx: offset.x as f64, dy: offset.y as f64 });
+                    }
+                    w.pin = Some(Pin { anchor: p.anchor, offset });
+                }
+                ch.extend(card_changes(n));
+                if !ch.is_empty() {
+                    w.card = Some((c.clone(), ch));
+                }
+            }
+        }
+        w
+    }
+
     /// Save what the user changed about a node: where it is (a drop into
     /// the region under it, else its machine's `home`), its size, and its
     /// flags. Only what differs from the documents is written, as one
@@ -719,79 +797,28 @@ impl CanvasView {
             self.status = STILL_READING.into();
             return;
         };
-        let n = &self.nodes[ni];
-        let moved = if n.auto { n.pos != n.auto_at } else { n.saved.pos != Some(n.pos) };
-        let id = n.id;
+        let id = self.nodes[ni].id;
         let tx = self.write_errors.clone();
+        let LayoutWrite { moved, layout, card: card_ch, pin } = self.layout_write(ni, &key);
+        if let Some(p) = pin {
+            self.nodes[ni].pin = Some(p);
+        }
         let mut lanes = Vec::new();
-        let mut card_ch: Option<(st::CardRef, Vec<CardChange>)> = None;
-        let mut layout: Vec<LayoutChange> = Vec::new();
         let mut mv: Option<(RegionKey, (f64, f64))> = None;
-        match &key {
-            Key::Node(r) => {
-                lanes.push(writes::node_lane(r));
-                if moved {
-                    let (target, at, name) = self.drop_target_of(ni, &s);
-                    if let Some(name) = name.filter(|_| self.nodes[ni].region.as_ref() != Some(&target)) {
-                        self.status = format!("→ {name}");
-                    }
-                    lanes.push(writes::region_lane(&target));
-                    lanes.push(writes::FLUSH_LANE.to_string());
-                    mv = Some((target, at));
+        if let Key::Node(r) = &key {
+            lanes.push(writes::node_lane(r));
+            if moved {
+                let (target, at, name) = self.drop_target_of(ni, &s.canvas());
+                if let Some(name) = name.filter(|_| self.nodes[ni].region.as_ref() != Some(&target)) {
+                    self.status = format!("→ {name}");
                 }
-                let n = &self.nodes[ni];
-                match (&n.card, n.addr.is_some()) {
-                    (Some(c), _) => {
-                        let ch = card_changes(n);
-                        if !ch.is_empty() {
-                            lanes.push(writes::card_lane(c));
-                            card_ch = Some((c.clone(), ch));
-                        }
-                    }
-                    (None, true) => {
-                        if n.minimized != n.saved.minimized {
-                            layout.push(LayoutChange::Min(n.minimized));
-                        }
-                        if n.minimize_workers != n.saved.minimize_workers {
-                            layout.push(LayoutChange::MinWorkers(n.minimize_workers));
-                        }
-                        if n.lock_workers != n.saved.lock_workers {
-                            layout.push(LayoutChange::LockWorkers(n.lock_workers));
-                        }
-                        if n.font != n.saved.font {
-                            layout.push(LayoutChange::Font(n.font.map(f64::from)));
-                        }
-                        if let NodeKind::Terminal { session } = n.kind
-                            && self.maximized.as_ref().is_none_or(|m| m.node != n.id)
-                        {
-                            let (cols, rows) = self.terminals[session].grid_size();
-                            if n.saved.grid != Some((cols, rows)) {
-                                layout.push(LayoutChange::Size { cols, rows });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                lanes.push(writes::region_lane(&target));
+                lanes.push(writes::FLUSH_LANE.to_string());
+                mv = Some((target, at));
             }
-            Key::Pinned(c) => {
-                let n = &self.nodes[ni];
-                let mut ch = Vec::new();
-                if let Some(p) = n.pin
-                    && let Some(ai) = self.node_index(p.anchor)
-                {
-                    let a = self.nodes[ai].pos;
-                    let offset = point(n.pos.x - a.x, n.pos.y - a.y);
-                    if n.saved.pin_offset != Some(offset) {
-                        ch.push(CardChange::PinOffset { dx: offset.x as f64, dy: offset.y as f64 });
-                    }
-                    self.nodes[ni].pin = Some(Pin { anchor: p.anchor, offset });
-                }
-                ch.extend(card_changes(&self.nodes[ni]));
-                if !ch.is_empty() {
-                    lanes.push(writes::card_lane(c));
-                    card_ch = Some((c.clone(), ch));
-                }
-            }
+        }
+        if let Some((c, _)) = &card_ch {
+            lanes.push(writes::card_lane(c));
         }
         // Its size (if the user gave it one) is in this write.
         self.nodes[ni].user_sized = false;
@@ -837,7 +864,7 @@ impl CanvasView {
 
     /// Where a node dropped where it is now goes: the topmost region under
     /// its center, else its machine's `home`; the point; the region's name.
-    fn drop_target_of(&self, ni: usize, s: &st::State) -> (RegionKey, (f64, f64), Option<String>) {
+    pub(super) fn drop_target_of(&self, ni: usize, canvas: &Canvas) -> (RegionKey, (f64, f64), Option<String>) {
         let n = &self.nodes[ni];
         let sz = n.shown_size();
         let center = (n.pos.x as f64 + sz.width as f64 / 2., n.pos.y as f64 + sz.height as f64 / 2.);
@@ -848,7 +875,7 @@ impl CanvasView {
             .or_else(|| n.card.as_ref().map(|c| c.machine.clone()))
             .or_else(|| n.region.as_ref().map(|r| r.machine.clone()))
             .unwrap_or_default();
-        let target = s.canvas().drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| RegionKey::home(machine));
+        let target = canvas.drop_target_in(center.0, center.1, self.project.as_ref()).unwrap_or_else(|| RegionKey::home(machine));
         let name = self.regions.iter().find(|g| g.key == target).map(|g| g.label.clone());
         (target, (n.pos.x as f64, n.pos.y as f64), name)
     }

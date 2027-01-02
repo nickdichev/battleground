@@ -109,7 +109,8 @@ just shot <scene>                    # shots in target/shots
 just shot <scene> <dir>
 ```
 
-Scenes are the arms of `scene_step` in `src/canvas.rs`. Each run saves
+Scenes are in `src/canvas/scenes/`, one file per family (`scene_step`
+in `src/canvas/scenes.rs` picks the family). Each run saves
 `<dir>/<scene>-<step>-<name>.png` and quits. Scenes create and delete real
 projects, terminals and cards, so `just shot` makes a temp core the way the
 block above does (also unsetting `BG_HC`), checks its socket is under the

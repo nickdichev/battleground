@@ -28,6 +28,7 @@ struct Store {
 #[derive(Clone, PartialEq, Debug)]
 struct Stamp(Option<PathBuf>, Option<SystemTime>, u64);
 
+#[cfg_attr(test, allow(dead_code, reason = "the tests never look at a file"))]
 fn stamp(path: &std::path::Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
     Some(Stamp(std::fs::canonicalize(path).ok(), meta.modified().ok(), meta.len()))
@@ -50,24 +51,44 @@ fn combine(file: &'static Loaded, changes: &[(String, Value)]) -> &'static Loade
     leak(Loaded { config, path: file.path.clone(), problems, schemes: file.schemes.clone() })
 }
 
-/// The file as read at start.
+/// The file's identity now.
 #[cfg(not(test))]
-fn first_read() -> Store {
-    let path = battleground_config::path();
-    let stamp = stamp(&path);
-    let file = leak(battleground_config::load());
-    Store { file, effective: file, changes: Vec::new(), stamp }
+fn file_stamp() -> Option<Stamp> {
+    stamp(&battleground_config::path())
 }
 
-/// Tests never read the user's file: every setting is its default and
-/// the schemes are the built-ins, whoever runs them.
+/// The file, read.
+#[cfg(not(test))]
+fn read_file() -> Loaded {
+    battleground_config::load()
+}
+
+/// Where the tests' config would be: nowhere.
 #[cfg(test)]
-fn first_read() -> Store {
-    let path = PathBuf::from("/nonexistent/battleground/config.kdl");
+const TEST_PATH: &str = "/nonexistent/battleground/config.kdl";
+
+/// Tests never look at the user's file, at start or later: it never
+/// changes ([`reload_if_changed`] finds nothing new)...
+#[cfg(test)]
+fn file_stamp() -> Option<Stamp> {
+    None
+}
+
+/// ...and reads as empty: every setting is its default and the schemes
+/// are the built-ins, whoever runs them.
+#[cfg(test)]
+fn read_file() -> Loaded {
+    let path = PathBuf::from(TEST_PATH);
     let (config, _) = battleground_config::parse("");
     let (schemes, problems) = battleground_config::theme::catalog(&config.theme_files, &path);
-    let file = leak(Loaded { config, path, problems, schemes });
-    Store { file, effective: file, changes: Vec::new(), stamp: None }
+    Loaded { config, path, problems, schemes }
+}
+
+/// The file as read at start.
+fn first_read() -> Store {
+    let stamp = file_stamp();
+    let file = leak(read_file());
+    Store { file, effective: file, changes: Vec::new(), stamp }
 }
 
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
@@ -116,15 +137,14 @@ pub struct Reloaded {
 
 /// Read the file again if it changed since it was read.
 pub fn reload_if_changed() -> Option<Reloaded> {
-    let path = battleground_config::path();
-    let now = stamp(&path);
+    let now = file_stamp();
     with(|s| {
         if now == s.stamp {
             return None;
         }
         s.stamp = now;
         let old = s.file;
-        let file = leak(battleground_config::load());
+        let file = leak(read_file());
         // A change the file now agrees with has done its job.
         let mut caught_up = Vec::new();
         s.changes.retain(|(key, v)| {
@@ -176,6 +196,17 @@ pub fn changes_to_json(changes: &[(String, Value)]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user's `config.kdl` is never read in a test, at start or when
+    /// the canvas polls for a new version (it would be, with the real
+    /// path: its stamp differs from "no file").
+    #[test]
+    fn tests_never_read_the_users_config() {
+        assert_eq!(file().path, PathBuf::from(TEST_PATH));
+        assert!(reload_if_changed().is_none());
+        assert_eq!(file().path, PathBuf::from(TEST_PATH));
+        assert!(file().problems.is_empty());
+    }
 
     #[test]
     fn changes_survive_json() {

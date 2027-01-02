@@ -55,7 +55,7 @@ cargo build -p battleground-cli'
 | Test one crate | `cargo test -p battleground-state` (also `-hcclient`, `-transport`, `-harness`, `-config`, `-source`, `-cli` (build `bg-fake-fleet` first: see [docs/testing.md](docs/testing.md)), and `-p battleground` for the app) |
 | Test everything | `just test` (`BG_REQUIRE_HC=1 cargo test --workspace`, about 4 minutes) |
 | The flake checks | `just check` (`nix flake check -L`: this computer's checks in Nix builds, the app's too on a Mac; about 2 minutes after a code change, 16 from cold). Unit tests only: the herdr-core tests cannot run in a Nix build |
-| Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are the arms of `scene_step` in `src/canvas.rs` |
+| Screenshot a scene | `just shot <scene>`: a temp core of its own, shots in `target/shots`, the core stopped afterwards; scenes are in `src/canvas/scenes/`, one file per family, dispatched by `scene_step` |
 
 Nixbot, the owner's CI, builds `checks.x86_64-linux` (`bgr`, `herdr-core`,
 clippy, fmt, doc, unit tests). It leaves the aarch64 systems' checks out
@@ -175,7 +175,7 @@ The reasons, and more rules, are in
 | An agent program | A file in `crates/harness/src/`, an entry in `all()`; `generic` stays last |
 | A source kind | The nine places listed in [docs/architecture/sources.md](docs/architecture/sources.md) |
 | A color token | The `tokens!` macro in `crates/config/src/theme.rs` and each built-in scheme |
-| A screenshot scene | An arm in `scene_step` (`src/canvas.rs`), behind the `screenshot` feature |
+| A screenshot scene | An arm in its family's file in `src/canvas/scenes/` (a new family: a file there and a line in `scene_step`), behind the `screenshot` feature. Prefer a harness test (`docs/testing.md`) unless the docs need the picture |
 | Something the user makes or starts in the app | A ⌘K entry in `src/canvas/palette.rs`, **and** a row in the menu of where it belongs (`sidemenu.rs` `side_acts`, `nodemenu.rs` `menu_rows`). If it picks from things the app already knows (sources, machines, projects), a list in `src/canvas/choose.rs`, not a typed name |
 
 ## When you finish

@@ -710,6 +710,20 @@ impl CanvasView {
     }
 }
 
+/// What the headless tests read of an open palette.
+#[cfg(test)]
+impl Palette {
+    /// The titles of the rows shown for what is typed.
+    pub(super) fn titles(&self) -> Vec<&'static str> {
+        self.matches().iter().map(|e| e.title).collect()
+    }
+
+    /// When it asks for text: the ask line's prompt and what is typed in it.
+    pub(super) fn ask_line(&self) -> Option<(&'static str, &str)> {
+        self.asking.as_ref().map(|(_, prompt)| (*prompt, self.text.as_str()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

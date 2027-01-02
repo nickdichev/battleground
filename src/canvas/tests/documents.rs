@@ -79,3 +79,68 @@ fn a_terminal_saved_minimized_opens_minimized_and_takes_no_typing(cx: &mut TestA
     h.keys("enter");
     assert_eq!(h.sent("a"), b"");
 }
+
+/// `unsaved` asks what `save_layout` asks (`layout_write`): the workers'
+/// flags too, not only the fields it used to copy.
+#[gpui::test]
+fn unsaved_is_what_save_layout_would_write_workers_flags_included(cx: &mut TestAppContext) {
+    let scene = Scene::new().terminal(term("orch").at(0., 0.).grid(80, 24).role("orchestrator")).terminal(term("w1").at(900., 0.).grid(80, 24).role("worker").child_of("orch"));
+    let mut h = Harness::new(cx, scene);
+    // An orchestrator carries its workers until told otherwise: a flag the
+    // documents don't have yet, written with its first layout.
+    assert_eq!(h.unsaved("orch"), vec!["lock-workers"]);
+    let orch = h.id("orch");
+    h.update(|v, _| v.toggle_minimize_workers(orch));
+    assert_eq!(h.unsaved("orch"), vec!["min-workers", "lock-workers"]);
+    assert_eq!(h.unsaved("w1"), vec!["min"]);
+    h.update(|v, _| v.toggle_lock_workers(orch));
+    assert_eq!(h.unsaved("orch"), vec!["min-workers"]);
+}
+
+#[gpui::test]
+fn a_move_is_written_into_the_workspace_under_the_node(cx: &mut TestAppContext) {
+    let scene = Scene::new().workspace("api", (2000., 0., 1400., 1000.), None).terminal(term("a").at(0., 0.).grid(80, 24));
+    let mut h = Harness::new(cx, scene);
+    assert_eq!(h.move_target("a"), None, "not moved");
+    let a = h.id("a");
+    h.update(|v, _| {
+        let i = v.node_index(a).unwrap();
+        v.nodes[i].pos = gpui::point(2100., 100.);
+    });
+    assert_eq!(h.unsaved("a"), vec!["pos"]);
+    assert_eq!(h.move_target("a").as_deref(), Some("api"));
+    h.update(|v, _| {
+        let i = v.node_index(a).unwrap();
+        v.nodes[i].pos = gpui::point(-900., 0.);
+    });
+    assert_eq!(h.move_target("a").as_deref(), Some("home"));
+}
+
+#[gpui::test]
+fn a_workspace_made_with_no_core_is_kept_as_not_sent(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Scene::new().terminal(term("a").at(0., 0.)).terminal(term("far").at(5000., 0.)));
+    h.update(|v, _| v.camera = crate::camera::Camera { pos: gpui::point(-300., -300.), zoom: 1. });
+    h.update(|v, cx| v.create_workspace("api".into(), cx));
+    assert_eq!(h.new_workspaces(), vec![("api".to_string(), vec!["a".to_string()])]);
+    assert_eq!(h.status(), "Not connected to herdr-core yet");
+    assert!(h.read(|v| v.regions.is_empty()), "nothing made here until the documents say so");
+}
+
+/// Glides are timed by the wall clock: `settle` lands them, and each node
+/// is left to save where it landed.
+#[gpui::test]
+fn settle_lands_an_arrangement(cx: &mut TestAppContext) {
+    let mut h = Harness::new(cx, Scene::new().terminal(term("a").at(0., 0.)).terminal(term("b").at(3000., 900.)));
+    let ids = [h.id("a"), h.id("b")];
+    h.update(|v, _| {
+        v.selected = ids.to_vec();
+        v.apply_arrangement(crate::canvas::arrange::Arrangement::Row);
+    });
+    assert!(h.read(|v| !v.glides.is_empty()));
+    h.settle();
+    assert!(h.read(|v| v.glides.is_empty()));
+    let (a, b) = (h.rect("a"), h.rect("b"));
+    assert_eq!(a.1, b.1, "in one row");
+    assert!(b.0 > a.0 + a.2, "side by side: {a:?} {b:?}");
+    assert!(h.unsaved("b").contains(&"pos"));
+}

@@ -54,7 +54,7 @@ push *paths:
     fi
     niks3 push --server-url "{{cache}}" --auth-token-path "$token" "${paths[@]}"
 
-# Run a screenshot scene (the arms of `scene_step` in src/canvas.rs) against a temp core of its own, never
+# Run a screenshot scene (src/canvas/scenes/, one file per family) against a temp core of its own, never
 # yours, saving to dir; the core is stopped afterwards, also when the scene fails. The isolation block in AGENTS.md.
 [positional-arguments]
 shot scene dir="target/shots":
