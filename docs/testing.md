@@ -62,6 +62,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
 | `crates/hcclient` unit | 16 | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
+| `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
 | `crates/source` unit | 25 | 0.0 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
 | `crates/state` unit | 55 | 0.0 s | |
@@ -564,7 +565,7 @@ computer.
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
 | Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
-| The hc version | Tests depend on 0.1.23's timings; none prints or checks the version |
+| The hc version | Tests depend on 0.1.23's timings. `hc_facts.rs` (item 5.5) prints the version and asserts each row of the Facts table in `docs/design/state.md`; its failure says which fact and which version, and `the_hc_version_is_the_one_the_table_names` fails when the version is not the one the table names. They run only in a local `just test`, not in Nixbot |
 
 ## The plan
 
@@ -786,10 +787,15 @@ and `config::parse`) can come later, built in CI and run by hand.
 ### 7. Fakes beside the real services (two days, optional)
 
 - Keep the real-core tests: they found behavior a fake would have hidden.
-- A contract test, `crates/hcclient/tests/hc_facts.rs`, that asserts the
-  facts table in `docs/design/state.md` and prints the hc version. When hc
-  is upgraded it says what changed before sixty other tests fail in
-  confusing ways.
+- A contract test, `crates/hcclient/tests/hc_facts.rs` (**done**, 5.5), that
+  asserts the facts table in `docs/design/state.md` and prints the hc
+  version. When hc is upgraded it says what changed before sixty other
+  tests fail in confusing ways. To add a fact: add a row to the table and a
+  test that starts with `fact(&hc, "<the row's first cell>", |f| ...)`;
+  `the_table_and_the_tests_agree` fails until both exist. These tests run only
+  in `just test` on the Mac: Nixbot's `test` check runs `--lib --bins` and only
+  compiles them, so a herdr-core bump needs a local `just test` (or
+  `BG_REQUIRE_HC=1 cargo test -p battleground-hcclient --test hc_facts`).
 - A scripted fake core for `hcclient` only, for error paths the real hc
   cannot produce on demand: a malformed reply, an unknown event, a late
   reply.
