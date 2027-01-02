@@ -509,7 +509,8 @@ fn a_desk_source_with_a_token_file() {
     let e = Env { fake, dir, _root: root };
 
     let v = json_of(&e.bgr(&["source", "list", "--json"]));
-    assert_eq!((v[0]["status"].as_str(), v[0]["items"].as_u64(), v[0]["to_answer"].as_u64()), (Some("connected"), Some(4), Some(0)), "{v}");
+    assert_eq!((v[0]["status"].as_str(), v[0]["items"].as_u64(), v[0]["to_answer"].as_u64()), (Some("connected"), Some(7), Some(0)), "{v}");
+    assert_eq!(v[0]["snoozed"].as_u64(), Some(1), "{v}");
     assert_eq!(v[0]["token"], json!({"file": link.display().to_string(), "set": true}));
     let t = ok(&e.bgr(&["read", "desk:item/01JD8M3Q7Z"]));
     assert!(t.contains("Drop the legacy invoices table?"), "{t}");

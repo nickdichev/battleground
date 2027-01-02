@@ -1,6 +1,5 @@
 ---
 source: crates/cli/tests/golden.rs
-assertion_line: 338
 ---
 $ bgr guide
 exit: 0
@@ -168,10 +167,15 @@ Declared agents and other sources
                                              on the spec's host (one of hc's machines);
                                              prints the argv; --allow-local to run it here
   Decision items (agent-desk, a source with topic "queue"; file them with its desk_file MCP tool):
-  bgr read desk:item/<id>                    the question, options, answer, messages
+  bgr read desk:item/<id>                    the question, options, answer, messages; --json: the record,
+                                             with kind (decision, fyi or reminder; an FYI or reminder has
+                                             no options and takes only close_stale or decide_yourself),
+                                             deferred_until (snoozed: out of its owner's queue until then),
+                                             deferred_at (when it was last pushed back) and url (its page)
   bgr wait desk:item/<id> --timeout 900      until it is decided or sent back to you (prints which)
   bgr send desk:item/<id> "the runs: 4411"   reply to an item sent back to you; --wait: then until decided
   bgr open desk:item/<id>                    show it to the user in the app
+  bgr source list                            for a queue: open items, to answer, snoozed, need attention
   Deploys (deploy-control, a source with topic "deploys"):
   bgr read deploy:target/cms-staging        what it runs, what is deploying, the train's requests
   bgr wait deploy:deployment/<id> --ok      until it is final; exit 1 unless it succeeded
