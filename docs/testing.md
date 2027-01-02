@@ -64,7 +64,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
-| `crates/source` unit | 46 | 0.0 s | |
+| `crates/source` unit | 55 | 0.0 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
 | `crates/source/tests/replay.rs` (item 5.8) | 5 + 2 ignored | 1.7 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
 | `crates/state` unit | 55 | 0.0 s | |
