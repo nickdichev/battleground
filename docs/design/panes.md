@@ -142,8 +142,9 @@ Each is one pull request (step 2 several) with no behavior change for two panes;
    timer or new project started in one pane lands there after the keyboard moves; a project
    deleted while shown in both; its glides survive a sync; closing pane 1 writes the top-level
    keys; quit writes each moved camera. **Proves:** which pane each route acts on and which
-   `bg-view` key it would write. **Not:** that the core accepts it, or quit's timing (left to
-   `just shot splits`).
+   `bg-view` key it would write. **Not:** that the core accepts the write, or quit's timing under
+   gpui's quit timeout; those stay unproved by step 1 and are checked by use (the `splits` scene
+   never quits and does not report a refused write).
 2. **Hold `PaneState` for real, one field group per pull request.** Moving a field into
    `self.pane` breaks all its uses at once (about 680 in about 50 files for all 18), so it cannot
    go file by file: add `pane: PaneState` with one group (say `camera`, `flight`), move its uses,
