@@ -873,12 +873,28 @@ impl CanvasView {
             let inside = world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height;
             return inside.then_some(i);
         }
-        self.nodes.iter().rposition(|n| {
+        // A widget's body is canvas: only its strip and corner are it. Its
+        // corner grip is drawn under every node, so any other node there
+        // (a terminal, a card, an item) wins over it, whatever the order.
+        let mut corner = None;
+        for (i, n) in self.nodes.iter().enumerate().rev() {
             let s = n.shown_size();
             let inside = self.shown(n) && world.x >= n.pos.x && world.x <= n.pos.x + s.width && world.y >= n.pos.y && world.y <= n.pos.y + s.height;
-            // A widget's body is canvas: only its strip and corner are it.
-            inside && (!self.is_widget_node(n) || widgets::part_at(point(world.x - n.pos.x, world.y - n.pos.y), s) != widgets::Part::Body)
-        })
+            if !inside {
+                continue;
+            }
+            if !self.is_widget_node(n) {
+                return Some(i);
+            }
+            match widgets::part_at(point(world.x - n.pos.x, world.y - n.pos.y), s) {
+                widgets::Part::Body | widgets::Part::Outside => {}
+                widgets::Part::Corner => {
+                    corner.get_or_insert(i);
+                }
+                widgets::Part::Strip => return Some(corner.unwrap_or(i)),
+            }
+        }
+        corner
     }
 
     fn zone(&self, index: usize, world: Point<f32>) -> Zone {

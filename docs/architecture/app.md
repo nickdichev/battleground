@@ -151,7 +151,9 @@ flowchart LR
   but only its header strip (`Header`) and its corner (`Grip`) are it:
   its body is canvas, so `node_at` passes through it to the items in it
   or to empty canvas (`widgets::part_at`, a pure function with unit
-  tests). A click that hits no node tries a workspace's label or corner
+  tests). Its corner grip is drawn under every node, so any other node
+  over it (a terminal, a card, an item) wins the click whatever the node
+  order; its strip hits in node order. A click that hits no node tries a workspace's label or corner
   (`region_handle_at`), then starts a lasso (⌥), the wand or a pan.
   Clicking a node brings it to the front; a widget brings its items with
   it. The lasso and the wand test a workspace and a widget by their

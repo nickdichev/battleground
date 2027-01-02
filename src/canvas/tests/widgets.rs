@@ -6,7 +6,7 @@ use std::sync::Arc;
 use battleground_source::{StaticSource, fake::demo_model};
 use gpui::{Modifiers, TestAppContext};
 
-use crate::canvas::harness::{Harness, Scene};
+use crate::canvas::harness::{Harness, Scene, term};
 use crate::canvas::writes::Unsent;
 use crate::canvas::{Drag, NodeKind};
 
@@ -76,4 +76,38 @@ fn a_corner_drag_dropped_midway_leaves_the_next_strip_drag_a_move(cx: &mut TestA
     let (node, at) = place.unwrap_or_else(|| panic!("its place is written: {sent:?}"));
     assert_eq!(node, battleground_state::NodeRef::source("portal", "fleet"));
     assert!((at.0 - (x + 120.)).abs() < 0.5 && (at.1 - (y + 60.)).abs() < 0.5, "where it was dropped: {at:?} from ({x}, {y})");
+}
+
+#[gpui::test]
+fn a_terminal_drawn_over_a_widget_s_corner_wins_the_click(cx: &mut TestAppContext) {
+    let src = Arc::new(StaticSource::new("portal", demo_model()));
+    let mut h = Harness::new(cx, Scene::new().source(src).terminal(term("a").at(-2000., -2000.)));
+    let (id, (x, y, w, hh)) = fleet_widget(&mut h);
+    // The terminal over the widget's corner (as a drag there would leave
+    // it), then the widget clicked by its strip: it is last in the node
+    // order, yet its grip is drawn under the terminal.
+    h.update(|v, _| {
+        let t = v.nodes.iter().position(|n| v.term_name(n).as_deref() == Some("a")).expect("terminal a");
+        v.nodes[t].pos = gpui::point(x + w - 100., y + hh - 100.);
+    });
+    h.fit_all();
+    h.click_world(x + w / 2., y + 10., Modifiers::default());
+    let last = h.read(|v| v.nodes.iter().rposition(|n| v.is_widget_node(n)).map(|i| v.nodes[i].id));
+    let term_at = h.read(|v| v.nodes.iter().position(|n| v.term_name(n).as_deref() == Some("a")).expect("terminal a"));
+    assert_eq!(last, Some(id));
+    assert!(h.read(|v| v.node_index(id).is_some_and(|i| i > term_at)), "the widget is after the terminal in the node order");
+
+    let corner = (x + w - 10., y + hh - 10.);
+    assert_eq!(h.read(|v| v.node_at(gpui::point(corner.0, corner.1))), Some(term_at), "the terminal is hit, not the widget's corner");
+    h.drag_world(&[corner, (corner.0 + 80., corner.1 + 80.)], Modifiers::default());
+    assert_eq!(widget_writes(&mut h), Vec::<Option<(f32, f32)>>::new(), "the widget isn't resized");
+    assert_eq!(fleet_widget(&mut h).1, (x, y, w, hh));
+    assert_eq!(h.focused().as_deref(), Some("a"), "the terminal has the click");
+
+    // Where nothing covers it, the corner still resizes.
+    h.update(|v, _| {
+        let t = v.nodes.iter().position(|n| v.term_name(n).as_deref() == Some("a")).expect("terminal a");
+        v.nodes[t].pos = gpui::point(x - 2000., y);
+    });
+    assert_eq!(h.read(|v| v.node_at(gpui::point(corner.0, corner.1)).map(|i| v.nodes[i].id)), Some(id));
 }
