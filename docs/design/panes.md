@@ -78,7 +78,8 @@ existing ones, and the keys for three panes are the owner's call (question 2).
 **Decided here** (routine; none shows before step 6):
 
 - After ⌘⇧W the keyboard goes to the closed pane's sibling, which grows into its space: today's
-  behavior with two.
+  behavior with two. When the sibling is itself a split, the whole split grows, and the keyboard
+  goes to the pane in it that had the keyboard last (so each pane remembers when it last had it).
 - When the window is already split, ⌘D in a pane shorter than 2 × `MIN_SPLIT` (480 px,
   `splits.rs:28`) that way is refused with a status line: a narrower pane is not usable. That is
   the only limit on N; the window sets it. The first ⌘D is not refused: as today, a window under
