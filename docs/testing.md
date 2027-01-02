@@ -273,16 +273,20 @@ typed clients (an extension trait on the kit's `Core`), `expect`, and the
 helpers that know `bgr`'s output. `testkit` is a dev-dependency only; it
 knows no other crate of ours.
 
-A child `bgr` or `hc` runs under a deadline (`testkit::DEADLINE`, 120 s): a
-hang fails the test with what the child had printed, instead of hanging the
-suite. A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
+Every child a test starts and waits for runs under a deadline
+(`testkit::DEADLINE`, 120 s): a hang fails the test with what the child had
+printed, instead of hanging the suite. A child started by `testkit::output`
+leads a process group of its own, and the deadline kills the whole group.
+(Until 5.10, `sh -c` and `kill` in `harness/tests/osc7577_hc.rs` and `hc
+server stop` in `transport/tests/connect.rs:238` waited with no deadline.) A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
 short (a Nix build's), else `/tmp`; a core whose `hc.sock` path is too long for
 a unix socket fails at once with that said.
 
 The tests run `ps`, `cat`, `script`, `zsh`, `perl` and the like by name, found
 on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. Absolute paths that remain: `/bin/sh`
 (every system has it, a Nix sandbox too); `/bin` and `/usr/bin` at the end of
-cli's test `PATH`, and in the no-`hc` tests; the search list in
+cli's test `PATH`, in the no-`hc` tests and in the `PATH` the nudge test
+gives its shells (`cli/tests/cli.rs:773`); the search list in
 `transport/tests/connect.rs`; and `testkit::system_tool`, which prefers
 `/bin/sleep` and `/bin/cat` (see above).
 
@@ -626,7 +630,6 @@ computer.
 | Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation for the herdr-core tests | No CI, and the flake checks cannot run them (below); they run only in `cargo test` by hand |
 | Scenes are not compiled by any routine check | They sit behind a feature |
-| A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus, navigation, layout (sizes, arrangements, the lasso and the wand), the sidebar (projects, folds, order, machine rings), splits, cards and the node menu, a new terminal's focus, attention and ⌘J, the resume button, mail's envelopes, widgets and Settings' rows have harness tests (5.6, 5.7). Drop onto the minimap, quit-after-writes, reconnect, what the view does right after a write it sends (it has no `State`), and most other features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
 | Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes (bold, italic, faint, each underline style, strikethrough, inverse, invisible), colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided); unit tests check the pure steps from a run's attributes to the text run and the lines it paints (`run_style`, `drawn_lines`, `run_lines`), including that every line stays inside its row and run over a range of cell sizes and screen scales |
