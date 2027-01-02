@@ -71,7 +71,8 @@ Mail
   one fixed line, exactly
     : '[Battleground] New mail from someone. Run bgr mail read and act on it.'
   (no sender name, never --via inject), and only while herdr-core says it
-  is an idle claude-code; else it is inbox_only. Read it as a mail notice
+  is an idle claude-code, or one whose turn ended and nobody has looked (hc
+  status done); else it is inbox_only. Read it as a mail notice
   and run `bgr mail read`. The line is the no-op `:` with the notice quoted,
   so if it lands at the shell prompt instead (the user quit that Claude
   while hc waited to type, or hc's status was stale), sh, bash and zsh run

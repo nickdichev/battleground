@@ -572,13 +572,28 @@ impl<'a> Harness<'a> {
     /// window, as for [`Self::click_world`]. From the empty canvas it is
     /// the wand (with `Modifiers::alt()`, a lasso); from a header, a move.
     pub fn drag_world(&mut self, path: &[(f32, f32)], modifiers: Modifiers) {
+        let Some(&(x, y)) = path.last() else { return };
+        self.press_world(path, modifiers);
+        self.release_world(x, y, modifiers);
+    }
+
+    /// The first half of [`Self::drag_world`]: the left button down at the
+    /// first world point and moved to each of the others, still held (so a
+    /// test can do something midway). [`Self::release_world`] lets it go.
+    pub fn press_world(&mut self, path: &[(f32, f32)], modifiers: Modifiers) {
         let points: Vec<_> = path.iter().map(|&(x, y)| self.on_screen(x, y)).collect();
-        let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return };
+        let Some(&first) = points.first() else { return };
         self.cx.simulate_mouse_down(first, MouseButton::Left, modifiers);
         for &p in &points[1..] {
             self.cx.simulate_mouse_move(p, MouseButton::Left, modifiers);
         }
-        self.cx.simulate_mouse_up(last, MouseButton::Left, modifiers);
+        self.draw();
+    }
+
+    /// The left button let go at a world point (the end of [`Self::press_world`]).
+    pub fn release_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let p = self.on_screen(x, y);
+        self.cx.simulate_mouse_up(p, MouseButton::Left, modifiers);
         self.draw();
     }
 
@@ -750,10 +765,12 @@ impl<'a> Harness<'a> {
 
     /// What `save_layout` would write for the named terminal (the same
     /// `layout_write` it asks): each field where the canvas differs from
-    /// the documents, in the order it writes them. `pos` is a move (see
-    /// [`Self::move_target`]); then `min`, `min-workers`, `lock-workers`,
-    /// `font`, `grid` for a terminal; for a card `min`, `size`, `font`, and
-    /// for a pinned one `pin` (its offset from the terminal) first of them.
+    /// the documents, in the order it writes them. For a terminal or a free
+    /// card, `pos` is a move (see [`Self::move_target`]); then `min`,
+    /// `min-workers`, `lock-workers`, `font`, `grid` for a terminal, or
+    /// `min`, `size`, `font` for a card. A pinned card never has `pos`: its
+    /// place is `pin` (its offset from the terminal), first, then `min`,
+    /// `size`, `font`.
     pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
         self.read(|v| {
             let i = Self::index(v, name);
@@ -1140,11 +1157,13 @@ pub struct Entry {
     at: (f64, f64),
     size: Option<(f64, f64)>,
     filter: Option<String>,
+    /// A widget's pins: item path → offset from its corner.
+    pins: Vec<(String, (f64, f64))>,
 }
 
 /// The entry of `source`'s `path`, at (0, 0) on the Inbox until told otherwise.
 pub fn entry(source: &str, path: &str) -> Entry {
-    Entry { source: source.into(), path: path.into(), project: None, at: (0., 0.), size: None, filter: None }
+    Entry { source: source.into(), path: path.into(), project: None, at: (0., 0.), size: None, filter: None, pins: Vec::new() }
 }
 
 impl Entry {
@@ -1172,6 +1191,13 @@ impl Entry {
         self
     }
 
+    /// A widget's pin: its item at `path` kept at (`x`, `y`) from the
+    /// widget's corner (an agent: its middle), as `ItemAt` writes it.
+    pub fn pin(mut self, path: &str, x: f64, y: f64) -> Self {
+        self.pins.push((path.into(), (x, y)));
+        self
+    }
+
     /// Its path (`fleet`, `widget/<id>`, `agent/<name>`).
     pub fn path(&self) -> &str {
         &self.path
@@ -1186,7 +1212,13 @@ impl Entry {
             r: NodeRef::source(self.source.as_str(), self.path.as_str()),
             region: Some(self.region()),
             pos: Some(self.at),
-            layout: Layout { w: self.size.map(|s| s.0), h: self.size.map(|s| s.1), filter: self.filter.clone(), ..Default::default() },
+            layout: Layout {
+                w: self.size.map(|s| s.0),
+                h: self.size.map(|s| s.1),
+                filter: self.filter.clone(),
+                items: self.pins.iter().enumerate().map(|(k, (p, (x, y)))| (p.clone(), battleground_state::doc::ItemPin { x: *x, y: *y, at: k as u64 + 1 })).collect(),
+                ..Default::default()
+            },
             label: None,
             placed: 1,
             what: NodeWhat::Source { source: self.source.clone(), path: self.path.clone() },
@@ -1197,7 +1229,7 @@ impl Entry {
 impl Harness<'_> {
     /// The documents after a source's entry is written (the core's answer
     /// to a `Place`, `Layout`, `AddWidget` or a move to a project): it is
-    /// where `e` says, with its frame and filter, and nowhere else.
+    /// where `e` says, with its frame, filter and pins, and nowhere else.
     pub fn put_entry(&mut self, e: Entry) {
         let node = e.node();
         let k = e.region();

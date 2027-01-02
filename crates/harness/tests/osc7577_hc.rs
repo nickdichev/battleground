@@ -193,7 +193,7 @@ fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> O
     }
     argv.extend(["env", &helper, &owner, exe, "--exact", "helper", "--test-threads=1", "--nocapture"]);
     core.run(&argv);
-    let screen = core.wait_for_screen("r", "HELPER-", Duration::from_secs(30));
+    let screen = core.wait_for_screen("r", "HELPER-", testkit::budget(Duration::from_secs(30)));
     if nested {
         let _ = testkit::output(&mut core.cmd(&["kill", "r"]));
         return Some(screen);
@@ -209,7 +209,8 @@ fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> O
 
 #[test]
 fn a_hook_under_a_shell_sets_the_resume_command_for_the_agent() {
-    let Some(screen) = run_case("agent", "RESUMED-42", Duration::from_secs(30)) else { return };
+    // A deadline, scaled; the 10 s of the next test proves a negative and is not.
+    let Some(screen) = run_case("agent", "RESUMED-42", testkit::budget(Duration::from_secs(30))) else { return };
     assert!(screen.contains("RESUMED-42 in /tmp"), "resume command didn't run:\n{screen}");
 }
 

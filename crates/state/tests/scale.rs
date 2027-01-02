@@ -11,7 +11,7 @@
 //!
 //! The sizes: 10 runs by default (a few seconds); 50, a busy canvas (the
 //! owner's canvases hold dozens of agents, and `BG_STRESS` uses 24), and
-//! 200, four times that, are `#[ignore]`d as slow. Run them with
+//! 200, four times that, are `#[ignore]`d as slow (module `slow`). Run them with
 //! `cargo test -p battleground-state --test scale -- --ignored --nocapture`
 //! (200 needs 200 free ptys: macOS allows 511 in all, `kern.tty.ptmx_max`).
 //!
@@ -235,13 +235,18 @@ fn ten_terminals_against_one_core_within_budget() {
 }
 
 #[test]
-#[ignore = "slow: 50 live terminals (about half a minute)"]
 fn fifty_terminals_against_one_core_within_budget() {
     scale(50);
 }
 
-#[test]
-#[ignore = "slow: 200 live terminals (a few minutes; needs 200 free ptys)"]
-fn two_hundred_terminals_against_one_core_within_budget() {
-    scale(200);
+/// The slow set: `#[ignore = "slow: …"]` in a module named `slow`
+/// (docs/testing.md, "Speed"; `just slow` runs them).
+mod slow {
+    use super::*;
+
+    #[test]
+    #[ignore = "slow: 200 live terminals (about 10 s; needs 200 free ptys)"]
+    fn two_hundred_terminals_against_one_core_within_budget() {
+        scale(200);
+    }
 }

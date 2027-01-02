@@ -11,5 +11,7 @@ mod looks;
 mod nav;
 mod nodes;
 mod panes;
+mod pins;
 mod sidebar;
 mod sources;
+mod widgets;

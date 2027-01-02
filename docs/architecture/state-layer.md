@@ -192,7 +192,11 @@ widget's corner, `at` is when it was pinned (ms). Rules:
   that edit. Unknown fields on the entry and inside a pin survive.
 - `place` copies the whole entry, so pins survive a move between regions.
 - `Layout.items` (`crates/state/src/canvas.rs`) carries them to the app,
-  beside `w`, `h` and `filter`.
+  beside `w`, `h` and `filter`. The app reads them into `WidgetCfg::items`
+  (`widget_cfg_from`), draws a pinned item at its pin, writes `ItemAt` when
+  an item is dropped inside its widget (several in one write for an
+  arrangement) and `ItemsCleared` for ⋯ → Reset layout
+  ([design/sources.md, Widgets](../design/sources.md#widgets)).
 
 A project is a region with `meta.kind = "project"`; a workspace joins it with
 `meta.project`.

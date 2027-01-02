@@ -21,7 +21,7 @@ in [`docs/fleet/viz/`](fleet/viz/)):
   its card. A run failing live raises a **toast** (9 s): *Step in*, *Open
   run*, *Dismiss* (acknowledges it, like visiting it with ⌘J).
 
-Try it without the console: `bg-fake-fleet --fleet --play` (nine agents, a
+Try it without the console: `bg-fake-source --fleet --play` (`nix run .#bg-fake-source -- --fleet --play`) (nine agents, a
 busy week of history, runs forever) and the config line below with its URL;
 or `BG_SHOT_SCENE=fleetviz` (`docs/design/sources.md` "Try it").
 

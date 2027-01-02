@@ -140,7 +140,8 @@ impl CanvasView {
     }
 
     /// Nodes that move when the selection moves: the selected ones and
-    /// everything inside a selected workspace (pinned cards follow their node).
+    /// everything inside a selected workspace (pinned cards follow their
+    /// node; an item follows its widget, when that moves too).
     pub(super) fn selection_movers(&self) -> Vec<usize> {
         let mut out: Vec<usize> = self.selected.clone();
         for &k in &self.selected_regions {
@@ -149,13 +150,26 @@ impl CanvasView {
         out.sort_unstable();
         out.dedup();
         out.retain(|&id| self.node_index(id).is_some_and(|i| self.nodes[i].pin.is_none()));
+        let riding = self.riding_items(&out);
+        out.retain(|id| !riding.contains(id));
         out
+    }
+
+    /// Of `ids`, the items in a widget that is among them too: they are
+    /// carried by it (their places are offsets from its corner), not moved
+    /// or dropped on their own.
+    pub(super) fn riding_items(&self, ids: &[usize]) -> Vec<usize> {
+        let nodes = || ids.iter().filter_map(|&id| self.node_index(id)).map(|i| &self.nodes[i]);
+        let widgets: Vec<&battleground_source::NodeAddr> = nodes().filter(|n| self.is_widget_node(n)).filter_map(|n| self.source_node_of(n)).collect();
+        nodes().filter(|n| n.in_widget.as_ref().is_some_and(|w| widgets.contains(&w))).map(|n| n.id).collect()
     }
 
     /// Select the nodes (and loose cards) the lasso touches: its line passes
     /// over them, or its loop takes in any part of them. A workspace is in
     /// when the lasso touches its label strip (not its body: a loop inside
-    /// a workspace selects what is in it, not the workspace).
+    /// a workspace selects what is in it, not the workspace). A source
+    /// widget is in by its header strip too (`pick_size`), for the same
+    /// reason.
     pub(super) fn select_in_lasso(&mut self, lasso: &[Point<f32>]) {
         if lasso.is_empty() {
             return;
@@ -170,7 +184,7 @@ impl CanvasView {
             .filter(|(_, r)| lasso_touches(lasso, r.pos, Size { width: r.size.width, height: super::workspaces::LABEL_H }, slack))
             .map(|(k, _)| k)
             .collect();
-        self.selected = self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n)).filter(|n| lasso_touches(lasso, n.pos, n.shown_size(), slack)).map(|n| n.id).collect();
+        self.selected = self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n)).filter(|n| lasso_touches(lasso, n.pos, self.pick_size(n), slack)).map(|n| n.id).collect();
     }
 
     /// What a layout applies to: the selection, else the focused node's
@@ -198,9 +212,12 @@ impl CanvasView {
     }
 
     /// The selection as things to arrange: selected workspaces, and selected
-    /// nodes that aren't inside one of them (those move with their workspace).
+    /// nodes that aren't inside one of them (those move with their
+    /// workspace), nor items of a widget that moves (they ride with it).
     fn selected_items(&self) -> Vec<Item> {
-        let carried: Vec<usize> = self.selected_regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
+        let mut carried: Vec<usize> = self.selected_regions.iter().flat_map(|&k| self.nodes_in_region(k)).collect();
+        let all: Vec<usize> = carried.iter().chain(&self.selected).copied().collect();
+        carried.extend(self.riding_items(&all));
         let regions = self.selected_regions.iter().filter(|&&k| k < self.regions.len()).map(|&k| Item::Region(k));
         let nodes = self.selected.iter().filter(|&&id| self.node_index(id).is_some() && !carried.contains(&id)).map(|&id| Item::Node(id));
         regions.chain(nodes).collect()
@@ -289,11 +306,8 @@ impl CanvasView {
             // Members move with their workspace: nothing of theirs to write.
             riders.extend(g.riders.iter().map(|r| r.0));
         }
-        for &id in &landed {
-            if let Some(i) = self.node_index(id) {
-                self.save_layout(i);
-            }
-        }
+        // Items landing in their widget are pinned in one write per widget.
+        self.save_layouts(&landed);
         self.fit_after_drop(&landed);
         for k in regions {
             self.save_region(k);
@@ -352,8 +366,9 @@ impl CanvasView {
     }
 
     /// The magic wand moved from `a` to `b` (world units): select every
-    /// node it touches on the way, and every workspace whose label strip
-    /// it touches. Adds to the selection; nothing is taken out.
+    /// node it touches on the way (a source widget: its header strip), and
+    /// every workspace whose label strip it touches. Adds to the
+    /// selection; nothing is taken out.
     pub(super) fn wand_touch(&mut self, a: Point<f32>, b: Point<f32>) {
         let r = WAND_R / self.camera.zoom;
         // Points along the stroke, close enough that the brush leaves no gaps.
@@ -362,7 +377,7 @@ impl CanvasView {
         let pts: Vec<Point<f32>> = (0..=steps).map(|k| k as f32 / steps as f32).map(|t| point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)).collect();
         let touches = |p: Point<f32>, s: Size<f32>| pts.iter().any(|q| circle_hits(*q, r, p, s));
         let nodes: Vec<usize> =
-            self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id)).filter(|n| touches(n.pos, n.shown_size())).map(|n| n.id).collect();
+            self.nodes.iter().filter(|n| n.pin.is_none() && self.shown(n) && !self.selected.contains(&n.id)).filter(|n| touches(n.pos, self.pick_size(n))).map(|n| n.id).collect();
         self.selected.extend(nodes);
         let regions: Vec<usize> = self
             .regions

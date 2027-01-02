@@ -1,5 +1,5 @@
 //! The client against the fake Fleet Channel: over a websocket in-process,
-//! and over stdio with the `bg-fake-fleet` binary.
+//! and over stdio with the `bg-fake-source` binary.
 
 use std::time::{Duration, Instant};
 
@@ -153,7 +153,7 @@ fn reconnects_after_the_server_drops() {
 
 #[test]
 fn command_source_over_stdio() {
-    let c = Client::start("portal", Endpoint::Command { argv: vec![env!("CARGO_BIN_EXE_bg-fake-fleet").into(), "--stdio".into()] });
+    let c = Client::start("portal", Endpoint::Command { argv: vec![env!("CARGO_BIN_EXE_bg-fake-source").into(), "--stdio".into()] });
     c.wait_connected(T).unwrap();
     assert_eq!(c.model().agents.len(), 3);
     let r = c.action("agent/morning-report", "enqueue_job", json!({"message": "hi"})).wait(T).unwrap();
