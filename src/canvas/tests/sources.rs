@@ -156,6 +156,7 @@ fn the_desk_scene(cx: &mut TestAppContext) {
     assert_eq!((held.item.path.as_str(), held.args.clone()), ("item/01JD8M3Q7Z", serde_json::json!({"form": "accept_recommendation"})));
     assert!(held.label.contains("Keep read-only"), "the label names the recommendation: {}", held.label);
     assert!(asked.lock().unwrap().is_empty(), "held, not sent");
+    assert_eq!(h.status(), "desk:item/01JD8M3Q7Z: accept \u{201c}Keep read-only\u{201d} in 5 s · u or Undo on the card to take it back");
 
     // Step 5: after the hold runs out (5 s), the answer is sent, once.
     h.cx.executor().advance_clock(desk::HOLD - Duration::from_millis(500));

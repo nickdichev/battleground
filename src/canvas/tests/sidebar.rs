@@ -57,6 +57,8 @@ fn the_sidemenu_scene(cx: &mut TestAppContext) {
     // Step 0: a new project is a write; the core's answer is the project in
     // the documents, and the view goes onto its canvas.
     let mut h = Harness::new(cx, Scene::new());
+    h.update(|v, cx| v.create_project("   ".into(), cx));
+    assert!(h.take_unsent().is_empty(), "a blank name makes no project");
     h.update(|v, cx| v.create_project("alpha".into(), cx));
     assert_eq!(h.take_unsent(), [Unsent::Project { name: "alpha".into() }]);
     h.add_project("alpha");

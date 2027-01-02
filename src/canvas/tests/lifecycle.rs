@@ -1,6 +1,10 @@
 //! The connection to herdr-core, as far as the headless harness reaches
 //! (the `failed` scene). The rest of the lifecycle (the write engine, quit,
-//! slow and lost machines, a restart) needs a core: phase 6.
+//! slow and lost machines, a restart) needs a core: phase 6. With no
+//! `State` in the harness, `Failed` is seen through what it does to the view
+//! itself: the status and the canvas drawn again from the last read, dimmed
+//! (its 3 s retry timer is never run: the test clock does not move, so no
+//! test here may reach a real core).
 
 use battleground_state::{Access, Change};
 use gpui::TestAppContext;
@@ -22,7 +26,6 @@ fn the_failed_scene(cx: &mut TestAppContext) {
     // The state says the connection failed.
     h.update(|v, cx| v.on_changes(vec![Change::Failed { why: "scripted failure".into() }], cx));
     assert_eq!(h.status(), "herdr-core: scripted failure; connecting again");
-    assert!(h.read(|v| v.state.is_none() && v.hc.is_none()), "the connection is given up until it is made again");
 
     // The canvas stays, as it was last read, every region dimmed.
     assert_eq!((h.rect("a"), h.rect("b"), h.shown()), before, "the canvas stays");
@@ -32,6 +35,7 @@ fn the_failed_scene(cx: &mut TestAppContext) {
 
     // Typing says why the keys aren't going anywhere; nothing reaches the program.
     h.type_text("echo while-down");
+    // (The harness never had a `State` or an attached terminal, so this line is
+    // what it would say before the failure too; the scene printed it the same.)
     assert_eq!(h.status(), "a isn't attached yet (reconnecting): keys not sent");
-    assert!(h.read(|v| v.state.is_none()), "no reconnect before its 3 s wait is up (the test's clock doesn't move)");
 }
