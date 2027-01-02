@@ -919,6 +919,10 @@ and kinds; a time machine would need its own history (hc keeps one version).
 On isolated cores (own state, config, session and socket; two joined with
 `machine.add --via`), 2026-12-23:
 
+**Asserted, one test per row, by `crates/hcclient/tests/hc_facts.rs`** (it prints the
+hc version and fails naming the row; a row and a test without the other fail
+`the_table_and_the_tests_agree`). Re-checked against 0.1.23 on 2027-01-01: all hold.
+
 | Fact | Result |
 |---|---|
 | Document names | 1–32 of `a-z 0-9 - _ .`, starting with a letter or digit, not id-shaped: `t7`, `BG`, `-x`, `a/b` and 33 characters are refused; `bg.regions`, `1abc` and 32 characters are accepted |
@@ -939,7 +943,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | Listing documents | no method for it, so the index is needed |
 | `machine.rm` | the local core sends `removed` for each of that machine's terminals (hence the `terminal.get` check before cleaning up) |
 | `terminal.list` and a machine that doesn't answer | lists a machine that doesn't answer within ~3 s as connected, without its terminals (a `--via` line stopped with SIGSTOP: `0 terminals, b: connected` after 3.0 s). Hence nothing is cleaned up for missing from a listing |
-| OSC 7577 recovery | hc first runs its own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s, the foreground is `zsh` with `foreground.pid == pid`; the pid doesn't change across the `exec`. A recovered plain shell shows the terminal's own argv |
+| OSC 7577 recovery | hc first runs its own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s, the foreground is `zsh` with `foreground.pid == pid`; the pid doesn't change across the `exec`. A recovered plain shell shows the terminal's own argv. herdr-core gives a terminal an `OSC7577_TOKEN` (so a frame can be signed) only on a core that has a runtime directory (`XDG_RUNTIME_DIR`) and an identity of its own |
 
 ## Notes for the builder
 
