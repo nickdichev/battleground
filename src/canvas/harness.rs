@@ -52,6 +52,7 @@ pub struct Scene {
     terminals: Vec<Term>,
     sources: Vec<Arc<StaticSource>>,
     show: Option<String>,
+    view: Option<serde_json::Value>,
 }
 
 /// A project (no rect) or a workspace (a rect, and the project it is in).
@@ -94,6 +95,13 @@ impl Scene {
     /// Open on this project's canvas (else the Inbox).
     pub fn show(mut self, project: &str) -> Self {
         self.show = Some(project.into());
+        self
+    }
+
+    /// What `bg-view` holds at the start (the folds, the order, the project,
+    /// the split: as an earlier start wrote them, `Harness::written_view`).
+    pub fn view(mut self, view: serde_json::Value) -> Self {
+        self.view = Some(view);
         self
     }
 
@@ -264,6 +272,10 @@ impl CanvasView {
         if let Some(p) = &scene.show {
             let k = v.projects.iter().position(|(_, n)| n == p).unwrap_or_else(|| panic!("no project {p:?} in the scene"));
             v.switch_to_row(k + 1, cx);
+        }
+        if let Some(view) = &scene.view {
+            v.apply_view(view);
+            v.sync_from_state(cx);
         }
         v
     }
@@ -582,7 +594,7 @@ impl<'a> Harness<'a> {
         self.read(|v| {
             v.unsent
                 .iter()
-                .map(|u| match u {
+                .filter_map(|u| match u {
                     super::writes::Unsent::Workspace { name, members, .. } => {
                         let names = members
                             .iter()
@@ -590,8 +602,9 @@ impl<'a> Harness<'a> {
                             .filter_map(|id| v.node_index(id))
                             .filter_map(|i| v.term_name(&v.nodes[i]))
                             .collect();
-                        (name.clone(), names)
+                        Some((name.clone(), names))
                     }
+                    _ => None,
                 })
                 .collect()
         })
@@ -602,4 +615,118 @@ impl<'a> Harness<'a> {
         let view = self.view.clone();
         self.cx.update(|window, cx| view.read(cx).focus_handle(cx).is_focused(window))
     }
+
+    /// Every write the view made and could not send, in order (see `writes::Unsent`).
+    pub fn unsent(&mut self) -> Vec<super::writes::Unsent> {
+        self.read(|v| v.unsent.clone())
+    }
+
+    /// The same but the `bg-view` fields (they are kept for [`Self::written_view`]),
+    /// and forgotten: what is sent after this call is what the next step wrote.
+    pub fn take_unsent(&mut self) -> Vec<super::writes::Unsent> {
+        self.update(|v, _| {
+            let (views, rest) = std::mem::take(&mut v.unsent).into_iter().partition(|u| matches!(u, super::writes::Unsent::View { .. }));
+            v.unsent = views;
+            rest
+        })
+    }
+
+    /// The `bg-view` fields written so far (the last write of each), as a
+    /// document a next start reads: `Scene::view`.
+    pub fn written_view(&mut self) -> serde_json::Value {
+        self.read(|v| {
+            let mut doc = serde_json::Map::new();
+            for u in &v.unsent {
+                if let super::writes::Unsent::View { key, value } = u {
+                    doc.insert((*key).to_string(), value.clone());
+                }
+            }
+            serde_json::Value::Object(doc)
+        })
+    }
+
+    /// The documents after a project is made (as the core's answer to
+    /// `create_project`, or another computer's write): it is in the list,
+    /// on no canvas yet.
+    pub fn add_project(&mut self, name: &str) {
+        self.documents(|c| c.regions.push(region(RegionKey::new(Machine::Local, format!("r-{name}")), name, Rect::HOME, false, battleground_state::canvas::project_meta())));
+    }
+
+    /// A left click at a point of the window (pixels), where the sidebar
+    /// and the panes are, not a world point.
+    pub fn click_window(&mut self, x: f32, y: f32) {
+        self.cx.simulate_click(point(px(x), px(y)), Modifiers::default());
+        self.draw();
+    }
+
+    /// A left-button drag between two window points, as the platform sends
+    /// it: down, eight moves, up.
+    pub fn drag_window(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let at = |t: f32| point(px(from.0 + (to.0 - from.0) * t), px(from.1 + (to.1 - from.1) * t));
+        self.cx.simulate_mouse_down(at(0.), MouseButton::Left, Modifiers::default());
+        for i in 1..=8 {
+            self.cx.simulate_mouse_move(at(i as f32 / 8.), MouseButton::Left, Modifiers::default());
+        }
+        self.cx.simulate_mouse_up(at(1.), MouseButton::Left, Modifiers::default());
+        self.draw();
+    }
+
+    /// The documents after a workspace is made (the core's answer to a
+    /// write in `unsent`): a box at `rect` (x, y, w, h), in `project`
+    /// (`None`: the Inbox).
+    pub fn add_workspace(&mut self, name: &str, (x, y, w, h): (f64, f64, f64, f64), project: Option<&str>) {
+        self.documents(|c| {
+            let meta = project.iter().map(|p| (battleground_state::canvas::META_PROJECT.to_string(), format!("r-{p}"))).collect();
+            c.regions.push(region(region_key(name), name, Rect { x, y, w, h }, false, meta));
+        });
+    }
+
+    /// The documents after a project or workspace is renamed.
+    pub fn rename_region(&mut self, name: &str, to: &str) {
+        self.documents(|c| {
+            if let Some(r) = c.regions.iter_mut().find(|r| r.key == region_key(name)) {
+                r.name = to.into();
+            }
+        });
+    }
+
+    /// The documents after a project or workspace is deleted: what was in
+    /// it is on the Inbox's canvas.
+    pub fn remove_region(&mut self, name: &str) {
+        self.documents(|c| {
+            let Some(at) = c.regions.iter().position(|r| r.key == region_key(name)) else { return };
+            let gone = c.regions.remove(at);
+            if let Some(home) = c.regions.iter_mut().find(|r| r.home) {
+                home.nodes.extend(gone.nodes.into_iter().map(|n| NodeView { region: Some(home.key.clone()), ..n }));
+            }
+        });
+    }
+
+    /// The documents after a terminal is moved into a project or workspace
+    /// (by name; `None`: out to the Inbox), where it is.
+    pub fn move_terminal(&mut self, terminal: &str, into: Option<&str>) {
+        let r = NodeRef::terminal(CORE, format!("t-{terminal}"));
+        self.documents(|c| {
+            let mut moved = None;
+            for g in c.regions.iter_mut() {
+                if let Some(at) = g.nodes.iter().position(|n| n.r == r) {
+                    moved = Some(g.nodes.remove(at));
+                }
+            }
+            let to = into.map(region_key).unwrap_or_else(|| RegionKey::home(Machine::Local));
+            if let (Some(n), Some(g)) = (moved, c.regions.iter_mut().find(|g| g.key == to)) {
+                g.nodes.push(NodeView { region: Some(to), ..n });
+            }
+        });
+    }
+}
+
+/// The node reference of the terminal a [`Scene`] makes with this name (what a write names it by).
+pub fn node_ref(terminal: &str) -> NodeRef {
+    NodeRef::terminal(CORE, format!("t-{terminal}"))
+}
+
+/// The key of the project or workspace a [`Scene`] makes with this name.
+pub fn region_key(name: &str) -> RegionKey {
+    RegionKey::new(Machine::Local, format!("r-{name}"))
 }

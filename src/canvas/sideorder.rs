@@ -23,9 +23,9 @@ use crate::{remote, theme};
 
 /// Screenshot scenes: the Inbox row's middle and the project rows' pitch,
 /// in window pixels.
-#[cfg(feature = "screenshot")]
+#[cfg(test)]
 pub const INBOX_ROW_Y: f32 = 54.;
-#[cfg(feature = "screenshot")]
+#[cfg(test)]
 pub const PROJECT_ROW_H: f32 = 27.;
 
 /// The `bg-view` field.
@@ -266,6 +266,8 @@ impl CanvasView {
             self.side_order.sort("projects", &mut self.projects, |(k, _)| super::projects::key_str(k));
         }
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::View { key: VIEW_KEY, value: self.side_order.to_json() });
             self.status = super::sync::STILL_READING.into();
             return;
         };

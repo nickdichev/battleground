@@ -111,6 +111,21 @@ pub enum Unsent {
     /// A new workspace (`new_workspace`): its name and rect (x, y, w, h),
     /// and the nodes it would be made around.
     Workspace { name: String, rect: (f64, f64, f64, f64), members: Vec<battleground_state::NodeRef> },
+    /// A project made (`create_project`): its name.
+    Project { name: String },
+    /// A project or workspace renamed (`rename_region`): `kind` says which.
+    Rename { key: battleground_state::RegionKey, kind: &'static str, name: String },
+    /// A project or workspace deleted (`delete_side_item`).
+    DeleteRegion { key: battleground_state::RegionKey, kind: &'static str },
+    /// A node moved onto a project's canvas (`move_node_to_project`; `None`: the Inbox).
+    MoveToProject { node: battleground_state::NodeRef, project: Option<battleground_state::RegionKey> },
+    /// A node moved into a workspace (`move_node_to_region`).
+    MoveToWorkspace { node: battleground_state::NodeRef, target: battleground_state::RegionKey },
+    /// A workspace moved to a project (`move_workspace_to_project`).
+    MoveWorkspace { key: battleground_state::RegionKey, project: Option<battleground_state::RegionKey> },
+    /// A `bg-view` field written (`State::set_view`): the folds, the order,
+    /// the project on screen, the split.
+    View { key: &'static str, value: serde_json::Value },
 }
 
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {
