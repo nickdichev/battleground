@@ -587,8 +587,8 @@ later. A count arrives as `Change::Mailbox`, so an unread badge appears after
 the canvas. How long after, measured in `tests/watch.rs`
 (`documents_are_read_together`: 3 machines, 2 of them behind a line that
 holds each chunk 0.25 s, 6 terminals with mail each): every badge was in
-2.1 to 8.1 s after the start began, with the canvas at 1.5 s (eight runs:
-2.1, 2.6, 4.6, 5.1, 5.1, 5.1, 6.6, 8.1 s). One batch of 18 mailboxes takes
+2.1 to 8.2 s after the start began, with the canvas at 1.5 s (eleven runs:
+2.1, 2.6, 4.6, 5.1, 5.1, 5.1, 5.1, 6.6, 8.1, 8.2, 8.2 s). One batch of 18 mailboxes takes
 about 0.5 s there; the rest is the loop's first pass, which handles the
 events queued during the start (the relay's writes among them, one read per
 event) before it counts mail. It is one thread, so a busier start, or a
