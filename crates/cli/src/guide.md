@@ -14,6 +14,8 @@ Workers
   (the file is read on this machine only, at most 1 MiB). If it can't be,
   stderr says "bgr: warning: <id>: ... without Battleground's hooks": the
   worker then reports no status and gets no mail through hooks.
+  A claude launched by bgr has prompt suggestions off (`promptSuggestionEnabled: false`
+  in the same --settings), so ghost text never reads as typed input; a --settings that sets it wins.
   bgr list -H                     who is working, waiting, blocked, done
   bgr wait t7                     until t7 is blocked or done, or a turn of it that runs
                                   while you wait ends (then it may show idle or waiting)

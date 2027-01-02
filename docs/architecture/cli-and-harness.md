@@ -107,7 +107,11 @@ purpose: it keeps Rust's ignoring, so a hook is never killed by a signal.
    the user's own `--settings` (a file path or inline JSON, `--settings X` or
    `--settings=X`) the hooks are merged into theirs: for an event both name,
    the user's hook groups come first and ours follow, so both run; every other
-   key is the user's (hooks are all Battleground sets); a `hooks` value that
+   key is the user's (hooks are all Battleground sets, plus
+   `promptSuggestionEnabled: false` unless theirs says otherwise: Claude's dim
+   suggestion text reads as typed input in `bgr read`; the setting rather than
+   `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION` because it merges with theirs and
+   resume re-applies it); a `hooks` value that
    is not the shape Claude expects stays theirs and ours is left out there.
    Inline JSON is passed merged, inline. A **file** is read only when the
    agent runs on this machine, a relative path from the launch's `--cwd`
