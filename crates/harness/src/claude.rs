@@ -809,7 +809,7 @@ mod tests {
             // A path is named; inline JSON (it may hold secrets) is not.
             assert_eq!(l.warnings[0].contains(v), !v.starts_with('{'), "{}", l.warnings[0]);
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "a FIFO or /dev/stdin must not block");
+        assert!(started.elapsed() < battleground_testkit::budget(std::time::Duration::from_secs(2)), "a FIFO or /dev/stdin must not block");
         assert!(!state(&t).exists(), "no copy for what wasn't merged");
         let c = ctx(&["--settings", "/no/such/file.json"]);
         assert_eq!(Claude.resume_argv_in("s-1", &c, None, Some(&state(&t))), s(&["claude", "--settings", "/no/such/file.json", "--resume", "s-1"]));

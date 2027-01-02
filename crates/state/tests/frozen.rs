@@ -15,6 +15,11 @@ use battleground_hcclient::{Addr, Client, Machine, Reach};
 use battleground_state::*;
 use common::*;
 
+/// hcclient's verdict on a line that stays silent: `BUSY_CAP` in `crates/hcclient/src/conn.rs`
+/// (20 s; the test cannot import it, it is `pub(crate)`). A limit that means "before the
+/// verdict" goes through `budget_below(.., VERDICT)`, not `budget`.
+const VERDICT: Duration = Duration::from_secs(20);
+
 fn b() -> Machine {
     Machine::named("b")
 }
@@ -83,66 +88,6 @@ fn stays(ca: &std::sync::Arc<Client>, r: &RegionKey, n: &NodeRef, d: Duration) {
     }
 }
 
-/// c freezes and the app's local connection drops: a resync starts, held
-/// up by c. During it b freezes too, so the resync's listings call b
-/// connected with none of its terminals. b's entry in a local region, its
-/// mail and its pinned card stay, and so does its record.
-#[test]
-fn a_machine_frozen_during_a_resync_keeps_its_entries() {
-    let hc = need_hc!();
-    let Three { p, c: core_c, ca } = three("frzrs", &hc);
-    let (w, e) = within(T, State::watch(ca.clone(), opts())).unwrap();
-    let ra = within(T, w.create_region(&Machine::Local, NewRegion { name: "here".into(), rect: (0.0, 0.0, 1000.0, 600.0), ..NewRegion::default() })).unwrap();
-    let (tb, nb, card) = furnish(&w, &ca, b(), &ra, 10.0);
-    until(T, "watched", || w.terminals().iter().any(|t| t.addr == tb));
-
-    // The resync to wait for is the next one.
-    while e.try_recv().is_some() {}
-    core_c.freeze();
-    let dials = p.a.local_dials();
-    p.a.drop_local();
-    until(T, "dialled again", || p.a.local_dials() > dials);
-    p.b.freeze();
-    expect(&e, Duration::from_secs(90), "the resync", |c| matches!(c, Change::Resynced));
-    // The resync's own cleanup has run; give the loop as long again.
-    stays(&ca, &ra, &nb, Duration::from_secs(15));
-    assert!(w.terminals().iter().any(|t| t.addr == tb), "b's record is kept");
-    assert!(matches!(w.canvas().node(&nb).map(|v| v.what.clone()), Some(NodeWhat::Terminal(_))));
-
-    p.b.thaw();
-    core_c.thaw();
-    until(Duration::from_secs(40), "b answers", || within(Duration::from_secs(40), ca.get(&tb)).is_ok());
-    intact(&ca, &ra, &tb, &nb, &card);
-}
-
-/// b and c are frozen when the app starts watching: the first listing
-/// calls them connected without terminals. Their entries in a local
-/// region, their mail and their pinned cards stay.
-#[test]
-fn machines_frozen_at_watch_start_keep_their_entries() {
-    let hc = need_hc!();
-    let Three { p, c: core_c, ca } = three("frzst", &hc);
-    let setup = within(T, State::once(ca.clone(), opts())).unwrap();
-    let ra = within(T, setup.create_region(&Machine::Local, NewRegion { name: "here".into(), rect: (0.0, 0.0, 1000.0, 600.0), ..NewRegion::default() })).unwrap();
-    let (tb, nb, card_b) = furnish(&setup, &ca, b(), &ra, 10.0);
-    let (tc, nc, card_c) = furnish(&setup, &ca, c(), &ra, 300.0);
-    drop(setup);
-
-    p.b.freeze();
-    core_c.freeze();
-    // Returns after its first resync, cleanup included.
-    let (w, _e) = within(Duration::from_secs(90), State::watch(ca.clone(), opts())).unwrap();
-    stays(&ca, &ra, &nb, Duration::from_secs(5));
-    assert!(has_entry(&ca, &ra, &nc));
-    drop(w);
-
-    p.b.thaw();
-    core_c.thaw();
-    until(Duration::from_secs(40), "b and c answer", || within(Duration::from_secs(40), async { ca.get(&tb).await.is_ok() && ca.get(&tc).await.is_ok() }));
-    intact(&ca, &ra, &tb, &nb, &card_b);
-    intact(&ca, &ra, &tc, &nc, &card_c);
-}
-
 /// A write to a frozen line gives up once `pending_expiry` has passed, not
 /// when hcclient finally calls the line silent (reads that time out leave
 /// it "up"). When the line is back the card is there at most once, and a
@@ -162,8 +107,9 @@ fn a_pending_write_to_a_frozen_line_expires_on_time() {
     let r = within(Duration::from_secs(60), s.add_card(&b(), card()));
     let took = t0.elapsed();
     assert!(matches!(r, Err(Error::MayNotHaveBeenSaved { .. })), "{r:?}");
-    // 3 s, and a call timeout or two; hcclient's verdict comes ~20 s in.
-    assert!(took < Duration::from_secs(12), "took {took:?}");
+    // 3 s, and a call timeout or two; hcclient's verdict comes ~20 s in (`VERDICT`), so this
+    // limit stays under it whatever `BG_TEST_BUDGET` is.
+    assert!(took < budget_below(Duration::from_secs(12), VERDICT), "took {took:?}");
 
     p.b.thaw();
     until(Duration::from_secs(40), "b answers", || ca.machine("b").is_some_and(|m| m.usable()) && within(Duration::from_secs(40), ca.doc_get(&b(), "bg-cards")).is_ok());
@@ -196,7 +142,7 @@ fn a_terminal_removed_while_its_machine_is_silent_is_cleaned_when_it_answers() {
 
     p.b.freeze();
     // The probe's verdict takes ~20 s; more under load.
-    let end = Instant::now() + Duration::from_secs(40);
+    let end = Instant::now() + budget(Duration::from_secs(40));
     while !ca.machine("b").is_some_and(|m| !m.usable()) {
         assert!(Instant::now() < end, "timed out: b silent; links {:?} (frozen), b's line {:?}", p.b.links(), ca.machine("b").map(|m| m.link));
         std::thread::sleep(Duration::from_millis(50));
@@ -212,4 +158,72 @@ fn a_terminal_removed_while_its_machine_is_silent_is_cleaned_when_it_answers() {
     assert!(!w.terminals().iter().any(|t| t.addr == tb2), "its record went once b said not_found");
     assert!(has_entry(&ca, &ra, &nb), "b's live terminal stays");
     assert!(w.terminals().iter().any(|t| t.addr == tb));
+}
+
+/// The slow set: `#[ignore = "slow: …"]` in a module named `slow`
+/// (docs/testing.md, "Speed"; `just slow` runs them).
+mod slow {
+    use super::*;
+
+    /// c freezes and the app's local connection drops: a resync starts, held
+    /// up by c. During it b freezes too, so the resync's listings call b
+    /// connected with none of its terminals. b's entry in a local region, its
+    /// mail and its pinned card stay, and so does its record.
+    #[test]
+    #[ignore = "slow: about 41 s, a resync held up by two frozen machines, then 15 s watching that the entry stays"]
+    fn a_machine_frozen_during_a_resync_keeps_its_entries() {
+        let hc = need_hc!();
+        let Three { p, c: core_c, ca } = three("frzrs", &hc);
+        let (w, e) = within(T, State::watch(ca.clone(), opts())).unwrap();
+        let ra = within(T, w.create_region(&Machine::Local, NewRegion { name: "here".into(), rect: (0.0, 0.0, 1000.0, 600.0), ..NewRegion::default() })).unwrap();
+        let (tb, nb, card) = furnish(&w, &ca, b(), &ra, 10.0);
+        until(T, "watched", || w.terminals().iter().any(|t| t.addr == tb));
+
+        // The resync to wait for is the next one.
+        while e.try_recv().is_some() {}
+        core_c.freeze();
+        let dials = p.a.local_dials();
+        p.a.drop_local();
+        until(T, "dialled again", || p.a.local_dials() > dials);
+        p.b.freeze();
+        expect(&e, Duration::from_secs(90), "the resync", |c| matches!(c, Change::Resynced));
+        // The resync's own cleanup has run; give the loop as long again.
+        stays(&ca, &ra, &nb, Duration::from_secs(15));
+        assert!(w.terminals().iter().any(|t| t.addr == tb), "b's record is kept");
+        assert!(matches!(w.canvas().node(&nb).map(|v| v.what.clone()), Some(NodeWhat::Terminal(_))));
+
+        p.b.thaw();
+        core_c.thaw();
+        until(Duration::from_secs(40), "b answers", || within(Duration::from_secs(40), ca.get(&tb)).is_ok());
+        intact(&ca, &ra, &tb, &nb, &card);
+    }
+
+    /// b and c are frozen when the app starts watching: the first listing
+    /// calls them connected without terminals. Their entries in a local
+    /// region, their mail and their pinned cards stay.
+    #[test]
+    #[ignore = "slow: about 38 s, the watch returns only after its first resync with two machines frozen"]
+    fn machines_frozen_at_watch_start_keep_their_entries() {
+        let hc = need_hc!();
+        let Three { p, c: core_c, ca } = three("frzst", &hc);
+        let setup = within(T, State::once(ca.clone(), opts())).unwrap();
+        let ra = within(T, setup.create_region(&Machine::Local, NewRegion { name: "here".into(), rect: (0.0, 0.0, 1000.0, 600.0), ..NewRegion::default() })).unwrap();
+        let (tb, nb, card_b) = furnish(&setup, &ca, b(), &ra, 10.0);
+        let (tc, nc, card_c) = furnish(&setup, &ca, c(), &ra, 300.0);
+        drop(setup);
+
+        p.b.freeze();
+        core_c.freeze();
+        // Returns after its first resync, cleanup included.
+        let (w, _e) = within(Duration::from_secs(90), State::watch(ca.clone(), opts())).unwrap();
+        stays(&ca, &ra, &nb, Duration::from_secs(5));
+        assert!(has_entry(&ca, &ra, &nc));
+        drop(w);
+
+        p.b.thaw();
+        core_c.thaw();
+        until(Duration::from_secs(40), "b and c answer", || within(Duration::from_secs(40), async { ca.get(&tb).await.is_ok() && ca.get(&tc).await.is_ok() }));
+        intact(&ca, &ra, &tb, &nb, &card_b);
+        intact(&ca, &ra, &tc, &nc, &card_c);
+    }
 }

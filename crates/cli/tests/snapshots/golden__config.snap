@@ -64,7 +64,7 @@ agent "claude"
 // console's Fleet feed, with its token read from an environment variable:
 // source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_PORTAL_TOKEN"
 // A program speaking the same frames on stdio:
-// source "fake" command="bg-fake-fleet --stdio --play"
+// source "fake" command="bg-fake-source --stdio --play"
 // agent-desk's decision queue (topic "queue"). No token: through Tailscale
 // Serve the app is you, and answers; with a token it is that agent.
 // source "desk" url="wss://<agent-desk host>/desk/socket/websocket" topic="queue"

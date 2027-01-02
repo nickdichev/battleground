@@ -458,8 +458,11 @@ pub(crate) fn mail_way(t: &TerminalInfo) -> MailWay {
     let Some(h) = t.foreground.as_ref().and_then(|f| harness::for_foreground_program(&f.name, &f.argv)) else {
         return MailWay { harness: root, policy: root.mail(), foreground: false };
     };
-    let idle = t.status.as_ref().is_some_and(|s| s.state == "idle" && h.status_app().is_some_and(|app| s.app == app));
-    MailWay { harness: h, policy: harness::MailPolicy { inject: false, nudge: idle, hooks: false }, foreground: true }
+    // `done` (a turn ended and nobody has looked yet) is as ready as `idle`,
+    // but hc's `send --if` takes only idle or working, so it is sent with
+    // no `if` (see `foreground_send_if`). Interim until hc accepts `done`.
+    let ready = t.status.as_ref().is_some_and(|s| (s.state == "idle" || s.state == "done") && h.status_app().is_some_and(|app| s.app == app));
+    MailWay { harness: h, policy: harness::MailPolicy { inject: false, nudge: ready, hooks: false }, foreground: true }
 }
 
 /// A mail body as typed into a program: without control characters but
@@ -479,6 +482,21 @@ pub(crate) fn typed(s: &str) -> String {
 /// isn't typed into while it works ([`attention::hook_live`]).
 pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
     (t.status.as_ref()?.state == "idle").then_some("idle")
+}
+
+/// For a foreground Claude's fixed nudge: what to pass as hc's `if`, read
+/// from the record just fetched. `Some(Some("idle"))`: idle, hc checks it
+/// when it sends. `Some(None)`: hc's status is `done` and hc's `if` cannot
+/// say so, so the line goes with no `if`: after our read only hc's refusal
+/// of a blocked program guards it (we never pass `force`; scan 31 has the
+/// window). `None`: working, blocked or anything else: do
+/// not type. Interim until herdr-core's `if` accepts `done`.
+pub(crate) fn foreground_send_if(t: &TerminalInfo) -> Option<Option<&'static str>> {
+    match t.status.as_ref()?.state.as_str() {
+        "idle" => Some(Some("idle")),
+        "done" => Some(None),
+        _ => None,
+    }
 }
 
 /// Test hook (`BGR_TEST_HOLD=FILE`, for `crates/cli/tests/cli.rs`):
@@ -1040,9 +1058,16 @@ impl State {
             // An agent only in the foreground: still the same process, still
             // idle by hc's status, and hc types only if it still is.
             let fg_pid = |t: &TerminalInfo| t.foreground.as_ref().map(|f| f.pid);
-            if way.foreground && (!again.policy.nudge || fg_pid(&now) != fg_pid(t) || typing_if(&now) != Some("idle")) {
-                continue;
-            }
+            // `done` goes with no `if` (hc's cannot say it); `now` was read
+            // just above, so that is the status right before sending.
+            let send_if = if way.foreground {
+                match foreground_send_if(&now) {
+                    Some(i) if again.policy.nudge && fg_pid(&now) == fg_pid(t) => i,
+                    _ => continue,
+                }
+            } else {
+                typing_if(&now)
+            };
             // Never into a blocked recipient, whichever signal says so (the
             // record read before, or now): the Enter would answer its
             // dialog. The mail waits in the inbox; its hooks hand it over.
@@ -1054,10 +1079,12 @@ impl State {
             if policy.hooks && attention::hook_live(&now) && self.attention_of(&now, now_ms()).state == Shown::Working {
                 continue;
             }
-            // hc types only once the program is quiet, and then re-checks
-            // only its own status: ask it to type only if that status is
-            // still the one just read. Refused (or any error): not typed.
-            if self.inner.term(&t.addr, self.inner.client.send_text_if(&t.addr, &text, false, typing_if(&now))).await.is_err() {
+            // hc types only once the program is quiet. With `if: idle` it types
+            // only if the status is still idle; with no `if` (a `done` Claude,
+            // scan 31) it re-checks nothing but a blocked program, so the
+            // program may have changed during the wait. Refused (or any
+            // error): not typed.
+            if self.inner.term(&t.addr, self.inner.client.send_text_if(&t.addr, &text, false, send_if)).await.is_err() {
                 continue;
             }
             if d == Delivery::Inject && policy.inject {
@@ -1564,10 +1591,24 @@ mod tests {
         let claude = ("claude", &["claude"][..]);
         // An idle interactive Claude at a shell's prompt: the nudge only.
         assert_eq!(way(&term(&sh, claude, Some(("claude-code", "idle")))), ("claude", true, pol(false, true, false)));
-        // Not idle, not claude-code, or no status at all (`claude -p`, a
-        // stand-in): nothing is typed.
-        for status in [Some(("claude-code", "working")), Some(("claude-code", "blocked")), Some(("claude-code", "done")), Some(("x", "idle")), Some(("", "idle")), None] {
+        // A turn that ended and nobody has looked at (`done`): the same line,
+        // but with no hc `if` (it cannot say `done`).
+        let done = term(&sh, claude, Some(("claude-code", "done")));
+        assert_eq!(way(&done), ("claude", true, pol(false, true, false)));
+        assert_eq!(foreground_send_if(&done), Some(None));
+        assert_eq!(foreground_send_if(&term(&sh, claude, Some(("claude-code", "idle")))), Some(Some("idle")));
+        // Not idle or done, not claude-code, or no status at all (`claude -p`,
+        // a stand-in): nothing is typed, and hc gets no send.
+        for status in [Some(("claude-code", "working")), Some(("claude-code", "blocked")), Some(("x", "idle")), Some(("", "idle")), None] {
             assert_eq!(way(&term(&sh, claude, status)), ("claude", true, pol(false, false, false)), "{status:?}");
+        }
+        for state in ["working", "blocked", "unknown"] {
+            assert_eq!(foreground_send_if(&term(&sh, claude, Some(("claude-code", state)))), None, "{state}");
+        }
+        assert_eq!(foreground_send_if(&term(&sh, claude, None)), None);
+        // typing_if (spawn --type, a bgr-spawned recipient) stays idle only.
+        for (state, want) in [("idle", Some("idle")), ("done", None), ("working", None), ("blocked", None)] {
+            assert_eq!(typing_if(&term(&sh, claude, Some(("claude-code", state)))), want, "{state}");
         }
         // By argv[0] (hc's name for a Nix wrapper is `.claude-wrapped`).
         assert_eq!(way(&term(&sh, (".claude-wrapped", &["/nix/store/x/bin/claude", "-p", "hi"]), None)), ("claude", true, pol(false, false, false)));

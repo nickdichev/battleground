@@ -698,8 +698,11 @@ impl CanvasView {
                 }
                 Change::WriteFailed { what, error } => {
                     // "layout of <node key>": named as the canvas names it.
-                    let what = match what.strip_prefix("layout of ").map(|k| Key::Node(st::NodeRef::parse(k))).and_then(|k| self.node_by_key(&k)).and_then(|id| self.node_index(id))
-                    {
+                    let of = what.strip_prefix("layout of ").map(st::NodeRef::parse);
+                    // A widget's (its frame, filter or pins): what was
+                    // written to it is no longer drawn over the documents.
+                    let widget = of.as_ref().is_some_and(|r| self.fleet.cfg_pending.remove(r).is_some());
+                    let what = match of.map(Key::Node).and_then(|k| self.node_by_key(&k)).and_then(|id| self.node_index(id)) {
                         Some(i) => format!("the layout of {}", self.nodes[i].addr.as_ref().map(|a| self.addr_name(a)).unwrap_or_else(|| self.nodes[i].title.clone())),
                         None => remote::clean(&what),
                     };
@@ -707,6 +710,9 @@ impl CanvasView {
                     #[cfg(feature = "screenshot")]
                     eprintln!("write refused: {}", self.status);
                     self.release_holds();
+                    if widget {
+                        self.relayout_widgets();
+                    }
                     self.stop_quitting();
                 }
                 Change::Resynced => {

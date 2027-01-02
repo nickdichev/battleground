@@ -643,6 +643,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "battleground-config",
+ "battleground-source",
  "fastrand",
  "futures-lite",
  "proptest",

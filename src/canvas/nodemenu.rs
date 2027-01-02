@@ -73,6 +73,10 @@ enum Item {
     /// Another widget of the same source (and filter) on this canvas.
     WidgetAdd,
     WidgetRemove,
+    /// A widget's pins taken out: its items back in their slots.
+    WidgetReset,
+    /// A pinned item's pin taken out.
+    Unpin,
     /// `None`: no workspace (the project on screen, or the node's
     /// machine's home on the Inbox).
     Region(Option<RegionKey>),
@@ -493,6 +497,12 @@ impl CanvasView {
                 if let Some(w) = self.widget_of_node(n.id) {
                     out.push(row(Item::WidgetFilter, if w.filter.is_empty() { "Filter…" } else { "Edit filter…" }, ""));
                     out.push(row(Item::WidgetAdd, "Add another here", ""));
+                    if self.widget_pins(w) > 0 {
+                        out.push(row(Item::WidgetReset, "Reset layout", ""));
+                    }
+                }
+                if self.item_pin(n.id).is_some() {
+                    out.push(row(Item::Unpin, "Back to its slot", ""));
                 }
                 if matches!(n.key, Some(Key::Node(_))) && self.state.is_some() {
                     out.push(row(Item::Move, "Move to workspace", "▸"));
@@ -631,6 +641,14 @@ impl CanvasView {
             Item::WidgetRemove => {
                 self.node_menu = None;
                 self.remove_widget(node);
+            }
+            Item::WidgetReset => {
+                self.node_menu = None;
+                self.reset_widget_layout(node);
+            }
+            Item::Unpin => {
+                self.node_menu = None;
+                self.unpin_item(node);
             }
             Item::Region(key) => {
                 self.node_menu = None;
