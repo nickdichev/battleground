@@ -112,9 +112,18 @@ fields; `second` now means "the keyboard is not in pane 1"); runtime `PaneId`s a
 writes the one left to the top level (`splits.rs:328-335`). `panes` is an object keyed by pane
 name, never an array, per the rule. **Old data keeps loading:** a `split` with no `tree` is read as
 a tree of panes 1 and 2 with its `dir` and `ratio`, exactly today's meaning; with one or two panes
-the app writes byte-for-byte today's `split`, so nothing is migrated. An older app reading a
-three-pane `split` ignores the new keys and shows panes 1 and 2, with no error. The app writes
-`split` whole, so the "edit JSON in place" rule holds at the key level, as it does today.
+the app writes byte-for-byte today's `split`, so nothing is migrated.
+
+**An older app erases panes 3 and up.** It reads a three-pane `split` and shows panes 1 and 2,
+but its `split_json` (`src/canvas/splits.rs:361-375`) builds `split` fresh from its seven keys
+and writes it on its first save: about a second after a camera move in pane 2, on ⌘\, ⌘[, ⌘], a
+divider drag, or quit (`hosts.rs:459`). That write deletes `tree`, `panes` and `keyboard`: the
+very thing the rule "never write a document by serializing a struct" warns of. Today nothing
+newer writes inside `split`, so this is new. It can happen because `bg-view` belongs to the
+computer, not to a build: going back to an older release, or an app from a Nix profile that lags,
+does it. Nothing else is lost; the window comes back with two panes. Question 4 asks whether to
+accept that. Either way, when `tree`'s root `dir` or `ratio` disagrees with `split`'s own,
+`split` wins and `tree` is dropped (an older app turned the split or moved the divider).
 
 ## 4. Steps
 
@@ -156,3 +165,9 @@ Each is one pull request with no behavior change for two panes; each runs `just 
 3. **Sidebar and minimap with three or four panes:** (a) each pane keeps its own, as today;
    (b) one sidebar for the window, acting on the keyboard's pane. **Recommend (a) for now**: it is
    today's behavior and each can already be hidden (⌘\); revisit once three panes are in use.
+4. **An older app on the same computer erases panes 3 and up** (section 3). (a) Accept it:
+   after a downgrade the window comes back with two panes, nothing else is lost, and every
+   computer is updated together from one Nix pin, so it should be rare; (b) keep panes 3+ in a
+   new top-level `bg-view` key that older apps never write, used only while its copy of the root
+   `dir`/`ratio` and of pane 2 still matches `split`. **Recommend (a)**: cheap and honest; (b)
+   adds a consistency check for a case that should not happen.
