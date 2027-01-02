@@ -19,7 +19,7 @@ use crate::keys::{NodeRef, RegionKey, mailbox_doc, new_region_id, region_doc, va
 use crate::labels::{Decl, Hook, Offer, OfferedFile, Project, Restore};
 use crate::ops::{self, CardChange, Cur, Edit, RegionChange};
 use crate::rank::{self, Cand};
-use crate::{Error, clean, invisible};
+use crate::{Error, LayoutChange, clean, invisible};
 
 // ----- generators -----
 
@@ -306,19 +306,25 @@ proptest! {
 
 // ----- operations -----
 
-/// `f` on a document, then on its own result: the second changes nothing.
+/// `f` on a document, then on its own result: the second changes nothing
+/// and returns what the first returned (a card number, a claim result: a
+/// retry that answered differently would tell the caller something else).
 /// An error the first time (the operation refused this document) ends the
 /// check; an error the second time is a failure.
-fn again<R: std::fmt::Debug>(version: u64, v: &Value, f: impl Fn(Cur) -> Result<Edit<R>, Error>) -> Result<(), TestCaseError> {
+fn again<R: std::fmt::Debug + PartialEq>(version: u64, v: &Value, f: impl Fn(Cur) -> Result<Edit<R>, Error>) -> Result<(), TestCaseError> {
     let Ok(first) = f(Cur::new(version, v)) else { return Ok(()) };
-    let after = match first {
-        Edit::Write(w, _) => w,
-        Edit::Keep(_) => v.clone(),
+    let (after, r1) = match first {
+        Edit::Write(w, r) => (w, r),
+        Edit::Keep(r) => (v.clone(), r),
     };
     match f(Cur::new(version + 1, &after)) {
-        Ok(Edit::Keep(_)) => Ok(()),
-        Ok(Edit::Write(w, _)) => {
+        Ok(Edit::Keep(r2)) => {
+            prop_assert_eq!(&r2, &r1, "the second application returned another value");
+            Ok(())
+        }
+        Ok(Edit::Write(w, r2)) => {
             prop_assert_eq!(&w, &after, "the second application changed the document");
+            prop_assert_eq!(&r2, &r1, "the second application returned another value");
             Ok(())
         }
         Err(e) => Err(TestCaseError::fail(format!("the second application failed: {e:?}"))),
@@ -351,6 +357,15 @@ fn card_change() -> impl Strategy<Value = CardChange> {
     ]
 }
 
+/// Widget pin edits: a few, or enough to pass `MAX_ITEMS`.
+fn item_edits() -> impl Strategy<Value = Vec<LayoutChange>> {
+    let one = prop_oneof![
+        1 => Just(LayoutChange::ItemsCleared),
+        6 => ("[a-z]{0,3}(/[a-z]{1,3}){0,2}", proptest::option::of((prop_oneof![finite(), any::<f64>()], prop_oneof![finite(), any::<f64>()]))).prop_map(|(path, at)| LayoutChange::ItemAt { path, at }),
+    ];
+    prop_oneof![4 => proptest::collection::vec(one, 0..6), 1 => proptest::collection::vec(("[a-z]{1,3}/[a-z]{1,3}", finite(), finite()).prop_map(|(path, x, y)| LayoutChange::ItemAt { path, at: Some((x, y)) }), 190..230)]
+}
+
 fn entries() -> impl Strategy<Value = Vec<(String, Map<String, Value>)>> {
     proptest::collection::vec((node_key(), good_entry()), 0..4)
 }
@@ -363,7 +378,7 @@ proptest! {
     #[test]
     fn region_operations_are_safe_to_repeat(
         v in any_doc(), version in 0u64..5, home in any::<bool>(), key in node_key(), entry in good_entry(), stamp in 0u64..1000,
-        set in record(&["x", "y", "cols", "label", "min"]), all in entries(), change in region_change(), op in "[a-z]{1,4}", ids in proptest::collection::vec("[a-z0-9]{8}", 0..3),
+        set in record(&["x", "y", "cols", "label", "min"]), all in entries(), change in region_change(), op in "[a-z]{1,4}", ids in proptest::collection::vec("[a-z0-9]{8}", 0..3), edits in item_edits(),
     ) {
         let set = set.as_object().cloned().unwrap_or_default();
         again(version, &v, |c| ops::node_put(c, home, &key, &entry, stamp))?;
@@ -373,6 +388,7 @@ proptest! {
         again(version, &v, |c| Ok(ops::node_remove(c, &key)))?;
         again(version, &v, |c| Ok(ops::home_put_many(c, &all)))?;
         again(version, &v, |c| ops::region_set(c, home, &change))?;
+        again(version, &v, |c| Ok(ops::node_items(c, &key, &edits, stamp)))?;
         again(version, &v, |c| Ok(ops::region_null(c)))?;
         again(version, &v, |c| Ok(ops::region_create(c, &set, &op)))?;
         again(version, &v, |c| Ok(ops::index_add(c, &op, 5, &ids)))?;
@@ -602,8 +618,23 @@ fn addr() -> impl Strategy<Value = Addr> {
 
 const NOW: u64 = 10_000_000;
 
+/// A time label: mostly near `NOW`, now and then 0, the largest number, or far away
+/// in either direction, as an old, broken or hostile writer leaves one (the
+/// scan's class of unchecked arithmetic on label numbers).
+fn stamp() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        12 => (NOW - 200_000)..(NOW + 1000),
+        1 => Just(0u64),
+        1 => Just(u64::MAX),
+        1 => Just(u64::MAX - 1),
+        1 => Just(1u64 << 53),
+        1 => (NOW + 1000)..u64::MAX,
+        1 => 0..NOW,
+    ]
+}
+
 fn facts(me: Addr) -> impl Strategy<Value = Facts> {
-    let ms = || (NOW - 200_000)..(NOW + 1000);
+    let ms = stamp;
     let status = (select(&[HState::Working, HState::Blocked, HState::Done, HState::Idle, HState::Unknown]), proptest::option::of(select(&["error", "permission", "question"])));
     let hook = proptest::option::of((status.clone(), ms(), proptest::option::of(99u64..102)).prop_map(|((state, kind), ms, pid)| Hook {
         status: HStatus { state, kind: kind.map(String::from), message: None },
@@ -663,8 +694,8 @@ fn world() -> impl Strategy<Value = World> {
     (
         terms,
         proptest::collection::btree_set(select(vec![Machine::Local, Machine::named("box")]), 0..2),
-        0u64..120_000,
-        proptest::collection::vec((addr(), NOW - 100_000..NOW, NOW - 100_000..NOW), 0..3),
+        prop_oneof![8 => 0u64..120_000, 1 => Just(u64::MAX), 1 => Just(0u64)],
+        proptest::collection::vec((addr(), stamp(), stamp()), 0..3),
     )
         .prop_map(|(terms, down, grace_ms, saw)| {
             let mut w = World { grace_ms, down, ..World::default() };
@@ -697,7 +728,7 @@ proptest! {
     /// terminal (and one for an address that isn't there), consistent in
     /// itself; a terminal that isn't live shows nothing and asks for nothing.
     #[test]
-    fn attention_is_total_and_consistent(w in world(), at in addr(), now in (NOW - 100_000)..(NOW + 100_000)) {
+    fn attention_is_total_and_consistent(w in world(), at in addr(), now in prop_oneof![8 => (NOW - 100_000)..(NOW + 100_000), 1 => Just(0u64), 1 => Just(u64::MAX), 1 => any::<u64>()]) {
         for t in w.terms.keys() {
             let a = attention(&w, t, now);
             holds_together(&a, now)?;
