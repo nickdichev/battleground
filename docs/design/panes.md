@@ -116,12 +116,16 @@ Today already renumbers this way: closing the first pane writes the one left to 
 today's `split`, so nothing is migrated.
 
 **An older app erases panes 3 and up.** It shows panes 1 and 2, but its `split_json`
-(`src/canvas/splits.rs:361-375`) builds `split` fresh from its seven keys and writes it on its
-first save (a camera move in pane 2, ⌘\, ⌘[, ⌘], a divider drag, or quit, `hosts.rs:459`),
-deleting `tree`, `panes` and `keyboard`: what the rule "never write a document by serializing a
-struct" warns of, and new, since nothing newer writes inside `split` today. `bg-view` belongs to
-the computer, not to a build, so going back to an older release, or a lagging app from a Nix
-profile, does it. Only the extra panes are lost (question 4). Either way, when `tree`'s root
+(`src/canvas/splits.rs:361-375`) builds `split` fresh from its seven keys for every write of
+`split`. `save_split` (`splits.rs:377`) writes one on any move of the keyboard to the other pane
+(⌘[, ⌘], a click or a drop there, `splits.rs:274`), a divider drag (`canvas.rs:1312`), ⌘D/⌘⇧D
+turning the split (`splits.rs:295`) and ⌘⇧W (`:337`); from pane 2 only, on a camera save
+(`hosts.rs:388`), ⌘\ or the palette's sidebar and minimap toggles (`save_prefs`, `hosts.rs:422`)
+and a project switch (`projects.rs:291`). Quit writes one only if pane 2's camera moved
+(`hosts.rs:459`). Each write deletes `tree`, `panes` and `keyboard`: what the rule "never write
+a document by serializing a struct" warns of, and new, since nothing newer writes inside `split`
+today. `bg-view` belongs to the computer, not to a build, so going back to an older release, or
+a lagging app from a Nix profile, does it. Only the extra panes are lost (question 4). Either way, when `tree`'s root
 `dir` or `ratio` disagrees with `split`'s own, `split` wins and `tree` is dropped.
 
 ## 4. Steps
