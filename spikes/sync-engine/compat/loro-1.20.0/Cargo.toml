@@ -1,0 +1,21 @@
+# The compatibility tool (src/bin/compat.rs) built against loro-1.20.0. Its own workspace.
+[package]
+name = "compat-loro-1-20-0"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "compat-loro-1-20-0"
+path = "../../src/bin/compat.rs"
+
+[dependencies]
+yrs = "=0.28.2"
+loro = "=1.20.0"
+# loro names its own crates with caret versions: pin them too, or they resolve to newer ones.
+loro-internal = "=1.20.0"
+loro-common = "=1.20.0"
+loro-kv-store = "=1.20.0"
+serde_json = "1"
