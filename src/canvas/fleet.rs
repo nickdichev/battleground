@@ -397,7 +397,7 @@ impl CanvasView {
         );
     }
 
-    fn start_enabled_sources(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_enabled_sources(&mut self, cx: &mut Context<Self>) {
         let names = enabled(self.fleet.makers.iter().map(|(n, _)| n.as_str()), &self.fleet.disabled);
         for n in names {
             self.start_source(&n, cx);

@@ -417,8 +417,13 @@ and their items move is in
 
 ## Widgets as containers
 
-**Proposed** (2027-01-01). Step 1, the frame is the node, is built
-and described in [Widgets](#widgets); the rest is not built yet. The owner's complaint:
+**Proposed** (2027-01-01). **Built so far:** steps 1 and 2 of
+[the plan](../plans/widget-containers.md). Step 1, the frame is the
+node, is described in [Widgets](#widgets). Step 2 is the `items` pins
+in the state crate (`Entry::items`, `LayoutChange::ItemAt` and
+`ItemsCleared`, `Layout::items`; see
+[state-layer.md](../architecture/state-layer.md)). Nothing else here is
+built: the app does not read or write pins yet. The owner's complaint:
 everything in a widget feels outside the node, pane and terminal system.
 It can't be grabbed, lassoed or reorganized like the rest of the canvas.
 
@@ -517,8 +522,8 @@ its source:
 1. **The frame is the node.** Built. No format change. Updates the
    `widgets` scene. This alone fixes arrange, bounds, workspace fitting
    and resize.
-2. **`items` in `crates/state`**: the two operations, `Entry::parse`,
-   unit tests in `ops.rs`.
+2. **`items` in `crates/state`**: built. The two operations,
+   `Entry::parse`, unit tests in `ops.rs`.
 3. **Pins in the app**: the table above for agents, decisions and deploy
    cards inside a frame; the two menu verbs; the group rule. A new scene,
    `widget-pins`.

@@ -1,0 +1,45 @@
+---
+source: src/terminal/golden.rs
+---
+at the end:
+grid 40x8, background bg, cell 16x34 px, exited yes
+cursor at 0,7: block, cursor
+row 0 |built   %                               |
+  seg 0..40: "built   %                               " fg
+row 1 |$ echo a line long enough to wrap past f|
+  seg 0..40: "$ echo a line long enough to wrap past f" fg
+row 2 |orty columns                            |
+  seg 0..40: "orty columns                            " fg
+row 3 |a line long enough to wrap past forty co|
+  seg 0..40: "a line long enough to wrap past forty co" fg
+row 4 |lumns                                   |
+  seg 0..40: "lumns                                   " fg
+row 5 |$ exit                                  |
+  seg 0..40: "$ exit                                  " fg
+row 6 |exit                                    |
+  seg 0..40: "exit                                    " fg
+row 7 |                                        |
+images: none
+images to free: 0
+
+scrolled to the top:
+grid 40x8, background bg, cell 16x34 px, exited yes
+cursor hidden (block, cursor)
+row 0 |$ ls -G                                 |
+  seg 0..40: "$ ls -G                                 " fg
+row 1 |build.sh  notes.txt page.txt  src       |
+  seg 0..40: "build.sh" red, "  notes.txt page.txt  " fg, "src" blue, [7 blank] fg
+row 2 |$ printf '\e[1;32mok\e[0m 3 passed, \e[3|
+  seg 0..40: "$ printf '\\e[1;32mok\\e[0m 3 passed, \\e[3" fg
+row 3 |1m1 failed\e[0m\n'                      |
+  seg 0..40: "1m1 failed\\e[0m\\n'                      " fg
+row 4 |ok 3 passed, 1 failed                   |
+  seg 0..40: "ok" green bold, " 3 passed, " fg, "1 failed" red, [19 blank] fg
+row 5 |$ printf 'build 10%%\rbuild 60%%\rbuilt |
+  seg 0..40: "$ printf 'build 10%%\\rbuild 60%%\\rbuilt " fg
+row 6 |  \n'                                   |
+  seg 0..40: "  \\n'                                   " fg
+row 7 |built   %                               |
+  seg 0..40: "built   %                               " fg
+images: none
+images to free: 0

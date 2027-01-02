@@ -489,6 +489,24 @@ fn source_nodes_are_entries() {
     let l = s.canvas().node(&widget).unwrap().layout.clone();
     assert_eq!((l.w, l.filter.as_deref()), (Some(812.0), Some("host:box pr-*")), "a move keeps the frame and filter");
     assert!(s.canvas().node(&fleet).is_some(), "the first widget is still there");
+    // Pins: several in one write, kept on a move to another region, and cleared.
+    for (i, p) in ["agent/a", "item/7", "target/x"].into_iter().enumerate() {
+        s.set_layout(&widget, LayoutChange::ItemAt { path: p.into(), at: Some((10.0 * i as f64, 5.0)) });
+    }
+    within(T, s.flush()).unwrap();
+    until(T, "three pins", || s.canvas().node(&widget).unwrap().layout.items.len() == 3);
+    within(T, s.place(&widget, &ops, Some((20.0, 20.0)))).unwrap();
+    let l = s.canvas().node(&widget).unwrap().layout.clone();
+    assert_eq!(l.items.len(), 3, "a move keeps the pins");
+    assert_eq!((l.items["item/7"].x, l.items["item/7"].y), (10.0, 5.0));
+    assert_eq!(l.filter.as_deref(), Some("host:box pr-*"));
+    s.set_layout(&widget, LayoutChange::ItemAt { path: "item/7".into(), at: None });
+    within(T, s.flush()).unwrap();
+    until(T, "one unpinned", || s.canvas().node(&widget).unwrap().layout.items.len() == 2);
+    s.set_layout(&widget, LayoutChange::ItemsCleared);
+    within(T, s.flush()).unwrap();
+    until(T, "all cleared", || s.canvas().node(&widget).unwrap().layout.items.is_empty());
+    assert_eq!(s.canvas().node(&widget).unwrap().layout.w, Some(812.0));
     // An empty filter takes it out.
     s.set_layout(&widget, LayoutChange::Filter(Some(" ".into())));
     within(T, s.flush()).unwrap();
@@ -587,7 +605,7 @@ fn the_resume_fallback_types_only_on_a_click() {
 
     // zsh, and an argument with newlines and a control character (an
     // `--append-system-prompt`): typed as one `$'…'` word.
-    let mut spec = battleground_hcclient::Spec { argv: vec!["/bin/zsh".into(), "-f".into()], size: Some((120, 30)), ..Default::default() };
+    let mut spec = battleground_hcclient::Spec { argv: vec![tool_str("zsh"), "-f".into()], size: Some((120, 30)), ..Default::default() };
     spec.labels.insert("bg".into(), "1".into());
     let info = within(T, w.client().create(&spec)).unwrap();
     let z = info.addr.clone();

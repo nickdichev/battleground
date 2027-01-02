@@ -12,9 +12,12 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 - **Strong where the product is riskiest for agents**: `bgr` end to end, the
   mail and typing rules, machines that freeze, slow down or vanish. These
   tests use real herdr-core processes in temp directories.
-- **Absent where the product is biggest**: the gpui app. No test builds a
-  `CanvasView`. `src/canvas.rs`, `sync.rs`, `fleet.rs`, `fleetviz.rs`,
-  `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests.
+- **Thin where the product is biggest**: the gpui app. On 2026-12-31 no test
+  built a `CanvasView`; since item 5.6 a headless harness does (below,
+  [Writing a harness test](#writing-a-harness-test)), with tests for key
+  routing, focus and navigation. `sync.rs`, `fleet.rs`, `fleetviz.rs`,
+  `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests of
+  their own yet; item 5.7 ports the screenshot scenes to the harness.
 - **Only the unit tests run automatically, and only where a Nix build runs
   them.** The flake `checks` (`just check`; Nixbot builds
   `checks.x86_64-linux`) run the unit tests but not the herdr-core tests,
@@ -31,17 +34,25 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    check pure logic: layout maths, attention rules, document operations,
    config parsing, hook payloads. They can reach private functions and need
    no core.
+   Among them, the **frame goldens** (`src/terminal/golden.rs`, below)
+   compare what a terminal builds for the screen with committed text.
 2. **Integration tests** in `crates/*/tests/` run the real `bgr` binary and
    the real client libraries against real, isolated herdr-core processes, and
    against the in-process fake source server. Each file there is its own
    program and sees only the crate's public API.
-3. **Screenshot scenes** (`--features screenshot`) drive the real app
+3. **Headless app tests** (`src/canvas/tests/`, on `src/canvas/harness.rs`)
+   run the real `CanvasView` in gpui's test platform with no core: keys and
+   clicks in, focus, layout and what a terminal was sent out. See
+   [Writing a harness test](#writing-a-harness-test).
+4. **Screenshot scenes** (`--features screenshot`) drive the real app
    through 49 scripted scenes and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
+| `crates/testkit` unit | 5 | 0.3 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
+| App headless tests (`src/canvas/tests/`, item 5.6) | 20 | 0.4 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
@@ -79,6 +90,8 @@ isolates itself from the real core.
 | One test | `cargo test -p battleground-cli --test cli mail_addressing` |
 | Everything | `cargo test --workspace` (about 4 minutes) |
 | Ignored tests | `cargo test -p battleground-hcclient --test client -- --ignored` |
+| Frame goldens | `cargo test -p battleground golden` |
+| Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden`, then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
@@ -126,19 +139,43 @@ Found out on 2026-12-31 (item 2.4):
   (the macOS verifier asks the keychain). So `test` skips it on Linux only.
   Cargo stopped at that crate, so the `battleground-state` and
   `battleground-transport` unit tests had not run on Linux before this skip.
-- **`/tmp`.** The helpers make their directories with `mkdtemp` under a
-  hardcoded `/tmp` (`/tmp/bgcli-…` in `cli.rs`, `/tmp/bgst-…` in
-  `state/tests/common/mod.rs`, `/tmp/bghcc-…` in `hcclient/tests/client.rs`,
-  `/tmp/bgtr-…` in `transport/tests/connect.rs`); `osc7577_hc.rs` uses
-  `tempfile` (`$TMPDIR`). A build's `$TMPDIR` on the Mac is
-  `/nix/var/nix/builds/nix-<pid>-<n>`, about 42 bytes, so moving them there
-  would keep socket paths short; it was not done, because it would not make
-  the tests runnable.
+- **`/tmp`.** Before the test kit the helpers made their directories under a
+  hardcoded `/tmp`. `testkit::Root` now uses `$TMPDIR` when it is short
+  (a Nix build's is), else `/tmp`, and a core whose socket path is too long
+  fails with that said. `/tmp` was never the obstacle.
 
-What would let the check run them: tests that find `ps`, `cat`, `script`
-and the rest on `PATH` (from the Nix store in a build), which belongs to the
-shared test kit (plan item 2 below, `docs/plan.md` item 5.1), and a `ps`
-that works for the build user.
+**After the test kit (plan item 5.1), tried 2027-01-01 on the Mac.** The tests
+now find `ps`, `cat`, `script`, `zsh`, `perl`, `sleep`, `true`, `bash` and
+`kill` by name on `PATH` (`testkit::TOOLS`), and put their temp dirs under
+the build's `$TMPDIR` when it is short (else `/tmp`). The `test` check was
+run with all of `cargo test --workspace --exclude battleground`, the tools
+added to `nativeCheckInputs` (`coreutils`, `perl`, `zsh`, `bashInteractive`;
+`darwin.adv_cmds` for `ps` and `darwin.shell_cmds` for `script`, `sleep`,
+`true`, `kill`; on Linux `procps` and `util-linux`), the pinned herdr-core
+and `BG_REQUIRE_HC=1`. On aarch64-darwin (unsandboxed, as the build user) the
+herdr-core tests **start and mostly pass**: 30 of the 32 in `cli/tests/cli.rs`
+passed, so `ps` now works for the build user. Two failed, and cargo stopped
+there, so the other crates' integration tests were not seen in a Nix build (the next try should run with `cargo test --no-fail-fast`, so that one failure does not hide the rest):
+
+- `a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label`: the hook said
+  "resume through OSC 7577 isn't possible here (process N has no terminal)". A
+  build has no controlling terminal; the test runs a python pty wrapper under
+  a core and expects the frame to reach it.
+- `a_machine_too_slow_to_be_listed_is_said_so`: a `--host b` spawn of the
+  `cat` found on `PATH` (a `/nix/store/…-coreutils/bin/cat`) failed with
+  "cannot start … No such file or directory", so a path in the store is not
+  visible to the second core (or its line) as it is to the first; not
+  understood.
+
+Also known, not tried on Linux (no builder here): the two tests that make a
+stand-in `claude` a link to `sleep` or `cat` cannot work with Nix coreutils,
+which is one multi-call binary that does not run under another name
+(`testkit::system_tool` uses `/bin/sleep` where there is one); the transport
+unit test in `src/process.rs` that runs `/bin/ps` is outside the kit; and
+the `the_platform_verifier_builds` skip stays. So the `test` check is left as
+it was (`--lib --bins`); what stops it is this list. Each of these is a test
+or two to make independent of the build (a terminal, a shared store path,
+a non-multi-call stand-in), after which the check can run everything.
 
 ## How a herdr-core test is wired
 
@@ -157,19 +194,118 @@ flowchart LR
   t -. "SIGSTOP / SIGKILL the via script" .-> hcb
 ```
 
-- `Core::new` makes a temp directory under `/tmp` and writes a config whose
-  default agent is a stand-in script.
-- `Core::isolate` sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION`,
-  `HC_SOCKET`, `PATH` and `SHELL`, and removes `HC_TERMINAL_SOCKET`,
-  `HC_TERMINAL_ID` and the `BG_*` variables.
+- `Core::new` (cli's, on the kit's `Core`) makes a `Root` (`mkdtemp` under a short
+  directory: see the rules) and writes a config whose default agent is a
+  stand-in script, with links to the test tools in its `bin`.
+- `testkit::isolate` (cli's own `Core::isolate`, on top of it, adds `PATH` and `SHELL`)
+  sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION` and `HC_SOCKET`, and
+  removes `XDG_RUNTIME_DIR`, `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID`,
+  `HC_SCOPE`, `OSC7577_TOKEN` and the `BG_HOST`, `BG_HOSTS`, `BG_CONFIG`,
+  `BG_AGENT_PROGRAM` and `BG_CLAUDE_FLAGS` variables.
 - A "remote machine" is a second core on the same computer, joined with
   `hc machine add --via SCRIPT`. The script records its pid, so a test can
   freeze the line (`SIGSTOP`) or cut it (`SIGKILL`). A slow machine is the
   same script behind a Python relay that delays every chunk.
 - `Drop` thaws the line, stops the core and removes the directory.
 
-The recipe lives in `crates/cli/tests/cli.rs` and
-`crates/state/tests/common/mod.rs`, and again in four other test files.
+The recipe lives once, in `crates/testkit` (`Root`, `Core`, `Pair`, `via`,
+`slow_via`, `isolate`, `within`, `until`, `output` and `wait_output` with a
+deadline, `tool`). Each test file adds only what needs the crate it tests: the
+typed clients (an extension trait on the kit's `Core`), `expect`, and the
+helpers that know `bgr`'s output. `testkit` is a dev-dependency only; it
+knows no other crate of ours.
+
+A child `bgr` or `hc` runs under a deadline (`testkit::DEADLINE`, 120 s): a
+hang fails the test with what the child had printed, instead of hanging the
+suite. A test's temp dir is under `BG_TEST_TMP`, else `$TMPDIR` when that is
+short (a Nix build's), else `/tmp`; a core whose `hc.sock` path is too long for
+a unix socket fails at once with that said.
+
+The tests run `ps`, `cat`, `script`, `zsh`, `perl` and the like by name, found
+on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. Absolute paths that remain: `/bin/sh`
+(every system has it, a Nix sandbox too); `/bin` and `/usr/bin` at the end of
+cli's test `PATH`, and in the no-`hc` tests; the search list in
+`transport/tests/connect.rs`; and `testkit::system_tool`, which prefers
+`/bin/sleep` and `/bin/cat` (see above).
+
+## Writing a harness test
+
+The headless harness (`src/canvas/harness.rs`, plan item 5.6) opens the
+real `CanvasView` in gpui's test platform: no core, no network, no window
+server, no fonts (gpui's `NoopTextSystem`). A test describes a canvas, sends
+keys and clicks as the platform would, and asserts on what the view holds.
+The tests live in `src/canvas/tests/`, one file per feature, each listed in
+`src/canvas/tests.rs`; they run in `cargo test -p battleground` and in the
+flake's `test-app` check.
+
+```rust
+use gpui::TestAppContext;
+
+use crate::canvas::harness::{Harness, Scene, term};
+
+#[gpui::test]
+fn alt_l_moves_the_focus_to_the_right(cx: &mut TestAppContext) {
+    let scene = Scene::new().terminal(term("a").at(0., 0.)).terminal(term("b").at(900., 0.));
+    let mut h = Harness::new(cx, scene);
+    h.fit_all();
+    h.click("a");
+    h.keys("alt-l");
+    assert_eq!(h.focused().as_deref(), Some("b"));
+    assert_eq!(h.sent("a"), b"", "navigation types nothing");
+}
+```
+
+**The canvas.** `Scene` builds the documents and the terminal records:
+`.project(name)`, `.workspace(name, (x, y, w, h), project)`,
+`.terminal(term(name)…)` with `.at(x, y)`, `.grid(cols, rows)`,
+`.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`;
+`.source(Arc<StaticSource>)` (keep your own `Arc` to push updates with
+`StaticSource::apply`); `.show(project)` to open on that canvas. Terminals
+are found by name (`bg.name`) in every helper.
+
+**Input.** `h.keys("cmd-k down enter")` (gpui's keystroke names,
+space-separated), `h.type_text("ls")` (key, then text input, as the
+platform sends it), `h.click(name)`, `h.click_header(name, modifiers)`,
+`h.click_world(x, y, modifiers)`. A click must land on the canvas part of
+the window: call `h.fit_all()` first when it may not. `h.update(|v, cx| …)`
+calls the view directly, for a step no input reaches; prefer real input, it
+tests the routing too. `h.documents(|canvas| …)` changes the documents as
+another computer's write would, and the view reads them again.
+
+**Reading.** `h.focused()`, `h.canvas_name()`, `h.shown()`,
+`h.selected()`, `h.maximized()`, `h.rect(name)`, `h.status()`,
+`h.source_nodes()`, `h.has_focus()`; `h.sent(name)` is what a terminal
+would have sent its program since the last call (keys, pastes, query
+replies); `h.feed(name, bytes)` is output from its program;
+`h.unsaved(name)` is what `save_layout` would write for it. Anything else:
+`h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
+private fields can be read.
+
+**What stands in for the core, and what that leaves out.**
+
+- The documents are a fixed `Canvas` (`fixed_canvas`, read by
+  `sync_from_state` in place of a `State`'s), so the canvas is built by the
+  same `sync_canvas` a real read goes through. There is no `State`: **a
+  write the user makes is not sent** (the status says the canvas is still
+  being read). Assert on `h.unsaved` or on the view instead.
+- Terminals are `TerminalSession::offline`, attached by `attach_offline`
+  through the real attach's `show_session`. They are not in `links` (no
+  herdr-core terminal behind them), so what looks for an attached terminal
+  there does not see them: a new terminal taking the focus
+  (`try_focus_new`), offered files, `bgr`-side typing holds.
+- Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing.
+- Camera flights are timed by the wall clock: `h.land()` ends one at once
+  (`fit_all` does). gpui's timers run on the test executor's clock, which
+  only moves when a test moves it (`h.cx.executor().advance_clock(d)`).
+- Settings are the defaults in every app test (`first_read` in
+  `src/settings.rs`), never the user's `config.kdl`.
+
+**Porting a screenshot scene** (plan item 5.7): follow
+`src/canvas/tests/nav.rs`, the `nav` scene ported. What the scene made
+through the core becomes the `Scene`; each step's action becomes input
+(`keys`, `click`) where one reaches it; each `eprintln!` report becomes an
+assertion; the waits go. A new test file runs three times in a row before
+it is merged, to show it is not flaky.
 
 ## Rules for tests
 
@@ -180,7 +316,11 @@ The recipe lives in `crates/cli/tests/cli.rs` and
   counts as Claude when its file name is `claude`; tests make a script with
   that name.
 - **Keep socket paths short.** A unix socket path is limited to about 103
-  bytes on macOS. Make temp directories under `/tmp`, not `$TMPDIR`.
+  bytes on macOS. `testkit::Root` makes temp directories for you (under `/tmp`
+  unless `$TMPDIR` is short) and `Core` fails clearly when a path is too long.
+- **Put a deadline on every child.** `testkit::output` and
+  `testkit::wait_output`, not `Command::output()` or `wait_with_output()`.
+- **Run tools by name.** `testkit::tool("cat")`, not `"/bin/cat"`.
 - **Poll with a deadline; do not sleep to wait for something to happen**
   (`wait_for`, `until`, `within`, `expect`). A fixed sleep is right only to
   prove that something did *not* happen.
@@ -190,6 +330,11 @@ The recipe lives in `crates/cli/tests/cli.rs` and
 - **Do not change or assert the process-wide color scheme in an app test**
   unless it is the one test that already does; results would depend on test
   order.
+  A test that needs fixed colors calls `theme::pin_default_for_test()`: its
+  own thread then sees the built-in default scheme (the frame goldens do).
+- **Never update a golden to get past a failure.** A changed `.snap` is
+  accepted only when the change is meant; say in the pull request why it
+  changed.
 - **A skipped test is not a passed test.** `need_hc!()` prints `skipped:` and
   returns, and Rust hides the output of passing tests. With `BG_REQUIRE_HC`
   on (non-empty and not `0`; the dev shell sets `1`) a missing `hc`, `python3` or `script` fails the
@@ -216,12 +361,11 @@ computer.
 |---|---|
 | Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation for the herdr-core tests | No CI, and the flake checks cannot run them (below); they run only in `cargo test` by hand |
-| Tests need the host's own tools | The herdr-core tests run `/bin/ps`, `/bin/cat` (23 times), `/usr/bin/script`, `/bin/zsh` and `/usr/bin/perl` by absolute path, so they run only on a Mac outside Nix. A test kit (plan item 2) could look these up on `PATH` and let the flake check run them |
-| A hung `bgr` hangs the suite | The helpers call `Command::output()` with no time limit, and cargo has no per-test timeout |
 | Scenes are not compiled by any routine check | They sit behind a feature |
-| Seven copies of the isolation recipe | Six test helpers and `just shot`; they already differ in which variables they remove |
-| The app | Key routing, drag and drop, the minimap, quit-after-writes, reconnect, how state becomes nodes |
-| Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
+| A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
+| Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
+| The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
+| Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
 | Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
@@ -321,7 +465,7 @@ been re-checked line by line.
   those crates' unit tests, and Nixbot builds it; the herdr-core
   tests need the test kit first.)
 
-### 2. One shared test kit (half a day)
+### 2. One shared test kit (half a day) — done, plan item 5.1
 
 A `crates/testkit` crate (`publish = false`, a dev-dependency only) holding
 `Root`, `Core`, `Pair`, `via`, `slow_via`, `within` and `until`, with one
@@ -353,6 +497,11 @@ the contract agents parse. Rule to adopt with it: never update a golden to
 get past a failure; say in the pull request why it changed.
 
 ### 4. A headless harness for the app (three to five days; the largest gap)
+
+(Done, item 5.6: `CanvasView::for_test` builds the view with no core from a
+`Scene`, with offline terminals and `StaticSource`s; twenty tests in
+`src/canvas/tests/`; `tests/nav.rs` is the `nav` scene ported. How to write
+one: [Writing a harness test](#writing-a-harness-test). The scenes: item 5.7.)
 
 gpui 0.3.0 ships what is needed behind the `test-support` feature the
 screenshot build already turns on: `TestAppContext`, `VisualTestContext`,
@@ -404,6 +553,15 @@ across a wrap, cursor shapes, a Kitty image at an offset. This would have
 shown that only bold and inverse are drawn. Pixel goldens are a later,
 optional step for three or four scenes; Ghostty removing its
 whole-screenshot tests is a warning about their upkeep.
+
+(Done, item 5.4, in `src/terminal/golden.rs`: `dump` prints the rows with
+their segments, runs (text, color, bold) and background spans, then the
+cursor, the images and the header fields; colors print as the scheme token
+they are, with the scheme pinned to the built-in default for the test's
+thread. Eleven snapshots in `src/terminal/snapshots/`, two of them replaying
+recorded byte streams (`src/terminal/recordings/`: a bash session, `less`).
+The owner decided against pixel goldens. `sgr_attributes` records that only
+bold and inverse reach the frame; item 3.4 changes it.)
 
 ### 6. Property tests and fuzzing for parsers and wire formats (one to two days)
 

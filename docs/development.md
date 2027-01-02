@@ -67,8 +67,8 @@ hc server stop                            # with the same environment, when done
 ```
 
 `cargo test` is safe without this: every integration test builds its own
-isolated core and overrides the environment itself (`Core::isolate` in
-`crates/cli/tests/cli.rs`, `crates/state/tests/common/mod.rs`). The app and
+isolated core and overrides the environment itself (`testkit::isolate` in
+`crates/testkit`). The app and
 `bgr` run by hand are not.
 
 Read-only `bgr` commands are safe on the real core: `guide`, `--help`,
@@ -207,7 +207,7 @@ they need neither gpui nor Zig.
   checks did not change their hashes.
 - The `test` check runs unit tests only (`--lib --bins`). It leaves out
   every integration test (`crates/*/tests/`): the herdr-core tests, which
-  cannot run in a Nix build, and about 48 that need no herdr-core
+  do not all run in a Nix build yet (testing.md says what stops them), and about 48 that need no herdr-core
   (`source/tests/client.rs` and `tls.rs`, `cli/tests/source.rs`,
   `transport/tests/connect.rs`). It leaves out the doctests too. Of the unit
   tests it skips one transport test that runs `/bin/ps`, and on Linux

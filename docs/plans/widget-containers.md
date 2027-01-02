@@ -1,8 +1,8 @@
 # Plan: widgets as containers
 
 Checked against `main` at `089aad9`. **Status: proposed, waiting for the
-owner's approval.** Step 1 (the frame is the node) is built;
-the rest has not been started. The design and its reasons are in
+owner's approval.** Steps 1 (the frame is the node) and 2
+(`items` in the state crate) are built; the rest has not been started. The design and its reasons are in
 [design/sources.md, "Widgets as containers"](../design/sources.md#widgets-as-containers);
 this is the order of work.
 
@@ -85,7 +85,7 @@ Tests: unit tests for the strip-or-frame rule as a pure function. Scene
 workspace with a widget dropped in grows to the frame; a resize from the
 corner keeps the selection.
 
-### 2. `items` in the state crate
+### 2. `items` in the state crate (built)
 
 After nothing; can run beside step 1.
 

@@ -1,0 +1,18 @@
+[package]
+name = "battleground-testkit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shared helpers for the integration tests (dev-dependency only; never linked into bgr or the app)"
+
+[dependencies]
+# mkdtemp, kill.
+libc.workspace = true
+# Core identities and the SIGSTOP/SIGCONT pid files.
+serde_json.workspace = true
+# `within`: a future with a deadline.
+futures-lite.workspace = true
+async-io.workspace = true
+
+[lints]
+workspace = true

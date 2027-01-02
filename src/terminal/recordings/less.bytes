@@ -1,0 +1,13 @@
+[?1034h$ less page.txt
+[?1049h[6;1H[?1h=[1mBold[0m and [4munder[24m
+line 1
+line 2
+line 3
+line 4
+[7mpage.txt[27m[K[Kline 5
+line 6
+line 7
+line 8
+line 9
+[7m(END)[27m[K[K[?1l>[?1049l$ exit
+exit

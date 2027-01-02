@@ -1,0 +1,55 @@
+---
+source: src/terminal/golden.rs
+---
+first page:
+grid 30x6, background bg, cell 16x34 px, exited no
+cursor at 8,5: block, cursor
+row 0 |Bold and under                |
+  seg 0..30: "Bold" fg bold, " and under                " fg
+row 1 |line 1                        |
+  seg 0..30: "line 1                        " fg
+row 2 |line 2                        |
+  seg 0..30: "line 2                        " fg
+row 3 |line 3                        |
+  seg 0..30: "line 3                        " fg
+row 4 |line 4                        |
+  seg 0..30: "line 4                        " fg
+row 5 |page.txt                      |
+  seg 0..30: "page.txt" bg, [22 blank] fg
+  bg 0..8: fg
+images: none
+images to free: 0
+
+at (END):
+grid 30x6, background bg, cell 16x34 px, exited no
+cursor at 5,5: block, cursor
+row 0 |line 5                        |
+  seg 0..30: "line 5                        " fg
+row 1 |line 6                        |
+  seg 0..30: "line 6                        " fg
+row 2 |line 7                        |
+  seg 0..30: "line 7                        " fg
+row 3 |line 8                        |
+  seg 0..30: "line 8                        " fg
+row 4 |line 9                        |
+  seg 0..30: "line 9                        " fg
+row 5 |(END)                         |
+  seg 0..30: "(END)" bg, [25 blank] fg
+  bg 0..5: fg
+images: none
+images to free: 0
+
+after q:
+grid 30x6, background bg, cell 16x34 px, exited no
+cursor at 0,3: block, cursor
+row 0 |$ less page.txt               |
+  seg 0..30: "$ less page.txt               " fg
+row 1 |$ exit                        |
+  seg 0..30: "$ exit                        " fg
+row 2 |exit                          |
+  seg 0..30: "exit                          " fg
+row 3 |                              |
+row 4 |                              |
+row 5 |                              |
+images: none
+images to free: 0

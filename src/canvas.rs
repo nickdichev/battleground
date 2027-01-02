@@ -35,6 +35,8 @@ mod deploys_act;
 mod desk;
 mod fleet;
 mod fleetviz;
+#[cfg(test)]
+mod harness;
 mod hosts;
 mod links;
 mod machines;
@@ -53,6 +55,8 @@ mod sideorder;
 mod sizes;
 mod splits;
 mod sync;
+#[cfg(test)]
+mod tests;
 mod transfer;
 mod wfilter;
 mod widgets;
@@ -458,6 +462,10 @@ pub struct CanvasView {
     pane_inactive: bool,
     /// The whole window's size at the last render, in pixels.
     window_px: (f32, f32),
+    /// The headless tests' documents (`harness.rs`), read in place of a
+    /// `State`'s (which needs a core).
+    #[cfg(test)]
+    fixed_canvas: Option<battleground_state::Canvas>,
     /// Where a scripted scene is.
     #[cfg(feature = "screenshot")]
     fix_step: usize,
@@ -537,6 +545,15 @@ enum Zone {
 
 impl CanvasView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let mut view = Self::bare(cx);
+        view.start(cx);
+        view
+    }
+
+    /// The view with nothing started: no core, no sources, no watchers.
+    /// [`Self::new`] starts them ([`Self::start`]); the headless
+    /// tests (`harness.rs`) build on this instead.
+    fn bare(cx: &mut Context<Self>) -> Self {
         let (write_errors, refused) = async_channel::unbounded::<(Option<usize>, String)>();
         cx.spawn(async move |this, cx| {
             while let Ok((node, line)) = refused.recv().await {
@@ -553,7 +570,7 @@ impl CanvasView {
             }
         })
         .detach();
-        let mut view = Self {
+        Self {
             camera: Camera::default(),
             flight: None,
             slots: [None; SLOT_COUNT],
@@ -655,34 +672,39 @@ impl CanvasView {
             pane_origin: point(0., 0.),
             pane_inactive: false,
             window_px: (0., 0.),
+            #[cfg(test)]
+            fixed_canvas: None,
             #[cfg(feature = "screenshot")]
             fix_step: 0,
             #[cfg(feature = "screenshot")]
             nudged: None,
-        };
+        }
+    }
 
+    /// What [`Self::new`] starts on a bare view: the config's first problem
+    /// shown, the core, the sources, the watchers, `BG_STRESS`.
+    fn start(&mut self, cx: &mut Context<Self>) {
         let config = crate::settings::loaded();
         if let Some(first) = config.problems.first() {
             let more = config.problems.len() - 1;
             let more = if more > 0 { format!(" (+{more} more, see `bgr config check`)") } else { String::new() };
             let line = format!("{}: {}{more}", config.path.display(), crate::remote::clean(first));
-            view.status = line.clone();
-            view.config_note = Some(line);
+            self.status = line.clone();
+            self.config_note = Some(line);
             eprintln!("config {}:\n  {}", config.path.display(), config.problems.join("\n  "));
         }
         // Terminals live in herdr-core, here and on the machines it reaches.
-        view.init_hosts(cx);
+        self.init_hosts(cx);
         // Sources: nodes that are data (docs/design/sources.md).
-        view.init_fleet(cx);
+        self.init_fleet(cx);
         // config.kdl is read again when it changes (a Nix switch).
-        view.watch_config(cx);
+        self.watch_config(cx);
         // A panic on a background thread: a note asks for a restart.
-        view.watch_panics(cx);
+        self.watch_panics(cx);
 
         // Stress test: BG_STRESS=N adds N terminals with constant colored output.
         let stress: usize = std::env::var("BG_STRESS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        view.start_stress(stress, cx);
-        view
+        self.start_stress(stress, cx);
     }
 
     /// `BG_STRESS`: `n` offline terminals (no program, no core) on the right
@@ -995,6 +1017,10 @@ impl CanvasView {
         let Some(i) = self.node_index(id) else { return };
         let n = &self.nodes[i];
         let grab = point(world.x - n.pos.x, world.y - n.pos.y);
+        // A terminal you are not in is a handle: a drag anywhere on it moves
+        // it and a click only focuses it. Inside the focused one, a drag
+        // selects text (or goes to its program).
+        let handle = self.focused_node != Some(id) && self.session_of(i).is_some();
         self.set_focused_node(Some(id));
         self.user_focused = true;
         self.target_machine = None;
@@ -1011,22 +1037,22 @@ impl CanvasView {
             (Zone::Header, MouseButton::Left) if ev.click_count == 2 => {
                 self.toggle_maximize(id);
             }
-            (Zone::Header, MouseButton::Left) if !maximized && self.selection_count() > 1 => {
-                self.drag = Some(Drag::Group { last: world, nodes: self.selection_movers() });
-            }
-            (Zone::Header, MouseButton::Left) if !maximized => {
-                // A locked orchestrator carries its workers: remember where they sit relative to it.
-                let origin = self.nodes[i].pos;
-                let followers = self
-                    .followers(i)
-                    .into_iter()
-                    .filter_map(|fid| self.node_index(fid).map(|k| (fid, self.nodes[k].pos)))
-                    .map(|(fid, p)| (fid, point(p.x - origin.x, p.y - origin.y)))
-                    .collect();
-                self.drag = Some(Drag::Node { index: i, grab, followers });
-            }
+            (Zone::Header, MouseButton::Left) if !maximized => self.start_move(i, world, grab),
             (Zone::Grip, MouseButton::Left) if !maximized => self.drag = Some(Drag::Resize { index: i }),
             (Zone::Header, MouseButton::Right) => self.toggle_node_menu(id),
+            (Zone::Body, MouseButton::Left) if handle => {
+                // ⌘-click still opens a link: ⌘ says which you meant.
+                let local = self.grid_local(i, world);
+                if self.click_link(i, local, &ev.modifiers, cx) {
+                    cx.notify();
+                    return;
+                }
+                if !maximized {
+                    self.start_move(i, world, grab);
+                }
+            }
+            // The click that focuses a terminal never reaches its program.
+            (Zone::Body, _) if handle => {}
             (Zone::Body, button) => {
                 if let Some(s) = self.session_of(i) {
                     let local = self.grid_local(i, world);
@@ -1041,6 +1067,24 @@ impl CanvasView {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Start moving node `i`, grabbed at `grab` (world units from its
+    /// corner): with the rest of the selection, or with its followers.
+    fn start_move(&mut self, i: usize, world: Point<f32>, grab: Point<f32>) {
+        if self.selection_count() > 1 {
+            self.drag = Some(Drag::Group { last: world, nodes: self.selection_movers() });
+            return;
+        }
+        // A locked orchestrator carries its workers: remember where they sit relative to it.
+        let origin = self.nodes[i].pos;
+        let followers = self
+            .followers(i)
+            .into_iter()
+            .filter_map(|fid| self.node_index(fid).map(|k| (fid, self.nodes[k].pos)))
+            .map(|(fid, p)| (fid, point(p.x - origin.x, p.y - origin.y)))
+            .collect();
+        self.drag = Some(Drag::Node { index: i, grab, followers });
     }
 
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1252,7 +1296,8 @@ impl CanvasView {
         let Some(id) = self.focused_node else { return false };
         let Some(i) = self.node_index(id) else { return false };
         let Some(s) = self.session_of(i) else { return false };
-        if self.node_at(world) != Some(i) {
+        // Zoomed out to its preview there is no scrollback to read: pan.
+        if self.node_at(world) != Some(i) || terminal::is_preview(self.camera.zoom * self.text_scale(i)) {
             return false;
         }
         let line_h = self.cell_of(i).1 * self.camera.zoom;
@@ -1600,6 +1645,8 @@ impl CanvasView {
                 // Its own text size: drawn at camera zoom × its scale.
                 let z = z * self.text_scale(i);
                 let link = self.link_hover.as_ref().filter(|h| h.node == self.nodes[i].id).map(|h| h.link.clone());
+                // Not the focused one: a drag on it moves it (`on_mouse_down`).
+                let handle = self.focused_node != Some(self.nodes[i].id);
                 let t = &mut self.terminals[session];
                 if let Some(t) = t.title() {
                     title = t;
@@ -1623,6 +1670,8 @@ impl CanvasView {
                     .relative()
                     .cursor(if link.is_some() {
                         CursorStyle::PointingHand
+                    } else if handle {
+                        CursorStyle::OpenHand
                     } else if app_mouse {
                         CursorStyle::Arrow
                     } else {

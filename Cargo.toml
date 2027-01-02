@@ -24,9 +24,15 @@ serde_json.workspace = true
 # Kitty images become gpui images (BGRA frames); png for screenshots.
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
-gpui = "0.3.0"
+gpui.workspace = true
 # runtime_shaders: compile Metal shaders at startup, so the build doesn't need Xcode's `metal` tool.
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+[dev-dependencies]
+# The headless app tests (src/canvas/harness.rs): TestAppContext, #[gpui::test], simulated keys.
+gpui = { workspace = true, features = ["test-support"] }
+# The frame goldens (src/terminal/golden.rs).
+insta.workspace = true
 
 [lints]
 workspace = true
@@ -37,7 +43,7 @@ workspace = true
 screenshot = ["gpui/test-support", "gpui_platform/test-support"]
 
 [workspace]
-members = [".", "crates/cli", "crates/config", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source"]
+members = [".", "crates/testkit", "crates/cli", "crates/config", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source"]
 
 [workspace.package]
 version = "0.0.1"
@@ -51,7 +57,11 @@ battleground-harness = { path = "crates/harness" }
 battleground-hcclient = { path = "crates/hcclient" }
 battleground-source = { path = "crates/source" }
 battleground-state = { path = "crates/state" }
+# Shared helpers for the integration tests: a dev-dependency only.
+battleground-testkit = { path = "crates/testkit" }
 battleground-transport = { path = "crates/transport" }
+# The app's UI; `test-support` in the app's dev-dependencies for the headless tests.
+gpui = "0.3.0"
 # Used by more than one crate.
 anyhow = "1"
 async-channel = "2"
@@ -62,6 +72,8 @@ futures-lite = "2"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Snapshot (golden) tests: the app's frame goldens and bgr's output goldens. Dev-only.
+insta = { version = "1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

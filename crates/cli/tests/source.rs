@@ -7,22 +7,19 @@ use std::time::{Duration, Instant};
 
 use battleground_source::Agent;
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, finished_run};
+use battleground_testkit::{self as testkit, Root, hc_required, skip_if as skip};
 use serde_json::{Value, json};
 
 /// Points a `bgr` command at the config in `dir` and away from the user's herdr-core: a private (absent) one that can't start.
 fn isolated(mut c: Command, dir: &std::path::Path) -> Command {
-    c.env("BG_CONFIG", dir.join("config.kdl")).env_remove("HC_TERMINAL_ID").env_remove("HC_TERMINAL_SOCKET").env_remove("BG_HOST");
-    c.env("XDG_STATE_HOME", dir.join("state"))
-        .env("XDG_CONFIG_HOME", dir.join("xdg"))
-        .env("HC_SESSION", "bgsrc")
-        .env("HC_SOCKET", dir.join("hc.sock"))
-        .env("BG_HC", "/nonexistent/hc");
+    testkit::isolate(&mut c, dir, "bgsrc").env("BG_CONFIG", dir.join("config.kdl")).env("BG_HC", "/nonexistent/hc");
     c
 }
 
 struct Env {
     fake: FakeFleet,
     dir: PathBuf,
+    _root: Root,
 }
 
 impl Env {
@@ -32,11 +29,11 @@ impl Env {
             s = s.with_token(t);
         }
         let fake = FakeFleet::serve("127.0.0.1:0", s).unwrap();
-        let dir = std::env::temp_dir().join(format!("bgr-source-{tag}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let root = Root::new(&format!("src-{tag}"));
+        let dir = root.0.clone();
         let token_env = if token.is_some() { " token-env=\"BG_TEST_PORTAL_TOKEN\"" } else { "" };
         std::fs::write(dir.join("config.kdl"), format!("source \"portal\" url=\"{}\"{token_env}\n", fake.url())).unwrap();
-        Env { fake, dir }
+        Env { fake, dir, _root: root }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -46,17 +43,11 @@ impl Env {
     }
 
     fn bgr(&self, args: &[&str]) -> Output {
-        self.cmd(args).output().unwrap()
+        testkit::output(&mut self.cmd(args))
     }
 
     fn with_token(&self, token: &str, args: &[&str]) -> Output {
-        self.cmd(args).env("BG_TEST_PORTAL_TOKEN", token).output().unwrap()
-    }
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        testkit::output(self.cmd(args).env("BG_TEST_PORTAL_TOKEN", token))
     }
 }
 
@@ -144,7 +135,7 @@ fn wait_on_runs_and_agents() {
     // As the console does: the agent's counter follows.
     let a = e.fake.state.0.lock().unwrap().model.agents["agent/o11y-triage"].clone();
     e.fake.state.push_agent(Agent { live_runs: 0, ..a });
-    let out = child.wait_with_output().unwrap();
+    let out = testkit::wait_output(child);
     let v = json_of(&out);
     assert_eq!((v["outcome"].as_str(), v["node"].as_str()), (Some("succeeded"), Some("portal:run/d4e5f60718293a4b")));
     // The agent has no live run now.
@@ -198,17 +189,6 @@ fn step_in_returns_a_spawn_spec() {
     assert!(msg.contains("isn't a source node"), "{msg}");
 }
 
-/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
-fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Says why a test can't run. When `required`, that is a failure, not a skip.
-fn skip(required: bool, why: &str) {
-    assert!(!required, "BG_REQUIRE_HC is set, but: {why}");
-    eprintln!("skipped: {why}");
-}
-
 #[test]
 #[should_panic(expected = "BG_REQUIRE_HC")]
 fn a_skip_under_require_is_a_failure() {
@@ -229,15 +209,14 @@ fn a_command_source() {
         skip(hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), &format!("{} isn't built", fake.display()));
         return;
     }
-    let dir = std::env::temp_dir().join(format!("bgr-source-cmd-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let root = Root::new("srccmd");
+    let dir = root.0.clone();
     std::fs::write(dir.join("config.kdl"), format!("source \"fake\" command=\"{} --stdio\"\n", fake.display())).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
     c.args(["read", "fake:agent/o11y-triage", "--json"]);
-    let o = isolated(c, &dir).output().unwrap();
+    let o = testkit::output(&mut isolated(c, &dir));
     let v = json_of(&o);
     assert_eq!(v["node"], "fake:agent/o11y-triage");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -273,7 +252,7 @@ fn send_wait_waits_for_the_jobs_run() {
     let mut child = child;
     assert!(child.try_wait().unwrap().is_none(), "returned while the job's run was running");
     e.fake.state.push_run(finished_run("morning-report", "3333333333333333", "succeeded", now, 3, None));
-    let v = json_of(&child.wait_with_output().unwrap());
+    let v = json_of(&testkit::wait_output(child));
     assert_eq!(v["reply"]["status"], "accepted");
     assert_eq!((v["run"]["node"].as_str(), v["run"]["outcome"].as_str()), (Some("portal:run/3333333333333333"), Some("succeeded")));
     // No run comes: a timeout that says so.
@@ -309,7 +288,7 @@ fn wait_on_a_removed_run_says_so() {
     let child = e.cmd(&["wait", "portal:run/4444444444444444", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     e.fake.state.remove_run("4444444444444444");
-    let (code, msg) = err(&child.wait_with_output().unwrap());
+    let (code, msg) = err(&testkit::wait_output(child));
     assert_eq!(code, 3);
     assert!(msg.contains("portal:run/4444444444444444: run removed (took no job)"), "{msg}");
 }
@@ -385,7 +364,7 @@ fn send_wait_follows_the_run_with_the_jobs_id_when_two_start() {
     assert!(child.try_wait().unwrap().is_none(), "returned when the other run ended");
     // The answer comes with the final state; the control characters are cleaned.
     e.fake.state.push_run(run_of("bbbbbbbbbbbbbbbb", now, Some(&job), "succeeded", Some("p99 rose at 14:10\n\u{1b}[2Jbecause of X")));
-    let out = child.wait_with_output().unwrap();
+    let out = testkit::wait_output(child);
     let text = ok(&out);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "queued for morning-report");
@@ -405,7 +384,7 @@ fn send_wait_json_has_the_job_and_the_answer_once() {
     let mut done = run_of("cccccccccccccccc", now, Some(&job), "succeeded", Some("the answer"));
     done.answer_truncated = Some(true);
     e.fake.state.push_run(done);
-    let raw = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let raw = String::from_utf8(testkit::wait_output(child).stdout).unwrap();
     let v: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["reply"]["job_id"], job.as_str());
     assert_eq!(v["run"]["job_id"], job.as_str());
@@ -428,7 +407,7 @@ fn send_wait_takes_a_job_id_that_comes_in_a_later_update() {
     std::thread::sleep(Duration::from_millis(600));
     // ... then finished, with the id, in one update: the run already seen.
     e.fake.state.push_run(run_of("dddddddddddddddd", now, Some(&job), "failed", None));
-    let text = ok(&child.wait_with_output().unwrap());
+    let text = ok(&testkit::wait_output(child));
     assert!(text.contains("portal:run/dddddddddddddddd failed") && !text.contains("answer:"), "{text}");
 }
 
@@ -444,7 +423,7 @@ fn send_wait_times_out_with_and_without_the_jobs_run() {
     let child = e.cmd(&["send", "portal:agent/morning-report", "why?", "--wait", "--timeout", "2"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let job = first_job(&e);
     e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now_secs(), Some(&job), "running", None));
-    let (code, msg) = err(&child.wait_with_output().unwrap());
+    let (code, msg) = err(&testkit::wait_output(child));
     assert_eq!(code, 1);
     assert!(msg.contains("portal:eeeeeeeeeeeeeeee") || msg.contains("run/eeeeeeeeeeeeeeee"), "{msg}");
     assert!(msg.contains("still running"), "{msg}");
@@ -479,7 +458,7 @@ fn send_wait_prints_an_answer_that_comes_after_the_final_state() {
     e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now, Some(&job), "succeeded", None));
     std::thread::sleep(Duration::from_millis(700));
     e.fake.state.push_run(run_of("eeeeeeeeeeeeeeee", now, Some(&job), "succeeded", Some("late\n\tindented")));
-    let text = ok(&child.wait_with_output().unwrap());
+    let text = ok(&testkit::wait_output(child));
     assert!(text.contains("portal:run/eeeeeeeeeeeeeeee succeeded"), "{text}");
     assert!(text.ends_with("answer:\nlate\n    indented\n"), "{text}");
 }
@@ -493,7 +472,7 @@ fn send_wait_json_gets_an_answer_that_comes_after_the_final_state() {
     e.fake.state.push_run(run_of("ffffffffffffffff", now, Some(&job), "succeeded", None));
     std::thread::sleep(Duration::from_millis(700));
     e.fake.state.push_run(run_of("ffffffffffffffff", now, Some(&job), "succeeded", Some("late")));
-    let v: Value = serde_json::from_str(&ok(&child.wait_with_output().unwrap())).unwrap();
+    let v: Value = serde_json::from_str(&ok(&testkit::wait_output(child))).unwrap();
     assert_eq!(v["run"]["answer"], "late");
 }
 
@@ -504,7 +483,7 @@ fn send_wait_without_an_answer_ends_with_the_runs_exit_code() {
     let job = first_job(&e);
     e.fake.state.push_run(run_of("9999999999999999", now_secs(), Some(&job), "succeeded", None));
     let t0 = Instant::now();
-    let text = ok(&child.wait_with_output().unwrap());
+    let text = ok(&testkit::wait_output(child));
     assert!(text.contains("portal:run/9999999999999999 succeeded") && !text.contains("answer:"), "{text}");
     assert!(t0.elapsed() < Duration::from_secs(10), "the grace is bounded");
 }

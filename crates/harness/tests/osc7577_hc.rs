@@ -17,11 +17,12 @@
 //! Skipped when `hc` isn't installed; `BG_HC` names another binary.
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use battleground_harness::{Resume, osc7577};
+use battleground_testkit::{self as testkit, Root};
 
 const HELPER: &str = "BG_HARNESS_7577_HELPER";
 
@@ -114,40 +115,29 @@ fn helper() {
     std::thread::sleep(Duration::from_secs(300));
 }
 
-fn find_hc() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("BG_HC") {
-        return Some(p.into());
-    }
-    find_on_path("hc")
-}
-
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()))
-}
-
+/// A core in a temp dir of its own; the core stops before the dir goes.
 struct Core {
-    hc: PathBuf,
-    dir: tempfile::TempDir,
+    core: battleground_testkit::Core,
+    _root: Root,
 }
 
 impl Core {
+    fn new(hc: PathBuf) -> Core {
+        let root = Root::new("harness");
+        let core = battleground_testkit::Core::in_dir(root.0.join("h"), &hc, "harness");
+        Core { core, _root: root }
+    }
+
+    fn dir(&self) -> &Path {
+        &self.core.dir
+    }
+
     fn cmd(&self, args: &[&str]) -> Command {
-        let d = self.dir.path();
-        let mut c = Command::new(&self.hc);
-        c.args(args)
-            .env("XDG_STATE_HOME", d.join("state"))
-            .env("XDG_CONFIG_HOME", d.join("config"))
-            .env("HC_SESSION", "bgharness")
-            .env("HC_SOCKET", d.join("hc.sock"))
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("HC_TERMINAL_SOCKET")
-            .env_remove("HC_TERMINAL_ID")
-            .env_remove("OSC7577_TOKEN");
-        c
+        self.core.command(args)
     }
 
     fn run(&self, args: &[&str]) -> String {
-        let out = self.cmd(args).output().unwrap();
+        let out = testkit::output(&mut self.cmd(args));
         assert!(out.status.success(), "hc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
@@ -155,18 +145,12 @@ impl Core {
     fn wait_for_screen(&self, t: &str, text: &str, within: Duration) -> String {
         let start = Instant::now();
         loop {
-            let screen = self.cmd(&["read", t]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let screen = String::from_utf8_lossy(&testkit::output(&mut self.cmd(&["read", t])).stdout).into_owned();
             if screen.contains(text) || start.elapsed() > within {
                 return screen;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-    }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        let _ = self.cmd(&["server", "stop"]).output();
     }
 }
 
@@ -182,35 +166,24 @@ fn run_case(owner: &str, wait_for: &str, within: Duration) -> Option<String> {
     run_case_in(owner, wait_for, within, false)
 }
 
-/// `BG_REQUIRE_HC` is on when it is non-empty and not `0`.
-fn hc_required(v: Option<&std::ffi::OsStr>) -> bool {
-    v.is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-/// Says why a test can't run. With `BG_REQUIRE_HC` set to anything but empty or `0` (the dev shell sets `1`) that is a failure, not a skip.
-fn skip(why: &str) {
-    assert!(!hc_required(std::env::var_os("BG_REQUIRE_HC").as_deref()), "BG_REQUIRE_HC is set, but: {why}");
-    eprintln!("skipped: {why}");
-}
-
 fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> Option<String> {
     if std::env::var_os(HELPER).is_some() {
         return None;
     }
-    let Some(hc) = find_hc() else {
-        skip("no hc on PATH");
+    let Some(hc) = testkit::hc_path() else {
+        testkit::skip("no hc on PATH");
         return None;
     };
-    let core = Core { hc, dir: tempfile::tempdir().unwrap() };
+    let core = Core::new(hc);
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_str().unwrap();
     let (helper, owner) = (format!("{HELPER}=root"), format!("{OWNER}={owner}"));
     let mut argv = vec!["run", "--bg", "--keep", "--name", "r", "--"];
-    let wrapper = core.dir.path().join("nested.py");
-    let python = find_on_path("python3");
+    let wrapper = core.dir().join("nested.py");
+    let python = testkit::find_on_path("python3");
     if nested {
         let Some(py) = python.as_deref() else {
-            skip("no python3 on PATH");
+            testkit::skip("no python3 on PATH");
             return None;
         };
         std::fs::write(&wrapper, NESTED).unwrap();
@@ -220,7 +193,7 @@ fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> O
     core.run(&argv);
     let screen = core.wait_for_screen("r", "HELPER-", Duration::from_secs(30));
     if nested {
-        let _ = core.cmd(&["kill", "r"]).output();
+        let _ = testkit::output(&mut core.cmd(&["kill", "r"]));
         return Some(screen);
     }
     assert!(screen.contains("HELPER-READY"), "helper didn't send:\n{screen}");
@@ -228,7 +201,7 @@ fn run_case_in(owner: &str, wait_for: &str, within: Duration, nested: bool) -> O
     let pid = pid_of(&core, "r");
     assert_eq!(sigterm(pid), 0, "kill {pid}");
     let screen = core.wait_for_screen("r", wait_for, within);
-    let _ = core.cmd(&["kill", "r"]).output();
+    let _ = testkit::output(&mut core.cmd(&["kill", "r"]));
     Some(screen)
 }
 

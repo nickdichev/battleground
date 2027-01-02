@@ -24,8 +24,29 @@ static CURRENT: AtomicPtr<Theme> = AtomicPtr::new(std::ptr::null_mut());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static NAME: Mutex<String> = Mutex::new(String::new());
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the scheme this thread sees instead of the one on screen
+    /// (see [`pin_default_for_test`]).
+    static PINNED: std::cell::Cell<Option<&'static Theme>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: from now on this thread sees the built-in default scheme,
+/// without the config's `colors { }`, whatever the owner's config says and
+/// whichever scheme another test switches to meanwhile. The frame goldens
+/// (`src/terminal/golden.rs`) use it; each test runs on a thread of its own.
+#[cfg(test)]
+pub fn pin_default_for_test() {
+    static DEFAULT: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+    PINNED.set(Some(DEFAULT.get_or_init(battleground_config::theme::default_colors)));
+}
+
 /// The scheme on screen.
 pub fn t() -> &'static Theme {
+    #[cfg(test)]
+    if let Some(pinned) = PINNED.get() {
+        return pinned;
+    }
     let p = CURRENT.load(Ordering::Acquire);
     if !p.is_null() {
         // SAFETY: only ever set from `Box::leak`, never freed.

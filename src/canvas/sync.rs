@@ -168,6 +168,8 @@ impl CanvasView {
                 self.last_canvas = Some(c.clone());
                 c
             }
+            #[cfg(test)]
+            None if self.fixed_canvas.is_some() => self.fixed_canvas.clone().unwrap_or_default(),
             None => match &self.last_canvas {
                 Some(c) => {
                     let mut c = c.clone();
