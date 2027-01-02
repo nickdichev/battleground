@@ -1327,9 +1327,6 @@ fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) ->
     Ok(block(c.state.place(&n, &into, at))?)
 }
 
-/// Type `text`, then Enter as a separate write: agent TUIs treat a burst
-/// that ends in "\r" as a paste with a newline in it, not a submit. Attached
-/// at the terminal's own size, so typing doesn't resize it.
 /// `bgr list --every-machine`: the terminals of this machine and of every
 /// machine hc has added. A machine that can't be listed (line down, needs a
 /// login, too old, silent, or too slow for hc's ~3 s wait) is one entry
@@ -1389,6 +1386,9 @@ fn list_every_machine(c: &Ctx, role: Option<String>, all: bool, human: bool) -> 
     Ok(())
 }
 
+/// Type `text`, then Enter as a separate write: agent TUIs treat a burst
+/// that ends in "\r" as a paste with a newline in it, not a submit. Attached
+/// at the terminal's own size, so typing doesn't resize it.
 fn type_text(c: &Ctx, a: &Addr, text: &str, enter: bool) -> Result<()> {
     let info = c.get(a)?;
     // An explicit act of the caller: typed anyway, but never silently.
