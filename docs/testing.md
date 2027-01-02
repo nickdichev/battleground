@@ -97,6 +97,8 @@ isolates itself from the real core.
 | `bgr` goldens | `cargo test -p battleground-cli --test golden` |
 | Accept changed goldens | `INSTA_UPDATE=always cargo test -p battleground golden` (frame) or `-p battleground-cli --test golden` (`bgr`), then read the `.snap` diff (or `cargo insta review`, if installed) |
 | Frame benchmark | `cargo test --release bench_frame -- --ignored --nocapture` |
+| Scale test, slow sizes (50, 200) | `cargo test -p battleground-state --test scale -- --ignored --nocapture --test-threads=1` |
+| On a slow or loaded machine | `BG_TEST_BUDGET=3 cargo test …` (multiplies the scale and fault tests' budgets) |
 | Scenes still compile | `cargo check -p battleground --features screenshot` |
 
 The usual loop: unit tests, then the one integration file for the crate you
@@ -153,6 +155,123 @@ tmin`, and put the input in the scan document. Without nightly, `cd fuzz &&
 cargo build` checks that the targets compile (each is a plain binary that
 takes libFuzzer's flags, e.g. `target/debug/hc_frame -runs=20000`, with no
 coverage guidance).
+
+## Scale and fault tests
+
+Plan item 5.10, in `crates/state/tests/`: how the client paths hold up with
+many terminals, and what the write engine does on each of its error paths.
+
+### Scale (`scale.rs`)
+
+One isolated core, N live terminals, and the paths the app and `bgr` use:
+start them, list them (hc's listing, and `bgr list`'s `State::once` and
+`refresh`), see them in the app's `State::watch`, label each and see every
+label arrive on the event stream, place every node in one region (N writes
+to one document, which grows) and read the canvas back, then attach to all
+of them and take a burst of 400 lines from each at once. Every step has a
+wall-time budget; at the end, so do the resident memory of the core and of
+the test process (the client), read with `ps -o rss=`.
+
+| N | Runs | Why this size |
+|---|---|---|
+| 10 | by default (about 1 s) | cheap enough for every run |
+| 50 | `#[ignore]`, slow | a busy canvas: the owner's hold dozens of agents, and `BG_STRESS` uses 24 |
+| 200 | `#[ignore]`, slow | four times that; needs 200 free ptys (macOS allows 511 in all, `kern.tty.ptmx_max`, and the test says so when too few are free) |
+
+```sh
+cargo test -p battleground-state --test scale -- --ignored --nocapture --test-threads=1
+```
+
+`--nocapture` prints each step's time and budget. Measured on this Mac
+(10 cores) on 2027-01-01, at load average 5 and at 33 (20 `yes` processes),
+for N = 200:
+
+| Step | Load 5 | Load 33 | Budget |
+|---|---|---|---|
+| Start 200 terminals | 1.9 s | 2.6 s | 13 s |
+| List (hc) | 16 ms | 16 ms | 0.5 s |
+| List (`State::once` + `refresh`) | 62 ms | 38 ms | 0.9 s |
+| Label 200 | 1.1-1.9 s | 1.1 s | 10.5 s |
+| Every label on the event stream | 1-3 ms | 3 ms | 3 s |
+| Place 200 nodes (200 writes to one document) | 1.7-2.1 s | 3.3 s | 12.5 s |
+| Read the canvas back | 21 ms | 21 ms | 0.9 s |
+| Attach to 200 | 40 ms | 190 ms | 1.1 s |
+| A burst from each (4.8 MB in all) | 0.33 s | 0.58 s | 2 s |
+| RSS of herdr-core | 233 MB | 233 MB | 432 MB |
+| RSS of the test process | 20 MB | 22 MB | 114 MB |
+
+herdr-core holds about 1.1 MB per terminal (23 MB at 10, 68 MB at 50). The
+time budgets are about seven times the numbers at load 5, with floors of
+half a second to two seconds per step: at 50 and 200 a step ten times slower
+fails, and load 33 passes. At 10 the floors dominate, so the default run
+catches a hang or a blow-up, not a tenfold slope. Memory does not swell with
+load; its budgets are about twice what was measured.
+
+**`BG_TEST_BUDGET`** (`testkit::BUDGET_VAR`): a number, default 1, that
+multiplies every time and memory budget of these tests (`testkit::budget`,
+`testkit::budget_kib`). Set it for a slow or loaded machine
+(`BG_TEST_BUDGET=3 cargo test …`); a value below 1 or not a number counts as
+1. Item 5.9 sets it for its slow runs. Older "must be fast" limits elsewhere
+don't read it yet (5.9).
+
+### Faults (`faults.rs`)
+
+**The failure points** are in `crates/hcclient/src/fail.rs`: a test arms a
+`Fault` at a `Point` on its own client (`Client::arm("doc.set", Point::Send,
+Fault::ChildDies, 1)`), and the next matching call meets it. The fault acts
+on the real thing (it kills or stops the `hc connect` child's process group,
+closes the pipe to it, drops a request or a reply, or sends a stale version)
+and the rest (the error, the reconnect, the engine's retry) is the shipped
+code.
+
+They exist only with hcclient's **`failpoints` cargo feature** (it turns on
+transport's of the same name, for `Handle::kill_for_test` and
+`stop_for_test`). Not `cfg(test)`: that is set only when a crate's own unit
+tests are built, never when an integration test links it. Not a variable
+read at run time like `BGR_TEST_HOLD`: the points would then be in every
+build. The feature is not on by default; only `crates/state`'s
+dev-dependencies turn it on. Cargo joins features across one build, so a
+`cargo test` or `cargo clippy --all-targets` of the workspace builds hcclient
+with the points (unused: a fault is armed only by a test, on its own
+client), while `cargo build`, `nix build .#bgr` and the app build it without
+them, the same code as before 5.10 (check with `cargo tree -p
+battleground-cli -e normal -f '{p} [{f}]'`).
+
+| Fault | At `Send` (nothing reached the core) | At `Reply` (the core did it) |
+|---|---|---|
+| `PipeClosed` | refused before sending: `DidNotHappen` (exit 1), the document unchanged; the client dials again | |
+| `ChildDies` | the child is killed with the request queued: `ConnectionLost`, unknown; retried after the reconnect, one write | the reply is lost with the child: unknown; the retry reads, finds it done, writes nothing |
+| `Lost` | never written: the call times out, unknown; read again, written once | the reply never comes: times out; the retry writes nothing |
+| `Frozen` | the child stops (SIGSTOP) and its pipe fills; the ping timeout replaces it; written once | |
+| `StaleVersion` | a real `conflict`: read again, written once; forever: `Busy` after the budget, nothing written | |
+
+Each test checks that the outcome keeps "nothing was sent"
+(`Error::did_not_happen`, exit 1) apart from "it may have happened"
+(`MayNotHaveBeenSaved`, exit 75: `Lost` forever, or a landed write whose
+line stays down past the expiry), that running it again converges (one
+card, the document exactly one version on), and, in `Rig::run`, that
+nothing is left once the test's values drop, also when it panics:
+
+- no child of the test process (an `hc connect`, its watchdog, a script),
+  zombies included (`testkit::children`, `Traces`);
+- no core of its own (its pid from `hc server status`, `Core::pid`), and no
+  process naming its temp dir (a core's `herdr-core hold --socket …`);
+- no socket file and no temp dir.
+
+The fault tests take turns (a lock in the file), since "no child of this
+process" only means something while no other test starts children.
+`a_failing_fault_test_leaves_nothing_behind` fails on purpose, with a
+frozen child and a write out, and checks the same. Deleting a region
+(`set_at`, which resolves an unknown outcome by reading the version) has its
+own test. One test is `#[ignore]`d for scan bug 25 (running `bgr card add`
+again after a 75 makes a second card).
+
+Not here: a remote machine's line lost during a write (`LineLost`). The
+engine treats it as it treats `ConnectionLost` (both are
+`may_have_happened`); `a_silent_unreachable_or_lost_machine_is_said_so` in
+the cli tests checks that a call whose line is cut while it is out
+(`BGR_TEST_HOLD`) is exit 75. The app's side of the lifecycle scenes
+(quitting with writes in flight) waits for phase 6.
 
 ## The flake checks
 
@@ -310,9 +429,12 @@ again), and the `hc-shutdown-…` unit of each core session directory in it.
 started again after the core's drop (`drop(p.cores.a)` in the hcclient
 tests), and a core started without a `Core` (`transport/tests/connect.rs`).
 It never touches a unit it cannot tie to the test's own directory, so the
-user's own core and other runs' cores are safe. Like the rest of a drop, it
-runs under `best_effort`: a panic there would abort the test binary and
-leave every core in it running. A test binary killed from outside (Ctrl-C,
+user's own core and other runs' cores are safe. Like every step of a drop,
+it runs under `step` and `finish`: the steps after a failed one still run,
+and the failure then fails the test (a hung or unspawnable `hc server stop`
+must not pass unseen), except while the test is already panicking, when it
+is only printed: a second panic would abort the test binary and leave every
+core in it running. A test binary killed from outside (Ctrl-C,
 a signal) still leaves its cores behind.
 
 ## Writing a harness test
@@ -488,7 +610,7 @@ check the real thing end to end. This is every scene and its fate.
 | `clipboard`, `offer` | io | Stay scenes: end-to-end checks of this Mac's clipboard and of `bgr offer` and its fetch through herdr-core (they print PASS or what failed) |
 | `browser` | io | Stays a scene: it needs `terminal-browser` running in a terminal |
 | `failed` | lifecycle | Ported in PR #97 (https://github.com/nickdichev/battleground/pull/97) (`tests/lifecycle.rs`): `Change::Failed` handed to `on_changes`: the status, the canvas drawn again from the last read with every region dimmed (the harness's fixed canvas becomes `last_canvas` on a failure, `cfg(test)`). Not reached: the state and `hc` going (there are none), a reconnect (its 3 s retry would start a real `connect`, so no test moves the clock) |
-| `state`, `restored`, `ops`, `quitmove`, `quitcheck`, `dockquit`, `dockcheck`, `pickgone`, `nudge`, `fixcheck`, `quitslow`, `placeb`, `restart`, `watch`, `link` | lifecycle | Wait for phase 6 (or 5.10's fault tests): they check the write engine, quitting with writes in flight, slow and lost machines and a restart, against a real core, several driven by a script from outside (`BG_SCENE_GO`, `hc machine rm`). The harness has no core by design |
+| `state`, `restored`, `ops`, `quitmove`, `quitcheck`, `dockquit`, `dockcheck`, `pickgone`, `nudge`, `fixcheck`, `quitslow`, `placeb`, `restart`, `watch`, `link` | lifecycle | Wait for phase 6 (5.10's fault tests now cover the write engine's error paths below the app, not these scenes' app side): they check the write engine, quitting with writes in flight, slow and lost machines and a restart, against a real core, several driven by a script from outside (`BG_SCENE_GO`, `hc machine rm`). The harness has no core by design |
 
 **The follow-up pull requests**, one family each: one scenes file, one test
 file and a line in `tests.rs`. They were planned to merge cleanly in parallel;
@@ -584,6 +706,9 @@ run after a write is sent):
 - **Put a deadline on every child.** `testkit::output` and
   `testkit::wait_output`, not `Command::output()` or `wait_with_output()`.
 - **Run tools by name.** `testkit::tool("cat")`, not `"/bin/cat"`.
+- **Time and memory budgets go through `testkit::budget` and
+  `testkit::budget_kib`**, so `BG_TEST_BUDGET` can loosen them for a slow
+  run.
 - **Poll with a deadline; do not sleep to wait for something to happen**
   (`wait_for`, `until`, `within`, `expect`). A fixed sleep is right only to
   prove that something did *not* happen.
@@ -612,6 +737,9 @@ Two "tests" are helpers that re-run the test binary as a child
 (`helper_client` in `connect.rs`, `helper` in `osc7577_hc.rs`); they return
 at once on their own.
 
+hcclient's failure points (`Client::arm`, the non-default `failpoints`
+feature) make a call meet a fault; see [Faults](#faults-faultsrs).
+
 `BGR_TEST_HOLD=FILE` makes a debug-build `bgr` pause before a write, or
 after a read of `bgr wait` that didn't end the wait, until the file is
 removed; it writes `FILE.at` when it gets there. It exists for the tests and
@@ -636,7 +764,7 @@ computer.
 | Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
 | `bgr`'s output | Goldens (item 5.2) hold every command's output whole; what they cannot reach is listed under "Goldens for `bgr`" below |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
-| Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
+| Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine; `BG_TEST_BUDGET` (5.10) scales the scale and fault tests' budgets, not these yet (5.9) |
 | The hc version | Tests depend on 0.1.23's timings. `hc_facts.rs` (item 5.5) prints the version and asserts each row of the Facts table in `docs/design/state.md`; its failure says which fact and which version, and `the_hc_version_is_the_one_the_table_names` fails when the version is not the one the table names. They run only in a local `just test`, not in Nixbot |
 
 ## The plan
@@ -714,7 +842,8 @@ client for Rex with a stack close to this one, was also read:
 What transfers here beyond the numbered plan below: a regression test with
 every bug fix; a scale test (N live terminals against one isolated core, with
 budgets); fault injection on the write engine's error paths, asserting no
-leaked processes or sockets; and differential tests of this app's frame
+leaked processes or sockets (both done, item 5.10: [Scale and fault
+tests](#scale-and-fault-tests)); and differential tests of this app's frame
 building against Ghostty's own text dump for the same bytes.
 
 The claims about all three were gathered by research agents and have not

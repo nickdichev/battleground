@@ -222,7 +222,16 @@ Every document change goes through `Inner::update(machine, name, f)`:
      did go in then changes nothing in step 3. After the pending expiry it
      gives up with `MayNotHaveBeenSaved` (exit 75 in `bgr`).
 
-This works only because every operation is safe to apply twice.
+This works only because every operation is safe to apply twice, with the
+same inputs: a token made once per call. A second `bgr` run makes a new
+token, so running a command again after a 75 can apply it twice (scan bug
+25).
+
+Each of these outcomes has a failure point and a test
+(`crates/state/tests/faults.rs`): the `hc connect` child dying or freezing,
+its pipe closed, a request or reply lost, a stale version. The points are
+hcclient's `fail` module, compiled only with its `failpoints` feature, which
+no shipped build turns on ([testing.md](../testing.md#scale-and-fault-tests)).
 
 Moving a node between regions has no transaction: `State::place` writes the
 target first with a `placed` stamp, then drops the source entry. A crash in

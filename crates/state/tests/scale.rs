@@ -68,7 +68,10 @@ fn free_ptys() -> Option<usize> {
 /// The program each terminal runs: waits for a line, prints the burst and
 /// the marker, then echoes.
 fn burster() -> Vec<String> {
-    let line = format!("read x; i=0; while [ $i -lt {BURST_LINES} ]; do echo \"burst $i ................................................\"; i=$((i+1)); done; echo {}; exec cat", String::from_utf8_lossy(MARK));
+    let line = format!(
+        "read x; i=0; while [ $i -lt {BURST_LINES} ]; do echo \"burst $i ................................................\"; i=$((i+1)); done; echo {}; exec cat",
+        String::from_utf8_lossy(MARK)
+    );
     vec!["/bin/sh".into(), "-c".into(), line]
 }
 
