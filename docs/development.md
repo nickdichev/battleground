@@ -309,7 +309,7 @@ sandboxed build cannot fetch.
 `formatter`), with crane:
 
 - Dependencies build in one derivation and the workspace crates in a second.
-- `nix build .#bgr` is `cargo build --locked -p battleground-cli`, on Linux
+- `nix build .#bgr` is `cargo build --locked -p battleground-cli -p battleground-signoz` (`bgr` and `bg-signoz`), on Linux
   and macOS.
 - `nix build .#bg-fake-source` is `cargo build --locked -p battleground-source --features fake
   --bin bg-fake-source`: the fake source, the recording replayer and the recorder (plan 5.8),

@@ -46,7 +46,7 @@ workspace = true
 screenshot = ["gpui/test-support", "gpui_platform/test-support", "battleground-source/fake"]
 
 [workspace]
-members = [".", "crates/testkit", "crates/cli", "crates/config", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source"]
+members = [".", "crates/testkit", "crates/cli", "crates/config", "crates/harness", "crates/transport", "crates/hcclient", "crates/state", "crates/source", "crates/signoz"]
 
 [workspace.package]
 version = "0.0.1"

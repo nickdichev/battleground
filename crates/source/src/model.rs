@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use crate::deploys::{Deployment, FINISHED_KEPT, Promotion, Request, Target};
+use crate::signoz::{Alert, RECOVERED_KEPT};
 
 /// Unknown fields, kept as they came.
 pub type Extra = Map<String, Value>;
@@ -643,14 +644,23 @@ pub struct Model {
     /// A Deploys source's restore fence: while it holds, nothing is sent,
     /// admitted or approved (the source enforces it; controls show it).
     pub fenced: bool,
+    /// By `id` (`alert/<rule id>`): a SigNoz source's (topic `signoz`)
+    /// alerts. The snapshot lists the active ones; an `alert` push that ends
+    /// one keeps it here (at most [`RECOVERED_KEPT`]), so a wait sees it end.
+    pub alerts: BTreeMap<String, Alert>,
 }
 
 /// Drop the oldest of `map`'s finished records past [`FINISHED_KEPT`].
 fn prune_finished<T>(map: &mut BTreeMap<String, T>, finished: impl Fn(&T) -> bool, at: impl Fn(&T) -> f64) {
+    prune_kept(map, FINISHED_KEPT, finished, at);
+}
+
+/// Drop the oldest of `map`'s finished records past `keep`.
+fn prune_kept<T>(map: &mut BTreeMap<String, T>, keep: usize, finished: impl Fn(&T) -> bool, at: impl Fn(&T) -> f64) {
     let mut done: Vec<(f64, String)> = map.iter().filter(|(_, v)| finished(v)).map(|(k, v)| (at(v), k.clone())).collect();
-    if done.len() > FINISHED_KEPT {
+    if done.len() > keep {
         done.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let extra = done.len() - FINISHED_KEPT;
+        let extra = done.len() - keep;
         for (_, k) in done.into_iter().take(extra) {
             map.remove(&k);
         }
@@ -745,6 +755,9 @@ impl Model {
         for r in parse_list::<Request>(v.get("requests"), "requests", &mut failed) {
             m.requests.insert(r.id.clone(), r);
         }
+        for a in parse_list::<Alert>(v.get("alerts"), "alerts", &mut failed) {
+            m.alerts.insert(a.id.clone(), a);
+        }
         m.fenced = v.get("fenced").and_then(Value::as_bool).unwrap_or(false);
         m.parse_failures = failed.count;
         m.last_parse_error = failed.last;
@@ -798,6 +811,13 @@ impl Model {
         for (k, r) in old.requests {
             if r.is_decided() {
                 self.requests.entry(k).or_insert(r);
+            }
+        }
+        // Recovered alerts stay; an active one the new snapshot lacks
+        // recovered unseen: it goes, and a wait on it counts that as over.
+        for (k, a) in old.alerts {
+            if !a.is_active() {
+                self.alerts.entry(k).or_insert(a);
             }
         }
     }
@@ -949,6 +969,22 @@ impl Model {
             v["promotions"] = serde_json::json!(self.promotions.values().collect::<Vec<_>>());
             v["requests"] = serde_json::json!(self.requests.values().collect::<Vec<_>>());
         }
+        if !self.alerts.is_empty() {
+            v["alerts"] = serde_json::json!(self.alerts.values().filter(|a| a.is_active()).collect::<Vec<_>>());
+        }
+        v
+    }
+
+    /// An `alert` push: an upsert, recovered ones included (kept, bounded).
+    pub fn upsert_alert(&mut self, a: Alert) {
+        self.alerts.insert(a.id.clone(), a);
+        prune_kept(&mut self.alerts, RECOVERED_KEPT, |a| !a.is_active(), |a| a.ended().or(a.since()).unwrap_or(0.0));
+    }
+
+    /// The active alerts: firing first, then by severity, then the oldest.
+    pub fn active_alerts(&self) -> Vec<&Alert> {
+        let mut v: Vec<&Alert> = self.alerts.values().filter(|a| a.is_active()).collect();
+        v.sort_by(|a, b| a.rank().cmp(&b.rank()).then_with(|| a.since().unwrap_or(0.0).total_cmp(&b.since().unwrap_or(0.0))).then_with(|| a.id.cmp(&b.id)));
         v
     }
 
@@ -1122,6 +1158,9 @@ impl Model {
         }
         if let Some(r) = self.requests.get(path) {
             return serde_json::to_value(r).ok();
+        }
+        if let Some(a) = self.alerts.get(path) {
+            return serde_json::to_value(a).ok();
         }
         if let Some(a) = self.agents.get(path) {
             return serde_json::to_value(a).ok();
@@ -1411,5 +1450,74 @@ mod ask_tests {
         assert!(t.ends_with("answer:\np99 jumped at 14:10\nbecause of X\n"), "{t}");
         r.answer_truncated = Some(true);
         assert!(crate::text::run_text(&m, "portal", &r).contains("answer (truncated):\n"));
+    }
+}
+
+#[cfg(test)]
+mod alert_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn alert(rule: &str, state: &str, ended: Option<u64>) -> Alert {
+        Alert {
+            id: crate::signoz::alert_path(rule),
+            rule_id: rule.into(),
+            name: format!("rule {rule}"),
+            state: state.into(),
+            ended_at: ended.map(Number::from),
+            ..Alert::default()
+        }
+    }
+
+    #[test]
+    fn alerts_in_the_snapshot_and_back() {
+        let v = json!({"source": {"name": "signoz"}, "alerts": [{"id": "alert/1", "state": "firing", "severity": "critical"}, {"id": "alert/2", "state": "pending", "labels": {"service.name": 3}}, {"state": "firing"}]});
+        let m = Model::from_snapshot(&v);
+        assert_eq!(m.alerts.keys().collect::<Vec<_>>(), ["alert/1"]);
+        // A label that isn't a string, and a record without an id: dropped and counted.
+        assert_eq!(m.parse_failures, 2);
+        assert_eq!(m.to_snapshot()["alerts"][0]["id"], "alert/1");
+        assert_eq!(m.node_json("alert/1").unwrap()["severity"], "critical");
+    }
+
+    #[test]
+    fn a_rejoin_keeps_recovered_alerts_and_drops_active_ones_it_lacks() {
+        let mut old = Model::default();
+        old.upsert_alert(alert("1", "firing", None));
+        old.upsert_alert(alert("2", "inactive", Some(100)));
+        let mut new = Model::from_snapshot(&json!({"alerts": [{"id": "alert/3", "state": "firing"}]}));
+        new.carry_over(old);
+        assert_eq!(new.alerts.keys().collect::<Vec<_>>(), ["alert/2", "alert/3"]);
+        // The snapshot again lists only what is active.
+        assert_eq!(new.to_snapshot()["alerts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn recovered_alerts_are_bounded_and_active_ones_never_pruned() {
+        let mut m = Model::default();
+        m.upsert_alert(alert("live", "firing", None));
+        for i in 0..crate::signoz::RECOVERED_KEPT as u64 + 5 {
+            m.upsert_alert(alert(&format!("r{i}"), "inactive", Some(1000 + i)));
+        }
+        assert_eq!(m.alerts.len(), crate::signoz::RECOVERED_KEPT + 1);
+        assert!(m.alerts.contains_key("alert/live"));
+        // The oldest ended go first.
+        assert!(!m.alerts.contains_key("alert/r0") && !m.alerts.contains_key("alert/r4"));
+        assert!(m.alerts.contains_key("alert/r5"));
+    }
+
+    #[test]
+    fn active_alerts_are_firing_first_then_by_severity() {
+        let mut m = Model::default();
+        let mut a = alert("a", "pending", None);
+        a.severity = "critical".into();
+        let mut b = alert("b", "firing", None);
+        b.severity = "warning".into();
+        let mut c = alert("c", "firing", None);
+        c.severity = "critical".into();
+        for x in [a, b, c, alert("d", "inactive", Some(1))] {
+            m.upsert_alert(x);
+        }
+        assert_eq!(m.active_alerts().iter().map(|a| a.rule_id.as_str()).collect::<Vec<_>>(), ["c", "b", "a"]);
     }
 }

@@ -1,13 +1,15 @@
 //! `bg-fake-source`: a fake source (the agent console's Fleet Channel,
-//! agent-desk or deploy-control), for trying `bgr` and the app without the
-//! real service; a recorded session replayed; and the recorder. Built only
-//! with `battleground-source`'s `fake` feature (`nix run .#bg-fake-source`).
+//! agent-desk, deploy-control, or SigNoz as `bg-signoz` speaks for it), for
+//! trying `bgr` and the app without the real service; a recorded session
+//! replayed; and the recorder. Built only with `battleground-source`'s
+//! `fake` feature (`nix run .#bg-fake-source`).
 //!
 //! ```text
 //! bg-fake-source [--listen 127.0.0.1:4000] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play]
 //! bg-fake-source --stdio [--play]          (the command= transport)
 //! bg-fake-source --desk [--as-agent] [--play] [--listen …] [--token T] [--stdio]
 //! bg-fake-source --deploys [--play] [--listen …] [--token T]
+//! bg-fake-source --signoz [--play] [--listen …] [--stdio]
 //! bg-fake-source --replay FILE            (a recording, on stdio: the command= transport)
 //! bg-fake-source --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]… [--keep-text]
 //! ```
@@ -35,6 +37,11 @@
 //! must come as `Authorization: Bearer` (`token-header=true`); one in the URL
 //! is refused. `--play` moves the staging deployment a step every 10 s.
 //!
+//! `--signoz`: SigNoz alerts as `bg-signoz` sends them (topic `signoz`, at
+//! `/signoz/socket/websocket`): a critical rule firing for 20 minutes, a
+//! warning for 5, and a pending one. `--play` fires the pending one and
+//! recovers the warning, 15 s apart, and back, in a loop.
+//!
 //! `--desk`: agent-desk's decision queue instead (topic `queue`, at
 //! `/desk/socket/websocket`): four items, one urgent with a deadline, one
 //! sent back. The connection is the queue's owner (answers), or with
@@ -59,13 +66,14 @@ use std::time::Duration;
 use battleground_source::fake::{Control, FakeFleet, FakeState, demo_model, fleet_model, play_fleet, play_removed_run, play_run};
 use battleground_source::fakedeploys::{deploys_model, play_deploys};
 use battleground_source::fakedesk::{DeskActor, desk_items, play_desk};
+use battleground_source::fakesignoz::{play_signoz, signoz_alerts};
 use battleground_source::recording::{self, Known, Recording};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut listen, mut token, mut stdio, mut accept, mut read, mut play) = ("127.0.0.1:4000".to_string(), None, false, false, true, false);
     let (mut history, mut fleet, mut seed) = (true, false, 20261225u64);
-    let (mut desk, mut as_agent, mut deploys) = (false, false, false);
+    let (mut desk, mut as_agent, mut deploys, mut signoz) = (false, false, false, false);
     let (mut replay, mut record, mut source, mut secs, mut from, mut names, mut keep_text) = (None, None, None, 20u64, String::new(), Vec::new(), false);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -80,6 +88,7 @@ fn main() {
             "--desk" => desk = true,
             "--as-agent" => as_agent = true,
             "--deploys" => deploys = true,
+            "--signoz" => signoz = true,
             "--seed" => seed = args.next().and_then(|s| s.parse().ok()).expect("--seed N"),
             "--replay" => replay = Some(args.next().expect("--replay FILE")),
             "--record" => record = Some(args.next().expect("--record FILE")),
@@ -90,7 +99,7 @@ fn main() {
             "--keep-text" => keep_text = true,
             "-h" | "--help" => {
                 eprintln!(
-                    "bg-fake-source [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play] | --replay FILE | --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]... [--keep-text]"
+                    "bg-fake-source [--listen ADDR] [--token T] [--accept] [--no-read] [--no-history] [--fleet [--seed N]] [--play] | --stdio [--play] | --desk [--as-agent] [--play] | --deploys [--play] | --signoz [--play] | --replay FILE | --record FILE --source NAME [--for SECS] [--from TEXT] [--name WORD]... [--keep-text]"
                 );
                 return;
             }
@@ -108,7 +117,9 @@ fn main() {
         return record_file(&file, source.as_deref(), secs, &from, &names, text);
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let mut state = if deploys {
+    let mut state = if signoz {
+        FakeState::signoz(signoz_alerts(now))
+    } else if deploys {
         FakeState::deploys(deploys_model(now as f64))
     } else if desk {
         FakeState::desk(desk_items(), if as_agent { DeskActor::Agent } else { DeskActor::Person })
@@ -121,7 +132,9 @@ fn main() {
     state.set_control(if accept { Control::Accept } else { Control::Refuse });
     state.set_read(read);
     state.set_history(history);
-    if play && deploys {
+    if play && signoz {
+        play_signoz(state.clone(), Duration::from_secs(15));
+    } else if play && deploys {
         play_deploys(state.clone(), Duration::from_secs(10));
     } else if play && desk {
         play_desk(state.clone(), Duration::from_secs(20));

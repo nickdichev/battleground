@@ -1,5 +1,6 @@
 ---
 source: crates/cli/tests/golden.rs
+assertion_line: 338
 ---
 ## no config file yet
 
@@ -74,6 +75,9 @@ agent "claude"
 // deploy-control's deploys (topic "deploys"). No token: you, through
 // Tailscale Serve; an agent key goes in a header (token-in="header").
 // source "deploy" url="wss://<deploy-control host>/deploy/socket/websocket" topic="deploys"
+// SigNoz's alerts (topic "signoz"): bg-signoz polls SigNoz and speaks for it.
+// The key is read from the variable --key-env names (a viewer service account).
+// source "signoz" topic="signoz" command="bg-signoz --url https://<tenant>.us2.signoz.cloud --key-env SIGNOZ_API_KEY"
 
 // Colors. Built-in schemes: battleground-dark (the default), catppuccin-mocha,
 // catppuccin-latte, tokyo-night, gruvbox-dark. ⌘K → Color scheme… (or

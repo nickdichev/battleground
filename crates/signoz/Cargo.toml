@@ -1,0 +1,22 @@
+[package]
+name = "battleground-signoz"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "bg-signoz: polls SigNoz's alert rules and speaks Battleground's source protocol for them, on stdio"
+
+[[bin]]
+name = "bg-signoz"
+path = "src/main.rs"
+
+[dependencies]
+# The frames, the Alert record and its path: the same types the client reads.
+battleground-source.workspace = true
+serde_json.workspace = true
+# Blocking HTTPS (no async runtime), already in Cargo.lock. rustls with ring,
+# and certificates checked by the platform's verifier, as the source crate's
+# websockets are (RootCerts::PlatformVerifier).
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[lints]
+workspace = true

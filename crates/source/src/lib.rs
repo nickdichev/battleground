@@ -2,7 +2,8 @@
 //! console's Fleet feed (`portal:agent/o11y-triage`, `portal:run/<id>`) and
 //! agent-desk's decision queue (`desk:item/<id>`, topic `queue`) and
 //! deploy-control's deploys (`deploy:target/<name>`, `deploy:deployment/<id>`,
-//! …, topic `deploys`).
+//! …, topic `deploys`) and SigNoz's alerts through the `bg-signoz` adapter
+//! (`signoz:alert/<rule id>`, topic `signoz`).
 //! `docs/design/sources.md` is the design; this is the client.
 //!
 //! ```no_run
@@ -43,10 +44,13 @@ pub mod fake;
 pub mod fakedeploys;
 #[cfg(feature = "fake")]
 pub mod fakedesk;
+#[cfg(feature = "fake")]
+pub mod fakesignoz;
 pub mod frame;
 pub mod model;
 #[cfg(feature = "fake")]
 pub mod recording;
+pub mod signoz;
 pub mod text;
 pub mod token;
 pub mod viz;
@@ -64,6 +68,7 @@ pub use addr::{NodeAddr, Parsed};
 pub use client::Client;
 pub use deploys::{Deployment, Promotion, Request, Step, Target};
 pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Item, ItemAnswer, ItemLink, ItemMessage, ItemOption, Model, Run, Spawn, Trace};
+pub use signoz::Alert;
 pub use token::read_token_file;
 pub use wire::{Endpoint, Tls};
 
@@ -131,6 +136,8 @@ pub enum Update {
     Deploy(Box<DeployRecord>),
     /// A Deploys source's restore fence changed (`fence`).
     Fence(bool),
+    /// A SigNoz alert changed (`alert`), its recovery (`inactive`) included.
+    Alert(Box<Alert>),
     /// The source deleted a run (`run_removed`: a ledger row for a run that
     /// took no job): its path, `run/<id>`.
     RunRemoved(String),
@@ -250,7 +257,8 @@ pub trait Source: Send + Sync {
     fn name(&self) -> &str;
     /// Where it is, for status lines (never a token).
     fn describe(&self) -> String;
-    /// The channel topic: `fleet` (agents and runs) or `queue` (items).
+    /// The channel topic: `fleet` (agents and runs), `queue` (items),
+    /// `deploys` or `signoz` (alerts).
     fn topic(&self) -> &str {
         "fleet"
     }
@@ -373,6 +381,7 @@ impl StaticSource {
                 Update::Item(i) => m.upsert_item((**i).clone()),
                 Update::Deploy(r) => (**r).clone().apply(&mut m),
                 Update::Fence(f) => m.fenced = *f,
+                Update::Alert(a) => m.upsert_alert((**a).clone()),
                 Update::RunRemoved(path) => drop(m.remove_run(path)),
                 Update::Event { run, event } => {
                     m.add_event(run, event.clone());

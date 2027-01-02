@@ -1,5 +1,6 @@
 ---
 source: crates/cli/tests/golden.rs
+assertion_line: 530
 ---
 $ bgr wait --help
 exit: 0
@@ -9,13 +10,13 @@ Wait until a terminal is blocked or done, or a turn of it that ran while waiting
 Usage: bgr wait [OPTIONS] <TARGET>
 
 Arguments:
-  <TARGET>  Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>, <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>
+  <TARGET>  Terminal, or <source>:run/<id>, <source>:agent/<name>, <source>:item/<id>, <source>:deployment/<id>, <source>:request/<kind>/<id>, <source>:promotion/<id>, <source>:alert/<rule id> (until its state changes)
 
 Options:
       --host <HOST>        The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
       --until <UNTIL>      Terminal states to wait for instead, comma-separated: working, waiting, blocked, done, idle, unknown. Without it: blocked or done, or the end of a turn that was running when the wait began or began after, whatever it shows then (idle after an interrupt, waiting on its workers). Not for source nodes
       --timeout <TIMEOUT>  Give up after this many seconds (exit 1) [default: 600]
       --json               For a source node: print the record as JSON (a terminal's info is JSON anyway)
-      --ok                 For a deploy node: exit 1 unless it went through (a deployment succeeded, a request admitted or prepared, a promotion approved)
+      --ok                 For a deploy node: exit 1 unless it went through (a deployment succeeded, a request admitted or prepared, a promotion approved). For an alert: wait until it recovers, not just until it changes
   -h, --help               Print help
 stderr:

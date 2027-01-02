@@ -218,6 +218,14 @@ fn a_command_source() {
     let o = testkit::output(&mut isolated(c, &dir));
     let v = json_of(&o);
     assert_eq!(v["node"], "fake:agent/o11y-triage");
+
+    // A bare name is found beside bgr, with nothing on PATH (the app from
+    // Finder, and bg-signoz beside it).
+    std::fs::write(dir.join("config.kdl"), "source \"fake\" command=\"bg-fake-source --stdio\"\n").unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
+    c.args(["read", "fake:agent/o11y-triage", "--json"]);
+    let v = json_of(&testkit::output(isolated(c, &dir).env("PATH", "")));
+    assert_eq!(v["node"], "fake:agent/o11y-triage");
 }
 
 #[test]
@@ -522,4 +530,62 @@ fn a_desk_source_with_a_token_file() {
     let shown = ok(&e.bgr(&["source", "list"]));
     assert!(shown.contains("unreachable") && shown.contains(" (refused)") && !shown.contains("s3cret-desk"), "{shown}");
     assert!(!msg.contains("s3cret-desk"), "{msg}");
+}
+
+/// A fake `bg-signoz` (topic `signoz`) and a config naming it.
+fn signoz_env(tag: &str) -> Env {
+    let s = FakeState::signoz(battleground_source::fakesignoz::signoz_alerts(now_secs()));
+    let fake = FakeFleet::serve("127.0.0.1:0", s).unwrap();
+    let root = Root::new(&format!("src-{tag}"));
+    let dir = root.0.clone();
+    std::fs::write(dir.join("config.kdl"), format!("source \"signoz\" url=\"{}\" topic=\"signoz\"\n", fake.url())).unwrap();
+    Env { fake, dir, _root: root }
+}
+
+const CHECKOUT: &str = "signoz:alert/0199a1f2-checkout-p99";
+
+#[test]
+fn signoz_alerts_are_listed_and_read() {
+    let e = signoz_env("signoz-read");
+    let t = ok(&e.bgr(&["source", "list"]));
+    assert!(t.contains("connected") && t.contains("2 firing, 1 pending"), "{t}");
+    let v = json_of(&e.bgr(&["source", "list", "--json"]));
+    assert_eq!((v[0]["topic"].as_str(), v[0]["alerts"].as_u64(), v[0]["firing"].as_u64()), (Some("signoz"), Some(3), Some(2)));
+    let t = ok(&e.bgr(&["read", CHECKOUT]));
+    assert!(t.starts_with("signoz:alert/0199a1f2-checkout-p99 checkout p99 latency\nstate: firing · critical · for 20m"), "{t}");
+    let v = json_of(&e.bgr(&["read", CHECKOUT, "--json"]));
+    assert_eq!((v["node"].as_str(), v["labels"]["service.name"].as_str()), (Some(CHECKOUT), Some("cms-backend")));
+    let (code, msg) = err(&e.bgr(&["read", "signoz:alert/nope"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("no alert signoz:alert/nope is firing or pending") && msg.contains(CHECKOUT), "{msg}");
+}
+
+#[test]
+fn wait_on_an_alert_until_it_changes_or_recovers() {
+    let e = signoz_env("signoz-wait");
+    let alert = |rule: &str| e.fake.state.model().alerts[&format!("alert/{rule}")].clone();
+    // Without --ok: the first change (pending → firing) ends it.
+    let child = e.cmd(&["wait", "signoz:alert/0199a1f4-auth-errors", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    e.fake.state.push_alert(battleground_source::Alert { state: "firing".into(), ..alert("0199a1f4-auth-errors") });
+    let t = ok(&testkit::wait_output(child));
+    assert!(t.starts_with("signoz:alert/0199a1f4-auth-errors firing · critical"), "{t}");
+
+    // --ok: a change that isn't a recovery doesn't end it; the recovery does.
+    let child = e.cmd(&["wait", CHECKOUT, "--ok", "--json", "--timeout", "30"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let checkout = alert("0199a1f2-checkout-p99");
+    e.fake.state.push_alert(battleground_source::Alert { state: "recovering".into(), ..checkout.clone() });
+    std::thread::sleep(Duration::from_millis(500));
+    e.fake.state.push_alert(battleground_source::Alert { state: "inactive".into(), ended_at: Some(now_secs().into()), ..checkout });
+    let v = json_of(&testkit::wait_output(child));
+    assert_eq!((v["state"].as_str(), v["node"].as_str()), (Some("inactive"), Some(CHECKOUT)));
+
+    // Timeout: exit 1 with where it is now.
+    let (code, msg) = err(&e.bgr(&["wait", "signoz:alert/0199a1f3-email-ingest", "--ok", "--timeout", "1"]));
+    assert_eq!(code, 1);
+    assert!(msg.contains("timed out; signoz:alert/0199a1f3-email-ingest firing · warning"), "{msg}");
+    // Not listed: said at once.
+    let (_, msg) = err(&e.bgr(&["wait", "signoz:alert/nope", "--timeout", "5"]));
+    assert!(msg.contains("no alert signoz:alert/nope is firing or pending"), "{msg}");
 }

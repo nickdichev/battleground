@@ -8,19 +8,21 @@ such thing has an address, `<source>:<kind>/<id>`, and `bgr read`, `wait`,
 `send`, `action` and `open` work on it as they do on terminals. No source
 code runs inside Battleground; a source only sends data.
 
-Three sources exist, told apart by the channel topic they serve:
+Four sources exist, told apart by the channel topic they serve:
 
-| | Fleet (agent console) | Desk (agent-desk) | Deploys (deploy-control) |
-|---|---|---|---|
-| Config | `source "portal" url=…` | `… topic="queue"` | `… topic="deploys" token-in="header"` |
-| Topic | `fleet` (default) | `queue` | `deploys` |
-| Records | `Agent`, `Run`, `Event`, history rows | `Item` | `Target`, `Deployment`, `Promotion`, `Request`, `fenced` |
-| Token | `?token=` | none for a person (Tailscale Serve identifies them) | `Authorization: Bearer` only |
-| Design note | `docs/design/sources.md`, `fleet-viz.md` | `docs/design/desk.md` | `docs/design/deploys.md` |
-| Tried against the real service | yes (`docs/fleet-demo.md`); no recording | not yet (recording: plan 5.8 part 2) | not yet (recording: plan 5.8 part 2) |
+| | Fleet (agent console) | Desk (agent-desk) | Deploys (deploy-control) | SigNoz (through `bg-signoz`) |
+|---|---|---|---|---|
+| Config | `source "portal" url=…` | `… topic="queue"` | `… topic="deploys" token-in="header"` | `… topic="signoz" command="bg-signoz --url … --key-env …"` |
+| Topic | `fleet` (default) | `queue` | `deploys` | `signoz` |
+| Records | `Agent`, `Run`, `Event`, history rows | `Item` | `Target`, `Deployment`, `Promotion`, `Request`, `fenced` | `Alert` |
+| Token | `?token=` | none for a person (Tailscale Serve identifies them) | `Authorization: Bearer` only | none on the wire; the adapter reads SigNoz's key from `--key-env` |
+| Design note | `docs/design/sources.md`, `fleet-viz.md` | `docs/design/desk.md` | `docs/design/deploys.md` | `docs/design/signoz.md` |
+| Tried against the real service | yes (`docs/fleet-demo.md`); no recording | not yet (recording: plan 5.8 part 2) | not yet (recording: plan 5.8 part 2) | no: against a fake SigNoz only |
 
-The wire contracts themselves are written down in the services' own
-repositories. Here, the fake is the only local copy.
+The wire contracts of the first three are written down in the services' own
+repositories. Here, the fake is the only local copy. SigNoz can't speak the
+protocol, so `bg-signoz` (`crates/signoz`) speaks it for SigNoz. The adapter
+is the contract, and its reading of SigNoz's API is in `crates/signoz/src/rules.rs`.
 
 ## Files
 
@@ -32,15 +34,24 @@ repositories. Here, the fake is the only local copy.
 | `client.rs` | The engine: one thread per source; `engine()`, `session()`, `push()`, backoff |
 | `model.rs` | The typed records and the `Model` a client keeps |
 | `deploys.rs` | deploy-control's records |
+| `signoz.rs` | SigNoz's `Alert` record (topic `signoz`) |
 | `addr.rs` | Node addresses, and how `bgr` tells them from terminals |
 | `text.rs` | Plain-text views (`bgr read`'s fallback) and short status lines |
 | `viz.rs` | What the fleet visuals draw, computed from a `Model`. Pure functions |
-| `fake.rs`, `fakedesk.rs`, `fakedeploys.rs` | The fake server for all three topics, with demo data and players (`fake` feature) |
+| `fake.rs`, `fakedesk.rs`, `fakedeploys.rs`, `fakesignoz.rs` | The fake server for all four topics, with demo data and players (`fake` feature) |
 | `recording.rs` | Recorded sessions: the file format, the recorder, the scrubber, the replayer (`fake` feature; `docs/testing.md`, "Source recordings") |
 | `bin/fake_source.rs` | `bg-fake-source`: the fake on a port or on stdio, `--replay FILE`, `--record FILE` (`fake` feature) |
 
 Callers: `crates/cli/src/source.rs` for `bgr`; `src/canvas/fleet.rs`,
-`fleetviz.rs`, `desk.rs`, `deploys.rs`, `deploys_act.rs` in the app.
+`fleetviz.rs`, `desk.rs`, `deploys.rs`, `deploys_act.rs` in the app. The
+app doesn't draw alerts yet: a `signoz` source connects and is listed in
+Settings, and nothing more (`docs/design/signoz.md`, step 1b).
+
+**`crates/signoz`** is `bg-signoz`, the adapter: `rules.rs` reads SigNoz's
+rule list, `track.rs` turns polls into records to push, `api.rs` is the
+HTTP call (blocking `ureq`, the platform's certificate verifier),
+`adapter.rs` is the protocol on stdio. Its tests run the real binary
+through the real client against a fake SigNoz (`tests/adapter.rs`).
 
 ## Wire protocol
 
@@ -57,6 +68,7 @@ reply can be matched. A reply is event `phx_reply` with payload
 | Framing | One frame per text message | One frame per line on the child's stdin and stdout |
 | Heartbeat | Every 30 s; no reply for 60 s ends the connection | None |
 | End | Close frame | Child killed |
+| Program | — | A bare name is looked for beside the running program first (`bgr`, the app), then on PATH |
 
 **Token.** Appended as `&token=…`, or with `token-in="header"` sent as
 `Authorization: Bearer …`. Never both. `vsn=2.0.0` is always appended to the
@@ -92,12 +104,14 @@ websocket upgrade so a refused certificate gives a readable reason.
 | `Source::run` | `phx_join` on `run:<id>`, then `phx_leave` | `ok` `{"run", "events"}` |
 
 **What the server pushes:** `agent`, `run`, `event`, `run_removed`, `item`,
-`target`, `deployment`, `promotion`, `request`, `fence`. `phx_error` or
-`phx_close` on the topic ends the connection. Anything else is ignored.
+`target`, `deployment`, `promotion`, `request`, `fence`, `alert`. `phx_error` or
+`phx_close` on the topic ends the connection; a `reason` in its payload is
+kept in the down reason ("the source closed the channel (phx_error):
+<reason>"). Anything else is ignored.
 
 **Snapshot:** `{"source": {"name", "protocol"}, "agents": [], "runs": [],
 "items": [], "targets": [], "deployments": [], "promotions": [],
-"requests": [], "fenced": bool}`. Every list is optional.
+"requests": [], "fenced": bool, "alerts": []}`. Every list is optional.
 
 ## Nodes and actions
 
@@ -117,6 +131,7 @@ websocket upgrade so a refused certificate gives a readable reason.
 | Deploys | target | `request_staging`, `promotion_prepare`, `release_start` |
 | Deploys | promotion | `ship` |
 | Deploys | deployment | `cancel` |
+| SigNoz | alert | none (silencing stays in SigNoz) |
 
 An `enqueue_job` reply may carry a `job_id` (`ActionReply.job_id`). The job's
 run carries the same `job_id` (`Run.job_id`), while it is still running too,
@@ -215,7 +230,7 @@ How the two programs use it:
 Bounds, per source, in memory: 200 events per run; 256 runs with events and
 a trace; 7 days of history, and finished runs by the same cut (`Model::prune_history`:
 never a live run, one that ended inside the 7 days, an agent's newest finished run, or one whose trace a `run:<id>` join just kept, which `TRACED_RUNS` bounds); 100 decided items; 100 each of finished
-deployments, closed promotions and decided requests.
+deployments, closed promotions and decided requests; 100 recovered alerts.
 
 The run bound has two edges. It reads the source's own timestamps: a run whose
 `ended_at` lies in the future is kept until the local clock reaches it. And
@@ -277,8 +292,9 @@ received. It is served three ways:
    "Source recordings".
 
 Test hooks: `push_agent`, `push_run`, `push_event`, `remove_run`,
-`push_item`, `push_deploy`, `set_fence`, `drop_all` (hang up without a close
-frame), `set_control`, `set_read`, `set_history`.
+`push_item`, `push_deploy`, `set_fence`, `push_alert`, `close_channel`
+(`phx_error` with a reason), `drop_all` (hang up without a close frame),
+`set_control`, `set_read`, `set_history`.
 
 Asks: `set_control(Control::Ask)` makes `enqueue_job` accept with a job id
 (`jobs()` lists them; any other action is refused, as the helper does),
@@ -307,6 +323,10 @@ BG_CONFIG=/tmp/bg-fleet.kdl BG_PORTAL_TOKEN=tok bgr source list
 cargo run -p battleground-source --features fake --bin bg-fake-source -- --desk --play --listen 127.0.0.1:4711
 # Deploys
 cargo run -p battleground-source --features fake --bin bg-fake-source -- --deploys --play --token dca_test
+# SigNoz alerts as bg-signoz sends them (no SigNoz involved)
+cargo run -p battleground-source --features fake --bin bg-fake-source -- --signoz --play --listen 127.0.0.1:4712
+printf 'source "signoz" url="ws://127.0.0.1:4712/signoz/socket/websocket" topic="signoz"\n' > /tmp/bg-signoz.kdl
+BG_CONFIG=/tmp/bg-signoz.kdl bgr source list
 ```
 
 `bg-fake-source` is the flake's `bg-fake-source` package, apart from `bgr`

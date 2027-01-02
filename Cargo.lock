@@ -637,6 +637,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "battleground-signoz"
+version = "0.0.1"
+dependencies = [
+ "battleground-source",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "battleground-source"
 version = "0.0.1"
 dependencies = [
@@ -6556,6 +6565,7 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "ureq-proto",
  "utf8-zero",
  "webpki-roots",

@@ -6,6 +6,7 @@ use serde_json::{Number, Value};
 
 use crate::deploys::{Deployment, Promotion, Request, Target, short};
 use crate::model::{Agent, Event, Item, Model, Run};
+use crate::signoz::Alert;
 
 /// `2026-12-24 07:00:03Z` from unix seconds.
 pub fn time(secs: f64) -> String {
@@ -272,6 +273,44 @@ pub fn item_text(source: &str, i: &Item, now: f64) -> String {
     s
 }
 
+/// `firing · critical · for 12m`, `inactive · ended 3m ago`. The times are
+/// when the adapter saw it start and stop being listed.
+pub fn alert_status(a: &Alert, now: f64) -> String {
+    let mut parts = vec![if a.state.is_empty() { "unknown".to_string() } else { a.state.clone() }];
+    if !a.severity.is_empty() {
+        parts.push(a.severity.clone());
+    }
+    match (a.is_active(), a.since(), a.ended()) {
+        (true, Some(t), _) => parts.push(format!("for {}", duration(now - t))),
+        (false, _, Some(e)) => parts.push(format!("ended {} ago", duration(now - e))),
+        _ => {}
+    }
+    parts.join(" · ")
+}
+
+/// Every field of an alert, as lines (the adapter has no `read` of its own).
+/// The name, labels and description are whoever wrote the rule's.
+pub fn alert_text(source: &str, a: &Alert, now: f64) -> String {
+    let mut s = format!("{source}:{} {}\n", a.id, a.name);
+    s.push_str(&format!("state: {}\n", alert_status(a, now)));
+    if let Some(t) = a.since() {
+        s.push_str(&format!("seen since: {}\n", time(t)));
+    }
+    if let Some(t) = a.ended() {
+        s.push_str(&format!("ended: {}\n", time(t)));
+    }
+    if !a.description.is_empty() {
+        s.push_str(&format!("\n{}\n\n", a.description.trim_end()));
+    }
+    for (k, v) in &a.labels {
+        s.push_str(&format!("label {k}: {v}\n"));
+    }
+    if !a.url.is_empty() {
+        s.push_str(&format!("open: {}\n", a.url));
+    }
+    s
+}
+
 /// A target's one line: what was observed and how old that is, who owns it.
 pub fn target_status(t: &Target, now: f64) -> String {
     let mut parts = Vec::new();
@@ -416,6 +455,9 @@ pub fn node_text(m: &Model, source: &str, path: &str) -> Option<String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         return Some(item_text(source, i, now));
     }
+    if let Some(a) = m.alerts.get(path) {
+        return Some(alert_text(source, a, now));
+    }
     if let Some(a) = m.agent(path).filter(|_| path.starts_with("agent/")) {
         return Some(agent_text(m, source, a));
     }
@@ -449,5 +491,20 @@ mod tests {
         assert_eq!(time(1_766_534_400.0), "2025-12-24 00:00:00Z");
         assert_eq!(time(951_782_400.0 + 3_723.0), "2000-02-29 01:02:03Z");
         assert_eq!((duration(42.0), duration(185.0), duration(3720.0)), ("42s".into(), "3m05s".into(), "1h02m".into()));
+    }
+
+    #[test]
+    fn an_alerts_status_and_text() {
+        let mut a = Alert { id: "alert/7".into(), name: "checkout p99".into(), state: "firing".into(), severity: "critical".into(), since: Some(1000.into()), ..Alert::default() };
+        assert_eq!(alert_status(&a, 1720.0), "firing · critical · for 12m00s");
+        a.labels.insert("service.name".into(), "checkout".into());
+        a.url = "https://x.us2.signoz.cloud/alerts/overview?ruleId=7".into();
+        let t = alert_text("signoz", &a, 1720.0);
+        assert!(t.starts_with("signoz:alert/7 checkout p99\nstate: firing · critical · for 12m00s\nseen since: 1970-01-01 00:16:40Z\n"), "{t}");
+        assert!(t.contains("label service.name: checkout\nopen: https://x.us2.signoz.cloud/alerts/overview?ruleId=7\n"), "{t}");
+        a.state = "inactive".into();
+        a.ended_at = Some(1600.into());
+        assert_eq!(alert_status(&a, 1720.0), "inactive · critical · ended 2m00s ago");
+        assert_eq!(alert_status(&Alert::default(), 0.0), "unknown");
     }
 }

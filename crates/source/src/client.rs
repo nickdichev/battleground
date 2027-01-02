@@ -521,7 +521,12 @@ fn session(shared: &Shared, rx: &mpsc::Receiver<Cmd>, next_ref: &mut u64, wire: 
                     if pending.values().any(|w| matches!(w, Want::History)) {
                         shared.history_closes.fetch_add(1, Ordering::SeqCst);
                     }
-                    break 'conn Some(format!("the source closed the channel ({})", f.event));
+                    // A reason, if it sent one (bg-signoz does: "SigNoz refused the key …").
+                    let why = f.payload.get("reason").and_then(Value::as_str).filter(|r| !r.trim().is_empty());
+                    break 'conn Some(match why {
+                        Some(r) => format!("the source closed the channel ({}): {r}", f.event),
+                        None => format!("the source closed the channel ({})", f.event),
+                    });
                 }
                 if f.topic == topic || f.topic.starts_with("run:") || f.topic.starts_with("agent:") {
                     push(shared, &f);
@@ -617,6 +622,13 @@ fn push(shared: &Shared, f: &Frame) {
                 shared.tell(Update::Fence(fenced));
             }
         }
+        "alert" => match serde_json::from_value::<crate::Alert>(p.get("alert").cloned().unwrap_or_default()) {
+            Ok(a) => {
+                shared.edit(|m| m.upsert_alert(a.clone()));
+                shared.tell(Update::Alert(Box::new(a)));
+            }
+            Err(e) => shared.edit(|m| m.note_parse_failure("alert", &e)),
+        },
         "item" => match serde_json::from_value::<Item>(p.get("item").cloned().unwrap_or_default()) {
             Ok(i) => {
                 shared.edit(|m| m.upsert_item(i.clone()));
