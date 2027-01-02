@@ -20,11 +20,21 @@
 //! isolated herdr-core started through the test kit, or against the fake
 //! source of `source.rs`; never the user's core.
 //!
-//! **Redactions** are made in one place ([`Env::clean`]) and are narrow: the
-//! temp directory, this build's `bgr` path, the numbers of the keys
-//! `since_ms`, `sent_ms` and `created_ms`, and the ids the test names with
-//! [`Env::redact`] (random region ids, a fake's URL). Terminal ids are not
-//! redacted: a fresh core numbers them `t1`, `t2`, ...
+//! **What the normalizer changes**, in one place ([`Env::clean`] and
+//! [`canonical_json`]), and nothing else:
+//!
+//! - the temp directory (`<DIR>`), this build's `bgr` path (`<BGR>`), and the
+//!   version's number in `bgr <version>`;
+//! - the number after `"since_ms": `, `"sent_ms": `, `"created_ms": ` and
+//!   `"placed": ` (`<ms>`; zero stays), an age before ` ago` (`<age>`), an
+//!   action's attempt id (`bgr-` and 16 hex digits: `<attempt>`) and the id
+//!   made from it, and the ids a test names with [`Env::redact`] (region,
+//!   job and core ids, a fake's URL);
+//! - the keys of a JSON stdout are sorted, and its whitespace is written
+//!   again (one line, or a two-space indent): see [`canonical_json`]. Arrays
+//!   keep their order.
+//!
+//! Terminal ids are not redacted: a fresh core numbers them `t1`, `t2`, ...
 //!
 //! To accept a changed golden: `INSTA_UPDATE=always cargo test -p
 //! battleground-cli --test golden`, then read the `.snap` diff.
@@ -73,6 +83,8 @@ impl Pending {
 struct Env {
     // The core stops first, then the directory goes.
     core: Option<testkit::Core>,
+    // A second core (machine `b`), stopped after the first and before the directory goes.
+    other: Option<testkit::Core>,
     root: Root,
     hc_dir: Option<PathBuf>,
     log: RefCell<String>,
@@ -83,19 +95,79 @@ impl Env {
     /// No herdr-core: `hc` can't be started (`BG_HC`), so only what needs none works.
     fn bare(tag: &str) -> Env {
         let root = Root::new(&format!("gold-{tag}"));
-        Env { core: None, root, hc_dir: None, log: RefCell::default(), subs: RefCell::default() }
+        Env { core: None, other: None, root, hc_dir: None, log: RefCell::default(), subs: RefCell::default() }
     }
 
     /// An isolated core (started by the first `bgr` that needs it), whose
     /// default agent is `cat`.
     fn core(tag: &str, hc_dir: PathBuf) -> Env {
         let root = Root::new(&format!("gold-{tag}"));
+        std::fs::create_dir_all(root.0.join("bin")).unwrap();
+        testkit::link_tools(&root.0.join("bin"));
         let core = testkit::Core::new(&root, &hc_dir.join("hc"), tag);
         let id = core.id.clone();
-        let e = Env { core: Some(core), root, hc_dir: Some(hc_dir), log: RefCell::default(), subs: RefCell::default() };
+        let e = Env { core: Some(core), other: None, root, hc_dir: Some(hc_dir), log: RefCell::default(), subs: RefCell::default() };
         e.redact(&id, "<core-id>");
         e.config("agent \"cat\"\n");
         e
+    }
+
+    /// Two cores: this one, and a second joined to it as machine `b` over a
+    /// line the test can cut and freeze (`other`). The line passes what `b`
+    /// says through a filter that drops it once the file `drop-replies`
+    /// exists in [`Self::dir`]: `b` still gets and does what is sent, and
+    /// its replies never come back (a write that may have happened).
+    fn pair(tag: &str, hc_dir: PathBuf) -> Env {
+        let root = Root::new(&format!("gold-{tag}"));
+        std::fs::create_dir_all(root.0.join("bin")).unwrap();
+        testkit::link_tools(&root.0.join("bin"));
+        let hc = hc_dir.join("hc");
+        let b = testkit::Core::new(&root, &hc, "b");
+        let a = testkit::Core::new(&root, &hc, "a");
+        let filter = format!(
+            "'{}' -e '$|=1; while (sysread(STDIN, $x, 65536)) {{ syswrite(STDOUT, $x) unless -e q({}); }}'",
+            testkit::tool("perl").display(),
+            root.0.join("drop-replies").display()
+        );
+        let via = b.via_filtered(&root, Some(&filter));
+        let ids = (a.id.clone(), b.id.clone());
+        let e = Env { core: Some(a), other: Some(b), root, hc_dir: Some(hc_dir), log: RefCell::default(), subs: RefCell::default() };
+        e.redact(&ids.0, "<core-a>");
+        e.redact(&ids.1, "<core-b>");
+        e.config("agent \"cat\"\n");
+        let o = e.hc(&["machine", "add", "--via", via.to_str().unwrap(), "--name", "b"]);
+        assert!(o.status.success(), "machine add: {}", String::from_utf8_lossy(&o.stderr));
+        until(Duration::from_secs(20), "b to be connected", || e.machine_state("b") == "connected");
+        e
+    }
+
+    /// The second core of a [`Self::pair`].
+    fn b(&self) -> &testkit::Core {
+        self.other.as_ref().expect("a pair")
+    }
+
+    /// `hc args...` against this env's core, isolated as `bgr` is.
+    fn hc(&self, args: &[&str]) -> std::process::Output {
+        let mut c = Command::new(self.hc_dir.as_ref().expect("a core").join("hc"));
+        self.isolate(&mut c);
+        testkit::output(c.args(args).stdin(Stdio::null()))
+    }
+
+    /// What `hc machine ls` says of machine `m`'s line.
+    fn machine_state(&self, m: &str) -> String {
+        let v: Value = serde_json::from_slice(&self.hc(&["machine", "ls", "--json"]).stdout).unwrap_or_default();
+        v["machines"].as_array().into_iter().flatten().find(|x| x["name"] == m).and_then(|x| x["state"].as_str()).unwrap_or("").to_string()
+    }
+
+    /// The isolation of this env's core, and its `PATH`: this root's `bin`
+    /// (links to the tools the tests name, and the stand-ins), this build's
+    /// `bgr`, hc.
+    fn isolate(&self, c: &mut Command) {
+        let (Some(core), Some(hc)) = (&self.core, &self.hc_dir) else { panic!("no core") };
+        core.isolate(c);
+        let bgr = Path::new(env!("CARGO_BIN_EXE_bgr")).parent().unwrap().to_path_buf();
+        c.env("PATH", std::env::join_paths([self.dir().join("bin"), bgr, hc.clone()]).unwrap());
+        c.env("SHELL", "/bin/sh");
     }
 
     fn dir(&self) -> &Path {
@@ -118,17 +190,11 @@ impl Env {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_bgr"));
         c.args(args).current_dir(self.dir());
-        match (&self.core, &self.hc_dir) {
-            (Some(core), Some(hc)) => {
-                core.isolate(&mut c);
-                let bgr = Path::new(env!("CARGO_BIN_EXE_bgr")).parent().unwrap().to_path_buf();
-                c.env("PATH", std::env::join_paths([bgr, hc.clone(), "/bin".into(), "/usr/bin".into()]).unwrap());
-                c.env("SHELL", "/bin/sh");
-            }
-            _ => {
-                testkit::isolate(&mut c, self.dir(), "bggold");
-                c.env("BG_HC", "/nonexistent/hc");
-            }
+        if self.core.is_some() {
+            self.isolate(&mut c);
+        } else {
+            testkit::isolate(&mut c, self.dir(), "bggold");
+            c.env("BG_HC", "/nonexistent/hc");
         }
         c.env("BG_CONFIG", self.dir().join("config.kdl"));
         c
@@ -240,6 +306,7 @@ impl Env {
             s = s.replace(d.to_str().unwrap(), "<DIR>");
         }
         s = s.replace(env!("CARGO_BIN_EXE_bgr"), "<BGR>");
+        s = s.replace(concat!("bgr ", env!("CARGO_PKG_VERSION")), "bgr <version>");
         for (what, as_) in self.subs.borrow().iter() {
             s = s.replace(what.as_str(), as_);
         }
@@ -291,12 +358,20 @@ fn number_after(s: &str, key: &str, as_: &str) -> String {
     out
 }
 
-/// `text` with its keys in order, when it is one JSON document. `bgr`'s key order
-/// follows the build: `gpui` turns on `serde_json/preserve_order`, so a `bgr`
-/// built together with the app (`cargo test --workspace`) prints its keys in the
-/// order the code made them, and one built alone (`-p`, Nix) prints them sorted
-/// (scan, bug 24). An agent parses JSON, so the goldens keep the sorted order,
-/// and the layout (one line or indented) as `bgr` printed it.
+/// `text` with the keys of its JSON objects in order, when it is one JSON
+/// document. `bgr`'s key order follows the build: `gpui` turns on
+/// `serde_json/preserve_order`, so a `bgr` built together with the app
+/// (`cargo test --workspace`) prints its keys in the order the code made them,
+/// and one built alone (`-p battleground-cli`, `nix build .#bgr`) prints them
+/// sorted (scan, bug 24). An agent parses JSON, so the goldens keep the sorted
+/// order in both.
+///
+/// This re-serializes, so it also hides what only the text shows: the
+/// whitespace inside the JSON (it is written again as one line, or with a
+/// two-space indent, as `text` was laid out). Where the keys are sorted by
+/// `bgr` itself (no `preserve_order`), nothing is hidden and that is asserted:
+/// the result must equal `bgr`'s text. Where they are not, a change of indent
+/// width or of spacing is not seen by these goldens.
 fn canonical_json(text: &str) -> String {
     fn sorted(v: Value) -> Value {
         match v {
@@ -313,10 +388,20 @@ fn canonical_json(text: &str) -> String {
     let Ok(v @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str::<Value>(trimmed) else { return text.to_string() };
     let v = sorted(v);
     let mut out = if trimmed.contains('\n') { serde_json::to_string_pretty(&v) } else { serde_json::to_string(&v) }.unwrap();
+    if !keeps_code_order() {
+        assert_eq!(out, trimmed, "bgr's JSON is not what serde_json writes: the normalizer would hide the difference");
+    }
     if text.ends_with('\n') {
         out.push('\n');
     }
     out
+}
+
+/// Whether this build's `serde_json` keeps an object's keys in the order they were
+/// made (`preserve_order`): the same build as `bgr`'s, when both are built by one
+/// `cargo` command, as features are shared.
+fn keeps_code_order() -> bool {
+    serde_json::from_str::<Value>(r#"{"b":1,"a":2}"#).is_ok_and(|v| v.as_object().and_then(|m| m.keys().next().map(|k| k == "b")).unwrap_or(false))
 }
 
 /// `s` with each age before " ago" (`8986h56m`, `3m`, `40s`) replaced by `<age>`:
@@ -435,9 +520,10 @@ fn every_command_has_its_help_as_a_golden() {
     }
 }
 
-/// A command with no committed `--help` golden fails here even when the
-/// snapshot was written by `INSTA_UPDATE=always` and never read; so does a
-/// golden of a command that is gone.
+/// A command with no `--help` golden file fails here, and so does a golden file
+/// of a command that is gone. (It checks that the file exists, not that it is
+/// committed or was read: an `INSTA_UPDATE=always` run writes the file and makes
+/// this pass; the pull request diff is where a new golden is read.)
 #[test]
 fn no_command_lacks_a_help_golden_and_none_is_left_over() {
     let e = Env::bare("helpfiles");
@@ -455,8 +541,8 @@ fn no_command_lacks_a_help_golden_and_none_is_left_over() {
 fn the_guide_whole_and_the_version() {
     let e = Env::bare("guide");
     e.run(&["guide"]);
-    e.note("the version is redacted: it changes with every release");
-    let o = e.quiet(&["--version"]);
+    e.note("the version's number is redacted: it changes with every release");
+    let o = e.run(&["--version"]);
     assert!(o.stdout.starts_with("bgr "), "{}", o.stdout);
     e.snap("guide");
 }
@@ -641,7 +727,7 @@ fn terminals_from_spawn_to_kill() {
     e.run_as("t7", &["whoami"]);
     e.note("a prompt typed in once the program is ready");
     e.run(&["spawn", "--name", "typed", "--prompt", "hello typed", "--type", "--", "cat"]);
-    e.until_screen("typed", "hello typed");
+    e.until_screen("typed", "hello typed\nhello typed");
     e.run(&["read", "typed"]);
     e.note("a machine that is not there");
     e.run(&["--host", "box", "list"]);
@@ -702,10 +788,12 @@ fn mail() {
     std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     e.spawn(&["--name", "ag", "--", claude.to_str().unwrap()]);
     e.run(&["mail", "send", "ag", "rebase\u{1b}[2J on main", "--via", "inject"]);
-    e.until_screen("ag", "[mail from user] rebase[2J on main");
+    let injected = "[mail from user] rebase[2J on main";
+    e.until_screen("ag", &format!("{injected}\n{injected}"));
     e.run(&["read", "ag"]);
     e.run(&["mail", "send", "ag", "look at t3"]);
-    e.until_screen("ag", "[Battleground] New mail from user");
+    let nudge = "[Battleground] New mail from user. Run `bgr mail read` and act on it.";
+    e.until_screen("ag", &format!("{nudge}\n{nudge}"));
     e.run(&["read", "ag"]);
     e.run(&["mail", "read", "--on", "ag"]);
     e.note("the hooks of an agent hand mail over: at a prompt, and when its turn ends");
@@ -780,6 +868,19 @@ fn regions_and_cards() {
     e.run(&["card", "rm", "2"]);
     e.run(&["card", "archive", "99"]);
     e.run(&["card", "list", "--all"]);
+    e.note("a project (a region of kind project): a region made into it, a terminal in that region");
+    let o = e.run(&["region", "create", "alpha", "--meta", "kind=project"]);
+    e.redact(o.json()["id"].as_str().unwrap(), "<project-alpha>");
+    let o = e.run(&["region", "create", "inside", "--project", "alpha"]);
+    e.redact(o.json()["id"].as_str().unwrap(), "<region-inside>");
+    let o = e.run(&["region", "create", "outside", "--project", "inbox"]);
+    e.redact(o.json()["id"].as_str().unwrap(), "<region-outside>");
+    e.spawn(&["--region", "inside", "--name", "in-project", "--", "cat"]);
+    e.run(&["region", "list"]);
+    e.run_as("t3", &["whoami"]);
+    let o = e.run_as("t3", &["region", "create", "from-inside"]);
+    e.redact(o.json()["id"].as_str().unwrap(), "<region-from-inside>");
+    e.run(&["region", "list"]);
     e.snap("regions_and_cards");
 }
 
@@ -896,9 +997,14 @@ fn the_portal_source_with_a_core() {
     e.run(&["open", "t7"]);
     e.run(&["open", "portal:nothing/x"]);
     e.run(&["--host", "box", "open", "portal:agent/o11y-triage"]);
+    // The spec names the agent's interactive launcher; here, a stand-in on `bin` (on `bgr`'s and the terminal's PATH).
+    e.root.script("bin/agent-portal-review-database-interactive", "echo \"stepped in $*\"; exec cat");
     e.note("step_in --open: the spec's host is not one of the core's machines");
     e.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open"]);
-    e.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open", "--allow-local"]);
+    let o = e.run(&["action", "portal:run/b2c3d4e5f6071829", "step_in", "--open", "--allow-local"]);
+    let id = o.json()["id"].as_str().expect("a terminal id").to_string();
+    e.until_screen(&id, "stepped in --resume 5e55b2c3d4e5f6071829");
+    e.run(&["read", &id]);
     e.run(&["list", "--all", "-H"]);
     e.snap("source_portal_with_a_core");
 }
@@ -970,6 +1076,16 @@ fn the_desk_source() {
     e.note("wait on an item that is decided");
     e.run(&["wait", &format!("desk:{open}"), "--timeout", "1"]);
     e.run(&["wait", &format!("desk:{open}"), "--timeout", "1", "--json"]);
+    e.note("wait on an item that is decided while it waits");
+    let other = items.iter().find(|i| i.state == "open" && &i.id != open).expect("a second open item").clone();
+    let before = s.fake.state.joins();
+    let p = e.start(&["wait", &format!("desk:{}", other.id), "--timeout", "30"]);
+    until_joined(&s.fake.state, before);
+    let mut decided = other;
+    decided.state = "answered".into();
+    decided.answer = Some(battleground_source::ItemAnswer { form: "accept_recommendation".into(), by: Some("nick".into()), ..Default::default() });
+    s.fake.state.push_item(decided);
+    p.finish(e);
     e.snap("source_desk");
 }
 
@@ -1047,4 +1163,154 @@ fn fixed_desk() -> Vec<battleground_source::Item> {
         }
     }
     items
+}
+
+// ---------------------------------------------------------------------------
+// A second machine, and a line that goes while a write is out (exit 75)
+
+#[test]
+fn a_lost_line_is_exit_75_and_a_silent_machine_is_said_so() {
+    let hc = need_hc_dir!();
+    let e = Env::pair("host", hc);
+    let b = e.b();
+    e.note("a terminal on machine b");
+    let o = e.run(&["--host", "b", "spawn", "--name", "rb", "--", "cat"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let rb = o.json()["id"].as_str().unwrap().to_string();
+    let local = rb.rsplit('/').next().unwrap().to_string();
+    e.run(&["--host", "b", "list", "-H"]);
+    e.run(&["--host", "b", "read", "rb"]);
+
+    e.note("the line goes while a kill is out: it may have happened (exit 75)");
+    // `bgr` pauses before the write (`BGR_TEST_HOLD`); b's replies are dropped from then on,
+    // so that b does what it is sent and nothing comes back; the line goes once b has done it.
+    let hold = e.dir().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let p = e.launch(&["--host", "b", "kill", &rb], None, None, &[("BGR_TEST_HOLD", hold.to_str().unwrap())]);
+    until(Duration::from_secs(20), "the kill to be about to go", || hold.with_extension("at").exists());
+    let drop_replies = e.dir().join("drop-replies");
+    std::fs::write(&drop_replies, "").unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    until(Duration::from_secs(20), "b to have ended rb", || {
+        let got: Value = serde_json::from_slice(&b.hc(&["get", &local, "--json"]).stdout).unwrap_or_default();
+        got["state"].as_str() != Some("live")
+    });
+    b.drop_links();
+    std::fs::remove_file(&drop_replies).unwrap();
+    let o = p.finish(&e);
+    assert_eq!(o.code, 75, "{}", o.stderr);
+    until(Duration::from_secs(20), "b to be connected again", || e.machine_state("b") == "connected");
+    e.run(&["--host", "b", "list", "--all", "-H"]);
+
+    e.note("b's line is frozen (hc still calls it connected): one line, not an empty listing");
+    let again = e.run(&["--host", "b", "spawn", "--name", "rc", "--", "cat"]);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    b.freeze();
+    e.run(&["--host", "b", "list"]);
+    e.run(&["--host", "b", "read", "rc"]);
+    e.run(&["--host", "b", "mail", "send", "rc", "hi"]);
+    b.thaw();
+
+    e.note("hc is not installed on b any more, and its line is cut");
+    std::fs::write(b.dir.join("nohc"), "").unwrap();
+    b.drop_links();
+    until(Duration::from_secs(30), "b to be unreachable", || e.machine_state("b") == "unreachable");
+    e.run(&["--host", "b", "list"]);
+    e.snap("host_b");
+}
+
+// ---------------------------------------------------------------------------
+// A source action whose reply does not come (exit 75)
+
+/// A `command=` source: the fake, behind a filter that reads what `bgr` sends
+/// and, at the first action, `hang_up` or stays silent.
+fn filtered_fake(env: &Env, fake: &Path, at_action: &str) {
+    let perl = testkit::tool("perl");
+    let script = env
+        .root
+        .script("source-line", &format!("'{}' -e '$|=1; while (<STDIN>) {{ if (/,\"action\",/) {{ {at_action} }} print }}' | '{}' --stdio\n", perl.display(), fake.display()));
+    env.config(&format!("source \"fake\" command=\"{}\"\n", script.display()));
+}
+
+fn the_fake_fleet_binary() -> Option<PathBuf> {
+    let fake = PathBuf::from(env!("CARGO_BIN_EXE_bgr")).with_file_name("bg-fake-fleet");
+    if fake.is_file() {
+        return Some(fake);
+    }
+    testkit::skip(&format!("{} isn't built", fake.display()));
+    None
+}
+
+#[test]
+fn a_source_action_whose_line_goes_or_reply_does_not_come_is_exit_75() {
+    let Some(fake) = the_fake_fleet_binary() else { return };
+    let e = Env::bare("src75");
+    e.note("the line goes before the reply");
+    filtered_fake(&e, &fake, "last;");
+    e.run(&["action", "fake:agent/o11y-triage", "run_now"]);
+    e.note("no reply comes (bgr waits 10 s)");
+    filtered_fake(&e, &fake, "1 while <STDIN>; last;");
+    e.run(&["action", "fake:agent/o11y-triage", "run_now"]);
+    e.snap("source_75");
+}
+
+// ---------------------------------------------------------------------------
+// A source that is down, or refuses its token
+
+#[test]
+fn a_source_that_is_down_or_refuses_its_token() {
+    let fake = FakeFleet::serve("127.0.0.1:0", FakeState::new(fixed_demo()).with_token("secret")).unwrap();
+    // A port nobody listens on.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let down = format!("ws://127.0.0.1:{port}/fleet/socket/websocket");
+    let e = Env::bare("srcdown");
+    e.config(&format!("source \"down\" url=\"{down}\"\nsource \"locked\" url=\"{}\" token-env=\"BG_GOLD_TOKEN\"\n", fake.url()));
+    e.redact(&down, "<DOWN-URL>");
+    e.redact(&format!("127.0.0.1:{port}"), "<DOWN-ADDR>");
+    e.redact(&fake.url(), "<URL>");
+    e.note("source list: one source is not listening, one refuses a wrong token");
+    e.run_env(&[("BG_GOLD_TOKEN", "wrong")], &["source", "list"]);
+    e.run_env(&[("BG_GOLD_TOKEN", "wrong")], &["source", "list", "--json"]);
+    e.note("what reading, waiting and acting say");
+    e.run_env(&[("BG_GOLD_TOKEN", "wrong")], &["read", "down:agent/x"]);
+    e.run_env(&[("BG_GOLD_TOKEN", "wrong")], &["read", "locked:agent/morning-report"]);
+    e.run_env(&[("BG_GOLD_TOKEN", "wrong")], &["wait", "locked:run/b2c3d4e5f6071829", "--timeout", "1"]);
+    e.run_env(&[("BG_GOLD_TOKEN", "wrong")], &["action", "locked:agent/o11y-triage", "run_now"]);
+    e.note("the right token");
+    e.run_env(&[("BG_GOLD_TOKEN", "secret")], &["read", "locked:agent/morning-report", "--json"]);
+    e.snap("source_down");
+}
+
+// ---------------------------------------------------------------------------
+// The fixed nudge to a Claude in a shell
+
+#[test]
+fn a_claude_in_a_shell_gets_the_fixed_nudge_only_while_hc_says_it_is_idle() {
+    let hc = need_hc_dir!();
+    let e = Env::core("nudge", hc);
+    // A `claude` that is `cat` (it reads the tty), named so for `bgr`'s rules.
+    let claude = e.dir().join("bin/claude");
+    std::os::unix::fs::symlink(testkit::system_tool("cat"), &claude).unwrap();
+    let sh = e.spawn(&["--name", "sh", "--", "/bin/sh", "-i"]);
+    let from = e.spawn(&["--name", "sender", "--", "cat"]);
+    until(Duration::from_secs(20), "the shell's prompt", || !e.quiet(&["read", &sh]).stdout.trim().is_empty());
+    let foreground = || -> (Option<String>, Option<String>) {
+        let got: Value = serde_json::from_slice(&e.hc(&["get", &sh, "--json"]).stdout).unwrap_or_default();
+        (got["foreground"]["argv"][0].as_str().map(String::from), got["status"]["app"].as_str().map(String::from))
+    };
+    e.note("at the shell's prompt: nothing is typed, and the sender is told");
+    e.run_as(&from, &["mail", "send", "sh", "first"]);
+    e.note("a claude-code that hc says is idle: the fixed line, without the sender's name");
+    e.quiet(&["type", &sh, &format!("printf '\\033]7501;state=idle:app=claude-code\\007'; {}", claude.display()), "--enter"]);
+    until(Duration::from_secs(20), "an idle claude-code", || {
+        let (argv0, app) = foreground();
+        argv0.as_deref() == claude.to_str() && app.as_deref() == Some("claude-code")
+    });
+    e.run_as(&from, &["mail", "send", "sh", "second"]);
+    let line = ": '[Battleground] New mail from someone. Run bgr mail read and act on it.'";
+    until(Duration::from_secs(20), "the nudge on the screen, echoed and read back", || e.quiet(&["read", &sh]).stdout.matches(line).count() >= 2);
+    e.note("never typed in whole (--via inject is not done for a shell's claude)");
+    e.run_as(&from, &["mail", "send", "sh", "third", "--via", "inject"]);
+    e.run(&["mail", "read", "--on", "sh"]);
+    e.snap("nudge_in_a_shell");
 }

@@ -57,7 +57,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
-| `crates/cli/tests/golden.rs` (item 5.2) | 15 | 50 s | hc for 4; the fake source for 5 (one of them with hc); `--help`, usage, config and hook need nothing |
+| `crates/cli/tests/golden.rs` (item 5.2) | 19 | 75 s | hc for 8 (two cores, and `perl`, for one); the fake source for 6 (one of them with hc); `bg-fake-fleet` for 1; `--help`, usage, config and hook need nothing |
 | `crates/config` unit | 17 | 0.1 s | |
 | `crates/harness` unit | 22 | 0.0 s | |
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
@@ -722,28 +722,66 @@ calls together with `insta` in `crates/cli/tests/snapshots/golden__NAME.snap`:
   is gone), so a command cannot be added without one.
 - `guide`, `usage_errors` (exit 2), `no_hc`, `config`, `hook`.
 - `terminals`, `mail`, `regions_and_cards`: every command with a core, as
-  text and `--json`, and each error line with its exit code.
-- `source_portal`, `source_portal_with_a_core`, `source_ask`, `source_desk`,
-  `source_deploy`: the source verbs on the fake source (`wait` on a run the
-  source removes is exit 3).
+  text and `--json`, and each error line with its exit code. `regions_and_cards`
+  has a project (a region of kind project, a region made into it, a terminal
+  in it and `whoami`).
+- `host_b` (two cores, joined as machine `b`): exit 75 (a kill goes out, the
+  line is lost once `b` has done it), and the `--host b` lines "b is not
+  answering" (a frozen line) and "b is unreachable ... hc machine update b".
+- `nudge_in_a_shell`: a `claude` stand-in in a shell gets the fixed nudge only
+  while herdr-core says it is an idle `claude-code`.
+- `source_portal`, `source_portal_with_a_core` (with `step_in --open`, which
+  starts a stand-in launcher), `source_ask`, `source_desk` (with a `wait`
+  that ends when the item is decided), `source_deploy`: the source verbs on
+  the fake source (`wait` on a run the source removes is exit 3).
+- `source_75`: an action whose line goes before the reply, and one that gets
+  none (the `command=` source is the fake behind a `perl` filter that stops
+  at the first action; the second takes `bgr`'s 10 s).
+- `source_down`: a source nobody listens on and one that refuses a wrong
+  token, in `source list` and in `read`, `wait` and `action`.
 
-Redactions are made in one place (`Env::clean`) and are narrow: the temp
-directory, this build's `bgr` path, the numbers after `since_ms`, `sent_ms`,
-`created_ms` and `placed`, `N ago` ages, action attempt ids, and the ids a
-test names with `Env::redact` (region ids, job ids, the core id, the fake's
-URL). Terminal ids are not redacted: a fresh core hands out `t1`, `t2`, ....
+What the normalizer changes (`Env::clean` and `canonical_json`, in one place),
+and nothing else:
+
+- the temp directory (`<DIR>`), this build's `bgr` path (`<BGR>`), and the
+  number of the version in `bgr --version` (`bgr <version>`: the version is
+  not recorded);
+- the number after `"since_ms": `, `"sent_ms": `, `"created_ms": ` and
+  `"placed": ` (`<ms>`; a zero stays), an age before ` ago` (`<age>`), an
+  action's attempt id (`bgr-` and 16 hex digits) and the id made from it, and
+  the ids a test names with `Env::redact` (region and job ids, the core ids,
+  the fake's URL and a closed port);
+- **key order and JSON layout**: the keys of a JSON stdout are sorted and the
+  JSON is written again, one line or with a two-space indent as `bgr` laid it
+  out, so **the whitespace inside it is not recorded**. Where `bgr` sorts its
+  own keys (no `preserve_order`: `cargo test -p battleground-cli`) the test
+  asserts the rewrite equals `bgr`'s text; in the workspace build (gpui turns
+  `preserve_order` on, bug 24) a change of indent width or spacing is not
+  seen. Arrays keep their order.
+
+Terminal ids are not redacted: a fresh core hands out `t1`, `t2`, ....
 The fake's demo fleet and queue are built from the clock, so the test moves
 their times to a fixed moment first.
 
-Not reached: **exit 75** (a write whose outcome is unknown needs a line lost
-while it is out; `ctx.rs` has a unit test of the mapping), a successful
-`browse` (needs `terminal-browser`), `--host` with a real second machine, the
-fixed nudge to a Claude typed into a shell (needs hc to see an idle
-`claude-code`), and `spawn` of the real Claude. `bgr` prints the bugs it
-showed as they are: see `docs/scan-2026-12-31.md`, bugs 21 to 24. The keys of a JSON stdout are sorted
-before they are recorded: `bgr`'s key order depends on the build (`gpui` turns on
+Not reached, and why:
+
+- A successful `browse`, and its `"browser": null` after the 45 s wait for the
+  browser's key. A stand-in `terminal-browser` on `PATH` is not what the
+  terminal runs: a terminal's `PATH` starts with the user's login `PATH`, so
+  a real `terminal-browser` there is probably found first (tried once in an
+  isolated core: the terminal's screen stayed empty and `browse` printed
+  `"browser": null` after 45 s; the cause was not looked into further).
+  Running the real one in a test is not acceptable.
+- `a_machine_too_slow_to_be_listed_is_said_so`'s lines ("... answered too
+  slowly to be listed"): the delaying line needs `python3`, and the test is
+  slow (see `cli.rs`, which asserts them).
+- `spawn` of the real Claude, and a real Claude's status (see "What is
+  deliberately not tested").
+
+`bgr` prints the bugs it showed as they are: see `docs/scan-2026-12-31.md`,
+bugs 21 to 24. The key order depends on the build (`gpui` turns on
 `serde_json/preserve_order`, so `cargo test --workspace` builds a `bgr` that
-prints them in code order; bug 24), and the goldens pass in both.
+prints keys in code order; bug 24), and the goldens pass in both.
 
 **The proposal, as written before it was built:**
 

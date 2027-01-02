@@ -168,3 +168,10 @@ $ bgr wait desk:item/01JD8M3Q7Z --timeout 1 --json
 exit: 0
 stdout:
 desk:item/01JD8M3Q7Z is not open (`bgr read desk:item/01JD8M3Q7Z` for how it ended)
+
+## wait on an item that is decided while it waits
+
+$ bgr wait desk:item/01JD8N0K2A --timeout 30
+exit: 0
+stdout:
+desk:item/01JD8N0K2A answered: accept_recommendation

@@ -141,4 +141,9 @@ Exit codes
   (`bgr list | head -1`) exits early, bgr dies from SIGPIPE (shell status 141)
   without a message. `bgr hook` ignores it.
 
-## the version is redacted: it changes with every release
+## the version's number is redacted: it changes with every release
+
+$ bgr --version
+exit: 0
+stdout:
+bgr <version>

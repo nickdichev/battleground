@@ -36,11 +36,27 @@ stderr:
 bgr: not opened: the spawn spec names host "netc-man-agents-1", which isn't one of hc's machines (`hc machine ls`), so it would run on this computer: agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829   (--allow-local runs it here)
 
 $ bgr action portal:run/b2c3d4e5f6071829 step_in --open --allow-local
-exit: 1
+exit: 0
+stdout:
+{
+  "argv": [
+    "agent-portal-review-database-interactive",
+    "--resume",
+    "5e55b2c3d4e5f6071829"
+  ],
+  "id": "t1",
+  "node": "portal:run/b2c3d4e5f6071829"
+}
 stderr:
 bgr: the spawn spec names host "netc-man-agents-1", which isn't one of hc's machines (`hc machine ls`); running it on this computer (--allow-local)
 bgr: opening on this computer: agent-portal-review-database-interactive --resume 5e55b2c3d4e5f6071829
-bgr: cannot start "agent-portal-review-database-interactive": No such file or directory (os error 2) (check the program name and cwd)
+
+$ bgr read t1
+exit: 0
+stdout:
+stepped in --resume 5e55b2c3d4e5f6071829
 
 $ bgr list --all -H
 exit: 0
+stdout:
+    t1   portal-review-database (step in) step-in       unknown                                       agent-portal-review-database-interactive --resume 5e55b2c3d4…

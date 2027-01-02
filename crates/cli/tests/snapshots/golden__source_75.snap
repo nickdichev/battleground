@@ -1,0 +1,16 @@
+---
+source: crates/cli/tests/golden.rs
+---
+## the line goes before the reply
+
+$ bgr action fake:agent/o11y-triage run_now
+exit: 75
+stderr:
+bgr: run_now on fake:agent/o11y-triage: the line went before the reply (the command ended (exit status: 0)); it may have happened
+
+## no reply comes (bgr waits 10 s)
+
+$ bgr action fake:agent/o11y-triage run_now
+exit: 75
+stderr:
+bgr: run_now on fake:agent/o11y-triage: no reply in 10s; it may have happened

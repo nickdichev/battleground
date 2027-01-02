@@ -697,3 +697,409 @@ stdout:
     "text": "from a terminal"
   }
 ]
+
+## a project (a region of kind project): a region made into it, a terminal in that region
+
+$ bgr region create alpha --meta kind=project
+exit: 0
+stdout:
+{
+  "id": "<project-alpha>",
+  "name": "alpha",
+  "project": {
+    "home": false,
+    "id": "<project-alpha>",
+    "machine": null,
+    "name": "alpha"
+  }
+}
+
+$ bgr region create inside --project alpha
+exit: 0
+stdout:
+{
+  "id": "<region-inside>",
+  "name": "inside",
+  "project": {
+    "home": false,
+    "id": "<project-alpha>",
+    "machine": null,
+    "name": "alpha"
+  }
+}
+
+$ bgr region create outside --project inbox
+exit: 0
+stdout:
+{
+  "id": "<region-outside>",
+  "name": "outside",
+  "project": null
+}
+
+$ bgr spawn --region inside --name in-project -- cat
+exit: 0
+stdout:
+{
+  "id": "t3"
+}
+
+$ bgr region list
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t1",
+        "kind": "terminal",
+        "label": "a · core-canvas",
+        "placed": <ms>,
+        "what": "t1",
+        "x": null,
+        "y": null
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t2",
+        "kind": "terminal",
+        "label": "in-second · core-canvas",
+        "placed": <ms>,
+        "what": "t2",
+        "x": 1.0,
+        "y": 2.0
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<project-alpha>",
+    "machine": null,
+    "meta": {
+      "kind": "project"
+    },
+    "name": "alpha",
+    "nodes": [],
+    "project": {
+      "home": false,
+      "id": "<project-alpha>",
+      "machine": null,
+      "name": "alpha"
+    },
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-inside>",
+    "machine": null,
+    "meta": {
+      "project": "<project-alpha>"
+    },
+    "name": "inside",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t3",
+        "kind": "terminal",
+        "label": "in-project · core-canvas",
+        "placed": <ms>,
+        "what": "t3",
+        "x": null,
+        "y": null
+      }
+    ],
+    "project": {
+      "home": false,
+      "id": "<project-alpha>",
+      "machine": null,
+      "name": "alpha"
+    },
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-outside>",
+    "machine": null,
+    "meta": {},
+    "name": "outside",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  }
+]
+
+(in terminal t3) $ bgr whoami
+exit: 0
+stdout:
+{
+  "alive": true,
+  "attention": {
+    "kind": null,
+    "message": null,
+    "needs_user": false,
+    "reports_to": null,
+    "signal": null,
+    "since_ms": 0,
+    "state": "unknown",
+    "waiting_on": null
+  },
+  "battleground": true,
+  "cols": 100,
+  "command": "cat",
+  "id": "t3",
+  "name": "in-project",
+  "parent": null,
+  "project": {
+    "home": false,
+    "id": "<project-alpha>",
+    "machine": null,
+    "name": "alpha"
+  },
+  "pwd": "<DIR>",
+  "region": {
+    "home": false,
+    "id": "<region-inside>",
+    "machine": null,
+    "name": "inside"
+  },
+  "role": null,
+  "rows": 30,
+  "tags": [],
+  "title": "",
+  "unread": 0
+}
+
+(in terminal t3) $ bgr region create from-inside
+exit: 0
+stdout:
+{
+  "id": "<region-from-inside>",
+  "name": "from-inside",
+  "project": {
+    "home": false,
+    "id": "<project-alpha>",
+    "machine": null,
+    "name": "alpha"
+  }
+}
+
+$ bgr region list
+exit: 0
+stdout:
+[
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": true,
+    "id": "home",
+    "machine": null,
+    "meta": {},
+    "name": "",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t1",
+        "kind": "terminal",
+        "label": "a · core-canvas",
+        "placed": <ms>,
+        "what": "t1",
+        "x": null,
+        "y": null
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 1.0,
+      "w": 1.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-Second>",
+    "machine": null,
+    "meta": {},
+    "name": "Second",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t2",
+        "kind": "terminal",
+        "label": "in-second · core-canvas",
+        "placed": <ms>,
+        "what": "t2",
+        "x": 1.0,
+        "y": 2.0
+      }
+    ],
+    "project": null,
+    "rect": {
+      "h": 400.0,
+      "w": 300.0,
+      "x": 10.0,
+      "y": 20.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<project-alpha>",
+    "machine": null,
+    "meta": {
+      "kind": "project"
+    },
+    "name": "alpha",
+    "nodes": [],
+    "project": {
+      "home": false,
+      "id": "<project-alpha>",
+      "machine": null,
+      "name": "alpha"
+    },
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-inside>",
+    "machine": null,
+    "meta": {
+      "project": "<project-alpha>"
+    },
+    "name": "inside",
+    "nodes": [
+      {
+        "key": "t/<core-id>/t3",
+        "kind": "terminal",
+        "label": "in-project · core-canvas",
+        "placed": <ms>,
+        "what": "t3",
+        "x": null,
+        "y": null
+      }
+    ],
+    "project": {
+      "home": false,
+      "id": "<project-alpha>",
+      "machine": null,
+      "name": "alpha"
+    },
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": null,
+    "home": false,
+    "id": "<region-outside>",
+    "machine": null,
+    "meta": {},
+    "name": "outside",
+    "nodes": [],
+    "project": null,
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  },
+  {
+    "access": "write",
+    "color": null,
+    "created_by": "t3",
+    "home": false,
+    "id": "<region-from-inside>",
+    "machine": null,
+    "meta": {
+      "project": "<project-alpha>"
+    },
+    "name": "from-inside",
+    "nodes": [],
+    "project": {
+      "home": false,
+      "id": "<project-alpha>",
+      "machine": null,
+      "name": "alpha"
+    },
+    "rect": {
+      "h": 900.0,
+      "w": 1400.0,
+      "x": 0.0,
+      "y": 0.0
+    }
+  }
+]
