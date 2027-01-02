@@ -27,15 +27,15 @@ view is `model.rs`, `render.rs`, `input_mouse.rs` and `input_keys.rs`, and `canv
 | What | Where |
 |---|---|
 | `Split { dir, ratio, other, second_active, keyboard_second }`: one other pane, two booleans | `splits.rs:105`, held at `model.rs:400`; `pane_inactive` `model.rs:404` |
-| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `model.rs:815`, `hosts.rs:1306`, `projects.rs:226`, `sync.rs:311` |
-| Loading: pane 1 from `bg-view`'s top level, then pane 2 from `split` | `apply_view` `hosts.rs:328`, `:359`; `apply_split_view` `splits.rs:399` |
-| Saving routes on "first or second": pane 1 to the top level, pane 2 to `split` | `hosts.rs:372`, `:387`, `:411`, `:421`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`; `save_split` marks pane 2 saved `splits.rs:388` |
-| Loops written as "first, then second" | `sync.rs:295-302` (regions), `sync.rs:358` (glides), `projects.rs:104-105` (project gone), `hosts.rs:458-459` (quit), `hosts.rs:1049-1051` (output needs a frame) |
+| "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `model.rs:815`, `hosts_create.rs:211`, `projects.rs:226`, `sync.rs:311` |
+| Loading: pane 1 from `bg-view`'s top level, then pane 2 from `split` | `apply_view` `hosts.rs:274`, `:305`; `apply_split_view` `splits.rs:399` |
+| Saving routes on "first or second": pane 1 to the top level, pane 2 to `split` | `hosts.rs:318`, `:333`, `:357`, `:367`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`; `save_split` marks pane 2 saved `splits.rs:388` |
+| Loops written as "first, then second" | `sync.rs:295-302` (regions), `sync.rs:358` (glides), `projects.rs:104-105` (project gone), `hosts.rs:404-405` (quit), `hosts_attach.rs:214-216` (output needs a frame) |
 | Layout: two rectangles and one divider | `layout` `splits.rs:134`, `split_rects` `:228`, `divider_rect` `:239`, `drag_divider` `:348`, `render_divider` `:419`; a window too small: `MIN_SPLIT` `:28`, `clamp_ratio` `:156` |
 | Divider drags | `Drag::Divider` `model.rs:210`; in `input_mouse.rs`: move `:198-199`, release `:250`, `:383-385` (`save_split`) |
 | Drawing: the other pane, then this one; ids `split-1`/`split-2` | `render.rs:449-461`, the divider `:482`, the other pane's status line `:557` (`inactive_status` `splits.rs:448`), ids `render.rs:562` |
 | Mouse: "over the other split" | `over_other_split` `splits.rs:250`; `input_mouse.rs:11` (a click there: `activate_other_split` at `:21`), `:435`, `:472`; `transfer.rs:207` |
-| Keys ⌘D ⌘⇧D ⌘⇧W ⌘[ ⌘] | `hosts.rs:1712-1716`, `passes_board` `machines.rs:458` (they pass an open machine canvas), help `windows.rs:82` |
+| Keys ⌘D ⌘⇧D ⌘⇧W ⌘[ ⌘] | `hosts_keys.rs:126-130`, `passes_board` `machines.rs:458` (they pass an open machine canvas), help `windows.rs:82` |
 | Opening, closing, moving the keyboard | `activate_other_split` `splits.rs:259`, `focus_split` `:278`, `open_split` `:288`, `close_split` `:312` |
 | Palette: "Go to the other split" | `palette.rs:100`, `palette.rs:559-564` (no side or node menu rows) |
 | Tests and scenes | `tests/panes.rs:28-56` (the `Split { first, second, keyboard_second }` helper); in `the_splits_scene` (`:84-186`) `keyboard_second` is asserted 8 times and `on_pane(true, …)` called at `:163`; `scenes/panes.rs:13-29` (the `splits race:` steps: `focus_split(false/true)`, `on_pane(false, …)`), `:54-59` |
@@ -57,7 +57,7 @@ with `get_mut`, never `[k]`.
 **Pane identity.** Each `PaneState` gets `id: PaneId`, a counter never reused (like node ids);
 `second_active` becomes `self.pane.id`, `keyboard_second` becomes `keyboard: PaneId`.
 `on_pane(id, …)` returns `None` when that pane has closed, as `on_pane(true, …)` does today with
-no split, so a timer or write that captured a pane (`hosts.rs:372`, `projects.rs:332`) still
+no split, so a timer or write that captured a pane (`hosts.rs:318`, `projects.rs:332`) still
 lands right.
 
 **Layout.** (T) **A split tree:** each split is `{ dir, ratio, a, b }`, `a`/`b` a pane or another
@@ -123,9 +123,9 @@ today's `split`, so nothing is migrated.
 `split`. `save_split` (`splits.rs:377`) writes one on any move of the keyboard to the other pane
 (⌘[, ⌘], a click or a drop there, `splits.rs:274`), a divider drag (`input_mouse.rs:385`), ⌘D/⌘⇧D
 turning the split (`splits.rs:295`) and ⌘⇧W (`:337`); from pane 2 only, on a camera save
-(`hosts.rs:388`), ⌘\ or the palette's sidebar and minimap toggles (`save_prefs`, `hosts.rs:422`)
+(`hosts.rs:334`), ⌘\ or the palette's sidebar and minimap toggles (`save_prefs`, `hosts.rs:368`)
 and a project switch (`projects.rs:291`). Quit writes one only if pane 2's camera moved
-(`hosts.rs:459`). Each write deletes `tree`, `panes` and `keyboard`: what the rule "never write
+(`hosts.rs:405`). Each write deletes `tree`, `panes` and `keyboard`: what the rule "never write
 a document by serializing a struct" warns of, and new, since nothing newer writes inside `split`
 today. `bg-view` belongs to the computer, not to a build, so going back to an older release, or
 a lagging app from a Nix profile, does it. Only the extra panes are lost (question 4). Either way, when `tree`'s root
@@ -139,7 +139,7 @@ Each is one pull request (step 2 several) with no behavior change for two panes;
 
 1. **Teach the harness the view writes, then pin today's routing.** The harness has no `State`
    (`src/canvas/harness.rs:24-31`): `save_camera_soon` and `write_camera` return at once
-   (`hosts.rs:366`, `:396`), `on_quit` writes nothing, `create_project` stops before the callback
+   (`hosts.rs:312`, `:342`), `on_quit` writes nothing, `create_project` stops before the callback
    that picks its pane (`projects.rs:317-323`, `:332-339`), and there is no scroll, pinch or drop
    helper. So first, under `cfg(test)`: record camera and quit writes as `Unsent::View` (as
    `save_split` and `save_prefs` do); start the camera timer and let a test advance the clock;

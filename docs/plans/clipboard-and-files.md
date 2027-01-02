@@ -53,7 +53,7 @@ it is the same code.
 
 `src/terminal.rs` installs `OnClipboardWrite`; the handler keeps the latest
 request as plain data (`CopyRequest`) and `on_output` in
-`src/canvas/hosts.rs` writes the clipboard. Covers Claude Code's `/copy`,
+`src/canvas/hosts_attach.rs` writes the clipboard. Covers Claude Code's `/copy`,
 nvim and tmux on any machine.
 
 ### 2. Paste an image or copied files (done)

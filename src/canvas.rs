@@ -42,6 +42,9 @@ mod fleetviz;
 #[cfg(test)]
 mod harness;
 mod hosts;
+mod hosts_attach;
+mod hosts_create;
+mod hosts_keys;
 mod input_keys;
 mod input_mouse;
 mod links;
