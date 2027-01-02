@@ -147,6 +147,7 @@ How it runs:
 | `attention.rs` | `attention()`: the pure "needs the user?" function |
 | `labels.rs` | The `bg.*` labels |
 | `resume.rs`, `watch.rs` | The resume fallback; the watch loop |
+| `relay.rs` | The app's relay of `bg-sync` between machines: the pure merge and its thread |
 
 ### Documents
 
@@ -161,7 +162,7 @@ All names start with `bg-`. Each is a JSON object with `"bg"` (its kind) and
 | `bg-mail-<terminal id>` | every core | One terminal's mailbox |
 | `bg-restore` | every core | Resume-fallback claims |
 | `bg-view` | local core | Camera, panels, current project, theme, source switches, `open` requests |
-| `bg-sync` | every core | The replicated canvas (a Loro snapshot); written by nothing yet but tests, read by `bgr sync status`. See [below](#the-replicated-canvas-bg-sync) |
+| `bg-sync` | every core | The replicated canvas (a Loro snapshot); written by nothing yet but tests and the app's relay, read by `bgr sync status`. See [below](#the-replicated-canvas-bg-sync) |
 
 Node keys inside a region's `nodes`:
 
@@ -245,9 +246,9 @@ no shipped build turns on ([testing.md](../testing.md#scale-and-fault-tests)).
 
 ### The replicated canvas (`bg-sync`)
 
-Item S2 of [the sync-engine plan](../plans/sync-engine.md); the model (S1),
-the relay (S3) and the switch of reads and writes to it (S4, S5) come later,
-so nothing reads it to draw the canvas yet. One document per core:
+Item S2 of [the sync-engine plan](../plans/sync-engine.md); the model is S1,
+the relay S3 ([below](#the-relay)); the switch of reads and writes to it (S4,
+S5) comes later, so nothing reads it to draw the canvas yet. One document per core:
 
 ```json
 {"bg": "sync", "v": 1, "lib": "loro 1.21.4", "peer": "<16 hex>", "snap": "<base64 Loro snapshot>"}
@@ -279,8 +280,52 @@ so nothing reads it to draw the canvas yet. One document per core:
   unknown outcome, a refusal on the read-again (`ReadOnly`, `Unreadable`,
   `OtherLib`, `Corrupt`, `Refused`) is `MayNotHaveBeenSaved` for `bg-sync`.
 - Public calls: `State::sync_update`, `State::sync_doc` (read-only),
-  `State::sync_status` (`bgr sync status`). `battleground_state::loro` is
-  the pinned library for callers.
+  `State::sync_status` (`bgr sync status`), `State::relay_problems`.
+  `battleground_state::loro` is the pinned library for callers.
+
+### The relay
+
+Item S3 of [the sync-engine plan](../plans/sync-engine.md) (the trim, S3b,
+comes next), in `relay.rs`. It keeps every machine's copy of `bg-sync` the
+same. Only the app runs it: `Options::relay`, which the app sets and only
+`State::watch` reads; `bgr` never relays, and a watch client without the
+option doesn't either.
+
+- **Its own thread**, `bg-state-relay`, beside the watch loop's. The watch
+  loop wakes it (a bounded channel of one) when it hears a `bg-sync` change
+  on any machine, when a machine comes back (after reading that machine's
+  copy afresh in `load_machine`), after a resync, and once at start. A
+  round starts 200 ms after the first wake-up, so a burst is one round.
+- **A round** reads every usable machine's copy (this one first) from the
+  cache and merges them with `relay::merge`, which is pure: copies whose
+  cores share a peer id are refused before either is loaded
+  (docs/design/sync.md §5); the rest go through `syncstore::load` (the
+  guarded load) and are imported one by one into one fresh document. A copy
+  Loro refuses (`UsedOpID`: ids already used for other changes; or changes
+  left waiting for history the others lack) is left out, and the merge
+  starts again without it. Left out means `Error::Unmergeable` (or the
+  load's `Corrupt`, `OtherLib`, `Unreadable`; a newer `v` is `ReadOnly`
+  and isn't merged either): logged to stderr when it changes, kept for
+  `State::relay_problems`, never written over.
+- **The write-back**: each copy whose version vector isn't the merge's gets
+  the merge imported, through `Inner::update_sync_from`, which is
+  `update_sync` with its first attempt at the version the round read. A
+  write that lost the race reads again and imports into the fresh copy, so
+  the racing write survives. The relay makes no edits of its own (an import
+  only), and writes nothing when every copy has everything. Writes to
+  several machines run together.
+- **Errors**: a read or write that fails (unreachable, `Busy`, an unknown
+  outcome that stayed unknown past the expiry) is logged, kept, and the
+  round runs again after 5 s. After an unknown outcome the write loop
+  itself reads again and imports again; an import of changes already there
+  records nothing, so it writes nothing. The relay has no caller, so
+  `MayNotHaveBeenSaved` and a refusal after an unknown outcome are only
+  logged; the next round re-reads everything. A panic ends the relay's
+  thread (logged), not the app.
+- **Nothing is told to the user.** `bgr sync status` runs `relay::merge` on
+  the copies it reads, without writing, and calls a copy the relay would
+  leave out `unmergeable`.
+- The trim (S3b) goes between the merge and the write-back.
 
 Moving a node between regions has no transaction: `State::place` writes the
 target first with a `placed` stamp, then drops the source entry. A crash in

@@ -62,6 +62,9 @@ pub(crate) struct Shared {
     /// although the listing was slow: hc waits ~3 s for each machine, then
     /// lists a slower one as connected with none ([`crate::State::unlisted`]).
     pub unlisted: BTreeSet<Machine>,
+    /// Why the relay left each copy of `bg-sync` out of its last round, or
+    /// couldn't write it ([`crate::relay`]). Empty when it doesn't run.
+    pub relay: BTreeMap<Machine, Error>,
 }
 
 pub(crate) struct Inner {
@@ -70,6 +73,9 @@ pub(crate) struct Inner {
     pub watch: bool,
     pub st: Mutex<Shared>,
     pub tx: Option<async_channel::Sender<Change>>,
+    /// Wakes the relay thread (`bg-state-relay`): a copy of `bg-sync`
+    /// changed, or a machine came back. `None`: this client doesn't relay.
+    pub relay: Option<async_channel::Sender<()>>,
     pub writes: AtomicUsize,
     /// Test hook (`Options::lose_replies`).
     pub lose: AtomicUsize,
@@ -115,6 +121,14 @@ impl Inner {
     pub fn emit(&self, c: Change) {
         if let Some(tx) = &self.tx {
             let _ = tx.try_send(c);
+        }
+    }
+
+    /// Wake the relay, if this client runs one.
+    pub fn wake_relay(&self) {
+        if let Some(r) = &self.relay {
+            // Full: a wake-up is already waiting, and a round reads every copy.
+            let _ = r.try_send(());
         }
     }
 
@@ -271,7 +285,14 @@ impl Inner {
     /// within `conflict_budget`; an unknown outcome waits for the line
     /// (or not at all, after a timeout with the line still up), reads and
     /// applies again, until `pending_expiry`.
-    pub async fn update<R>(&self, m: &Machine, name: &str, mut f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
+    pub async fn update<R>(&self, m: &Machine, name: &str, f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
+        self.update_from(m, name, None, f).await
+    }
+
+    /// [`Self::update`] whose first attempt applies to `first` (a copy read
+    /// earlier, so the first write is at its version) instead of the
+    /// cached copy. Every later attempt reads again, as usual.
+    pub async fn update_from<R>(&self, m: &Machine, name: &str, mut first: Option<Cached>, mut f: impl FnMut(Cur) -> Result<Edit<R>, Error>) -> Result<R, Error> {
         let kind = Kind::of_name(name).unwrap_or(Kind::Region);
         self.gate(m, name)?;
         let started = Instant::now();
@@ -279,7 +300,11 @@ impl Inner {
         let mut unknown_since: Option<Instant> = None;
         let mut fresh = false;
         loop {
-            let read = if fresh { self.read(m, name).await } else { self.get(m, name).await };
+            let read = match first.take() {
+                Some(c) => Ok(c),
+                None if fresh => self.read(m, name).await,
+                None => self.get(m, name).await,
+            };
             let cur = match read {
                 Ok(c) => c,
                 // While the outcome is unknown, a refused read is the line
@@ -364,11 +389,17 @@ impl Inner {
     /// peer id per core makes ambiguous: docs/design/sync.md §5). Each
     /// attempt loads a fresh `LoroDoc` and drops it, so nothing from a lost
     /// attempt survives.
-    pub async fn update_sync<R>(&self, m: &Machine, mut f: impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+    pub async fn update_sync<R>(&self, m: &Machine, f: impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+        self.update_sync_from(m, None, f).await
+    }
+
+    /// [`Self::update_sync`] whose first attempt applies to `first` (the
+    /// relay writes each copy at the version it merged).
+    pub async fn update_sync_from<R>(&self, m: &Machine, first: Option<Cached>, mut f: impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
         self.gate(m, syncstore::NAME)?;
         let peer = self.sync_peer(m)?;
         let what = syncstore::what(m);
-        self.update(m, syncstore::NAME, |cur| syncstore::apply(&what, cur.value, peer, &mut f)).await
+        self.update_from(m, syncstore::NAME, first, |cur| syncstore::apply(&what, cur.value, peer, &mut f)).await
     }
 
     /// Write `value` at exactly `version` (a delete's `null`), with the same
