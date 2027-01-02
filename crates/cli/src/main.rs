@@ -249,6 +249,9 @@ enum Cmd {
     /// Messages between terminals.
     #[command(subcommand)]
     Mail(MailCmd),
+    /// The replicated canvas document (`bg-sync`) on each machine.
+    #[command(subcommand)]
+    Sync(SyncCmd),
     /// End a terminal and forget it.
     Kill { target: String },
     /// Report this terminal's state (for hooks and scripts).
@@ -504,6 +507,21 @@ enum SourceCmd {
     List {
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SyncCmd {
+    /// Read-only: each machine's copy of `bg-sync` (this one, then every
+    /// machine this one added): its size (bytes, and as base64), herdr-core
+    /// version, schema `v`, library `lib`, `peer` id, and, from the copies'
+    /// version vectors, what each lacks compared with the others (ops per
+    /// peer). A copy that can't be read or decoded says why (`state`,
+    /// `error`); that is still exit 0. JSON unless --human.
+    Status {
+        /// One line per machine instead of JSON.
+        #[arg(long, short = 'H')]
+        human: bool,
     },
 }
 
@@ -815,7 +833,9 @@ fn run(cli: Cli) -> Result<()> {
         | Cmd::Mail(MailCmd::Read { .. })
         | Cmd::Type { .. }
         | Cmd::Read { .. }
-        | Cmd::Kill { .. } => ctx::Start::Bare,
+        | Cmd::Kill { .. }
+        // Machines, not terminals: no listing (hc waits ~3 s for a slow one).
+        | Cmd::Sync(_) => ctx::Start::Bare,
         _ => ctx::Start::Listed,
     };
     // `list --every-machine` is about all machines: `--host` (or BG_HOST)
@@ -963,6 +983,15 @@ fn run(cli: Cli) -> Result<()> {
             print_terminal(&c, &a)
         }
         Cmd::Region(cmd) => region_cmd(&c, cmd),
+        Cmd::Sync(SyncCmd::Status { human }) => {
+            let copies = block(c.state.sync_status());
+            if human {
+                print!("{}", out::sync_lines(&copies));
+            } else {
+                print_json(&out::sync_json(&copies));
+            }
+            Ok(())
+        }
         Cmd::Card(cmd) => card_cmd(&c, cmd),
         Cmd::Mail(MailCmd::Send { to, body, via }) => {
             let (on, to) = mail_target(&c, &to)?;

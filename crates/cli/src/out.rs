@@ -5,7 +5,8 @@
 
 use battleground_harness::Source;
 use battleground_hcclient::{Addr, Machine, TerminalInfo, id_shaped};
-use battleground_state::{Access, Attention, Canvas, CardView, Mail, NodeView, NodeWhat, RegionKey, RegionView, WaitingOn, Why, clean, invisible};
+use battleground_state::syncstore::{self, SyncCopy};
+use battleground_state::{self as state, Access, Attention, Canvas, CardView, Mail, NodeView, NodeWhat, RegionKey, RegionView, WaitingOn, Why, clean, invisible};
 use serde_json::{Value, json};
 
 /// Multi-line untrusted text: control characters out, but newline and tab.
@@ -238,6 +239,114 @@ pub fn region_json(r: &RegionView, canvas: &Canvas) -> Value {
         "created_by": r.created_by.as_deref().map(clean),
         "nodes": r.nodes.iter().map(node_json).collect::<Vec<_>>(),
     })
+}
+
+/// What `bgr sync status` calls a copy's condition.
+fn sync_state(read: &Result<syncstore::Info, state::Error>) -> &'static str {
+    use state::Error as E;
+    match read {
+        Err(E::DidNotHappen { .. }) => "unreachable",
+        Err(E::Unreadable { .. }) => "unreadable",
+        Err(_) => "error",
+        Ok(i) => match &i.problem {
+            None if i.absent => "absent",
+            None => "ok",
+            Some(E::ReadOnly { .. }) => "read-only",
+            Some(E::OtherLib { .. }) => "other-lib",
+            Some(E::Corrupt { .. }) => "corrupt",
+            Some(E::Unreadable { .. }) => "unreadable",
+            Some(_) => "error",
+        },
+    }
+}
+
+fn sync_error(read: &Result<syncstore::Info, state::Error>) -> Option<String> {
+    match read {
+        Err(e) => Some(clean(&e.to_string())),
+        Ok(i) => i.problem.as_ref().map(|e| clean(&e.to_string())),
+    }
+}
+
+fn ops_json(ops: &std::collections::BTreeMap<u64, u64>) -> Value {
+    Value::Object(ops.iter().map(|(p, n)| (syncstore::peer_hex(*p), json!(n))).collect())
+}
+
+/// What each copy lacks, in the order of `copies`.
+fn sync_lacks(copies: &[SyncCopy]) -> Vec<Option<std::collections::BTreeMap<u64, u64>>> {
+    let ops: Vec<_> = copies.iter().map(|c| c.read.as_ref().ok().and_then(|i| i.ops.as_ref())).collect();
+    syncstore::lacks(&ops)
+}
+
+/// `bgr sync status` as JSON: `{"lib", "copies": [...], "peers": {...}}`
+/// (the shape is in guide.md).
+pub fn sync_json(copies: &[SyncCopy]) -> Value {
+    let lacks = sync_lacks(copies);
+    let list: Vec<Value> = copies
+        .iter()
+        .zip(&lacks)
+        .map(|(c, lacks)| {
+            let i = c.read.as_ref().ok();
+            json!({
+                "machine": machine_name(&c.machine),
+                "host": clean(&c.host),
+                "core": c.core.as_deref().map(clean),
+                "state": sync_state(&c.read),
+                "error": sync_error(&c.read),
+                "version": i.map(|i| i.version),
+                "v": i.and_then(|i| i.v),
+                "lib": i.and_then(|i| i.lib.clone()),
+                "peer": i.and_then(|i| i.peer.clone()),
+                "bytes": i.and_then(|i| i.bytes),
+                "base64": i.and_then(|i| i.base64),
+                "ops": i.and_then(|i| i.ops.as_ref()).map(ops_json),
+                "lacks": lacks.as_ref().map(ops_json),
+            })
+        })
+        .collect();
+    let peers: serde_json::Map<String, Value> =
+        copies.iter().filter_map(|c| c.peer.map(|p| (syncstore::peer_hex(p), json!({"machine": machine_name(&c.machine), "host": clean(&c.host)})))).collect();
+    json!({"lib": syncstore::LIB, "copies": list, "peers": peers})
+}
+
+/// `bgr sync status --human`: one line per machine.
+pub fn sync_lines(copies: &[SyncCopy]) -> String {
+    let lacks = sync_lacks(copies);
+    let who = |p: &u64| copies.iter().find(|c| c.peer == Some(*p)).map(|c| machine_name(&c.machine).unwrap_or_else(|| "local".into())).unwrap_or_else(|| syncstore::peer_hex(*p));
+    let mut s = String::new();
+    for (c, lacks) in copies.iter().zip(&lacks) {
+        let name = machine_name(&c.machine).unwrap_or_else(|| "local".into());
+        let mut l = format!("{name} ({}): {}", clean(&c.host), sync_state(&c.read));
+        if let Ok(i) = &c.read {
+            if !i.absent {
+                l.push_str(&format!(", version {}", i.version));
+                if let Some(v) = i.v {
+                    l.push_str(&format!(", v{v}"));
+                }
+                l.push_str(&format!(", {}", i.lib.as_deref().unwrap_or("no lib")));
+                if let Some(p) = &i.peer {
+                    l.push_str(&format!(", peer {p}"));
+                }
+                if let (Some(b), Some(b64)) = (i.bytes, i.base64) {
+                    l.push_str(&format!(", {b} bytes ({b64} as base64)"));
+                }
+            }
+            if let Some(ops) = &i.ops {
+                let n = ops.values().sum::<u64>();
+                l.push_str(&format!(", {n} op{}", if n == 1 { "" } else { "s" }));
+            }
+        }
+        match lacks {
+            Some(m) if m.is_empty() => l.push_str(", lacks nothing"),
+            Some(m) => l.push_str(&format!(", lacks {}", m.iter().map(|(p, n)| format!("{n} op{} of {}", if *n == 1 { "" } else { "s" }, who(p))).collect::<Vec<_>>().join(", "))),
+            None => {}
+        }
+        if let Some(e) = sync_error(&c.read) {
+            l.push_str(&format!(": {e}"));
+        }
+        s.push_str(&l);
+        s.push('\n');
+    }
+    s
 }
 
 #[cfg(test)]

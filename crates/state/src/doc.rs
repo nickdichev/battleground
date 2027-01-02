@@ -34,6 +34,8 @@ pub enum Kind {
     Mail,
     Restore,
     View,
+    /// `bg-sync`: the replicated canvas (`syncstore`).
+    Sync,
 }
 
 impl Kind {
@@ -45,6 +47,7 @@ impl Kind {
             Kind::Mail => "mail",
             Kind::Restore => "restore",
             Kind::View => "view",
+            Kind::Sync => "sync",
         }
     }
 
@@ -55,6 +58,7 @@ impl Kind {
             "bg-cards" => Kind::Cards,
             "bg-restore" => Kind::Restore,
             "bg-view" => Kind::View,
+            "bg-sync" => Kind::Sync,
             n if n.starts_with("bg-r-") => Kind::Region,
             n if n.starts_with("bg-mail-") => Kind::Mail,
             _ => return None,
@@ -465,6 +469,7 @@ mod tests {
         assert_eq!(Value::Object(m), json!({"bg": "cards", "v": 1, "x": 1}));
         assert_eq!(Kind::of_name("bg-r-home"), Some(Kind::Region));
         assert_eq!(Kind::of_name("bg-mail-t7"), Some(Kind::Mail));
+        assert_eq!(Kind::of_name("bg-sync"), Some(Kind::Sync));
         assert_eq!(Kind::of_name("other"), None);
     }
 

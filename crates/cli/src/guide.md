@@ -91,6 +91,14 @@ Canvas
   bgr spawn --region "run 42" ...            a worker inside a region (and its project)
   Moving into "home" or a region of another project takes you out of yours.
   bgr card add "waiting on CI" -c red        a card pinned to you
+  bgr sync status                            read-only: each machine's copy of the replicated canvas
+                                             (`bg-sync`, not used by the canvas yet): JSON {"lib",
+                                             "copies": [{"machine" (null: this one), "host", "core",
+                                             "state", "error", "version", "v", "lib", "peer", "bytes",
+                                             "base64", "ops", "lacks"}], "peers": {peer: {"machine",
+                                             "host"}}}; "state" is ok, absent, read-only, other-lib,
+                                             corrupt, unreadable (not our document, or its core id is unknown), unreachable or error; "ops" and
+                                             "lacks" are ops per peer id (16 hex). -H: one line each
 
 Declared agents and other sources
   Nodes a source owns are <source>:<kind>/<id>; the same verbs work on them.
