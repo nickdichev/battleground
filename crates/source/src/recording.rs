@@ -30,12 +30,12 @@
 //! `history`, as the client does) and sends nothing else: never an `action`
 //! or a `read`. The scrubber ([`scrub`]) runs before anything is written.
 //! It is default-deny: every string value becomes a placeholder unless the
-//! keep-list ([`KEEP`]) names its field, and every key the protocol does not
-//! have is replaced too ([`TextMode::Replaced`]); only a recording of the
-//! fake may keep its text ([`TextMode::Kept`]). What is written as it is
-//! must pass the checks, run on every decoded form of it, and the
-//! endpoint's own token anywhere stops the recording (see [`scrub`] for the
-//! exact rules).
+//! keep-list ([`KEEP`]) names its place and the value is one of its fixed
+//! set, and every key the protocol does not have is replaced too
+//! ([`TextMode::Replaced`]); only a recording of the fake may keep its text
+//! ([`TextMode::Kept`]). What is written as it is must pass the checks, run
+//! on every decoded form of it, and the endpoint's own token in what would
+//! be written stops the recording (see [`scrub`] for the exact rules).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -198,8 +198,9 @@ fn canonical(v: &Value, out: &mut String) {
 pub enum TextMode {
     /// The default, and the only mode for a source that is not the fake:
     /// every string value becomes a placeholder (`text-N`, `person-N`,
-    /// `host-N`; the same text, the same placeholder) unless [`KEEP`] names
-    /// its field, and every key the protocol does not have becomes `key-N`.
+    /// `host-N`; the same text, the same placeholder) unless [`KEEP`] keeps
+    /// it (its place, one of its values), and every key the protocol does
+    /// not have becomes `key-N`.
     Replaced,
     /// Text kept as it came, after the checks: only for a recording of the
     /// fake itself (`bg-fake-source --record … --keep-text`), so the
@@ -274,59 +275,192 @@ impl SourceKind {
 /// Phoenix's own events, and the fence every source may send.
 const COMMON_EVENTS: &[&str] = &["phx_join", "phx_reply", "phx_error", "phx_close", "phx_leave", "heartbeat", "fence"];
 
-/// One entry of the keep-list: fields [`TextMode::Replaced`] writes as they
-/// are, in the protocols of `kinds`, in an object under the key `under`
-/// (`*`: any), with why the client needs the exact value.
+/// One entry of the keep-list: a field [`TextMode::Replaced`] writes as it
+/// is, in the protocols of `kinds`, only at its exact place in the
+/// protocol's messages, and only when the value is one of `values`. Any
+/// other value there, and the same key anywhere else, becomes a placeholder.
 pub struct Keep {
     pub kinds: &'static [SourceKind],
-    pub under: &'static str,
-    pub keys: &'static [&'static str],
-    pub why: &'static str,
+    /// The record the field is in: (the join reply's list, the push's
+    /// event), e.g. `("items", "item")`, so the field is kept at
+    /// `phx_reply` `response.items[].<field>` and at `item` `item.<field>`.
+    /// `None`: in the reply itself (`phx_reply` `<field>`).
+    pub record: Option<(&'static str, &'static str)>,
+    /// The field's path in the record, by key; `[]` is an array's elements.
+    pub field: &'static str,
+    /// The values the client knows: every other value is replaced.
+    pub values: &'static [&'static str],
+    /// Where in the client those values come from (what it matches on).
+    pub from: &'static str,
+}
+
+impl Keep {
+    /// Whether this entry names the field at `path` (from the payload, by
+    /// key, `[]` for an array's elements) in a frame of `event`.
+    pub fn is_at(&self, event: &str, path: &str) -> bool {
+        match self.record {
+            None => event == "phx_reply" && path == self.field,
+            Some((list, push)) => {
+                let under = |prefix: &str| path.strip_prefix(prefix).and_then(|p| p.strip_prefix('.')) == Some(self.field);
+                (event == "phx_reply" && under(&format!("response.{list}[]"))) || (event == push && under(push))
+            }
+        }
+    }
 }
 
 const ANY_KIND: &[SourceKind] = &[SourceKind::Fleet, SourceKind::Desk, SourceKind::Deploys, SourceKind::Other];
+const FLEET: &[SourceKind] = &[SourceKind::Fleet];
+const DESK: &[SourceKind] = &[SourceKind::Desk];
+const DEPLOYS: &[SourceKind] = &[SourceKind::Deploys];
+
+const RUN_OUTCOMES: &[&str] = &["running", "succeeded", "success", "ok", "failed", "error", "timeout", "timed_out", "interrupted", "cancelled", "canceled"];
+const RUN_OUTCOMES_FROM: &str = "`viz::class` (`viz.rs`), `Run::is_running` (`model.rs`)";
+const DEPLOY_REASONS: &[&str] = &["awaiting_approval", "needs_operator", "failed", "refused"];
+const DEPLOY_REASONS_FROM: &str = "the app's `deploy_attention` and `deploy_pressing` (`src/canvas/deploys.rs`)";
+const DEPLOYMENT_STATES: &[&str] = &["queued", "running", "cancelling", "reconciling", "needs_operator", "succeeded", "failed", "cancelled", "restored", "needs_revalidation"];
+const DEPLOYMENT_STATES_FROM: &str = "`Deployment::state` and `DEPLOYMENT_FINAL` (`deploys.rs`), the app's `deployment_tone`";
+const DEPLOYMENT_KINDS: &[&str] = &["staging", "promote", "hotfix", "redeploy", "restore"];
+const DEPLOYMENT_KINDS_FROM: &str = "`Deployment::deployment_kind` (`deploys.rs`)";
 
 /// The keep-list, the one place that says which string values a recording
-/// of a real source holds as sent: enum-like words the client's model or
-/// canvas branches on, so a replay behaves as the session did. Short on
-/// purpose; everything else is replaced. A kept value is written only when
-/// it is a word (letters, digits, `_ - . :`, at most 64 characters) holding
-/// no [`Known`] word, else it is replaced too; and it must pass every
-/// check ([`scrub`]), else the recording stops.
+/// of a real source holds as sent: each at its exact place in the
+/// protocol's messages, each a fixed set of the words the client's models
+/// (and the app) match on, so a replay behaves as the session did. Short on
+/// purpose; every other value is replaced. A kept value also passes every
+/// check ([`scrub`]).
 pub const KEEP: &[Keep] = &[
-    Keep { kinds: ANY_KIND, under: "*", keys: &["status"], why: "a reply's `ok` or `error`: the client takes the reply, or the error, by it" },
+    Keep { kinds: ANY_KIND, record: None, field: "status", values: &["ok", "error"], from: "`ok` takes the reply, else it is an error (`client.rs`, the session loop)" },
+    // The Fleet Channel.
+    Keep { kinds: FLEET, record: Some(("runs", "run")), field: "outcome", values: RUN_OUTCOMES, from: RUN_OUTCOMES_FROM },
+    Keep { kinds: FLEET, record: Some(("agents", "agent")), field: "last_run.outcome", values: RUN_OUTCOMES, from: RUN_OUTCOMES_FROM },
     Keep {
-        kinds: ANY_KIND,
-        under: "*",
-        keys: &["state"],
-        why: "a record's state (`open`, `sent_back`, `needs_operator`, `succeeded`…): whether it is active, what it waits on, its colour",
+        kinds: FLEET,
+        record: Some(("runs", "run")),
+        field: "trigger_kind",
+        values: &["operator", "timer", "webhook"],
+        from: "`Run::trigger_kind` (`model.rs`); the app's `operator` (`src/canvas/fleetviz.rs`)",
+    },
+    Keep { kinds: FLEET, record: Some(("runs", "run")), field: "attention.reason", values: &["failed", "interrupted"], from: "`AttentionInfo` (`model.rs`)" },
+    Keep { kinds: FLEET, record: Some(("runs", "run")), field: "subjects[].kind", values: &["pr", "pull_request"], from: "`viz::subject_label` (`viz.rs`)" },
+    Keep {
+        kinds: FLEET,
+        record: Some(("agents", "agent")),
+        field: "actions[]",
+        values: &["run_now", "enqueue_job", "step_in"],
+        from: "`ActionReply::job_id` (`model.rs`); the app's `ask.rs`, `fleet.rs`, `fleetviz.rs`; `bgr`'s `main.rs`",
     },
     Keep {
-        kinds: ANY_KIND,
-        under: "*",
-        keys: &["kind"],
-        why: "an event's kind (`tool`, `turn`, `result`), a trigger's, a message's (`question`, `reply`): the model branches on it",
-    },
-    Keep { kinds: ANY_KIND, under: "*", keys: &["actions"], why: "the actions a record offers (`answer`, `withdraw`, `step_in`…): which buttons and commands the client offers" },
-    Keep {
-        kinds: ANY_KIND,
-        under: "attention",
-        keys: &["reason"],
-        why: "why a record needs the user (`failed`, `needs_operator`, `urgent`): the canvas picks its words and its alert by it",
+        kinds: FLEET,
+        record: Some(("agents", "agent")),
+        field: "trigger.kind",
+        values: &["timer", "webhook", "manual"],
+        from: "`viz::trigger_label` and `viz::compute` (`viz.rs`)",
     },
     Keep {
-        kinds: &[SourceKind::Fleet],
-        under: "*",
-        keys: &["outcome", "trigger_kind"],
-        why: "a run's outcome (live, or how it ended), and `operator` for a run someone asked for",
+        kinds: FLEET,
+        record: Some(("events", "event")),
+        field: "kind",
+        values: &["init", "turn", "tool", "tool_done", "result", "error"],
+        from: "`Event` and `Trace::fold` (`model.rs`)",
     },
-    Keep { kinds: &[SourceKind::Desk], under: "*", keys: &["urgency"], why: "an item's urgency: the queue's order and its chip" },
+    // agent-desk.
     Keep {
-        kinds: &[SourceKind::Deploys],
-        under: "*",
-        keys: &["deployment_kind", "request_kind", "promotion_action", "environment", "category"],
-        why: "which deployment, request or promotion a target shows, `production` drawn apart, `bookkeeping` steps left out of the progress",
+        kinds: DESK,
+        record: Some(("items", "item")),
+        field: "state",
+        values: &["open", "sent_back", "answered", "expired", "withdrawn", "closed"],
+        from: "`Item::state`, `is_active`, `needs_answer` (`model.rs`)",
     },
+    Keep { kinds: DESK, record: Some(("items", "item")), field: "urgency", values: &["low", "normal", "urgent"], from: "`Item::urgency`, `urgency_rank` (`model.rs`)" },
+    Keep {
+        kinds: DESK,
+        record: Some(("items", "item")),
+        field: "actions[]",
+        values: &["answer", "reply", "enqueue_job", "withdraw"],
+        from: "`Item::actions`, `needs_answer` (`model.rs`)",
+    },
+    Keep {
+        kinds: DESK,
+        record: Some(("items", "item")),
+        field: "attention.reason",
+        values: &["urgent", "blocks_orchestrator", "deadline"],
+        from: "`Item::attention` (`model.rs`), as `fakedesk::attention_for` sets it",
+    },
+    Keep { kinds: DESK, record: Some(("items", "item")), field: "messages[].kind", values: &["question", "reply"], from: "`ItemMessage` (`model.rs`); the app's `desk.rs`" },
+    // deploy-control.
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("targets", "target")),
+        field: "environment",
+        values: &["production", "staging"],
+        from: "`Target::environment`, `is_production` (`deploys.rs`)",
+    },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("targets", "target")),
+        field: "actions[]",
+        values: &["request_staging", "release_start", "promotion_prepare"],
+        from: "the app's target card (`src/canvas/deploys.rs`)",
+    },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("targets", "target")),
+        field: "observed.state",
+        values: &["coherent", "mixed", "unknown"],
+        from: "`Observed::state` (`deploys.rs`); the app's `target_tone`",
+    },
+    Keep { kinds: DEPLOYS, record: Some(("targets", "target")), field: "last_deployment.state", values: DEPLOYMENT_STATES, from: DEPLOYMENT_STATES_FROM },
+    Keep { kinds: DEPLOYS, record: Some(("targets", "target")), field: "last_deployment.kind", values: DEPLOYMENT_KINDS, from: DEPLOYMENT_KINDS_FROM },
+    Keep { kinds: DEPLOYS, record: Some(("targets", "target")), field: "attention.reason", values: DEPLOY_REASONS, from: DEPLOY_REASONS_FROM },
+    Keep { kinds: DEPLOYS, record: Some(("deployments", "deployment")), field: "state", values: DEPLOYMENT_STATES, from: DEPLOYMENT_STATES_FROM },
+    Keep { kinds: DEPLOYS, record: Some(("deployments", "deployment")), field: "deployment_kind", values: DEPLOYMENT_KINDS, from: DEPLOYMENT_KINDS_FROM },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("deployments", "deployment")),
+        field: "steps[].state",
+        values: &["dispatched", "running", "succeeded", "failed", "skipped", "uncertain", "needs_operator"],
+        from: "`Deployment::current_step` (`deploys.rs`); the app's `step_color`",
+    },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("deployments", "deployment")),
+        field: "steps[].category",
+        values: &["execution", "bookkeeping"],
+        from: "`Step::category`, `Deployment::progress` (`deploys.rs`)",
+    },
+    Keep { kinds: DEPLOYS, record: Some(("deployments", "deployment")), field: "actions[]", values: &["cancel"], from: "the app's deployment card (`src/canvas/deploys.rs`)" },
+    Keep { kinds: DEPLOYS, record: Some(("deployments", "deployment")), field: "attention.reason", values: DEPLOY_REASONS, from: DEPLOY_REASONS_FROM },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("promotions", "promotion")),
+        field: "state",
+        values: &["open", "approved", "consumed", "stale", "declined", "expired"],
+        from: "`Promotion::state`, `is_active` (`deploys.rs`), `promotion_status` (`text.rs`)",
+    },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("promotions", "promotion")),
+        field: "promotion_action",
+        values: &["promote", "hotfix"],
+        from: "`Promotion::promotion_action` (`deploys.rs`)",
+    },
+    Keep { kinds: DEPLOYS, record: Some(("promotions", "promotion")), field: "actions[]", values: &["ship"], from: "the app's target card (`src/canvas/deploys.rs`)" },
+    Keep { kinds: DEPLOYS, record: Some(("promotions", "promotion")), field: "attention.reason", values: DEPLOY_REASONS, from: DEPLOY_REASONS_FROM },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("requests", "request")),
+        field: "state",
+        values: &["requested", "admitted", "prepared", "refused"],
+        from: "`Request::state`, `is_decided` (`deploys.rs`); the app's `prepared`",
+    },
+    Keep {
+        kinds: DEPLOYS,
+        record: Some(("requests", "request")),
+        field: "request_kind",
+        values: &["staging", "candidate", "promotion"],
+        from: "`Request::request_kind` (`deploys.rs`)",
+    },
+    Keep { kinds: DEPLOYS, record: Some(("requests", "request")), field: "attention.reason", values: DEPLOY_REASONS, from: DEPLOY_REASONS_FROM },
 ];
 
 /// The kinds of record an id names (`agent/x`, `run/y`, `request/candidate/z`):
@@ -831,8 +965,9 @@ enum Ctx {
 /// What each placeholder starts with: `text-3`, `person-1`, `key-2`.
 const PLACEHOLDERS: &[&str] = &["text", "person", "host", "key", "event", "topic"];
 
-/// `text-3`, `person-1`: a placeholder (one already in a recording is kept
-/// as it is, so scrubbing a scrubbed recording changes nothing).
+/// `text-3`, `person-1`: shaped like a placeholder. Kept as it is only when
+/// a recording already scrubbed is scrubbed again ([`Names::rescrub`]), so
+/// that changes nothing; in a fresh one it is the source's text, replaced.
 fn placeholder(s: &str) -> bool {
     s.split_once('-').is_some_and(|(p, n)| PLACEHOLDERS.contains(&p) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -846,6 +981,10 @@ struct Names {
     /// Every placeholder in use, those the recording already held included.
     taken: HashSet<String>,
     next: HashMap<&'static str, u32>,
+    /// The recording was scrubbed before ([`already_scrubbed`]): its
+    /// placeholders are the scrubber's, kept as they are. Else a text shaped
+    /// like one (`text-15551234567`) is the source's, replaced like any other.
+    rescrub: bool,
 }
 
 impl Names {
@@ -876,7 +1015,7 @@ impl Names {
     /// `s`'s placeholder, made with `prefix` the first time (`fold`: `Nick`
     /// and `nick` are one). The bool: made now.
     fn get(&mut self, s: &str, prefix: &'static str, fold: bool) -> (String, bool) {
-        if placeholder(s) {
+        if self.rescrub && placeholder(s) {
             return (s.to_string(), false);
         }
         let lower = s.to_lowercase();
@@ -906,6 +1045,8 @@ struct Scrubber<'a> {
     kind: SourceKind,
     /// The topic the session joined (kept as it is).
     topic: String,
+    /// The event of the frame being scrubbed (where [`KEEP`] looks).
+    event: String,
     /// Seconds added to every time.
     shift: f64,
     names: Names,
@@ -926,6 +1067,13 @@ fn holds_secret(secrets: &Secrets, text: &str) -> bool {
     !secrets.is_empty() && canonical_forms(text).iter().any(|f| secrets.found_in(f) || secrets.found_in(&without_space(f)))
 }
 
+/// Whether `rec` was scrubbed before, by these rules: its `scrubbed` header
+/// ends `scrub rules N` ([`SCRUB_RULES`]). [`finish`] leaves that header
+/// empty until its scrub is done, so what a source sent never counts.
+pub fn already_scrubbed(rec: &Recording) -> bool {
+    rec.get("scrubbed").is_some_and(|s| s.ends_with(&format!("scrub rules {SCRUB_RULES}")))
+}
+
 /// Scrub a recording. `t0` is when the session began (unix seconds): times
 /// are moved by `TIME_BASE - t0`. `mode` is [`TextMode::Replaced`] for
 /// every recording but one of the fake (`finish` enforces it); the source's
@@ -939,9 +1087,15 @@ fn holds_secret(secrets: &Secrets, text: &str) -> bool {
 ///   ([`HOST_KEYS`]), else `text-N`. A record id's kind (`agent/`, `run/`,
 ///   [`RECORD_KINDS`]) is kept and each part after it replaced, so
 ///   `agent/x` and a run's `agent: "x"` still match. Empty strings stay;
-/// - except under a field of [`KEEP`] for this protocol, when the value is
-///   a word (letters, digits, `_ - . :`, at most 64 characters, holding no
-///   [`Known`] word) and passes every check below (else it stops);
+/// - except a field [`KEEP`] names for this protocol, at its exact place
+///   (the event, and the path from the payload: `response.items[].state`
+///   in the join's reply, `item.state` in an `item` push), holding one of
+///   that entry's fixed values; it must pass every check below (else it
+///   stops). Any other value there, and the same key anywhere else, is
+///   replaced;
+/// - a text shaped like a placeholder (`text-15551234567`) is the source's,
+///   replaced like any other; only in a recording already scrubbed
+///   ([`already_scrubbed`]) are placeholders kept as they are;
 /// - every key the protocol does not have ([`SourceKind::knows_key`]: the
 ///   fields of the client's models) becomes `key-N`, and all under it is
 ///   replaced; an event it does not have becomes `event-N`, its payload all
@@ -1003,14 +1157,17 @@ pub fn scrub(rec: &Recording, t0: f64, known: &Known, mode: TextMode) -> Result<
         mode,
         kind: SourceKind::of_topic(&topic),
         topic,
+        event: String::new(),
         shift: TIME_BASE as f64 - t0,
-        names: Names::default(),
+        names: Names { rescrub: already_scrubbed(rec), ..Names::default() },
         seen: Vec::new(),
         words: Vec::new(),
         count: Scrubbed::default(),
     };
-    for l in &rec.lines {
-        s.names.reserve(&l.frame);
+    if s.names.rescrub {
+        for l in &rec.lines {
+            s.names.reserve(&l.frame);
+        }
     }
     // First pass: the keyed rules (and the stops), which also learn the
     // person and host texts; second ([`TextMode::Kept`]): those texts in free text.
@@ -1093,6 +1250,7 @@ impl Scrubber<'_> {
             }
         }
         let mut ctx = Ctx::Plain;
+        self.event = a.get(3).and_then(Value::as_str).unwrap_or("").to_string();
         if let Some(Value::String(e)) = a.get_mut(3) {
             if !replaced || self.kind.knows_event(e) {
                 self.check(e, false).map_err(stop("event"))?;
@@ -1104,14 +1262,15 @@ impl Scrubber<'_> {
             }
         }
         if let Some(p) = a.get_mut(4) {
-            self.walk(p, None, None, ctx, &format!("{at}: payload"))?;
+            self.walk(p, None, "", ctx, &format!("{at}: payload"))?;
         }
         Ok(())
     }
 
-    /// `key`: the key `v` is under (normalized); `under`: the key of the
-    /// object that holds it.
-    fn walk(&mut self, v: &mut Value, key: Option<&str>, under: Option<&str>, ctx: Ctx, path: &str) -> Result<(), ScrubError> {
+    /// `key`: the key `v` is under (normalized); `at`: where `v` is, from
+    /// the payload, by key as sent, `[]` for an array's elements (what
+    /// [`KEEP`] names); `path`: where, for an error.
+    fn walk(&mut self, v: &mut Value, key: Option<&str>, at: &str, ctx: Ctx, path: &str) -> Result<(), ScrubError> {
         match v {
             Value::Object(m) => {
                 // Sorted, so placeholders are numbered the same whichever order the map keeps.
@@ -1141,14 +1300,15 @@ impl Scrubber<'_> {
                         return Err(ScrubError { at: here, why: "two keys of one object are the same once scrubbed".into() });
                     }
                     let inner = if as_is && ctx != Ctx::Unknown { ctx } else { Ctx::Unknown };
-                    self.field(&mut x, &n, key, redact, not_secret, inner, &here)?;
+                    let here_at = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+                    self.field(&mut x, &n, &here_at, redact, not_secret, inner, &here)?;
                     m.insert(k2, x);
                 }
                 Ok(())
             }
             Value::Array(a) => {
                 for (i, x) in a.iter_mut().enumerate() {
-                    self.walk(x, key, under, ctx, &format!("{path}[{i}]"))?;
+                    self.walk(x, key, &format!("{at}[]"), ctx, &format!("{path}[{i}]"))?;
                 }
                 Ok(())
             }
@@ -1170,7 +1330,7 @@ impl Scrubber<'_> {
                     Ctx::Person if ROLE_WORDS.contains(&t.as_str()) => None,
                     Ctx::Person => Some(self.pseudonym(t, true)),
                     Ctx::Host => Some(self.pseudonym(t, false)),
-                    Ctx::Plain if self.kept(key, under) && self.keepable(t) => None,
+                    Ctx::Plain if self.kept(at, t) => None,
                     Ctx::Plain | Ctx::Unknown => {
                         let p = self.replace_text(t);
                         self.count.replaced += usize::from(p != *t);
@@ -1187,10 +1347,10 @@ impl Scrubber<'_> {
         }
     }
 
-    /// One object field's value: `n` its key (normalized), `parent` the key
-    /// of the object holding it, `ctx` what it is under.
+    /// One object field's value: `n` its key (normalized), `at` where it
+    /// is ([`Self::walk`]), `ctx` what it is under.
     #[allow(clippy::too_many_arguments, reason = "one call site; the walk's state")]
-    fn field(&mut self, x: &mut Value, n: &str, parent: Option<&str>, redact: bool, not_secret: bool, ctx: Ctx, here: &str) -> Result<(), ScrubError> {
+    fn field(&mut self, x: &mut Value, n: &str, at: &str, redact: bool, not_secret: bool, ctx: Ctx, here: &str) -> Result<(), ScrubError> {
         if redact {
             if !x.is_null() && x.as_str() != Some("<scrubbed>") {
                 *x = Value::String("<scrubbed>".into());
@@ -1222,20 +1382,13 @@ impl Scrubber<'_> {
             return Err(ScrubError { at: here.to_string(), why: "a field named like a secret holds text (add it to the scrubber's rules if it is not one)".into() });
         }
         let ctx = if ctx == Ctx::Unknown { ctx } else { own.unwrap_or(ctx) };
-        self.walk(x, Some(n), parent, ctx, here)
+        self.walk(x, Some(n), at, ctx, here)
     }
 
-    /// Whether [`KEEP`] names the field `key` (in an object under `under`)
-    /// for this protocol.
-    fn kept(&self, key: Option<&str>, under: Option<&str>) -> bool {
-        let Some(key) = key else { return false };
-        KEEP.iter().any(|k| k.kinds.contains(&self.kind) && (k.under == "*" || Some(k.under) == under) && k.keys.contains(&key))
-    }
-
-    /// A kept field's value is written only when it is a word holding no
-    /// [`Known`] word.
-    fn keepable(&self, t: &str) -> bool {
-        t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')) && self.known.words.iter().all(|(w, p)| replace_word(t, w, p) == t)
+    /// Whether [`KEEP`] keeps the value `t` at `at` in this frame: an entry
+    /// of this protocol names the place, and `t` is one of its values.
+    fn kept(&self, at: &str, t: &str) -> bool {
+        KEEP.iter().any(|k| k.kinds.contains(&self.kind) && k.is_at(&self.event, at) && k.values.contains(&t))
     }
 
     /// `text-N`, keeping a record id's kind: `agent/x` is `agent/` and x's
@@ -1740,14 +1893,19 @@ pub const MIN_TOKEN: usize = 12;
 const KEEP_TEXT_REFUSED: &str =
     "--keep-text is only for a recording of the fake (a command source running bg-fake-source); this source is not one, so its text is replaced: record it without --keep-text";
 
-/// Whether an endpoint is the fake: a command source whose program is
-/// `bg-fake-source`, playing (not replaying a file, not recording). Only
-/// then may text be kept ([`TextMode::Kept`]). A URL never is, even on
-/// this computer: a real service can be reached through a local port.
+/// Whether an endpoint is the fake: a command source started exactly as
+/// `record-fakes.sh` starts it, `bg-fake-source [--desk | --deploys]
+/// [--play] --stdio`, those arguments in that order and no other (so not
+/// replaying a file, not recording, not `--replay=…`). Only then may text
+/// be kept ([`TextMode::Kept`]). A URL never is, even on this computer: a
+/// real service can be reached through a local port.
 pub fn is_the_fake(endpoint: &Endpoint) -> bool {
     match endpoint {
         Endpoint::Command { argv } => {
-            argv.first().is_some_and(|p| std::path::Path::new(p).file_name().is_some_and(|n| n == "bg-fake-source")) && !argv.iter().any(|a| a == "--replay" || a == "--record")
+            let Some((program, args)) = argv.split_first() else { return false };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            std::path::Path::new(program).file_name().is_some_and(|n| n == "bg-fake-source")
+                && matches!(args.as_slice(), ["--stdio"] | ["--play", "--stdio"] | ["--desk" | "--deploys", "--stdio"] | ["--desk" | "--deploys", "--play", "--stdio"])
         }
         Endpoint::Url { .. } | Endpoint::UrlTokenFile { .. } => false,
     }
@@ -1878,13 +2036,17 @@ pub fn finish(raw: &Raw, topic: &str, from: &str, made_by: &str, known: &Known, 
     rec.set("from", from);
     rec.set("made-by", made_by);
     rec.set("recorded", &date(raw.t0));
-    rec.set("scrubbed", &format!("{today}, scrub rules {SCRUB_RULES}"));
+    // Empty until the scrub is done: the source's text is never taken for
+    // placeholders of an earlier scrub ([`already_scrubbed`]).
+    rec.set("scrubbed", "");
     rec.set("text", text.header());
     rec.set("time-base", &TIME_BASE.to_string());
     rec.set("tried-against-real", "not yet");
     let mut known = known.clone();
     known.secrets.0.extend(raw.secrets.0.iter().cloned());
-    scrub(&rec, raw.t0, &known, text)
+    let (mut out, n) = scrub(&rec, raw.t0, &known, text)?;
+    out.set("scrubbed", &format!("{today}, scrub rules {SCRUB_RULES}"));
+    Ok((out, n))
 }
 
 // ---------------------------------------------------------------------------
@@ -1987,6 +2149,12 @@ mod tests {
 
     fn push(payload: Value) -> Recording {
         rec(&[("<", json!([null, null, "queue", "item", payload]))])
+    }
+
+    /// `r` with the `scrubbed` header [`finish`] writes after its scrub.
+    fn marked(mut r: Recording) -> Recording {
+        r.set("scrubbed", &format!("2027-01-15, scrub rules {SCRUB_RULES}"));
+        r
     }
 
     fn scrubbed(payload: Value) -> Value {
@@ -2101,7 +2269,7 @@ mod tests {
             ),
             ("<", json!([null, null, "queue", "item", {"item": {"id": "item/b", "filer": "amy", "author": "zed", "token": "q"}}])),
         ]);
-        let (once, _) = scrub(&raw, 1_767_000_100.0, &Known::none(), TextMode::Kept).unwrap();
+        let once = marked(scrub(&raw, 1_767_000_100.0, &Known::none(), TextMode::Kept).unwrap().0);
         let (twice, n) = scrub(&once, TIME_BASE as f64, &Known::none(), TextMode::Kept).unwrap();
         assert_eq!(twice, once);
         assert_eq!(n, Scrubbed::default(), "nothing counted as changed");
@@ -2292,11 +2460,14 @@ mod tests {
         let raw = Raw { lines, t0: TIME_BASE as f64, secrets: secrets.clone(), fake: true };
         let e = finish(&raw, "queue", "a test", "the test", &Known::none(), TextMode::Kept).unwrap_err();
         assert!(e.why.contains("own token"), "{e}");
-        // Text replaced: the token in hex, in a field the keep-list keeps.
+        // Text replaced: the token in hex in the header's `from` stops; in a
+        // value, even under a kept key, it is replaced (not one of its values).
         let lines = vec![Line { dir: Dir::Got, frame: json!([null, null, "queue", "item", {"item": {"id": "item/a", "state": hex(OWN)}}]) }];
         let raw = Raw { lines, t0: TIME_BASE as f64, secrets, fake: false };
-        let e = finish(&raw, "queue", "a test", "the test", &Known::none(), TextMode::Replaced).unwrap_err();
-        assert!(e.why.contains("own token"), "{e}");
+        let e = finish(&raw, "queue", &format!("a test {}", hex(OWN)), "the test", &Known::none(), TextMode::Replaced).unwrap_err();
+        assert!(e.why.contains("own token") && e.at == "the header", "{e}");
+        let (r, _) = finish(&raw, "queue", "a test", "the test", &Known::none(), TextMode::Replaced).unwrap();
+        assert!(!r.to_text().contains(&hex(OWN)) && r.lines[0].frame[4]["item"]["state"].as_str().is_some_and(|s| s.starts_with("text-")));
     }
 
     #[test]
@@ -2372,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn the_keep_list_is_per_protocol_and_keeps_only_words() {
+    fn the_keep_list_is_per_protocol_and_keeps_only_its_values() {
         let p = replaced(
             "deploys",
             "target",
@@ -2384,10 +2555,10 @@ mod tests {
             t.get("urgency").is_none() && t.as_object().unwrap().iter().any(|(k, v)| k.starts_with("key-") && v.as_str().is_some_and(|s| s.starts_with("text-"))),
             "a desk field is not a deploys field: key and value replaced: {t}"
         );
-        assert!(t["state"].as_str().unwrap().starts_with("text-"), "a kept field that is not a word is replaced");
+        assert!(t["state"].as_str().unwrap().starts_with("text-"), "a kept field's value outside its set is replaced");
         assert!(t["reason"].as_str().unwrap().starts_with("text-"), "`reason` is kept only under `attention`");
         assert_eq!(t["attention"]["reason"], "failed");
-        // A kept field holding a word of this computer is replaced too.
+        // A word of this computer in a kept field is not one of its values: replaced.
         let mut known = Known::none();
         known.add("quillon", "user");
         let (f, _) = replaced_frame("queue", json!([null, null, "queue", "item", {"item": {"state": "quillon"}}]), &known).unwrap();
@@ -2421,8 +2592,8 @@ mod tests {
         let (once, n1) = scrub(&raw, 1_767_000_100.0, &Known::none(), TextMode::Replaced).unwrap();
         assert!(n1.replaced > 0 && n1.persons == 2 && n1.hosts == 1 && n1.redacted == 1, "{n1:?}");
         let title = |r: &Recording, i: usize, j: &str| r.lines[i].frame[4].pointer(j).cloned().unwrap();
-        assert_eq!(title(&once, 1, "/response/items/0/title"), "text-2", "a placeholder already there stays");
-        assert_ne!(title(&once, 2, "/item/title"), "text-2", "and is never given to another text");
+        assert_ne!(title(&once, 1, "/response/items/0/title"), "text-2", "in a fresh recording a text shaped like a placeholder is the source's: replaced");
+        let once = marked(once);
         let (twice, n) = scrub(&once, TIME_BASE as f64, &Known::none(), TextMode::Replaced).unwrap();
         assert_eq!(twice, once);
         assert_eq!(n, Scrubbed::default(), "nothing counted as changed");
@@ -2492,12 +2663,14 @@ mod tests {
 
     #[test]
     fn the_own_token_is_looked_for_in_the_whole_line_not_per_field() {
-        // In a key the default mode keeps (a protocol field's name cannot
-        // hold it), so: as a value the keep-list keeps, and in the header.
-        let (f, _) = replaced_frame("queue", json!([null, null, "queue", "item", {"item": {"state": "ok"}}]), &with_own()).unwrap();
-        assert_eq!(f[4]["item"]["state"], "ok");
-        let e = replaced_frame("queue", json!([null, null, "queue", "item", {"item": {"state": hex(OWN).to_ascii_uppercase()}}]), &with_own()).unwrap_err();
-        assert!(e.why.contains("own token"), "{e}");
+        // The default mode writes as sent only protocol keys, the keep-list's
+        // fixed values, the joined topic and known events: none can hold it.
+        // In a kept field it is not one of the values, so it is replaced;
+        // what the owner wrote in the header is looked at whole.
+        let (f, _) = replaced_frame("queue", json!([null, null, "queue", "item", {"item": {"state": "open"}}]), &with_own()).unwrap();
+        assert_eq!(f[4]["item"]["state"], "open");
+        let (f, _) = replaced_frame("queue", json!([null, null, "queue", "item", {"item": {"state": hex(OWN).to_ascii_uppercase()}}]), &with_own()).unwrap();
+        assert!(f[4]["item"]["state"].as_str().is_some_and(|s| s.starts_with("text-")), "{f}");
         let mut r = push(json!({}));
         r.set("from", &format!("made with {}", hex(OWN)));
         assert_eq!(scrub(&r, TIME_BASE as f64, &with_own(), TextMode::Replaced).unwrap_err().at, "the header");
@@ -2516,6 +2689,166 @@ mod tests {
         assert!(canonical_forms(&deep).len() <= 1 + 8 * 4);
     }
 
+    // --- The third review's probes: each value was written as sent before ---
+
+    /// After the default scrub of one frame: the value at each pointer is a
+    /// placeholder, and none of `words` is anywhere in what is written.
+    fn replaced_at(topic: &str, event: &str, payload: Value, pointers: &[&str], words: &[&str]) {
+        let p = replaced(topic, event, payload);
+        for ptr in pointers {
+            let v = p.pointer(ptr).and_then(Value::as_str).unwrap_or_else(|| panic!("{ptr}: {p}"));
+            assert!(placeholder(v), "{topic} {event} {ptr} = {v}: written as sent");
+        }
+        let text = p.to_string();
+        for w in words {
+            assert!(!text.contains(w), "{w} was written: {text}");
+        }
+    }
+
+    const NAMES: [&str; 3] = ["JaneDoe", "Jane.Doe", "acme-corp-customer"];
+
+    #[test]
+    fn a_name_in_an_items_status_state_kind_actions_or_urgency_is_replaced() {
+        for name in NAMES {
+            replaced_at(
+                "queue",
+                "item",
+                json!({"item": {"status": name, "state": name, "kind": name, "actions": [name], "urgency": name}}),
+                &["/item/status", "/item/state", "/item/kind", "/item/actions/0", "/item/urgency"],
+                &[name],
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_as_an_attention_reason_is_replaced() {
+        for (topic, event) in [("queue", "item"), ("fleet", "run"), ("deploys", "deployment"), ("deploys", "target")] {
+            for name in NAMES {
+                replaced_at(topic, event, json!({event: {"attention": {"reason": name}}}), &[&format!("/{event}/attention/reason")], &[name]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_as_a_runs_outcome_or_trigger_kind_is_replaced() {
+        for name in NAMES {
+            replaced_at("fleet", "run", json!({"run": {"outcome": name, "trigger_kind": name}}), &["/run/outcome", "/run/trigger_kind"], &[name]);
+        }
+    }
+
+    #[test]
+    fn a_customer_name_in_a_deploys_field_is_replaced() {
+        let c = "acme-customer-prod";
+        replaced_at(
+            "deploys",
+            "target",
+            json!({"target": {"environment": c, "category": c, "deployment_kind": c, "request_kind": c, "promotion_action": c}}),
+            &["/target/environment", "/target/category", "/target/deployment_kind", "/target/request_kind", "/target/promotion_action"],
+            &[c],
+        );
+        // And at each field's own place.
+        replaced_at(
+            "deploys",
+            "deployment",
+            json!({"deployment": {"deployment_kind": c, "steps": [{"category": c, "state": c}]}}),
+            &["/deployment/deployment_kind", "/deployment/steps/0/category", "/deployment/steps/0/state"],
+            &[c],
+        );
+        replaced_at("deploys", "request", json!({"request": {"request_kind": c}}), &["/request/request_kind"], &[c]);
+        replaced_at("deploys", "promotion", json!({"promotion": {"promotion_action": c}}), &["/promotion/promotion_action"], &[c]);
+    }
+
+    #[test]
+    fn a_short_secret_in_a_kept_field_is_replaced() {
+        for s in ["hunter2hunter2", "aB3dE5gH7jK9mN1p"] {
+            replaced_at("queue", "item", json!({"item": {"state": s}}), &["/item/state"], &[s]);
+            replaced_at("deploys", "deployment", json!({"deployment": {"state": s}}), &["/deployment/state"], &[s]);
+        }
+    }
+
+    #[test]
+    fn the_own_token_split_by_a_dot_in_a_kept_field_is_replaced() {
+        let token = "Zq8XwP2mN5vB7cR1tY4uI0oLpK";
+        let mut known = Known::none();
+        known.add_secret(token);
+        let (f, _) = replaced_frame("queue", json!([null, null, "queue", "item", {"item": {"state": "Zq8XwP2mN5vB.7cR1tY4uI0oLpK"}}]), &known).unwrap();
+        assert!(f[4]["item"]["state"].as_str().is_some_and(placeholder), "{f}");
+        for part in ["Zq8XwP2mN5vB", "7cR1tY4uI0oLpK"] {
+            assert!(!f.to_string().contains(part), "{f}");
+        }
+    }
+
+    #[test]
+    fn a_kept_key_in_another_structure_is_replaced_even_with_a_known_value() {
+        replaced_at(
+            "queue",
+            "item",
+            json!({"status": "ok", "item": {"links": [{"state": "open"}], "form": {"status": "ok", "kind": "question"}, "options": [{"kind": "reply"}], "answer": {"form": {"kind": "question"}}}}),
+            &["/status", "/item/links/0/state", "/item/form/status", "/item/form/kind", "/item/options/0/kind", "/item/answer/form/kind"],
+            &[],
+        );
+        // In the join's reply too; only the reply's own `status` is kept.
+        let p = replaced("queue", "phx_reply", json!({"status": "ok", "response": {"items": [{"links": [{"state": "open"}], "form": {"status": "ok"}, "state": "open"}]}}));
+        assert_eq!((&p["status"], &p["response"]["items"][0]["state"]), (&json!("ok"), &json!("open")));
+        for ptr in ["/response/items/0/links/0/state", "/response/items/0/form/status"] {
+            assert!(p.pointer(ptr).and_then(Value::as_str).is_some_and(placeholder), "{ptr}: {p}");
+        }
+    }
+
+    #[test]
+    fn source_text_shaped_like_a_placeholder_is_replaced() {
+        replaced_at("queue", "item", json!({"item": {"title": "text-15551234567", "filer": "person-15551234567"}}), &["/item/title", "/item/filer"], &["15551234567"]);
+        // Only a recording already scrubbed keeps its placeholders.
+        let mut r = push(json!({"item": {"title": "text-15551234567"}}));
+        let fresh = scrub(&r, TIME_BASE as f64, &Known::none(), TextMode::Replaced).unwrap().0;
+        assert_ne!(fresh.lines[0].frame[4]["item"]["title"], "text-15551234567");
+        r = marked(r);
+        assert!(already_scrubbed(&r));
+        let again = scrub(&r, TIME_BASE as f64, &Known::none(), TextMode::Replaced).unwrap().0;
+        assert_eq!(again.lines[0].frame[4]["item"]["title"], "text-15551234567");
+    }
+
+    /// `{"a": {"b": [v]}}` for `a.b[]`.
+    fn nest(path: &str, v: &str) -> Value {
+        path.rsplit('.').fold(json!(v), |inner, seg| match seg.strip_suffix("[]") {
+            Some(k) => json!({ k: [inner] }),
+            None => json!({ seg: inner }),
+        })
+    }
+
+    /// `/a/b/0` for `a.b[]`.
+    fn pointer(path: &str) -> String {
+        path.split('.').map(|s| s.strip_suffix("[]").map_or_else(|| format!("/{s}"), |k| format!("/{k}/0"))).collect()
+    }
+
+    #[test]
+    fn every_keep_list_entry_keeps_only_its_values_at_its_places() {
+        for k in KEEP {
+            assert!(!k.values.is_empty() && !k.from.is_empty(), "{}", k.field);
+            for kind in k.kinds {
+                let topic = match kind {
+                    SourceKind::Fleet => "fleet",
+                    SourceKind::Desk => "queue",
+                    SourceKind::Deploys => "deploys",
+                    SourceKind::Other => "elsewhere",
+                };
+                let places = match k.record {
+                    None => vec![("phx_reply".to_string(), k.field.to_string())],
+                    Some((list, push)) => vec![("phx_reply".to_string(), format!("response.{list}[].{}", k.field)), (push.to_string(), format!("{push}.{}", k.field))],
+                };
+                for (event, path) in places {
+                    for v in k.values {
+                        let p = replaced(topic, &event, nest(&path, v));
+                        assert_eq!(p.pointer(&pointer(&path)), Some(&json!(v)), "{topic} {event} {path}: {v} kept: {p}");
+                    }
+                    let p = replaced(topic, &event, nest(&path, "JaneDoe"));
+                    let got = p.pointer(&pointer(&path)).and_then(Value::as_str).unwrap_or_else(|| panic!("{topic} {event} {path}: {p}"));
+                    assert!(placeholder(got), "{topic} {event} {path}: an unknown word was written: {p}");
+                }
+            }
+        }
+    }
+
     // --- Who may keep text, and the token's length ---------------------------
 
     fn cmd(argv: &[&str]) -> Endpoint {
@@ -2526,7 +2859,19 @@ mod tests {
     fn keep_text_is_refused_for_anything_but_the_fake() {
         assert!(is_the_fake(&cmd(&["/nix/store/x/bin/bg-fake-source", "--desk", "--play", "--stdio"])));
         assert!(is_the_fake(&cmd(&["bg-fake-source", "--stdio"])));
-        for not in [cmd(&["bg-fake-source", "--replay", "x.rec"]), cmd(&["ssh", "box", "bg-fake-source"]), cmd(&["/x/bg-fake-source-real"]), cmd(&[])] {
+        assert!(is_the_fake(&cmd(&["/x/bg-fake-source", "--deploys", "--stdio"])) && is_the_fake(&cmd(&["bg-fake-source", "--play", "--stdio"])));
+        for not in [
+            cmd(&["bg-fake-source", "--replay", "x.rec"]),
+            cmd(&["/x/bg-fake-source", "--replay=f"]),
+            cmd(&["/x/bg-fake-source", "--replay=f", "--stdio"]),
+            cmd(&["/x/bg-fake-source", "--listen", "0.0.0.0:1", "--stdio"]),
+            cmd(&["/x/bg-fake-source", "--play", "--desk", "--stdio"]),
+            cmd(&["/x/bg-fake-source", "--desk", "--play"]),
+            cmd(&["/x/bg-fake-source"]),
+            cmd(&["ssh", "box", "bg-fake-source"]),
+            cmd(&["/x/bg-fake-source-real"]),
+            cmd(&[]),
+        ] {
             assert!(!is_the_fake(&not), "{not:?}");
         }
         let local = Endpoint::Url { url: "ws://127.0.0.1:9/desk/socket/websocket".into(), token: None, bearer: false };
