@@ -11,7 +11,6 @@ mod focus;
 mod io;
 mod lifecycle;
 mod looks;
-mod nodes;
 mod panes;
 mod sidebar;
 mod sources;
@@ -37,7 +36,6 @@ impl CanvasView {
             "sidemenu" | "sidefold" | "projects" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
             "splits" => self.scenes_panes(scene, step, viewport, cx),
             "newfocus" | "attention" | "attn" | "mail" => self.scenes_focus(scene, step, viewport, cx),
-            "cards" | "cards2" | "cardtext" | "cardtext2" | "flat" | "nodemenu" => self.scenes_nodes(scene, step, viewport, cx),
             "themes" | "glyphs" | "textsize" => self.scenes_looks(scene, step, viewport, cx),
             "clipboard" | "offer" | "links" | "browser" => self.scenes_io(scene, step, viewport, cx),
             "state" | "restored" | "ops" | "quitmove" | "quitcheck" | "dockquit" | "dockcheck" | "pickgone" | "nudge" | "fixcheck" | "failed" | "quitslow" | "placeb"

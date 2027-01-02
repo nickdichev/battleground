@@ -312,6 +312,8 @@ impl CanvasView {
             return;
         };
         let Some(c) = self.hc.clone() else {
+            #[cfg(test)]
+            self.unsent.push(super::writes::Unsent::RenameTerminal { addr: a, name: name.trim().chars().take(64).collect() });
             self.status = "Not connected to herdr-core yet".into();
             return;
         };
@@ -416,6 +418,23 @@ impl CanvasView {
                 }
             }
         }
+    }
+
+    /// The name being typed, while the open menu is asking for one (the headless tests).
+    #[cfg(test)]
+    pub(super) fn rename_text(&self) -> Option<String> {
+        match &self.node_menu.as_ref()?.view {
+            View::Rename(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// The open menu's rows, as (label, right-hand text), and the row under
+    /// the cursor (the headless tests).
+    #[cfg(test)]
+    pub(super) fn menu_titles(&self) -> Option<(Vec<(String, String)>, usize)> {
+        let m = self.node_menu.as_ref()?;
+        Some((self.menu_rows(m).into_iter().map(|r| (r.label, r.right)).collect(), m.cursor))
     }
 
     fn menu_rows(&self, m: &NodeMenu) -> Vec<Row> {

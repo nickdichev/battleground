@@ -1437,6 +1437,12 @@ impl CanvasView {
     /// A new card; `then`: start typing into it once it is on the canvas.
     pub(super) fn add_card_then(&mut self, color: &str, text: String, pin: bool, then: Option<super::cardedit::Editing>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(super::writes::Unsent::NewCard {
+                color: color.into(),
+                text: text.clone(),
+                pinned_to: if pin { self.focused_node.and_then(|id| self.node_index(id)).and_then(|ni| self.nodes[ni].addr.clone()) } else { None },
+            });
             self.status = "Not connected to herdr-core yet".into();
             return;
         };
@@ -1726,7 +1732,11 @@ impl CanvasView {
 
     /// End a terminal's program and remove it from hc.
     pub(super) fn close_terminal(&mut self, a: Addr, cx: &mut Context<Self>) {
-        let Some(c) = self.hc.clone() else { return };
+        let Some(c) = self.hc.clone() else {
+            #[cfg(test)]
+            self.unsent.push(super::writes::Unsent::Close(a));
+            return;
+        };
         let a2 = a.clone();
         let lanes = [writes::terminal_lane(&a)];
         self.run_write(
