@@ -327,7 +327,9 @@ fn a_delete_whose_reply_is_lost_is_resolved_by_reading() {
 fn a_failing_fault_test_leaves_nothing_behind() {
     let hc = need_hc!();
     let (r, left) = Rig::run_checked(&hc, "failing", |rig| {
-        let s = rig.state(Duration::from_secs(30));
+        // The timed-out write goes on in its own thread, holding the client,
+        // until its expiry: short, so that ends well inside the leak check's wait.
+        let s = rig.state(Duration::from_secs(3));
         rig.client.arm("doc.set", Point::Send, Fault::Frozen, usize::MAX);
         // Fails (times out) with the write out and the child stopped.
         within(Duration::from_secs(2), s.add_card(&Machine::Local, card(Some(TOKEN)))).unwrap();
