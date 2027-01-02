@@ -12,7 +12,7 @@
 //! Exit codes: 0 ok, 1 failed, 2 usage, 75 a write whose outcome stayed
 //! unknown (the line went while it was out; run it again).
 
-// The argument docs below are clap's --help text, where `<source>` is meant literally.
+// The argument docs in `cmd.rs` are clap's --help text, where `<source>` is meant literally.
 #![allow(rustdoc::invalid_html_tags, reason = "doc comments here are clap --help text")]
 
 mod args;

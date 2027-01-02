@@ -16,7 +16,7 @@ the harness.
 | File | Job |
 |---|---|
 | `crates/cli/src/main.rs` | `main`, and `run`: the steps before a core is opened, then one call per command group |
-| `crates/cli/src/cmd.rs` | The `clap` types (`Cli`, `Cmd`, `RegionCmd`, `CardCmd`, `MailCmd`, `SourceCmd`, `ConfigCmd`), and `Cmd::start`: which start a command needs |
+| `crates/cli/src/cmd.rs` | The `clap` types (`Cli`, `Cmd`, `RegionCmd`, `CardCmd`, `MailCmd`, `SourceCmd`, `SyncCmd`, `ConfigCmd`), and `Cmd::start`: which start a command needs |
 | `crates/cli/src/args.rs` | Parsers for argument strings (`size_of`, `rect_of`, `duration_of`, …) and `read_body` |
 | `crates/cli/src/spawn.rs` | `spawn`, `browse`, and `action --open` (`open_spawn`); starting a terminal, typing its prompt |
 | `crates/cli/src/terminal.rs` | `list`, `read`, `type`, `set`, `kill`, `wait`, `open`, `seen`, `whoami` |
@@ -474,9 +474,9 @@ values, `card.session`.
    walks the chain of causes looking for typed errors. `anyhow!("{e}")`
    quietly turns exit 75 into exit 1. Keep errors typed and add context with
    `.context(…)`.
-7. **Commands handled early are listed again as `unreachable!`** in the
-   `match` of `run` (each group's `run` has its own `unreachable!` for the rest). A new early command that does not return early panics at run
-   time.
+7. **Commands handled early are listed again in the final `match`** of `run`, as
+   `unreachable!("handled before connecting")`. A new early command that does not return early panics at run
+   time. The group functions have no `unreachable!`: `mail::run` and `sync::run` take their own enum, and the flat groups list the other groups' commands in one arm that returns an internal error.
 
 ## Ordering rules
 
