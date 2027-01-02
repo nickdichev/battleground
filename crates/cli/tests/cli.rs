@@ -728,7 +728,7 @@ fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
     assert_eq!(c.info(&sh)["unread"], 4);
 }
 
-/// Interim (scan 22, PR #100): a Claude in a shell whose hc status is `done`
+/// Interim (scan 31, PR #100): a Claude in a shell whose hc status is `done`
 /// gets the same fixed nudge (sent with no `if`, as the pinned hc's `--if`
 /// cannot say `done`); one that is `working` or `blocked` gets nothing. The
 /// stand-in is `cat` with the status printed before it, as in the idle test.

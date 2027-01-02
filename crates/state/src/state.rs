@@ -464,7 +464,7 @@ pub fn typing_if(t: &TerminalInfo) -> Option<&'static str> {
 /// from the record just fetched. `Some(Some("idle"))`: idle, hc checks it
 /// when it sends. `Some(None)`: hc's status is `done` and hc's `if` cannot
 /// say so, so the line goes with no `if`: after our read only hc's refusal
-/// of a blocked program guards it (we never pass `force`; scan 22 has the
+/// of a blocked program guards it (we never pass `force`; scan 31 has the
 /// window). `None`: working, blocked or anything else: do
 /// not type. Interim until herdr-core's `if` accepts `done`.
 pub(crate) fn foreground_send_if(t: &TerminalInfo) -> Option<Option<&'static str>> {
@@ -1063,7 +1063,7 @@ impl State {
             }
             // hc types only once the program is quiet. With `if: idle` it types
             // only if the status is still idle; with no `if` (a `done` Claude,
-            // scan 22) it re-checks nothing but a blocked program, so the
+            // scan 31) it re-checks nothing but a blocked program, so the
             // program may have changed during the wait. Refused (or any
             // error): not typed.
             if self.inner.term(&t.addr, self.inner.client.send_text_if(&t.addr, &text, false, send_if)).await.is_err() {

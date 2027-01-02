@@ -168,7 +168,7 @@ interactive Claude" (`state::mail_way`):
   if still `done`, the line goes with **no `if`**, because hc's `--if` takes
   only `idle` or `working`; hc itself refuses a blocked program without
   `--force`, which Battleground never passes. Interim until herdr-core accepts
-  `done`: scan entry 22). The line names no sender
+  `done`: scan entry 31). The line names no sender
   and has no other sender-chosen text, and it is inert at a shell prompt:
   byte for byte
   ``: '[Battleground] New mail from someone. Run bgr mail read and act on it.'``
