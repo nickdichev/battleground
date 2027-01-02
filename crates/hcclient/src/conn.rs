@@ -23,6 +23,8 @@ use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use serde_json::{Value, json};
 
+#[cfg(feature = "failpoints")]
+use crate::fail::{Fault, Point};
 use crate::frame;
 use crate::sub::SubShared;
 use crate::terminal::{Item, TermShared};
@@ -110,6 +112,9 @@ struct Pending {
     /// Its being out explains a late probe (forwarded, not a probe, not
     /// one of [`WAITS`]).
     busy: bool,
+    /// What its reply meets (tests only: [`crate::fail`]).
+    #[cfg(feature = "failpoints")]
+    reply_fault: Option<Fault>,
 }
 
 pub(crate) struct Live {
@@ -153,6 +158,9 @@ pub(crate) struct State {
     probing: bool,
     next_key: u64,
     pub failed: Option<String>,
+    /// Faults armed on this client's calls (tests only: [`crate::fail`]).
+    #[cfg(feature = "failpoints")]
+    pub faults: crate::fail::Armed,
 }
 
 impl State {
@@ -178,6 +186,39 @@ impl State {
     /// it, and an `unavailable` reply means the line went during the call.
     fn hc_calls_usable(&self, machine: &str) -> bool {
         self.reported.get(machine).is_some_and(MachineInfo::usable)
+    }
+
+    /// The fault armed for `method` at [`Point::Send`], met before the
+    /// request is queued (tests only). Returns the params to send.
+    #[cfg(feature = "failpoints")]
+    fn meet_send(&mut self, method: &str, mut params: Value) -> (Value, Option<Fault>) {
+        let fault = self.faults.take(method, Point::Send);
+        match (fault, &self.live) {
+            (Some(Fault::PipeClosed), Some(l)) => {
+                l.out.close();
+            }
+            (Some(Fault::Frozen), Some(l)) => l.handle.stop_for_test(),
+            (Some(Fault::StaleVersion), _) => {
+                if let Some(v) = params.get("version").and_then(Value::as_u64) {
+                    params["version"] = v.saturating_add(1_000_000).into();
+                }
+            }
+            _ => {}
+        }
+        (params, fault)
+    }
+
+    /// After request `id` is queued (tests only): the child dies now if
+    /// that is its fault, and its reply gets the one armed for it.
+    #[cfg(feature = "failpoints")]
+    fn after_send(&mut self, method: &str, id: u64, fault: Option<Fault>) {
+        if let (Some(Fault::ChildDies), Some(l)) = (fault, &self.live) {
+            l.handle.kill_for_test();
+        }
+        let reply = self.faults.take(method, Point::Reply);
+        if let Some(p) = self.pending.get_mut(&id) {
+            p.reply_fault = reply;
+        }
     }
 
     fn broadcast(&self, e: Event) {
@@ -551,6 +592,17 @@ impl Core {
             let Some(p) = st.pending.remove(&id) else {
                 return;
             };
+            // Tests only: the reply is lost. The call stays pending (as if
+            // it never came) until the connection goes.
+            #[cfg(feature = "failpoints")]
+            if let Some(f) = p.reply_fault {
+                let live = st.live.as_ref().filter(|l| l.epoch == epoch).map(|l| l.handle.clone());
+                st.pending.insert(id, Pending { reply_fault: None, ..p });
+                if let (Fault::ChildDies, Some(h)) = (f, live) {
+                    h.kill_for_test();
+                }
+                return;
+            }
             // A forwarded call's reply came from the machine, unless it is
             // `unavailable` or `invalid_params` (the local core answering:
             // it rejects some bad params itself, before forwarding).
@@ -670,12 +722,31 @@ impl Core {
         let (tx, rx) = async_channel::bounded(1);
         let forwarded = FORWARDED.contains(&method);
         let busy = forwarded && !probe && !WAITS.contains(&method);
-        st.pending.insert(id, Pending { tx, hook, about: on.map(String::from), forwarded, busy });
+        st.pending.insert(
+            id,
+            Pending {
+                tx,
+                hook,
+                about: on.map(String::from),
+                forwarded,
+                busy,
+                #[cfg(feature = "failpoints")]
+                reply_fault: None,
+            },
+        );
+        #[cfg(feature = "failpoints")]
+        let (params, fault) = st.meet_send(method, params);
+        #[cfg(feature = "failpoints")]
+        if fault == Some(Fault::Lost) {
+            return Ok((rx, usable));
+        }
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if !st.send(epoch, frame::encode(0, frame::DATA, msg.to_string().as_bytes())) {
             st.pending.remove(&id);
             return Err(Error::NotConnected);
         }
+        #[cfg(feature = "failpoints")]
+        st.after_send(method, id, fault);
         Ok((rx, usable))
     }
 
@@ -775,7 +846,18 @@ impl Core {
                     return;
                 }
                 match future::block_on(self.establish()) {
-                    Ok(s) => break self.install(s),
+                    Ok(s) => {
+                        // Tests only: a held reconnect waits here, its new
+                        // child up and not yet installed. The guard is a
+                        // temporary, dropped before the wait.
+                        #[cfg(feature = "failpoints")]
+                        let hold = self.lock().faults.hold.take();
+                        #[cfg(feature = "failpoints")]
+                        if let Some(h) = hold {
+                            h.wait();
+                        }
+                        break self.install(s);
+                    }
                     Err(e @ (Error::CoreTooOld { .. } | Error::Handshake(_))) => {
                         self.fail(e.to_string());
                         return;

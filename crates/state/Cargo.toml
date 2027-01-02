@@ -28,6 +28,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 battleground-testkit.workspace = true
+# Its failure points (`fail.rs`) for `tests/faults.rs`; never in a shipped build.
+battleground-hcclient = { workspace = true, features = ["failpoints"] }
 proptest.workspace = true
 battleground-transport.workspace = true
 libc.workspace = true

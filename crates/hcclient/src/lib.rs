@@ -235,6 +235,8 @@ mod client;
 mod conn;
 mod error;
 mod events;
+#[cfg(feature = "failpoints")]
+pub mod fail;
 mod fetch;
 mod frame;
 #[cfg(test)]

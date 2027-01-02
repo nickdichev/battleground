@@ -224,6 +224,41 @@ impl Client {
         self.core.stats()
     }
 
+    /// Tests only (the `failpoints` feature, plan item 5.10): the next
+    /// `times` calls of `method` meet `fault` at `at` (see [`crate::fail`]).
+    /// Arming the same method and point again replaces it.
+    #[cfg(feature = "failpoints")]
+    pub fn arm(&self, method: &str, at: crate::fail::Point, fault: crate::fail::Fault, times: usize) {
+        // Checked before the lock: a panic under it would poison the client.
+        assert!(fault.fits(at), "{fault:?} is not a fault at {at:?}");
+        self.core.lock().faults.arm(method, at, fault, times);
+    }
+
+    /// Tests only (the `failpoints` feature): the client's next reconnect
+    /// stops after its new `hc connect` child has said hello and before it
+    /// becomes the live connection, until the returned [`crate::fail::Held`]
+    /// is released or dropped. The first connect ([`Client::connect`]) is not
+    /// a reconnect.
+    #[cfg(feature = "failpoints")]
+    pub fn hold_next_install(&self) -> crate::fail::Held {
+        let (hold, held) = crate::fail::Hold::new();
+        self.core.lock().faults.hold = Some(hold);
+        held
+    }
+
+    /// Tests only (the `failpoints` feature): no more faults.
+    #[cfg(feature = "failpoints")]
+    pub fn disarm(&self) {
+        self.core.lock().faults.disarm();
+    }
+
+    /// Tests only (the `failpoints` feature): how many faults calls have
+    /// met, so a test knows its point was reached.
+    #[cfg(feature = "failpoints")]
+    pub fn faults_met(&self) -> usize {
+        self.core.lock().faults.fired
+    }
+
     async fn call(&self, method: &str, params: Value, on: Option<&str>) -> Result<Value, Error> {
         self.core.call(method, params, on, None).await
     }
