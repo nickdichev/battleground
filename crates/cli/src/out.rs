@@ -201,6 +201,9 @@ pub fn node_json(n: &NodeView) -> Value {
         "x": n.pos.map(|p| p.0),
         "y": n.pos.map(|p| p.1),
         "placed": n.placed,
+        // `null`: the app's first-layout default (minimized when its parent
+        // minimizes its workers).
+        "min": n.layout.min,
     })
 }
 

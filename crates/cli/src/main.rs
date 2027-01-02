@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, State as HState, Status as HStatus};
 use battleground_hcclient::{self as hc, Addr, AttachOptions, Compat, Link, Machine, Parent, Spec};
-use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
+use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, LayoutChange, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
@@ -59,6 +59,7 @@ struct Cli {
 enum Cmd {
     /// Start a terminal (an agent, by default the config's `agent`, `claude`).
     /// Prints {"id": "t7"}.
+    #[command(group = clap::ArgGroup::new("place").args(["region", "at"]).multiple(true))]
     Spawn {
         /// Role tag, e.g. orchestrator or worker.
         #[arg(long)]
@@ -94,6 +95,10 @@ enum Cmd {
         /// Canvas position, X,Y (absolute). Without --region: in no region.
         #[arg(long)]
         at: Option<String>,
+        /// Start it minimized: just its header on the canvas. Needs --region
+        /// or --at, because it is saved in the entry they write.
+        #[arg(long, requires = "place")]
+        minimized: bool,
         /// Extra environment variable, KEY=VALUE (repeatable).
         #[arg(long = "env")]
         env: Vec<String>,
@@ -846,7 +851,7 @@ fn run(cli: Cli) -> Result<()> {
     let every = matches!(cli.cmd, Cmd::List { every_machine: true, .. });
     let c = Ctx::open(if every { None } else { cli.host.as_deref() }, PENDING, start)?;
     match cli.cmd {
-        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, trust_mail, command } => {
+        Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, minimized, env, no_parent, die_with_parent, trust_mail, command } => {
             let prompt = match prompt_file.as_deref() {
                 Some("-") => Some(read_body("-".into())?),
                 Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read {path}"))?),
@@ -875,7 +880,7 @@ fn run(cli: Cli) -> Result<()> {
                 project,
             };
             let (addr, typed) = spawn(&c, s)?;
-            let placed = place_new(&c, &addr, region.as_deref(), at);
+            let placed = place_new(&c, &addr, region.as_deref(), at, minimized);
             let typed = typed.map_or(Ok(()), |p| type_prompt_in(&c, &addr, &p));
             print_json(&json!({ "id": out::addr(&addr) }));
             placed.with_context(|| format!("{addr} started, but placing it failed"))?;
@@ -1346,7 +1351,10 @@ fn wait_ready(c: &Ctx, a: &Addr) {
 
 /// `--region R [--at X,Y]`: a real entry in R; `--at` alone: in no region,
 /// at that point (the machine's `home`). Neither: the app places it.
-fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) -> Result<()> {
+/// `minimized`: `min: true` on the entry just written, which the app draws
+/// as just the header. (Nothing placed, nothing saved: clap refuses
+/// `--minimized` without `--region` or `--at`.)
+fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>, minimized: bool) -> Result<()> {
     if region.is_none() && at.is_none() {
         return Ok(());
     }
@@ -1356,7 +1364,12 @@ fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) ->
         Some(r) => block(c.state.find_region(&c.machine, r))?,
         None => RegionKey::home(a.machine.clone()),
     };
-    Ok(block(c.state.place(&n, &into, at))?)
+    block(c.state.place(&n, &into, at))?;
+    if minimized {
+        c.state.set_layout(&n, LayoutChange::Min(true));
+        block(c.state.flush())?;
+    }
+    Ok(())
 }
 
 /// `bgr list --every-machine`: the terminals of this machine and of every
