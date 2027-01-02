@@ -471,6 +471,11 @@ end of the file, which merges cleanly:
   order.
   A test that needs fixed colors calls `theme::pin_default_for_test()`: its
   own thread then sees the built-in default scheme (the frame goldens do).
+  The scrollback limit a terminal reads from the owner's config
+  (`terminal scrollback=`, 10,000 lines by default) does not affect the
+  frame goldens while it is at least seven lines: `recording_shell` keeps
+  seven lines in scrollback (`scrollback` keeps five), and no golden keeps
+  more.
 - **Never update a golden to get past a failure.** A changed `.snap` is
   accepted only when the change is meant; say in the pull request why it
   changed.
@@ -504,7 +509,7 @@ computer.
 | A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus, navigation and layout (sizes, arrangements, the lasso and the wand) have harness tests (5.6, 5.7). Drag and drop onto the sidebar, the minimap, quit-after-writes, reconnect, document writes other than layout and new workspaces (the harness has no `State`), and most features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
-| Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
+| Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes (bold, italic, faint, each underline style, strikethrough, inverse, invisible), colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided); unit tests check the pure steps from a run's attributes to the text run and the lines it paints (`run_style`, `drawn_lines`, `run_lines`), including that every line stays inside its row and run over a range of cell sizes and screen scales |
 | Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
@@ -695,13 +700,14 @@ optional step for three or four scenes; Ghostty removing its
 whole-screenshot tests is a warning about their upkeep.
 
 (Done, item 5.4, in `src/terminal/golden.rs`: `dump` prints the rows with
-their segments, runs (text, color, bold) and background spans, then the
+their segments, runs (text, color, attributes) and background spans, then the
 cursor, the images and the header fields; colors print as the scheme token
 they are, with the scheme pinned to the built-in default for the test's
 thread. Eleven snapshots in `src/terminal/snapshots/`, two of them replaying
 recorded byte streams (`src/terminal/recordings/`: a bash session, `less`).
-The owner decided against pixel goldens. `sgr_attributes` records that only
-bold and inverse reach the frame; item 3.4 changes it.)
+The owner decided against pixel goldens. `sgr_attributes` recorded that only
+bold and inverse reached the frame; item 3.4 changed it, and blink,
+overline and underline color still print as plain.)
 
 ### 6. Property tests and fuzzing for parsers and wire formats (one to two days)
 

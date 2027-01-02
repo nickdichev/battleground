@@ -1,0 +1,18 @@
+---
+source: src/terminal/golden.rs
+---
+grid 6x6, background bg, cell 16x34 px, exited no
+cursor at 0,5: block, cursor
+row 0 |      |
+  seg 0..6: [6 blank] fg underline
+row 1 |      |
+  seg 0..6: [6 blank] fg strike
+row 2 |      |
+  seg 0..6: [6 blank] fg dotted-underline
+row 3 |      |
+  seg 0..6: [6 blank] fg invisible
+row 4 |ab  cd|
+  seg 0..6: "ab" fg, [2 blank] fg underline, "cd" fg
+row 5 |      |
+images: none
+images to free: 0
