@@ -43,7 +43,9 @@ pub enum Error {
     /// its text, and whether retrying is pointless.
     Transport { message: String, permanent: bool },
     /// The far side didn't answer `hello` in time (a command that runs but
-    /// doesn't reach a core, a hung network).
+    /// doesn't reach a core, a hung network), or said hello and then didn't
+    /// answer the first `machine.list` within `ping_timeout` (a stuck core).
+    /// Nothing was changed: both are reads.
     HelloTimeout(Duration),
     /// The far side answered, but not as a herdr-core we can use.
     Handshake(String),
