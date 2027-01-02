@@ -448,6 +448,28 @@ fn a_subscribe_never_answered_fails_the_watch_start_in_time() {
     });
 }
 
+/// Plan 6.5, the start-up timeouts: every `machine.list` reply is lost, so
+/// `State::watch`'s first call (the machines) fails within the call timeout
+/// with "not answering" (a read: exit 1), not a hang. The call timeout is
+/// well below the client's 1 s ping timeout, so the start's own timer
+/// decides, not a lost connection. Once the core answers again, the start
+/// works.
+#[test]
+fn a_machine_list_never_answered_fails_the_watch_start_in_time() {
+    Rig::run("machinelist", |rig| {
+        let o = Options { call_timeout: Duration::from_millis(300), ..Options::default() };
+        rig.client.arm("machine.list", Point::Reply, Fault::Lost, usize::MAX);
+        let started = Instant::now();
+        let e = within(T, State::watch(rig.client.clone(), o.clone())).err().expect("the start fails");
+        assert!(started.elapsed() < budget(Duration::from_secs(3)), "took {:?}", started.elapsed());
+        assert!(rig.client.faults_met() >= 1);
+        assert!(e.did_not_happen() && matches!(e, Error::DidNotHappen { machine: Machine::Local, silent: true }), "{e:?}");
+        rig.client.disarm();
+        // The client's own poll may have given the silent connection up meanwhile: wait for it to be back.
+        common::until(T, "the start works again", || within(T, State::watch(rig.client.clone(), o.clone())).is_ok());
+    });
+}
+
 /// Plan 6.5, the time-boxed listing: every `terminal.list` reply is lost.
 /// The watch still starts, within its listing timeout (no hang), and a
 /// listing that never came cleans nothing up: the placed terminal keeps
