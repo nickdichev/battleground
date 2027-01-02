@@ -28,8 +28,8 @@ in the wrong pane (scan R6: six such fixes in two days).
 |---|---|
 | `Split { dir, ratio, other, second_active, keyboard_second }`: one other pane, two booleans | `splits.rs:105`, held at `canvas.rs:463`; `pane_inactive` `canvas.rs:467` |
 | "Is the view's own pane the second / the keyboard's?" | `second_active` `splits.rs:167`, `has_keyboard` `splits.rs:173`; callers `canvas.rs:851`, `hosts.rs:1306`, `projects.rs:226`, `sync.rs:311` |
-| Loading: pane 1 from `bg-view`'s top level, then pane 2 from `split` | `apply_view` `hosts.rs:331`, `:359`; `apply_split_view` `splits.rs:399` |
-| Saving routes on "first or second": pane 1 to the top level, pane 2 to `split` | `hosts.rs:372`, `:387`, `:411`, `:421`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`; `save_split` marks pane 2 saved `splits.rs:387` |
+| Loading: pane 1 from `bg-view`'s top level, then pane 2 from `split` | `apply_view` `hosts.rs:328`, `:359`; `apply_split_view` `splits.rs:399` |
+| Saving routes on "first or second": pane 1 to the top level, pane 2 to `split` | `hosts.rs:372`, `:387`, `:411`, `:421`; `projects.rs:270`, `:284`, `:332`; `split_json` `splits.rs:361`; `save_split` marks pane 2 saved `splits.rs:388` |
 | Loops written as "first, then second" | `sync.rs:295-302` (regions), `sync.rs:358` (glides), `projects.rs:104-105` (project gone), `hosts.rs:458-459` (quit), `hosts.rs:1049-1051` (output needs a frame) |
 | Layout: two rectangles and one divider | `layout` `splits.rs:134`, `split_rects` `:228`, `divider_rect` `:239`, `drag_divider` `:348`, `render_divider` `:419`; a window too small: `MIN_SPLIT` `:28`, `clamp_ratio` `:156` |
 | Divider drags | `Drag::Divider` `canvas.rs:273`; move `:1125-1126`, release `:1177`, `:1310-1312` (`save_split`) |
