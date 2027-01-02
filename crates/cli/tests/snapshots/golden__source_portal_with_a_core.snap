@@ -21,7 +21,7 @@ bgr: "t7" isn't a source node (<source>:<kind>/<id>; `bgr source list`)
 $ bgr open portal:nothing/x
 exit: 1
 stderr:
-bgr: bgr open shows a run, an agent, an item or a deploy node (got portal:nothing/x)
+bgr: bgr open shows a run, an agent, an item, a deploy node or an alert (got portal:nothing/x)
 
 $ bgr --host box open portal:agent/o11y-triage
 exit: 1

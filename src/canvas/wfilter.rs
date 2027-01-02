@@ -48,6 +48,7 @@ pub fn keys(kind: &str) -> &'static str {
         "fleet" => "name, host:, state:live|needs|failed|ok|idle",
         "desk" => "title, urgency:, from:, state:",
         "deploys" => "target, env:, owner:, state:deploying|flagged|idle, observed:, kind: (deployments shown)",
+        "alerts" => "name, state:firing|pending|recovering|inactive, severity:, label:<key>=<value>",
         _ => "name",
     }
 }

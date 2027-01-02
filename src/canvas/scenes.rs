@@ -30,7 +30,7 @@ impl CanvasView {
     pub fn scene_step(&mut self, scene: &str, step: usize, viewport: Size<f32>, cx: &mut Context<Self>) -> Option<(&'static str, u64)> {
         cx.notify();
         match scene {
-            "fleet" | "fleetviz" | "fleetvizlive" | "fleetlive" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
+            "fleet" | "fleetviz" | "fleetvizlive" | "fleetlive" | "deploys" | "signoz" => self.scenes_sources(scene, step, viewport, cx),
             "widgets" => self.scenes_dashboard(scene, step, viewport, cx),
             "sidemenu" | "sidefold" | "projects" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
             "splits" => self.scenes_panes(scene, step, viewport, cx),

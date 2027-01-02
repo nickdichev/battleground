@@ -152,11 +152,11 @@ pub(super) enum Cmd {
         json: bool,
     },
     /// Show a source node in the app on this computer: a run opens its run
-    /// node (trace, meters, Step in), an agent's card or an item's is flown to.
-    /// A deploy node is shown too.
+    /// node (trace, meters, Step in), an agent's card, an item's or an alert's is
+    /// flown to. A deploy node is shown too.
     Open {
         /// <source>:<kind>/<id> where kind is run, agent, item, target,
-        /// deployment, promotion or request.
+        /// deployment, promotion, request or alert.
         target: String,
     },
     /// Run an action on a source node (`run_now`, `enqueue_job`, `step_in`;

@@ -552,6 +552,9 @@ impl CanvasView {
         if matches!(addr.kind(), "target" | "deployment") {
             return self.deploy_body(i, cx);
         }
+        if addr.kind() == "alert" {
+            return self.alert_body(i, cx);
+        }
         let Some(m) = self.fleet_model(&addr.source) else { return div().into_any_element() };
         let Some(r) = m.runs.get(&addr.path) else {
             return div().flex_1().p(u(14.)).child(mono(TextSize::Body, pal::dim()).child("loading the run (run:<id> join)…")).into_any_element();

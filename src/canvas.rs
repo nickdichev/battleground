@@ -27,6 +27,7 @@ use input_keys::TerminalInput;
 pub use model::*;
 use render::grip;
 
+mod alerts;
 mod appearance;
 mod arrange;
 mod ask;

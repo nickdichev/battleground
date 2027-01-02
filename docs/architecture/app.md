@@ -93,9 +93,6 @@ flowchart LR
    resource sampling and starts `State::watch` with the relay on
    (`Options::relay`: the app is the one client that keeps every machine's
    `bg-sync` the same; [state-layer.md](state-layer.md#the-relay)).
-   On a core that took the connection but stops answering, `State::watch`
-   fails within its timeouts instead of hanging, and is tried again every
-   3 s ([state-layer.md](state-layer.md#three-kinds-of-client)).
 5. `watching` stores the `State`, spawns the change-event loop, reads the
    `bg-view` document (camera, panels, theme, sources switched off).
 6. Sources start after `bg-view` is read, or after 3 s without it.

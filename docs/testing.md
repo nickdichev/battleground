@@ -69,7 +69,7 @@ marked slow is in the [slow set](#the-slow-set).
 | `crates/harness` unit | 39 | 0.4 s | |
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.4 s | hc, python3 |
 | `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
-| `crates/hcclient/tests/client.rs` | 18 + 1 slow | 17.6 s (16.6 s) | hc |
+| `crates/hcclient/tests/client.rs` | 17 + 1 slow | 17.6 s (16.6 s) | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 6.9 s | hc |
 | `crates/source` unit | 81 | 0.1 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 29, 5 | 11.7 s, 2.0 s | the fake source; its own CA |
@@ -78,9 +78,8 @@ marked slow is in the [slow set](#the-slow-set).
 | `crates/state/tests/local.rs` | 16 | 15.7 s | hc |
 | `crates/state/tests/remote.rs` | 4 | 3.9 s | hc, two cores |
 | `crates/state/tests/frozen.rs` | 2 + 2 slow | 9.5 s | hc, three cores |
-| `crates/state/tests/faults.rs` (5.10; three more in 6.5: the start-up calls) | 16 + 3 ignored (scan bugs 26, 28, 30); one fails since the sync engine (scan bug 36) | 35.8 s (10.7 s: the leak check's own test waits out its 10 s; the tests take turns) | hc; hcclient's `failpoints` feature (its dev-dependency) |
+| `crates/state/tests/faults.rs` (5.10) | 13 + 3 ignored (scan bugs 26, 28, 30) | 35.8 s (10.7 s: the leak check's own test waits out its 10 s; the tests take turns) | hc; hcclient's `failpoints` feature (its dev-dependency) |
 | `crates/state/tests/scale.rs` (5.10) | 2 + 1 slow (10 and 50 terminals by default, 200 slow) | 0.8 s | hc; ptys |
-| `crates/state/tests/watch.rs` (6.5) | 6 | 14.3 s | hc, three cores; python3 for two (a line that delays each chunk) |
 | `crates/transport` unit, `tests/connect.rs` | 11, 10 | 3.4 s, 2.1 s | `/bin/sh`; hc for 1 |
 | Doctests (`hcclient`, `source`, `state`) | 3 | 0.0 s | `cargo test --doc` only: nextest does not run them |
 

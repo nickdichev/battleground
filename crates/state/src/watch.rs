@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{self as hc, Addr, Event, Filter, Machine, Subscription, TerminalInfo};
-use futures_lite::future::zip;
 
 use crate::attention::{self, Facts};
 use crate::doc::{self, Kind};
@@ -28,10 +27,7 @@ const LOOK_AFTER: Duration = Duration::from_millis(500);
 const DIRTY_AFTER: Duration = Duration::from_secs(2);
 
 pub(crate) async fn start(inner: Arc<Inner>) -> Result<(), Error> {
-    // A core that doesn't answer in time: "not answering", not a hang (a
-    // dropped `subscribe` leaves nothing behind).
-    let not_answering = || Error::DidNotHappen { machine: Machine::Local, silent: true };
-    let sub = within(inner.o.call_timeout, inner.client.subscribe(Filter::all())).await.ok_or_else(not_answering)?.map_err(Error::Client)?;
+    let sub = inner.client.subscribe(Filter::all()).await.map_err(Error::Client)?;
     match within(inner.o.call_timeout, sub.recv()).await.flatten() {
         Some(Event::Resync { .. }) => {}
         Some(Event::Failed { why }) => return Err(Error::Client(hc::Error::Protocol(why))),
@@ -84,30 +80,14 @@ async fn run(inner: Arc<Inner>, sub: Subscription) -> Option<String> {
                 return None;
             }
             Some(Some(e)) => {
-                // Take what else is queued before recomputing: each batch's
-                // documents are read together, then its events handled in
-                // order.
-                let mut batch = vec![e];
-                loop {
-                    let mut failed = None;
-                    while let Some(e) = sub.try_recv() {
-                        if let Event::Failed { why } = e {
-                            failed = Some(why);
-                            break;
-                        }
-                        batch.push(e);
-                    }
-                    if batch.is_empty() && failed.is_none() {
-                        break;
-                    }
-                    prefetch(&inner, &batch).await;
-                    for e in std::mem::take(&mut batch) {
-                        handle(&inner, e).await;
-                    }
-                    if let Some(why) = failed {
+                handle(&inner, e).await;
+                // Take what else is queued before recomputing.
+                while let Some(e) = sub.try_recv() {
+                    if let Event::Failed { why } = e {
                         inner.emit(Change::Failed { why });
                         return None;
                     }
+                    handle(&inner, e).await;
                 }
                 next_recheck = recompute(&inner, true);
             }
@@ -116,7 +96,6 @@ async fn run(inner: Arc<Inner>, sub: Subscription) -> Option<String> {
             None => {}
         }
         let _ = inner.flush_layout(false).await;
-        read_due_mail(&inner).await;
         if reread_dirty(&inner).await {
             next_recheck = recompute(&inner, true);
         }
@@ -144,83 +123,23 @@ async fn reread_dirty(inner: &Inner) -> bool {
         let now = Instant::now();
         st.dirty.iter().filter(|((m, _), at)| **at <= now && st.cores.reach(m) == Reach::Usable).map(|(k, _)| k.clone()).collect()
     };
-    if due.is_empty() || inner.closed.load(Ordering::SeqCst) {
-        return false;
-    }
-    // All at once; then each read one is told, in order.
-    let reads = due.iter().map(|(m, name)| Box::pin(async move { inner.read(m, name).await.is_ok() }));
-    let read = crate::state::join_all(reads.collect()).await;
     let mut any = false;
-    for ((m, name), ok) in due.into_iter().zip(read) {
-        if ok {
-            inner.lock().dirty.remove(&(m.clone(), name.clone()));
-            on_doc(inner, &m, &name).await;
-            any = true;
-        } else {
-            inner.lock().dirty.insert((m, name), Instant::now() + DIRTY_AFTER);
+    for (m, name) in due {
+        if inner.closed.load(Ordering::SeqCst) {
+            break;
+        }
+        match inner.read(&m, &name).await {
+            Ok(_) => {
+                inner.lock().dirty.remove(&(m.clone(), name.clone()));
+                on_doc(inner, &m, &name).await;
+                any = true;
+            }
+            Err(_) => {
+                inner.lock().dirty.insert((m, name), Instant::now() + DIRTY_AFTER);
+            }
         }
     }
     any
-}
-
-/// Read together the documents a batch of events says changed, unless the
-/// cache has that version already (our own writes). One that fails is
-/// marked dirty: [`handle`] then doesn't wait on it again, and
-/// `reread_dirty` tries it later.
-async fn prefetch(inner: &Inner, batch: &[Event]) {
-    let mut want: BTreeMap<(Machine, String), u64> = BTreeMap::new();
-    for e in batch {
-        if let Event::Doc { machine, name, version } = e {
-            let v = want.entry((machine.clone(), name.clone())).or_default();
-            *v = (*v).max(*version);
-        }
-    }
-    let due: Vec<(Machine, String)> = want.into_iter().filter(|((m, name), v)| !inner.cached(m, name).is_some_and(|c| c.version >= *v)).map(|(k, _)| k).collect();
-    if due.len() < 2 {
-        // Nothing to overlap: `handle` reads it as before.
-        return;
-    }
-    let reads = due.iter().map(|(m, name)| Box::pin(async move { inner.read(m, name).await.is_ok() }));
-    let read = crate::state::join_all(reads.collect()).await;
-    let mut st = inner.lock();
-    for (k, ok) in due.into_iter().zip(read) {
-        if !ok {
-            st.dirty.insert(k, Instant::now() + DIRTY_AFTER);
-        }
-    }
-}
-
-/// Mailboxes counted at a time.
-const MAIL_BATCH: usize = 64;
-
-/// Count the mailboxes that are due (read lazily: a machine's documents
-/// queue its terminals' mailboxes instead of reading them), a batch at a
-/// time, together, on machines that are usable. Counts only, as on start:
-/// the messages already there are not told as new. One whose read fails
-/// is tried again after [`DIRTY_AFTER`].
-async fn read_due_mail(inner: &Inner) {
-    let due: Vec<Addr> = {
-        let st = inner.lock();
-        let now = Instant::now();
-        st.mail_due.iter().filter(|(a, at)| **at <= now && st.cores.reach(&a.machine) == Reach::Usable).map(|(a, _)| a.clone()).take(MAIL_BATCH).collect()
-    };
-    if due.is_empty() || inner.closed.load(Ordering::SeqCst) {
-        return;
-    }
-    let reads = due.iter().map(|a| Box::pin(async move { inner.read(&a.machine, &keys::mailbox_doc(&a.id)).await.is_ok() }));
-    let read = crate::state::join_all(reads.collect()).await;
-    for (a, ok) in due.into_iter().zip(read) {
-        if !ok {
-            if let Some(at) = inner.lock().mail_due.get_mut(&a) {
-                *at = Instant::now() + DIRTY_AFTER;
-            }
-            continue;
-        }
-        // Still due: not counted meanwhile by an event, nor forgotten.
-        if inner.lock().mail_due.remove(&a).is_some() {
-            mailbox(inner, &a.machine, &a.id, false, false).await;
-        }
-    }
 }
 
 fn look_soon(inner: &Inner) {
@@ -229,14 +148,9 @@ fn look_soon(inner: &Inner) {
 }
 
 /// Read everything again: terminals, then every usable machine's
-/// documents (all machines at once), then (`clean`) what is gone. A
-/// listing that times out is skipped, never taken as empty.
+/// documents, then (`clean`) what is gone.
 async fn resync(inner: &Inner, tell: bool) {
-    // A reconnect may have reached another core under the same socket.
-    if let Some(core) = inner.client.core() {
-        inner.lock().set_local(&core.id);
-    }
-    if let Ok(l) = inner.list_all().await {
+    if let Ok(l) = inner.client.list_all().await {
         let mut st = inner.lock();
         set_machines(inner, &mut st, &l.machines);
         // A record missing from the listing is kept: hc lists a machine
@@ -246,14 +160,10 @@ async fn resync(inner: &Inner, tell: bool) {
             st.terminals.insert(t.addr.clone(), t);
         }
     }
-    // Mail isn't told on start or resync, only counts (read lazily, by the loop).
-    // This core's `bg-sync` first: each machine's `load_regions` asks it
-    // which old documents an import recorded (it was read first when the
-    // machines were read one after another, this core first).
-    let _ = inner.read(&Machine::Local, syncstore::NAME).await;
-    let machines = inner.usable_machines();
-    let loads = machines.iter().map(|m| Box::pin(load_machine(inner, m)));
-    crate::state::join_all(loads.collect()).await;
+    // Mail isn't told on start or resync, only counts.
+    for m in inner.usable_machines() {
+        load_machine(inner, &m, false).await;
+    }
     recompute(inner, tell);
     inner.emit(Change::Resynced);
     inner.wake_relay();
@@ -265,58 +175,47 @@ async fn resync(inner: &Inner, tell: bool) {
 pub(crate) fn set_machines(inner: &Inner, st: &mut crate::engine::Shared, listed: &[hc::MachineInfo]) {
     for m in listed {
         let info = inner.client.machine(&m.name).unwrap_or_else(|| m.clone());
-        st.set_machine(&m.name, Some(info));
+        st.cores.set_machine(&m.name, Some(info));
     }
     let names: BTreeSet<&str> = listed.iter().map(|m| m.name.as_str()).collect();
     let gone: Vec<String> = st.cores.machines().map(|m| m.name.clone()).filter(|n| !names.contains(n.as_str())).collect();
     for g in gone {
-        st.set_machine(&g, None);
+        st.cores.set_machine(&g, None);
     }
 }
 
-/// Read one machine's documents, together: regions, cards, claims, the
-/// view on this machine, and `bg-sync` (the relay's copy: fresh, so a
-/// machine back is merged with what it did while away; this core's: the
-/// canvas is read from it when it holds what the region documents hold,
-/// `import.rs`). Its terminals' mailboxes are queued for the loop to count
-/// ([`read_due_mail`]), not read here.
-async fn load_machine(inner: &Inner, m: &Machine) {
-    let cards = async {
-        if let Ok(c) = inner.read(m, keys::CARDS).await
-            && doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok
-        {
-            let ns = doc::cards(&c.value).iter().map(|c| c.n).collect();
-            inner.lock().cards_seen.insert(m.clone(), ns);
-        }
-    };
-    let view = async {
-        if m.is_local() {
-            let _ = inner.read(m, keys::VIEW).await;
-        }
-    };
-    let sync = async {
-        if inner.relay.is_some() || m.is_local() {
-            let _ = inner.read(m, syncstore::NAME).await;
-        }
-    };
-    let _ = zip(zip(inner.load_regions(m), cards), zip(inner.read(m, keys::RESTORE), zip(view, sync))).await;
-    let mut st = inner.lock();
-    let now = Instant::now();
-    let ids: Vec<Addr> = st.terminals.keys().filter(|a| &a.machine == m).cloned().collect();
-    for a in ids {
-        st.mail_due.insert(a, now);
+/// Read one machine's documents: regions, cards, claims, mailboxes.
+async fn load_machine(inner: &Inner, m: &Machine, tell: bool) {
+    let _ = inner.load_regions(m).await;
+    if let Ok(c) = inner.read(m, keys::CARDS).await
+        && doc::envelope(Kind::Cards, &c.value) == doc::Envelope::Ok
+    {
+        let ns = doc::cards(&c.value).iter().map(|c| c.n).collect();
+        inner.lock().cards_seen.insert(m.clone(), ns);
+    }
+    let _ = inner.read(m, keys::RESTORE).await;
+    if m.is_local() {
+        let _ = inner.read(m, keys::VIEW).await;
+    }
+    // The relay's copy: fresh, so a machine back is merged with what it
+    // did while away. This core's: the canvas is read from it when it
+    // holds what the region documents hold (`import.rs`).
+    if inner.relay.is_some() || m.is_local() {
+        let _ = inner.read(m, syncstore::NAME).await;
+    }
+    let ids: Vec<String> = inner.lock().terminals.keys().filter(|a| &a.machine == m).map(|a| a.id.clone()).collect();
+    for id in ids {
+        mailbox(inner, m, &id, tell, true).await;
     }
 }
 
 /// Read a mailbox; tell its unread count if it changed, and (`tell`) each
-/// new message. One still due ([`read_due_mail`]) is counted only: its
-/// messages from before were never seen, so none is told as new.
+/// new message.
 async fn mailbox(inner: &Inner, m: &Machine, id: &str, tell: bool, read: bool) {
     let name = keys::mailbox_doc(id);
     let c = if read { inner.read(m, &name).await.ok() } else { inner.cached(m, &name) };
     let Some(c) = c else { return };
     let to = Addr::on(m.clone(), id);
-    let tell = inner.lock().mail_due.remove(&to).is_none() && tell;
     let mail = doc::mail(&c.value);
     let unread = mail.iter().filter(|x| !x.read).count() as u32;
     let keys: BTreeSet<u64> = mail.iter().map(|x| x.n).collect();
@@ -343,12 +242,9 @@ async fn handle(inner: &Inner, e: Event) {
         Event::Doc { machine, name, version } => {
             // Our own write (or one already read) is in the cache at that
             // version: not read again, but still told. A read that fails is
-            // tried again (`reread_dirty`), so the change isn't lost; one
-            // whose read failed just now (the batch's `prefetch`) waits for
-            // that, so a slow machine doesn't hold the loop twice.
+            // tried again (`reread_dirty`), so the change isn't lost.
             let key = (machine.clone(), name.clone());
-            let failed = || inner.lock().dirty.get(&key).is_some_and(|at| *at > Instant::now());
-            if !inner.cached(&machine, &name).is_some_and(|c| c.version >= version) && (failed() || inner.read(&machine, &name).await.is_err()) {
+            if !inner.cached(&machine, &name).is_some_and(|c| c.version >= version) && inner.read(&machine, &name).await.is_err() {
                 inner.lock().dirty.insert(key, Instant::now() + DIRTY_AFTER);
                 return;
             }
@@ -362,19 +258,18 @@ async fn handle(inner: &Inner, e: Event) {
         Event::Machine { name, after } => {
             let usable = after.as_ref().is_some_and(|m| m.usable());
             let link = after.as_ref().map(|m| m.link.clone());
-            // Another core under this name: what was read from the old one is forgotten.
-            inner.lock().set_machine(&name, after);
+            inner.lock().cores.set_machine(&name, after);
             inner.emit(Change::Machine { name: name.clone(), link });
             if usable {
                 let m = Machine::Named(name);
                 // Its records may be missing (it was frozen when listed).
-                if let Ok(l) = inner.list_all().await {
+                if let Ok(l) = inner.client.list_all().await {
                     let mut st = inner.lock();
                     for t in l.terminals.into_iter().filter(|t| t.addr.machine == m) {
                         st.terminals.insert(t.addr.clone(), t);
                     }
                 }
-                load_machine(inner, &m).await;
+                load_machine(inner, &m, false).await;
                 inner.wake_relay();
                 // A terminal removed while it was silent is asked about now.
                 inner.lock().look_gone = true;
@@ -390,14 +285,12 @@ async fn on_doc(inner: &Inner, m: &Machine, name: &str) {
     match Kind::of_name(name) {
         Some(Kind::Regions) => {
             let ix = inner.cached(m, name).map(|c| doc::index_entries(&c.value)).unwrap_or_default();
-            // The regions not read yet, together.
-            let new: Vec<String> = ix.into_iter().map(|(id, _)| keys::region_doc(&id)).filter(|d| inner.cached(m, d).is_none()).collect();
-            let reads = new.iter().map(|d| {
-                Box::pin(async move {
-                    let _ = inner.read(m, d).await;
-                })
-            });
-            crate::state::join_all(reads.collect()).await;
+            for (id, _) in ix {
+                let d = keys::region_doc(&id);
+                if inner.cached(m, &d).is_none() {
+                    let _ = inner.read(m, &d).await;
+                }
+            }
             inner.emit(Change::Regions { machine: m.clone() });
             // The app imports it again (`import.rs`).
             inner.wake_relay();
@@ -550,7 +443,6 @@ async fn cleanup_terminal(inner: &Inner, addr: &Addr) {
     let mut st = inner.lock();
     st.unread.remove(addr);
     st.mail_seen.remove(addr);
-    st.mail_due.remove(addr);
     st.told.remove(addr);
     st.saw_end.remove(addr);
 }
@@ -580,8 +472,7 @@ async fn gone(inner: &Inner, a: &Addr) -> Option<bool> {
 /// terminals. A listing only picks whom to ask; `terminal.get` decides.
 async fn look(inner: &Inner, gone_too: bool) {
     if gone_too {
-        // A listing that times out is skipped: nobody is asked, nothing cleaned.
-        if let Ok(l) = inner.list_all().await {
+        if let Ok(l) = inner.client.list_all().await {
             let listed: BTreeSet<Addr> = l.terminals.iter().map(|t| t.addr.clone()).collect();
             let mut ask: BTreeSet<Addr> = {
                 let st = inner.lock();

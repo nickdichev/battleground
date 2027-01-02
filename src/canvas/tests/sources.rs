@@ -191,3 +191,55 @@ fn the_desk_scene(cx: &mut TestAppContext) {
     assert_eq!(held.args, serde_json::json!({"form": "own_words", "text": "keep it, revisit in Q3"}));
     assert_eq!(held.item.path, second, "for the focused item");
 }
+
+/// A SigNoz source (topic `signoz`): an alerts widget with a card per
+/// alert that is on, firing first; a push moves a card, a recovered one
+/// stays faint, and `bgr open` flies to a card.
+#[gpui::test]
+fn an_alerts_widget_follows_its_source(cx: &mut TestAppContext) {
+    use battleground_source::Source as _;
+    use battleground_source::fakesignoz::{signoz_alerts, signoz_model};
+    use battleground_source::signoz::alert_path;
+    let now = crate::canvas::fleet::now_secs() as u64;
+    let src = Arc::new(StaticSource::new("signoz", signoz_model(signoz_alerts(now))).with_topic("signoz"));
+    let mut h = Harness::new(cx, Scene::new().source(src.clone()));
+    h.fit_all();
+    h.draw();
+    let nodes = h.source_nodes();
+    assert!(nodes.contains(&"signoz:fleet".to_string()), "its widget, where nothing saved one: {nodes:?}");
+    for rule in ["0199a1f2-checkout-p99", "0199a1f3-email-ingest", "0199a1f4-auth-errors"] {
+        assert!(nodes.contains(&format!("signoz:{}", alert_path(rule))), "a card for {rule}: {nodes:?}");
+    }
+    let widget =
+        |h: &mut Harness| h.read(|v| v.fleet.widgets.iter().find(|w| w.kind == WKind::Alerts).map(|w| (w.count, w.summary.iter().map(|s| s.0.clone()).collect::<Vec<_>>())));
+    assert_eq!(widget(&mut h), Some((3, vec!["2 firing".to_string(), "1 pending".to_string()])));
+    let title = |h: &mut Harness, rule: &str| h.read(|v| v.source_node_index(&NodeAddr::new("signoz", alert_path(rule))).map(|i| (v.nodes[i].title.clone(), v.nodes[i].accent)));
+    assert_eq!(title(&mut h, "0199a1f4-auth-errors"), Some(("auth 5xx rate".to_string(), crate::theme::Tone::Info)));
+
+    // The pending rule fires: red now, and counted.
+    let mut a = src.model().alerts.get(&alert_path("0199a1f4-auth-errors")).cloned().expect("the fake's pending alert");
+    a.state = "firing".into();
+    src.apply(Update::Alert(Box::new(a)));
+    h.draw();
+    assert_eq!(widget(&mut h).map(|w| w.1), Some(vec!["3 firing".to_string()]));
+    assert_eq!(title(&mut h, "0199a1f4-auth-errors").map(|t| t.1), Some(crate::theme::Tone::Err));
+
+    // The warning recovers: still there, faint, not counted as firing.
+    let mut w = src.model().alerts.get(&alert_path("0199a1f3-email-ingest")).cloned().expect("the fake's warning");
+    w.state = "inactive".into();
+    w.ended_at = Some(now.into());
+    src.apply(Update::Alert(Box::new(w)));
+    h.draw();
+    assert_eq!(widget(&mut h), Some((3, vec!["2 firing".to_string()])));
+    assert_eq!(title(&mut h, "0199a1f3-email-ingest").map(|t| t.1), Some(crate::theme::Tone::TextFaint));
+
+    // `bgr open signoz:alert/<id>`: the camera flies to its card.
+    h.update(|v, _| v.camera = Camera { pos: point(-9000., -9000.), zoom: 1. });
+    let addr = NodeAddr::new("signoz", alert_path("0199a1f2-checkout-p99"));
+    h.update(|v, cx| v.fly_to_alert(&addr, cx));
+    assert!(h.read(|v| v.flight.is_some()), "the camera flies");
+    h.land();
+    assert_eq!(h.status(), "signoz:alert/0199a1f2-checkout-p99");
+    h.update(|v, cx| v.fly_to_alert(&NodeAddr::new("signoz", "alert/none"), cx));
+    assert!(h.status().contains("not on the canvas"), "{}", h.status());
+}

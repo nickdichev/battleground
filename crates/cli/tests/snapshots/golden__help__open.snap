@@ -4,12 +4,12 @@ source: crates/cli/tests/golden.rs
 $ bgr open --help
 exit: 0
 stdout:
-Show a source node in the app on this computer: a run opens its run node (trace, meters, Step in), an agent's card or an item's is flown to. A deploy node is shown too
+Show a source node in the app on this computer: a run opens its run node (trace, meters, Step in), an agent's card, an item's or an alert's is flown to. A deploy node is shown too
 
 Usage: bgr open [OPTIONS] <TARGET>
 
 Arguments:
-  <TARGET>  <source>:<kind>/<id> where kind is run, agent, item, target, deployment, promotion or request
+  <TARGET>  <source>:<kind>/<id> where kind is run, agent, item, target, deployment, promotion, request or alert
 
 Options:
       --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]

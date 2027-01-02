@@ -2,9 +2,10 @@
 
 The goal: a SigNoz alert fires, the `o11y-triage` agent in agent-console picks
 it up, any VMs the triage starts appear, and all of it shows on one
-Battleground canvas, linked. Written 2027-01-01. Status: **step 1a built** (2027-01-02:
-the adapter, the `Alert` record, `bgr`), against a fake SigNoz only; the
-rest is a proposal. SigNoz Cloud (region `us2`).
+Battleground canvas, linked. Written 2027-01-01. Status: **steps 1a and 1b built** (2027-01-02:
+the adapter, the `Alert` record, `bgr`, the alerts widget); the adapter
+works against the real SigNoz Cloud, the widget is tried against a fake
+only. The rest is a proposal. SigNoz Cloud (region `us2`).
 
 ## What already exists
 
@@ -108,8 +109,8 @@ kinds:
 signoz:alert/<id>`, `bgr wait signoz:alert/<id>` (until its state changes)
 and `--ok` (until it recovers: `inactive`, or dropped by a rejoin's
 snapshot). The adapter can't tell a recovered rule from a disabled or
-deleted one, so `--ok` never fails for that. `bgr open` waits for 1b: the app
-has nothing to fly to yet.
+deleted one, so `--ok` never fails for that. `bgr open signoz:alert/<id>`
+flies the app to its card.
 
 **Try it** without SigNoz: `bg-fake-source --signoz --play` serves what the
 adapter would send (`docs/architecture/sources.md`, Demos). Against SigNoz
@@ -176,7 +177,7 @@ Metrics, deploy-control, CI Builders, …).
 |---|---|---|---|
 | 0 | Point Battleground's Fleet source at agent-console and watch triage runs | your `config.kdl` | none |
 | 1a | The adapter and the records: `crates/signoz`, topic `signoz`, `Alert` in `crates/source`, `bgr read`/`wait`, the fakes | this repo | new; no app code, so it can start now |
-| 1b | The alerts widget: `WKind::Alerts`, `lay_alerts`, filter keys | this repo | ready: widget-containers steps 1 and 3 merged (#76, #104) |
+| 1b | The alerts widget: `WKind::Alerts`, `lay_alerts`, filter keys | this repo | built (`src/canvas/alerts.rs`) |
 | 2 | Name the rule in a triage run's subject | `portal/clan` (agent-ingress), `portal/agent-console` | small; can run beside 1a |
 | 2b | Draw the alert → run line between widget items | this repo | after 1b |
 | 3 | VMs as run subjects, drawn beside the run | agent-console, then this repo | when a triage starts VMs |

@@ -43,9 +43,9 @@ is the contract, and its reading of SigNoz's API is in `crates/signoz/src/rules.
 | `bin/fake_source.rs` | `bg-fake-source`: the fake on a port or on stdio, `--replay FILE`, `--record FILE` (`fake` feature) |
 
 Callers: `crates/cli/src/source.rs` for `bgr`; `src/canvas/fleet.rs`,
-`fleetviz.rs`, `desk.rs`, `deploys.rs`, `deploys_act.rs` in the app. The
-app doesn't draw alerts yet: a `signoz` source connects and is listed in
-Settings, and nothing more (`docs/design/signoz.md`, step 1b).
+`fleetviz.rs`, `desk.rs`, `deploys.rs`, `deploys_act.rs`, `alerts.rs` in the
+app. A `signoz` source gets alerts widgets (`WKind::Alerts`, `lay_alerts` in
+`widgets.rs`; the cards in `alerts.rs`; `docs/design/signoz.md`, step 1b).
 
 **`crates/signoz`** is `bg-signoz`, the adapter: `rules.rs` reads SigNoz's
 rule list, `track.rs` turns polls into records to push, `api.rs` is the
