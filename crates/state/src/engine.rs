@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use battleground_hcclient::{self as hc, Addr, Client, Machine, MachineInfo, TerminalInfo};
+use battleground_hcclient::{self as hc, Addr, Client, Machine, TerminalInfo};
 use loro::LoroDoc;
 use serde_json::Value;
 
@@ -75,63 +75,6 @@ pub(crate) struct Shared {
     pub sync_model: Option<(SyncKey, Option<std::sync::Arc<crate::syncmodel::Model>>)>,
     /// The app's import's last failure, if its last try failed ([`crate::import`]).
     pub import: Option<Error>,
-    /// Each machine's core id as last seen, kept when the machine goes, so
-    /// a name that comes back pointing at another core is noticed
-    /// ([`Shared::set_machine`]).
-    pub core_ids: BTreeMap<String, String>,
-    /// Mailboxes the watch loop still has to count (watch): queued when a
-    /// machine's documents are read, read a batch at a time by the loop,
-    /// from this time (later after a failed read).
-    pub mail_due: BTreeMap<Addr, Instant>,
-}
-
-impl Shared {
-    /// Take in what is known of machine `name` now. A core id other than
-    /// the one seen before means the name points at another core: what was
-    /// read from the old one (documents, terminal records, counts) is
-    /// forgotten, so the old core's documents, whose versions are likely
-    /// higher, are never served for the new core's. True if so.
-    pub fn set_machine(&mut self, name: &str, info: Option<MachineInfo>) -> bool {
-        let changed = match &info {
-            Some(i) if !i.id.is_empty() => self.core_ids.insert(name.to_string(), i.id.clone()).is_some_and(|was| was != i.id),
-            _ => false,
-        };
-        self.cores.set_machine(name, info);
-        if changed {
-            self.forget(&Machine::Named(name.to_string()));
-        }
-        changed
-    }
-
-    /// The local core is `id` now: after a reconnect to a core with
-    /// another id, what was read from the old one is forgotten. True if so.
-    pub fn set_local(&mut self, id: &str) -> bool {
-        if id.is_empty() || id == self.cores.local {
-            return false;
-        }
-        self.cores.local = id.to_string();
-        self.forget(&Machine::Local);
-        true
-    }
-
-    /// Forget everything read from `m`. Only this client's memory: nothing
-    /// is written, and nothing is cleaned up for it.
-    fn forget(&mut self, m: &Machine) {
-        self.docs.retain(|(on, _), _| on != m);
-        self.dirty.retain(|(on, _), _| on != m);
-        self.terminals.retain(|a, _| &a.machine != m);
-        self.saw_end.retain(|a, _| &a.machine != m);
-        self.told.retain(|a, _| &a.machine != m);
-        self.offered.retain(|a| &a.machine != m);
-        self.unread.retain(|a, _| &a.machine != m);
-        self.mail_seen.retain(|a, _| &a.machine != m);
-        self.mail_due.retain(|a, _| &a.machine != m);
-        self.cards_seen.remove(m);
-        self.unlisted.remove(m);
-        self.relay.remove(m);
-        // A parse keyed by versions, which the new core reuses.
-        self.sync_model = None;
-    }
 }
 
 pub(crate) struct Inner {
@@ -204,32 +147,11 @@ impl Inner {
     }
 
     /// Refresh what this client knows of a machine from hcclient (polled
-    /// every 500 ms there). The local core's id comes from the hello, so
-    /// after a reconnect to another core under the same socket, the old
-    /// core is forgotten before any read or write (through [`Self::gate`])
-    /// goes to the new one: no write is built from the old core's copy.
+    /// every 500 ms there).
     pub fn refresh_machine(&self, m: &Machine) {
-        match m {
-            Machine::Named(n) => {
-                let info = self.client.machine(n);
-                self.lock().set_machine(n, info);
-            }
-            Machine::Local => {
-                if let Some(core) = self.client.core() {
-                    self.lock().set_local(&core.id);
-                }
-            }
-        }
-    }
-
-    /// hc's listing of every machine, inside `list_timeout`. One that
-    /// doesn't come in time changed nothing and says nothing of who is
-    /// there: "not answering" (nothing was sent that changes anything),
-    /// never an empty listing.
-    pub async fn list_all(&self) -> Result<hc::Listing, Error> {
-        match within(self.o.list_timeout, self.client.list_all()).await {
-            Some(r) => r.map_err(Error::Client),
-            None => Err(Error::DidNotHappen { machine: Machine::Local, silent: true }),
+        if let Machine::Named(n) = m {
+            let info = self.client.machine(n);
+            self.lock().cores.set_machine(n, info);
         }
     }
 
@@ -561,50 +483,5 @@ mod tests {
         assert!(poisoned.is_err() && m.is_poisoned());
         *recover(&m) += 1;
         assert_eq!(*recover(&m), 2);
-    }
-
-    /// Plan 6.5: a machine name that points at another core forgets what
-    /// was read from the old one, and only that; the same core, a removal,
-    /// or a first sighting forgets nothing. Removed and added again under
-    /// another id: forgotten too.
-    #[test]
-    fn a_new_core_id_forgets_what_the_old_core_said() {
-        use super::{Addr, Cached, Machine, Shared};
-        use crate::keys::test_machine;
-        use serde_json::json;
-        let (b, c) = (Machine::named("b"), Machine::named("c"));
-        let mut st = Shared::default();
-        for (name, id) in [("b", "core-b"), ("c", "core-c")] {
-            assert!(!st.set_machine(name, Some(test_machine(name, id))), "a first sighting");
-        }
-        let fill = |st: &mut Shared| {
-            for m in [&b, &c, &Machine::Local] {
-                st.docs.insert((m.clone(), "bg-cards".into()), Cached { version: 7, value: json!({"bg": "cards", "v": 1}) });
-                st.unread.insert(Addr::on(m.clone(), "t1"), 2);
-                st.mail_due.insert(Addr::on(m.clone(), "t1"), std::time::Instant::now());
-                st.cards_seen.insert(m.clone(), [1, 2].into());
-            }
-        };
-        let has =
-            |st: &Shared, m: &Machine| st.docs.contains_key(&(m.clone(), "bg-cards".into())) && st.unread.contains_key(&Addr::on(m.clone(), "t1")) && st.cards_seen.contains_key(m);
-        fill(&mut st);
-        assert!(!st.set_machine("b", Some(test_machine("b", "core-b"))), "the same core");
-        assert!(!st.set_machine("b", None), "removed");
-        assert!(has(&st, &b) && has(&st, &c));
-        // Added again under its name, another core.
-        assert!(st.set_machine("b", Some(test_machine("b", "core-b2"))));
-        assert!(!has(&st, &b) && !st.mail_due.contains_key(&Addr::on(b.clone(), "t1")));
-        assert!(has(&st, &c) && has(&st, &Machine::Local), "only b's");
-        assert_eq!(st.cores.core_of(&b), Some("core-b2"));
-        // An id hc doesn't report says nothing.
-        fill(&mut st);
-        assert!(!st.set_machine("b", Some(test_machine("b", ""))));
-        assert!(has(&st, &b));
-        // The local core, after a reconnect to another.
-        st.cores.local = "core-a".into();
-        assert!(!st.set_local("core-a") && !st.set_local(""));
-        assert!(st.set_local("core-a2"));
-        assert!(!has(&st, &Machine::Local) && has(&st, &c));
-        assert_eq!(st.cores.local, "core-a2");
     }
 }

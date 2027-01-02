@@ -437,20 +437,6 @@ fn hello_has_its_own_timeout() {
     assert!(matches!(missing, Error::Transport { permanent: true, .. }), "{missing:?}");
 }
 
-#[test]
-fn a_core_that_says_hello_and_then_nothing_fails_the_connect_in_time() {
-    let root = Root::new("mute");
-    // A framed hello, then no answer to anything (`machine.list` first).
-    let hello = r#"{"jsonrpc":"2.0","id":0,"result":{"version":"0.1.23","framed":true,"core":{"id":"mute","name":"mute"},"features":[]}}"#;
-    let mute = root.script("mute", &format!("read -r _; printf '%s\\n' '{hello}'; exec sleep 30"));
-    let t = Transports { forward_stderr: false, grace: Duration::from_millis(200), ..Transports::new() };
-    let mut opts = Options::new(t, Target::new("x", &mute.display().to_string()));
-    opts.ping_timeout = Duration::from_millis(300);
-    let started = Instant::now();
-    assert_eq!(within(T, Client::connect(opts)).err(), Some(Error::HelloTimeout(Duration::from_millis(300))));
-    assert!(started.elapsed() < budget_below(Duration::from_secs(3), HELLO), "{:?}", started.elapsed());
-}
-
 /// Two joined cores: `a` (the client's) and `b`, added as machine `b`.
 struct Pair {
     // Fields drop in order: the client first, then the cores (a stopped

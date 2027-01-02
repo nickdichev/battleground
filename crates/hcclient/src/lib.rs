@@ -209,8 +209,7 @@
 //! size they had ([`Terminal::resize`] is remembered), and their stream
 //! gets [`Output::Restored`] followed by a fresh first paint. The hello has
 //! its own timeout ([`Options::hello_timeout`]), and a poll unanswered for
-//! [`Options::ping_timeout`] counts as a dead connection (on the first
-//! connect, [`Client::connect`] fails with [`Error::HelloTimeout`]).
+//! [`Options::ping_timeout`] counts as a dead connection.
 //!
 //! **Input lost in a local drop is not counted.** Keys still queued in the
 //! client, or written to `hc connect` and not yet taken by the core, when

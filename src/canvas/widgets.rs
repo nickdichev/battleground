@@ -11,7 +11,8 @@
 //! - **The filter** (`wfilter.rs`) picks what the widget shows: agents by
 //!   name, host and state; decisions by title, urgency and who filed them;
 //!   deploy targets by name, environment, owner, state and observation,
-//!   and with `kind:` which deployments show beside them.
+//!   and with `kind:` which deployments show beside them; alerts by name,
+//!   state, severity and label.
 //! - **A source with no widget** has one anyway, on the Inbox (not saved
 //!   until it is moved, resized or filtered), so turning a source on shows
 //!   something.
@@ -25,8 +26,8 @@
 //!   Each sits in the slot the flow gives it until it is dropped somewhere
 //!   else inside the frame: then it is **pinned** there (`items` on the
 //!   widget's entry, an offset from its corner) and leaves the flow. What a
-//!   drop does is one pure function, [`drop_rule`]: an agent, a decision
-//!   or a deploy target dragged out of its widget is placed on its own (an
+//!   drop does is one pure function, [`drop_rule`]: an agent, a decision,
+//!   a deploy target or an alert dragged out of its widget is placed on its own (an
 //!   entry of its own, which the widgets of its source then leave out); a
 //!   deployment dragged out goes back to its slot.
 
@@ -41,7 +42,7 @@ use gpui::{AnyElement, Context, Point, Size, div, point, prelude::*, px, rgb, si
 
 use super::fleet::{CLABEL, CLUSTER_GAP, CPAD, FLEET_PATH, KPI_H, LABEL_H, PAD, UX, UY};
 use super::wfilter::Filter;
-use super::{CanvasView, Key, Node, NodeKind, deploys, desk, writes};
+use super::{CanvasView, Key, Node, NodeKind, alerts, deploys, desk, writes};
 use crate::camera::CameraFlight;
 use crate::theme::Tone;
 
@@ -107,6 +108,8 @@ pub enum What {
     /// A deployment's card (`deployment/…`): shown beside its target while
     /// it runs, so never placed on its own.
     Deployment,
+    /// A SigNoz alert's card (`alert/…`).
+    Alert,
     Run,
     /// Anything else a source sent.
     Other,
@@ -115,7 +118,7 @@ pub enum What {
 impl What {
     /// What may be placed on its own, outside every widget of its source.
     pub fn can_be_loose(self) -> bool {
-        matches!(self, What::Agent | What::Decision | What::Target)
+        matches!(self, What::Agent | What::Decision | What::Target | What::Alert)
     }
 
     pub fn of(a: &NodeAddr) -> What {
@@ -127,6 +130,7 @@ impl What {
             "item" => What::Decision,
             "target" => What::Target,
             "deployment" => What::Deployment,
+            "alert" => What::Alert,
             "run" => What::Run,
             _ => What::Other,
         }
@@ -239,6 +243,7 @@ pub enum WKind {
     Fleet,
     Desk,
     Deploys,
+    Alerts,
 }
 
 impl WKind {
@@ -247,6 +252,7 @@ impl WKind {
             "fleet" => Some(WKind::Fleet),
             "queue" => Some(WKind::Desk),
             "deploys" => Some(WKind::Deploys),
+            "signoz" => Some(WKind::Alerts),
             _ => None,
         }
     }
@@ -257,6 +263,7 @@ impl WKind {
             WKind::Fleet => "fleet",
             WKind::Desk => "desk",
             WKind::Deploys => "deploys",
+            WKind::Alerts => "alerts",
         }
     }
 
@@ -265,6 +272,7 @@ impl WKind {
             WKind::Fleet => "fleet",
             WKind::Desk => "decisions",
             WKind::Deploys => "deploys",
+            WKind::Alerts => "alerts",
         }
     }
 }
@@ -476,13 +484,77 @@ fn decision_tone(it: &battleground_source::Item) -> Tone {
 }
 
 /// The size of a card that can be placed on its own (a decision, a deploy
-/// target): the size it has in its widget. `None` for anything else.
+/// target, an alert): the size it has in its widget. `None` for anything else.
 pub fn loose_size(a: &NodeAddr) -> Option<Size<f32>> {
     match a.kind() {
         "item" => Some(size(desk::ITEM_W, desk::ITEM_H)),
         "target" => Some(size(deploys::CARD_W, deploys::CARD_H)),
+        "alert" => Some(size(alerts::CARD_W, alerts::CARD_H)),
         _ => None,
     }
+}
+
+/// An alerts widget (`alerts.rs`): the alerts it shows, firing first, in
+/// as many columns as fit (two with no width); a recovered one stays,
+/// faint, for ten minutes. A pinned one sits at its pin, one placed on its
+/// own (in `placed`) is left out, and the rest close the gap. `connected`:
+/// whether "nothing firing" can be said.
+#[allow(clippy::too_many_arguments, reason = "the layouts share one shape; `now` and `connected` are what alerts add")]
+fn lay_alerts(name: &str, m: &Model, f: &Filter, placed: &HashSet<NodeRef>, pins: &Pins, width: Option<f32>, now: f64, connected: bool) -> Laid {
+    use alerts::{CARD_H, CARD_W, COLS, GAP};
+    let mut shown: Vec<&battleground_source::Alert> = m
+        .alerts
+        .values()
+        .filter(|a| alerts::shown_at(a, now))
+        .filter(|a| !placed.contains(&NodeRef::source(name, a.id.as_str())))
+        .filter(|a| {
+            f.matches(
+                |k| match k {
+                    None => Some(vec![a.name.clone()]),
+                    Some("state") => Some(vec![a.state.clone()]),
+                    Some("severity") => Some(vec![a.severity.clone()]),
+                    Some("label") => Some(alerts::label_words(a)),
+                    Some(_) => None,
+                },
+                &[],
+            )
+        })
+        .collect();
+    shown.sort_by(|a, b| alerts::order(a, b));
+    let cols = width.map_or(COLS, |w| (((w - 2. * PAD + GAP) / (CARD_W + GAP)).floor() as usize).max(1));
+    let row_top = LABEL_H + 12.;
+    let spec = |a: &battleground_source::Alert, off: Point<f32>, pinned: bool| ItemSpec {
+        addr: NodeAddr::new(name, a.id.as_str()),
+        off,
+        size: Some(size(CARD_W, CARD_H)),
+        title: crate::remote::clean(if a.name.is_empty() { a.rule_id.as_str() } else { a.name.as_str() }),
+        tone: alerts::alert_tone(a),
+        pinned,
+    };
+    let (pinned, flow): (Vec<&battleground_source::Alert>, Vec<&battleground_source::Alert>) = shown.iter().copied().partition(|a| pins.contains_key(a.id.as_str()));
+    let mut items: Vec<ItemSpec> = pinned.iter().map(|a| spec(a, pins.get(a.id.as_str()).copied().unwrap_or_default(), true)).collect();
+    items.extend(flow.iter().enumerate().map(|(k, a)| spec(a, point(PAD + (k % cols) as f32 * (CARD_W + GAP), row_top + (k / cols) as f32 * (CARD_H + GAP)), false)));
+    let rows = flow.len().div_ceil(cols).max(1);
+    let used = flow.len().clamp(1, cols);
+    let content = size(width.unwrap_or(2. * PAD + used as f32 * CARD_W + (used - 1) as f32 * GAP).max(560.), row_top + rows as f32 * (CARD_H + GAP) - GAP + PAD);
+    let firing = shown.iter().filter(|a| a.state == "firing").count();
+    let pending = shown.iter().filter(|a| a.state == "pending").count();
+    let mut summary = vec![(format!("{firing} firing"), if firing > 0 { super::fleetviz::pal::fail() } else { super::fleetviz::pal::dim() })];
+    if pending > 0 {
+        summary.push((format!("{pending} pending"), super::fleetviz::pal::run()));
+    }
+    let empty = shown.is_empty().then(|| {
+        if !connected {
+            "Not connected: SigNoz's alerts are unknown.".to_string()
+        } else if !f.is_empty() {
+            "No alert matches the filter.".to_string()
+        } else if m.alerts.values().any(|a| a.is_active()) {
+            "Every alert is placed on its own.".to_string()
+        } else {
+            "Nothing firing.".to_string()
+        }
+    });
+    Laid { count: shown.len(), needs: 0, items, content, summary, kpis: None, clusters: Vec::new(), empty }
 }
 
 /// A desk widget: the open and sent-back decisions it shows, urgent first,
@@ -732,6 +804,7 @@ impl CanvasView {
                     WKind::Fleet => lay_fleet(&name, v.as_deref().expect("checked"), &f, &self.fleet.placed, &cfg.items, width),
                     WKind::Desk => lay_desk(&name, &m, &f, &self.fleet.placed, &cfg.items, width),
                     WKind::Deploys => self.lay_deploys(&name, &m, &f, &self.fleet.placed, &cfg.items, width),
+                    WKind::Alerts => lay_alerts(&name, &m, &f, &self.fleet.placed, &cfg.items, width, super::fleet::now_secs(), !down),
                 };
                 let frame_w = width.unwrap_or(laid.content.width).max(MIN_W);
                 // Pins are drawn inside the frame (their saved offsets are
@@ -1323,6 +1396,7 @@ impl CanvasView {
                     (title, decision_tone(it))
                 }),
                 "target" => m.targets.get(&a.path).map(|t| (crate::remote::clean(&t.name), self.target_tone(m, t))),
+                "alert" => m.alerts.get(&a.path).map(|al| (crate::remote::clean(if al.name.is_empty() { al.rule_id.as_str() } else { al.name.as_str() }), alerts::alert_tone(al))),
                 _ => None,
             };
             if let Some(l) = look {
@@ -1501,8 +1575,8 @@ mod tests {
     #[test]
     fn the_drop_table() {
         use Landed::*;
-        let items = [What::Agent, What::Decision, What::Target, What::Deployment];
-        let loosable = [What::Agent, What::Decision, What::Target];
+        let items = [What::Agent, What::Decision, What::Target, What::Alert, What::Deployment];
+        let loosable = [What::Agent, What::Decision, What::Target, What::Alert];
         // A widget, anywhere: its entry's place.
         for l in [InItsFrame, OnAnother, Elsewhere] {
             assert_eq!(drop_rule(What::Widget, false, l, false, false), Drop::Place);
@@ -1512,8 +1586,8 @@ mod tests {
         for w in items {
             assert_eq!(drop_rule(w, true, InItsFrame, false, false), Drop::Pin, "{w:?}");
         }
-        // An item in a widget, outside it: an agent, a decision or a deploy
-        // target is placed on its own; a deployment goes back to its slot.
+        // An item in a widget, outside it: an agent, a decision, a deploy target
+        // or an alert is placed on its own; a deployment goes back to its slot.
         for w in loosable {
             assert_eq!(drop_rule(w, true, Elsewhere, false, false), Drop::Loosen, "{w:?}");
         }
@@ -1564,6 +1638,7 @@ mod tests {
         assert_eq!(of("item/01J"), What::Decision);
         assert_eq!(of("target/prod"), What::Target);
         assert_eq!(of("deployment/d1"), What::Deployment);
+        assert_eq!(of("alert/0199a1f2"), What::Alert);
         assert_eq!(of("run/r1"), What::Run);
         assert_eq!(of("thing/1"), What::Other);
     }
@@ -1628,6 +1703,50 @@ mod tests {
         // Another source's entry of the same path changes nothing.
         let other: HashSet<NodeRef> = [NodeRef::source("other", first.addr.path.as_str())].into_iter().collect();
         assert_eq!(lay_desk("desk", &m, &f, &other, &Pins::new(), Some(900.)).count, flow.count);
+    }
+
+    #[test]
+    fn an_alerts_widget_firing_first_filtered_and_the_recovered_fade() {
+        use battleground_source::fakesignoz::{alert, signoz_alerts, signoz_model};
+        let now = 1_800_000_000u64;
+        let mut all = signoz_alerts(now);
+        let mut old = alert("r-old", "disk full", "inactive", "critical", now - 5000, &[]);
+        old.ended_at = Some((now - 700).into());
+        let mut new = alert("r-new", "queue lag", "inactive", "warning", now - 5000, &[]);
+        new.ended_at = Some((now - 60).into());
+        all.extend([old, new]);
+        let m = signoz_model(all);
+        let none = HashSet::new();
+        let lay = |f: &str, placed: &HashSet<NodeRef>, connected: bool| lay_alerts("signoz", &m, &Filter::parse(f), placed, &Pins::new(), Some(900.), now as f64, connected);
+        let flow = lay("", &none, true);
+        let paths: Vec<&str> = flow.items.iter().map(|it| it.addr.path.as_str()).collect();
+        // Firing (critical, then warning), pending, then the one recovered a minute ago; not the one 11 minutes ago.
+        assert_eq!(paths, ["alert/0199a1f2-checkout-p99", "alert/0199a1f3-email-ingest", "alert/0199a1f4-auth-errors", "alert/r-new"]);
+        assert_eq!(flow.count, 4);
+        assert_eq!(flow.summary.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["2 firing", "1 pending"]);
+        assert_eq!(flow.items[0].tone, Tone::Err);
+        assert_eq!(flow.items[3].tone, Tone::TextFaint);
+        // Two columns in 900: the third starts the second row.
+        assert_eq!(flow.items[2].off.x, flow.items[0].off.x);
+        assert!(flow.items[2].off.y > flow.items[0].off.y);
+        // The filter keys.
+        let only = |f: &str| lay(f, &none, true).items.iter().map(|it| it.addr.path.clone()).collect::<Vec<_>>();
+        assert_eq!(only("severity:critical state:firing"), ["alert/0199a1f2-checkout-p99"]);
+        assert_eq!(only("label:env=staging"), ["alert/0199a1f4-auth-errors"]);
+        assert_eq!(only("label:service.name=email*"), ["alert/0199a1f3-email-ingest"]);
+        assert_eq!(only("-state:inactive checkout|auth").len(), 2);
+        assert!(only("nosuchkey:x").is_empty(), "an unknown key matches nothing");
+        // One placed on its own leaves the flow and the count.
+        let placed: HashSet<NodeRef> = [NodeRef::source("signoz", "alert/0199a1f2-checkout-p99")].into_iter().collect();
+        let laid = lay("", &placed, true);
+        assert_eq!(laid.count, 3);
+        assert_eq!(laid.items[0].off, flow.items[0].off, "the next takes its slot");
+        // The empty line: "nothing firing" only while connected.
+        let quiet = signoz_model(Vec::new());
+        let empty = |connected: bool, f: &str| lay_alerts("signoz", &quiet, &Filter::parse(f), &none, &Pins::new(), None, now as f64, connected).empty;
+        assert_eq!(empty(true, "").as_deref(), Some("Nothing firing."));
+        assert_eq!(empty(false, "").as_deref(), Some("Not connected: SigNoz's alerts are unknown."));
+        assert_eq!(empty(true, "severity:critical").as_deref(), Some("No alert matches the filter."));
     }
 
     #[test]

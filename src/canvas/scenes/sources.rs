@@ -1,5 +1,5 @@
-//! Screenshot scenes: the sources: the fleet, its visuals
-//! and deploys (`ask` and `desk` are harness tests now), against fakes served in-process (the `*live` ones: the
+//! Screenshot scenes: the sources: the fleet, its visuals,
+//! deploys and SigNoz alerts (`ask` and `desk` are harness tests now), against fakes served in-process (the `*live` ones: the
 //! configured sources).
 
 use crate::canvas::*;
@@ -220,6 +220,27 @@ impl CanvasView {
                 self.deploys_shot_camera(0.8);
                 Some(("later", 3000))
             }
+            // BG_SHOT_SCENE=signoz: a fake bg-signoz (in-process): the alerts
+            // widget, the pending rule firing, the warning recovering (faint).
+            ("signoz", 0) => {
+                self.show_sidebar = false;
+                Some(("connect", 1500))
+            }
+            ("signoz", 1) => {
+                self.sync_fleet();
+                self.widget_shot_camera(widgets::WKind::Alerts, 0.8);
+                Some(("cards", 600))
+            }
+            ("signoz", 2) => {
+                self.push_scene_alert("0199a1f4-auth-errors", "firing");
+                self.widget_shot_camera(widgets::WKind::Alerts, 0.8);
+                Some(("fired", 1200))
+            }
+            ("signoz", 3) => {
+                self.push_scene_alert("0199a1f3-email-ingest", "inactive");
+                self.widget_shot_camera(widgets::WKind::Alerts, 0.8);
+                Some(("recovered", 1200))
+            }
             // BG_SHOT_SCENE=fleetvizlive: the fleet visuals of the configured
             // sources (the real console's demo).
             ("fleetvizlive", 0) => {
@@ -276,8 +297,24 @@ impl CanvasView {
 
     /// Point the camera at the first Deploys widget at `zoom`.
     fn deploys_shot_camera(&mut self, zoom: f32) {
+        self.widget_shot_camera(widgets::WKind::Deploys, zoom);
+    }
+
+    /// The signoz scene's fake: rule `rule` changes to `state`, pushed as bg-signoz would.
+    fn push_scene_alert(&mut self, rule: &str, state: &str) {
+        let Some(f) = &self.fleet.fake else { return };
+        let Some(mut a) = f.state.model().alerts.get(&battleground_source::signoz::alert_path(rule)).cloned() else { return };
+        if state == "inactive" {
+            a.ended_at = Some((fleet::now_secs() as u64).into());
+        }
+        a.state = state.into();
+        f.state.push_alert(a);
+    }
+
+    /// Point the camera at the first widget of `kind` at `zoom`.
+    fn widget_shot_camera(&mut self, kind: widgets::WKind, zoom: f32) {
         self.flight = None;
-        let Some((pos, _)) = self.first_widget_rect(widgets::WKind::Deploys) else { return };
+        let Some((pos, _)) = self.first_widget_rect(kind) else { return };
         self.camera = Camera { pos: point(pos.x - 30. / zoom - self.sidebar_width() / zoom, pos.y - 70. / zoom), zoom };
     }
 }

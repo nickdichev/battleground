@@ -293,6 +293,21 @@ impl CanvasView {
                     self.fleet.makers.push(("deploy".into(), Arc::new(make)));
                 }
             }
+            Ok("signoz") => {
+                // A fake bg-signoz in-process, reached over a websocket; the
+                // scene pushes its changes (`scenes/sources.rs`).
+                use battleground_source::fake::{FakeFleet, FakeState};
+                use battleground_source::fakesignoz::signoz_alerts;
+                let state = FakeState::signoz(signoz_alerts(now_secs() as u64));
+                if let Ok(f) = FakeFleet::serve("127.0.0.1:0", state.clone()) {
+                    let url = f.url();
+                    self.fleet.fake = Some(f);
+                    let make = move || {
+                        Arc::new(source::Client::start_on("signoz", source::Endpoint::Url { url: url.clone(), token: None, bearer: false }, "signoz", None)) as Arc<dyn Source>
+                    };
+                    self.fleet.makers.push(("signoz".into(), Arc::new(make)));
+                }
+            }
             Ok("fleetviz" | "widgets") => {
                 // The roster fake, in-process, playing; reached as a real
                 // source over a websocket (history request and all).
@@ -637,6 +652,13 @@ impl CanvasView {
         if k.is_multiple_of(30) {
             self.fleet.tz_offset = local_offset();
             self.fleet.viz_dirty = true;
+            // A recovered alert leaves its widget after a while, with no
+            // update to say so: lay the widgets out again until it has.
+            let now = now_secs();
+            let fading = self.fleet.models.values().any(|m| m.alerts.values().any(|a| !a.is_active() && a.ended().is_some_and(|e| now - e < super::alerts::RECOVERED_SHOWN + 60.)));
+            if fading {
+                self.sync_fleet_nodes();
+            }
         }
         let live = self.fleet.models.values().any(|m| m.runs.values().any(|r| r.is_running()));
         // Deadlines count down on the decision cards.
@@ -1362,7 +1384,8 @@ impl CanvasView {
             "agent" => self.fly_to_agent(&addr, cx),
             "item" => self.fly_to_item(&addr, cx),
             "target" | "deployment" | "promotion" | "request" => self.open_deploy(&addr, cx),
-            _ => self.status = format!("bgr open: {} isn't a run, an agent, an item or a deploy node", crate::remote::clean(node)),
+            "alert" => self.fly_to_alert(&addr, cx),
+            _ => self.status = format!("bgr open: {} isn't a run, an agent, an item, a deploy node or an alert", crate::remote::clean(node)),
         }
         cx.notify();
     }

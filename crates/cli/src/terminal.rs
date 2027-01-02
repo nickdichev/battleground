@@ -141,8 +141,8 @@ pub(super) fn run(c: Ctx, cmd: Cmd) -> Result<()> {
         }
         Cmd::Open { target } => {
             let Some((_, n)) = source::target(&target)? else { bail!("{target:?} isn't a source node (<source>:<kind>/<id>; `bgr source list`)") };
-            if !matches!(n.kind(), "run" | "agent" | "item" | "target" | "deployment" | "promotion" | "request") {
-                bail!("bgr open shows a run, an agent, an item or a deploy node (got {n})");
+            if !matches!(n.kind(), "run" | "agent" | "item" | "target" | "deployment" | "promotion" | "request" | "alert") {
+                bail!("bgr open shows a run, an agent, an item, a deploy node or an alert (got {n})");
             }
             if !c.machine.is_local() {
                 bail!("bgr open asks the app on this computer; drop --host");
