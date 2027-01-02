@@ -700,6 +700,16 @@ run after a write is sent):
   user's login `PATH`, so tests run stand-ins by absolute path. A program
   counts as Claude when its file name is `claude`; tests make a script with
   that name.
+- **Never the owner's shell configuration.** herdr-core gives each terminal
+  a fresh login environment: neither the core's environment nor the `hc`
+  or `bgr` that spawned it reaches the terminal (measured 2027-01-01: a
+  variable exported by the test was missing, and `ZDOTDIR` was the owner's).
+  Only a per-spawn `env` does (`Spec::env`, found in the 5.5 review; `hc
+  run` has no option for it). So a
+  test terminal that runs `zsh` without `-f` reads the owner's config; use
+  `/bin/sh` or `zsh -f`. Known exception: a `--keep` terminal lost without a
+  resume command comes back as `/bin/zsh -l` with the owner's config
+  (`osc7577_hc.rs`, `a_record_owned_by_the_hooks_shell_is_gone_after_the_grace_period`).
 - **Keep socket paths short.** A unix socket path is limited to about 103
   bytes on macOS. `testkit::Root` makes temp directories for you (under `/tmp`
   unless `$TMPDIR` is short) and `Core` fails clearly when a path is too long.
