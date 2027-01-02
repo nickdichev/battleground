@@ -386,6 +386,7 @@ one line on stderr starting `bgr: `. The terminal object, printed by `list`,
 | Command | Output |
 |---|---|
 | `spawn` | `{"id": "t7"}` |
+| `list --every-machine` | One array: the terminal objects of this machine (`"machine": null`, as in card and region JSON) and of every machine hc has added (`"machine": "box"`, ids as `box/t7`), then one `{"machine", "error"}` entry (no `id`) per machine that can't be listed: unreachable (with hc's reason), needs a login, too old, still connecting, not answering, or too slow for hc's ~3 s wait. Exit 0 as long as this machine answered. `-H` prints the same as lines, the failures as `box   <why>`. It ignores `--host`/`BG_HOST`. Plain `list` is unchanged (this machine or `--host`'s, no `machine` key) |
 | `mail send` | An array, one per recipient: `{"id", "to", "from", "from_name", "address", "delivery": "typed"\|"inbox", "nudged", "inbox_only"}` (`inbox_only`: nothing will tell it; see [Mail](#mail)) |
 | `mail read --json` | An array of `{"id", "to", "from", "from_name", "address", "body", "sent_ms", "delivery", "read"}` |
 | `region create` | `{"id", "name", "project"}` |

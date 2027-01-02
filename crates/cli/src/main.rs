@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use battleground_harness::{self as harness, State as HState, Status as HStatus};
-use battleground_hcclient::{Addr, AttachOptions, Machine, Parent, Spec};
+use battleground_hcclient::{self as hc, Addr, AttachOptions, Compat, Link, Machine, Parent, Spec};
 use battleground_state::{self as state, Address, CardChange, CardRef, Declaration, Delivery, NewCard, NewRegion, NodeRef, RegionChange, RegionKey, Shown, clean};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -137,6 +137,11 @@ enum Cmd {
         /// user).
         #[arg(long, short = 'H')]
         human: bool,
+        /// This machine and every machine hc has added, in one list (each
+        /// JSON entry has a "machine"; ignores --host). A machine that
+        /// doesn't answer is one entry with an "error", not a failure.
+        #[arg(long)]
+        every_machine: bool,
     },
     /// Print a terminal's screen as plain text, or a source node's text view
     /// (`portal:agent/o11y-triage`, `portal:run/<id>`, `desk:item/<id>`).
@@ -813,7 +818,10 @@ fn run(cli: Cli) -> Result<()> {
         | Cmd::Kill { .. } => ctx::Start::Bare,
         _ => ctx::Start::Listed,
     };
-    let c = Ctx::open(cli.host.as_deref(), PENDING, start)?;
+    // `list --every-machine` is about all machines: `--host` (or BG_HOST)
+    // must not make it fail on one of them.
+    let every = matches!(cli.cmd, Cmd::List { every_machine: true, .. });
+    let c = Ctx::open(if every { None } else { cli.host.as_deref() }, PENDING, start)?;
     match cli.cmd {
         Cmd::Spawn { role, name, tags, prompt, prompt_file, type_prompt, cwd, size, region, at, env, no_parent, die_with_parent, trust_mail, command } => {
             let prompt = match prompt_file.as_deref() {
@@ -879,7 +887,8 @@ fn run(cli: Cli) -> Result<()> {
             print_json(&json!({ "id": out::addr(&addr), "browser": key }));
             Ok(())
         }
-        Cmd::List { role, all, human } => {
+        Cmd::List { role, all, human, every_machine: true } => list_every_machine(&c, role, all, human),
+        Cmd::List { role, all, human, every_machine: false } => {
             let now = now_ms();
             let mut list: Vec<_> = c.terminals()?.into_iter().filter(|t| t.addr.machine == c.machine && (all || t.is_live())).collect();
             if let Some(r) = role {
@@ -1316,6 +1325,65 @@ fn place_new(c: &Ctx, a: &Addr, region: Option<&str>, at: Option<(f64, f64)>) ->
         None => RegionKey::home(a.machine.clone()),
     };
     Ok(block(c.state.place(&n, &into, at))?)
+}
+
+/// `bgr list --every-machine`: the terminals of this machine and of every
+/// machine hc has added. A machine that can't be listed (line down, needs a
+/// login, too old, silent, or too slow for hc's ~3 s wait) is one entry
+/// (or one line) saying why; the command still succeeds, because this
+/// machine answered.
+fn list_every_machine(c: &Ctx, role: Option<String>, all: bool, human: bool) -> Result<()> {
+    let now = now_ms();
+    let mut list: Vec<_> = c.terminals()?.into_iter().filter(|t| all || t.is_live()).collect();
+    if let Some(r) = role {
+        list.retain(|t| t.labels.get("bg.role") == Some(&r));
+    }
+    list.sort_by_key(|t| (t.created_ms, t.addr.clone()));
+    // Machines that did not give a listing, with why. `machines()` is hc's
+    // own view of each line; `unlisted` is the machines hc's listing left out.
+    let unlisted = c.state.unlisted_machines();
+    let mut down: Vec<(String, String)> = Vec::new();
+    for m in block(c.client.machines()).map_err(CallError::read)? {
+        let why = match &m.link {
+            Link::Connected if m.compat != Compat::Ok => {
+                Some(format!("herdr-core {:?} is older than {}; `hc machine update {}`", clean(&m.version), hc::MIN_VERSION, clean(&m.name)))
+            }
+            Link::Connected if unlisted.contains(&Machine::named(&m.name)) => Some("answered too slowly to be listed (hc waits about 3 s)".to_string()),
+            Link::Connected => None,
+            Link::Connecting => Some("still connecting".to_string()),
+            Link::NeedsLogin { .. } => Some(format!("needs a login: `hc machine login {}`", clean(&m.name))),
+            Link::Unreachable { why, .. } => {
+                Some(format!("unreachable{}", why.as_deref().filter(|w| !w.trim().is_empty()).map(|w| format!(": {}", ctx::one_line(w))).unwrap_or_default()))
+            }
+            Link::Silent { .. } => Some("not answering".to_string()),
+            Link::Other(s) => Some(format!("link state {}", ctx::one_line(s))),
+        };
+        if let Some(w) = why {
+            down.push((clean(&m.name), w));
+        }
+    }
+    list.retain(|t| !matches!(&t.addr.machine, Machine::Named(n) if down.iter().any(|(d, _)| d == &clean(n))));
+    if human {
+        for t in &list {
+            println!("{}", out::terminal_line(t, &c.state.attention(&t.addr, now)));
+        }
+        for (m, why) in &down {
+            println!("{m:>6}   {why}");
+        }
+        return Ok(());
+    }
+    let mut v = Vec::new();
+    for t in &list {
+        let unread = if t.is_live() { block(c.state.read_mail(&t.addr, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0) } else { 0 };
+        let mut e = out::terminal_json(t, &c.state.attention(&t.addr, now), unread);
+        e["machine"] = json!(out::machine_name(&t.addr.machine));
+        v.push(e);
+    }
+    for (m, why) in down {
+        v.push(json!({"machine": m, "error": why}));
+    }
+    print_json(&Value::Array(v));
+    Ok(())
 }
 
 /// Type `text`, then Enter as a separate write: agent TUIs treat a burst
