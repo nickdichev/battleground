@@ -4,7 +4,7 @@ source: crates/cli/tests/golden.rs
 $ bgr region create --help
 exit: 0
 stdout:
-Make a region. Prints {"id": ..., "name": ..., "project": ...}
+Make a workspace (a project with --meta kind=project), in the canvas every machine shares. Prints {"id": ..., "name": ..., "project": ...}
 
 Usage: bgr region create [OPTIONS] <NAME>
 
