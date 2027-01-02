@@ -1819,3 +1819,44 @@ fn spawn_merges_its_hooks_into_the_users_own_settings_and_prompt() {
     let got = std::fs::read_to_string(&args).unwrap();
     assert_eq!(got.lines().collect::<Vec<_>>(), ["--settings", bad.to_str().unwrap()], "{got}");
 }
+
+/// `list --every-machine`: this machine's and b's terminals in one array
+/// (each with its `machine`), and a machine c whose line never comes up is
+/// one entry saying why, with exit 0. Plain `list` stays as it was.
+#[test]
+fn list_every_machine_lists_all_and_says_why_one_is_down() {
+    let hc = need_hc!();
+    let (a, _b) = joined("every", hc);
+    a.bgr(&["spawn", "--name", "la", "--", "/usr/bin/env", "cat"]);
+    a.bgr(&["--host", "b", "spawn", "--name", "rb", "--", "/usr/bin/env", "cat"]);
+    // c: a second added core, through a line that fails to dial once `down`
+    // exists, then cut.
+    let c = Core::new("everyc", a.hc_dir.clone());
+    let via = a.dir.join("via-c");
+    std::fs::write(&via, format!("#!/bin/sh\n[ -e '{d}/down' ] && exit 1\nexec '{v}' \"$@\"\n", d = a.dir.display(), v = c.via().display())).unwrap();
+    std::fs::set_permissions(&via, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let out = a.hc(&["machine", "add", "--via", via.to_str().unwrap(), "--name", "c"]);
+    assert!(out.status.success(), "machine add: {}", err(&out));
+    wait_for("c connected", || a.machine_state("c") == "connected");
+    std::fs::write(a.dir.join("down"), "").unwrap();
+    c.cut();
+    wait_for("c unreachable", || a.machine_state("c") == "unreachable");
+
+    let v = a.json(&["list", "--every-machine"]);
+    let rows = v.as_array().unwrap();
+    let on = |m: &str| rows.iter().filter(|r| r["machine"] == m).collect::<Vec<_>>();
+    assert_eq!(on("local").iter().map(|r| r["name"].as_str()).collect::<Vec<_>>(), [Some("la")], "{v:#}");
+    assert_eq!(on("b").iter().map(|r| r["name"].as_str()).collect::<Vec<_>>(), [Some("rb")], "{v:#}");
+    assert!(on("b")[0]["id"].as_str().unwrap().starts_with("b/"), "{v:#}");
+    let c = on("c");
+    assert_eq!(c.len(), 1, "{v:#}");
+    assert!(c[0]["error"].as_str().unwrap().contains("unreachable") && c[0].get("id").is_none(), "{v:#}");
+
+    let human = a.bgr(&["list", "--every-machine", "-H"]);
+    assert!(human.contains("la") && human.contains("rb") && human.lines().any(|l| l.trim_start().starts_with("c ") && l.contains("unreachable")), "{human}");
+
+    // Without the flag: this machine only, no `machine` key, as before.
+    let plain = a.json(&["list"]);
+    assert_eq!(plain.as_array().unwrap().len(), 1, "{plain:#}");
+    assert!(plain[0].get("machine").is_none(), "{plain:#}");
+}
