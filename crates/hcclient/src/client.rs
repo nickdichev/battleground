@@ -224,6 +224,27 @@ impl Client {
         self.core.stats()
     }
 
+    /// Tests only (the `failpoints` feature, plan item 5.10): the next
+    /// `times` calls of `method` meet `fault` at `at` (see [`crate::fail`]).
+    /// Arming the same method and point again replaces it.
+    #[cfg(feature = "failpoints")]
+    pub fn arm(&self, method: &str, at: crate::fail::Point, fault: crate::fail::Fault, times: usize) {
+        self.core.lock().faults.arm(method, at, fault, times);
+    }
+
+    /// Tests only (the `failpoints` feature): no more faults.
+    #[cfg(feature = "failpoints")]
+    pub fn disarm(&self) {
+        self.core.lock().faults.disarm();
+    }
+
+    /// Tests only (the `failpoints` feature): how many faults calls have
+    /// met, so a test knows its point was reached.
+    #[cfg(feature = "failpoints")]
+    pub fn faults_met(&self) -> usize {
+        self.core.lock().faults.fired
+    }
+
     async fn call(&self, method: &str, params: Value, on: Option<&str>) -> Result<Value, Error> {
         self.core.call(method, params, on, None).await
     }
