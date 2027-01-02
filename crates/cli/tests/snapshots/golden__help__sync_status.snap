@@ -1,0 +1,15 @@
+---
+source: crates/cli/tests/golden.rs
+---
+$ bgr sync status --help
+exit: 0
+stdout:
+Read-only: each machine's copy of `bg-sync` (this one, then every machine this one added): its size (bytes, and as base64), herdr-core version, schema `v`, library `lib`, `peer` id, and, from the copies' version vectors, what each lacks compared with the others (ops per peer). A copy that can't be read or decoded says why (`state`, `error`); that is still exit 0. JSON unless --human
+
+Usage: bgr sync status [OPTIONS]
+
+Options:
+  -H, --human        One line per machine instead of JSON
+      --host <HOST>  The machine to act on: one this machine's herdr-core added (`hc machine ls`). Default: this machine [env: BG_HOST=]
+  -h, --help         Print help
+stderr:

@@ -24,6 +24,7 @@ Commands:
   region      Regions on the canvas
   card        Cards on the canvas
   mail        Messages between terminals
+  sync        The replicated canvas document (`bg-sync`) on each machine
   kill        End a terminal and forget it
   status      Report this terminal's state (for hooks and scripts)
   need-user   I need the user, even while my workers run or I keep working. Counted at once; ends when my next turn begins
