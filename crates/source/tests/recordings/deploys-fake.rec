@@ -1,9 +1,10 @@
 # bg-source-recording 1
 # topic: deploys
 # from: the fake: bg-fake-source --deploys --play
-# made-by: bg-fake-source --record --for 12
+# made-by: bg-fake-source --record --for 12 --keep-text
 # recorded: 2027-01-02
-# scrubbed: 2027-01-02, scrub rules 1
+# scrubbed: 2027-01-02, scrub rules 3
+# text: kept (a recording of the fake, --keep-text)
 # time-base: 1800000000
 # tried-against-real: not yet
 > ["1","1","deploys","phx_join",{}]
