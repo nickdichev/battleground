@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::Result;
-use gpui::{App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
+use gpui::{App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
 use libghostty_vt::{
     Terminal,
     color::Rgb as RgbColor,
@@ -1002,25 +1002,32 @@ pub fn paint_frame(frame: &TermFrame, bounds: Bounds<Pixels>, zoom: f32, focused
         }
     } else {
         let thick = text_line_thickness(line_h);
+        let scale = window.scale_factor();
         for (i, line) in frame.lines.iter().enumerate() {
             for seg in &line.segments {
                 if draws_nothing(seg) {
                     continue;
                 }
-                let (runs, by_hand): (Vec<TextRun>, Vec<Option<Underline>>) = seg.runs.iter().map(|r| run_style(r, &base, thick)).unzip();
+                let runs: Vec<TextRun> = seg.runs.iter().map(|r| run_style(r, &base)).collect();
                 let at = cell_origin(seg.col, i);
                 let shaped = window.text_system().shape_line(seg.text.clone().into(), font_size, &runs, Some(cell_w));
                 let _ = shaped.paint(at, line_h, TextAlign::Left, None, window, cx);
-                // The underlines gpui cannot draw, under the cells of their run.
-                let y = at.y + gpui::underline_y_offset(line_h, shaped.ascent, shaped.descent);
+                // The underlines and strikethroughs, under the cells of their
+                // run and inside its row.
+                let row = RowMetrics { top: at.y, bottom: cell_origin(seg.col, i + 1).y, ascent: shaped.ascent, descent: shaped.descent, scale };
                 let mut start = 0;
-                for (run, kind) in runs.iter().zip(by_hand) {
+                for (run, style) in seg.runs.iter().zip(&runs) {
                     let end = start + run.len;
-                    if let Some(kind) = kind {
-                        let x0 = shaped.x_for_index(start);
-                        let x1 = if end >= seg.text.len() { cell_w * seg.end_col.saturating_sub(seg.col) as f32 } else { shaped.x_for_index(end) };
-                        for bar in underline_bars(kind, at.x + x0, x1 - x0, y, thick) {
-                            window.paint_quad(fill(bar, run.color));
+                    let (under, strike) = drawn_lines(run.attrs);
+                    if under != Underline::None || strike {
+                        let x0 = at.x + shaped.x_for_index(start);
+                        let x1 = at.x + if end >= seg.text.len() { cell_w * seg.end_col.saturating_sub(seg.col) as f32 } else { shaped.x_for_index(end) };
+                        let lines = run_lines(under, strike, x0, x1, row, thick);
+                        for bar in lines.bars {
+                            window.paint_quad(fill(bar, style.color));
+                        }
+                        if let Some(wave) = lines.wave {
+                            window.paint_underline(wave.origin, wave.size.width, &UnderlineStyle { thickness: wave.size.height / 3., color: Some(style.color), wavy: true });
                         }
                     }
                     start = end;
@@ -1090,13 +1097,10 @@ fn ink(run: &Run) -> Hsla {
     }
 }
 
-/// How a run is painted: the text run gpui shapes (its face, color, a
-/// single or curly underline and a strikethrough), and the underline gpui
-/// cannot draw (double, dotted, dashed), which `paint_frame` draws itself
-/// with [`underline_bars`]. Lines take the text color; invisible text has
-/// neither glyphs nor lines.
-fn run_style(run: &Run, base: &Font, thick: Pixels) -> (TextRun, Option<Underline>) {
-    let Attrs { bold, italic, faint: _, underline, strikethrough, invisible } = run.attrs;
+/// The text run gpui shapes for a run: its face and color. Its lines are
+/// drawn by `paint_frame` from [`drawn_lines`] and [`run_lines`].
+fn run_style(run: &Run, base: &Font) -> TextRun {
+    let Attrs { bold, italic, faint: _, underline: _, strikethrough: _, invisible: _ } = run.attrs;
     let mut font = base.clone();
     if bold {
         font = font.bold();
@@ -1104,36 +1108,100 @@ fn run_style(run: &Run, base: &Font, thick: Pixels) -> (TextRun, Option<Underlin
     if italic {
         font = font.italic();
     }
-    let gpui_line = |wavy| Some(UnderlineStyle { thickness: thick, color: None, wavy });
-    let (under, by_hand) = match underline {
-        _ if invisible => (None, None),
-        Underline::None => (None, None),
-        Underline::Single => (gpui_line(false), None),
-        Underline::Curly => (gpui_line(true), None),
-        Underline::Double | Underline::Dotted | Underline::Dashed => (None, Some(underline)),
-    };
-    let strike = (strikethrough && !invisible).then_some(StrikethroughStyle { thickness: thick, color: None });
-    (TextRun { len: run.len, font, color: ink(run), background_color: None, underline: under, strikethrough: strike }, by_hand)
+    TextRun { len: run.len, font, color: ink(run), background_color: None, underline: None, strikethrough: None }
 }
 
-/// The bars of a double, dotted or dashed underline `width` long from `x`,
-/// the first bar's top at `y` (gpui's underline position). Other kinds have
-/// no bars.
-fn underline_bars(kind: Underline, x: Pixels, width: Pixels, y: Pixels, thick: Pixels) -> Vec<Bounds<Pixels>> {
-    let bar = |x, w| Bounds::new(point(x, y), size(w, thick));
-    let (on, period) = match kind {
-        Underline::Double => return vec![bar(x, width), Bounds::new(point(x, y + thick * 2.), size(width, thick))],
-        Underline::Dotted => (thick, thick * 2.),
-        Underline::Dashed => (thick * 3., thick * 5.),
-        Underline::None | Underline::Single | Underline::Curly => return Vec::new(),
-    };
-    let mut bars = Vec::new();
-    let mut at = px(0.);
-    while at < width {
-        bars.push(bar(x + at, on.min(width - at)));
-        at += period;
+/// The underline and strikethrough a run shows: invisible text has none.
+fn drawn_lines(attrs: Attrs) -> (Underline, bool) {
+    if attrs.invisible { (Underline::None, false) } else { (attrs.underline, attrs.strikethrough) }
+}
+
+/// Where a row of text sits, in logical pixels, and how many device pixels
+/// a logical one is. `ascent` and `descent` are the shaped font's.
+#[derive(Clone, Copy, Debug)]
+struct RowMetrics {
+    top: Pixels,
+    /// The next row's top.
+    bottom: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+    scale: f32,
+}
+
+/// What a run's lines are painted as: solid bars, and the box gpui draws a
+/// curly underline's wave in (three line thicknesses tall).
+#[derive(Debug, Default, PartialEq)]
+struct RunLines {
+    bars: Vec<Bounds<Pixels>>,
+    wave: Option<Bounds<Pixels>>,
+}
+
+/// The lines of a run from `x0` to `x1` in `row`: its underline of kind
+/// `under` and, if `strike`, a strikethrough, each `thick` thick.
+///
+/// Worked out in device pixels, where gpui rounds every edge to, so that
+/// what lands on screen stays inside the row (the next row's background is
+/// painted before any text, and a line that left its row would cover it)
+/// and inside the run's cells, at any cell size: a line is lifted when it
+/// would end below the row, and thinned when the row is under three lines
+/// tall (no line at all below three device pixels). Dots and dashes are
+/// whole device pixels, so they come out even. Each dot is one quad (about
+/// three a cell at the default font); fewer would need a dotted primitive,
+/// which gpui does not have.
+///
+/// The underline's top is gpui's (`underline_y_offset`), the
+/// strikethrough's is where gpui would draw it.
+fn run_lines(under: Underline, strike: bool, x0: Pixels, x1: Pixels, row: RowMetrics, thick: Pixels) -> RunLines {
+    let s = row.scale;
+    let dp = |v: Pixels| round_half_toward_zero(f32::from(v) * s);
+    let (top, bottom) = (dp(row.top), dp(row.bottom));
+    let (left, right) = (dp(x0), dp(x1));
+    let t = dp(thick).max(1.).min(((bottom - top) / 3.).floor());
+    let mut lines = RunLines::default();
+    // Written so that a NaN draws nothing.
+    let drawable = t >= 1. && right > left;
+    if !drawable {
+        return lines;
     }
-    bars
+    let logical = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x / s), px(y / s)), size(px(w / s), px(h / s)));
+    // The top of a line `extent` tall that gpui puts `offset` below the
+    // row's top, lifted to end inside the row.
+    let place = |offset: Pixels, extent: f32| dp(row.top + offset).min(bottom - extent).max(top);
+    let line_h = row.bottom - row.top;
+    let width = right - left;
+
+    let extent = if matches!(under, Underline::Double | Underline::Curly) { t * 3. } else { t };
+    let y = place(gpui::underline_y_offset(line_h, row.ascent, row.descent), extent);
+    let dashes = |on: f32, period: f32, bars: &mut Vec<Bounds<Pixels>>| {
+        let mut x = left;
+        while x < right {
+            bars.push(logical(x, y, on.min(right - x), t));
+            x += period;
+        }
+    };
+    match under {
+        Underline::None => {}
+        Underline::Single => lines.bars.push(logical(left, y, width, t)),
+        Underline::Double => lines.bars.extend([logical(left, y, width, t), logical(left, y + t * 2., width, t)]),
+        Underline::Curly => lines.wave = Some(logical(left, y, width, t * 3.)),
+        Underline::Dotted => dashes(t, t * 2., &mut lines.bars),
+        Underline::Dashed => dashes(t * 3., t * 5., &mut lines.bars),
+    }
+
+    if strike {
+        // gpui's strikethrough: halfway between the baseline and the middle
+        // of the ascent.
+        let padding = (line_h - row.ascent - row.descent) / 2.;
+        let y = place((row.ascent * 0.5 + padding + row.ascent) * 0.5, t);
+        lines.bars.push(logical(left, y, width, t));
+    }
+    lines
+}
+
+/// Rounds to the nearest whole number, halves toward zero, as gpui rounds
+/// to device pixels.
+fn round_half_toward_zero(v: f32) -> f32 {
+    (v.abs() - 0.5).ceil().copysign(v)
 }
 
 /// One block per color run, trimmed to its non-blank extent.
@@ -1467,59 +1535,115 @@ mod tests {
         Run { len: 3, color: gpui::red(), attrs }
     }
 
-    /// Item 3.4: each attribute becomes the face, color, line or hand-drawn
-    /// underline `paint_frame` paints; a plain run paints as before.
+    /// Item 3.4: each attribute becomes the face, color or line
+    /// `paint_frame` paints; a plain run paints as before.
     #[test]
     fn a_run_paints_with_its_attributes() {
         let base = font("Mono");
-        let thick = px(2.);
-        let style = |attrs| run_style(&run(attrs), &base, thick);
+        let style = |attrs| run_style(&run(attrs), &base);
 
-        let (plain, by_hand) = style(Attrs::default());
-        assert_eq!(plain, TextRun { len: 3, font: base.clone(), color: gpui::red(), background_color: None, underline: None, strikethrough: None });
-        assert_eq!(by_hand, None);
+        assert_eq!(style(Attrs::default()), TextRun { len: 3, font: base.clone(), color: gpui::red(), background_color: None, underline: None, strikethrough: None });
+        assert_eq!(drawn_lines(Attrs::default()), (Underline::None, false));
+        assert_eq!(style(Attrs { bold: true, italic: true, ..Default::default() }).font, base.clone().bold().italic());
+        assert_eq!(style(Attrs { faint: true, ..Default::default() }).color, gpui::red().opacity(0.5));
 
-        let (t, _) = style(Attrs { bold: true, italic: true, ..Default::default() });
-        assert_eq!(t.font, base.clone().bold().italic());
-
-        let (t, _) = style(Attrs { faint: true, ..Default::default() });
-        assert_eq!(t.color, gpui::red().opacity(0.5));
-
-        let single = Some(UnderlineStyle { thickness: thick, color: None, wavy: false });
-        assert_eq!(style(Attrs { underline: Underline::Single, ..Default::default() }).0.underline, single);
-        let curly = Some(UnderlineStyle { thickness: thick, color: None, wavy: true });
-        assert_eq!(style(Attrs { underline: Underline::Curly, ..Default::default() }).0.underline, curly);
-        for kind in [Underline::Double, Underline::Dotted, Underline::Dashed] {
-            let (t, by_hand) = style(Attrs { underline: kind, ..Default::default() });
-            assert_eq!((t.underline, by_hand), (None, Some(kind)), "{kind:?} is drawn by hand");
+        // Every line is drawn by `paint_frame` (`run_lines`), none by gpui.
+        let lined = style(Attrs { underline: Underline::Curly, strikethrough: true, ..Default::default() });
+        assert_eq!((lined.underline, lined.strikethrough), (None, None));
+        for kind in UNDERLINES {
+            assert_eq!(drawn_lines(Attrs { underline: kind, ..Default::default() }), (kind, false));
         }
-
-        let (t, _) = style(Attrs { strikethrough: true, ..Default::default() });
-        assert_eq!(t.strikethrough, Some(StrikethroughStyle { thickness: thick, color: None }));
+        assert_eq!(drawn_lines(Attrs { strikethrough: true, ..Default::default() }), (Underline::None, true));
 
         // Invisible: no glyphs (transparent) and no lines, whatever else is set.
-        let (t, by_hand) = style(Attrs { invisible: true, strikethrough: true, underline: Underline::Double, ..Default::default() });
-        assert_eq!((t.color.a, t.underline, t.strikethrough, by_hand), (0., None, None, None));
-        assert_eq!(style(Attrs { invisible: true, underline: Underline::Single, ..Default::default() }).0.underline, None);
+        let hidden = Attrs { invisible: true, strikethrough: true, underline: Underline::Double, ..Default::default() };
+        assert_eq!(style(hidden).color.a, 0.);
+        assert_eq!(drawn_lines(hidden), (Underline::None, false));
     }
 
+    const UNDERLINES: [Underline; 5] = [Underline::Single, Underline::Double, Underline::Curly, Underline::Dotted, Underline::Dashed];
+
+    /// A row of Menlo (upm 2048, ascent 1901, descent 483) at `font_size`
+    /// and `line_height`, its top at `top`.
+    fn menlo_row(top: f32, font_size: f32, line_height: f32, scale: f32) -> RowMetrics {
+        let line_h = font_size * line_height;
+        RowMetrics { top: px(top), bottom: px(top + line_h), ascent: px(font_size * 1901. / 2048.), descent: px(font_size * 483. / 2048.), scale }
+    }
+
+    /// Device pixels, as gpui rounds an edge.
+    fn dp(v: Pixels, scale: f32) -> f32 {
+        round_half_toward_zero(f32::from(v) * scale)
+    }
+
+    /// The default font (Menlo 13, line height 1.3: a 16.9 px row, 1 px
+    /// lines) on a 1x screen.
     #[test]
-    fn hand_drawn_underlines_stay_inside_their_run() {
-        let (x, width, y, thick) = (px(10.), px(40.), px(15.), px(2.));
-        let bars = |kind| underline_bars(kind, x, width, y, thick);
-        for kind in [Underline::None, Underline::Single, Underline::Curly] {
-            assert!(bars(kind).is_empty(), "{kind:?} is gpui's");
-        }
-        let double = bars(Underline::Double);
-        assert_eq!(double, vec![Bounds::new(point(x, y), size(width, thick)), Bounds::new(point(x, y + thick * 2.), size(width, thick))]);
-        for (kind, count) in [(Underline::Dotted, 10), (Underline::Dashed, 4)] {
-            let b = bars(kind);
-            assert_eq!(b.len(), count, "{kind:?}");
-            assert_eq!(b[0].origin, point(x, y));
-            assert!(b.iter().all(|b| b.origin.x >= x && b.origin.x + b.size.width <= x + width && b.origin.y == y), "{kind:?}: {b:?}");
-        }
+    fn each_line_style_has_its_shape() {
+        let row = menlo_row(0., 13., 1.3, 1.);
+        let thick = text_line_thickness(px(16.9));
+        let (x0, x1) = (px(10.), px(50.));
+        let lines = |under, strike| run_lines(under, strike, x0, x1, row, thick);
+        let b = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+
+        assert_eq!(lines(Underline::None, false), RunLines::default());
+        // gpui's underline top, 14.85 px, rounds to 15.
+        assert_eq!(lines(Underline::Single, false).bars, vec![b(10., 15., 40., 1.)]);
+        // Three lines tall from 15 would end at 18, past the row's 17: lifted.
+        assert_eq!(lines(Underline::Double, false).bars, vec![b(10., 14., 40., 1.), b(10., 16., 40., 1.)]);
+        assert_eq!(lines(Underline::Curly, false), RunLines { bars: vec![], wave: Some(b(10., 14., 40., 3.)) });
+        let dotted = lines(Underline::Dotted, false).bars;
+        assert_eq!(dotted.len(), 20);
+        assert!(dotted.iter().enumerate().all(|(i, d)| *d == b(10. + 2. * i as f32, 15., 1., 1.)), "{dotted:?}");
+        let dashed = lines(Underline::Dashed, false).bars;
+        assert_eq!(dashed.len(), 8);
+        assert!(dashed.iter().enumerate().all(|(i, d)| *d == b(10. + 5. * i as f32, 15., 3., 1.)), "{dashed:?}");
+        // gpui's strikethrough top, 9.49 px.
+        assert_eq!(lines(Underline::None, true).bars, vec![b(10., 9., 40., 1.)]);
+        assert_eq!(lines(Underline::Single, true).bars, vec![b(10., 15., 40., 1.), b(10., 9., 40., 1.)]);
         // A run shorter than one dash gets a cut dash.
-        assert_eq!(underline_bars(Underline::Dashed, x, px(4.), y, thick), vec![Bounds::new(point(x, y), size(px(4.), thick))]);
+        assert_eq!(run_lines(Underline::Dashed, false, x0, px(12.), row, thick).bars, vec![b(10., 15., 2., 1.)]);
+        // A run with no width gets nothing.
+        assert_eq!(run_lines(Underline::Double, true, x0, x0, row, thick), RunLines::default());
+    }
+
+    /// The review of item 3.4: a double or curly underline ended 1.6 px into
+    /// the next row at the default font, over its background. Every line of
+    /// every style stays inside its row and its run, at any cell size, on
+    /// any screen, wherever the row sits; and dots and dashes are whole
+    /// device pixels, so they come out even.
+    #[test]
+    fn lines_stay_inside_their_row_and_run_at_any_cell_size() {
+        let mut checked = 0;
+        for scale in [1., 1.5, 2., 3.] {
+            for tenth in 5..=2000 {
+                let font_size = tenth as f32 / 10.;
+                for line_height in [0.8, 1., 1.2, 1.3, 1.5, 2.] {
+                    for top in [0., 0.3, 123.45] {
+                        let row = menlo_row(top, font_size, line_height, scale);
+                        let thick = text_line_thickness(row.bottom - row.top);
+                        let (x0, x1) = (px(7.25), px(7.25 + font_size * 0.6 * 5.));
+                        let tall_enough = dp(row.bottom, scale) - dp(row.top, scale) >= 3.;
+                        for (under, strike) in UNDERLINES.iter().map(|&u| (u, false)).chain([(Underline::None, true)]) {
+                            let lines = run_lines(under, strike, x0, x1, row, thick);
+                            let all: Vec<_> = lines.bars.iter().chain(&lines.wave).collect();
+                            let at = format!("{under:?} strike {strike}, font {font_size} x {line_height}, top {top}, scale {scale}: {lines:?}");
+                            assert_eq!(!all.is_empty(), tall_enough && dp(x1, scale) > dp(x0, scale), "{at}");
+                            for b in all {
+                                assert!(dp(b.top(), scale) >= dp(row.top, scale) && dp(b.bottom(), scale) <= dp(row.bottom, scale), "leaves its row: {at}");
+                                assert!(dp(b.left(), scale) >= dp(x0, scale) && dp(b.right(), scale) <= dp(x1, scale), "leaves its run: {at}");
+                                assert!(b.size.width > px(0.) && b.size.height > px(0.), "{at}");
+                                for v in [b.left(), b.top(), b.size.width, b.size.height] {
+                                    let d = f32::from(v) * scale;
+                                    assert!((d - d.round()).abs() < 1e-3, "not on device pixels: {at}");
+                                }
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
     }
 
     #[test]

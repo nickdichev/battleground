@@ -114,9 +114,10 @@ flowchart LR
    no libghostty handles.
 6. The frame moves into a gpui paint closure that calls
    `terminal::paint_frame`. Bold and italic pick the face, faint dims the
-   text color, invisible text is shaped but not drawn; gpui draws single and
-   curly underlines and strikethrough, and `paint_frame` draws double, dotted
-   and dashed underlines as bars itself (`run_style`, `underline_bars`).
+   text color, invisible text is shaped but not drawn. `paint_frame` draws
+   every underline and strikethrough itself, as bars (gpui's wave for a
+   curly one), worked out in device pixels so each stays inside its row and
+   its run at any cell size (`run_style`, `drawn_lines`, `run_lines`).
    Below a 6 px on-screen font it paints one colored block per word instead
    of glyphs.
 
