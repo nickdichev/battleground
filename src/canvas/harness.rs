@@ -26,7 +26,9 @@
 //! reading". [`Harness::unsaved`] and [`Harness::move_target`] tell what
 //! `save_layout` would write (through the same `layout_write`), and
 //! [`Harness::new_workspaces`] the workspaces it would make (`unsent`, a
-//! list only the tests keep). Other writes are not recorded yet.
+//! list only the tests keep, [`Harness::take_unsent`]); card writes are kept
+//! there too, and [`Harness::confirm_cards`] applies them to the scene's cards
+//! document as the core would. Other writes are not recorded yet.
 
 use std::sync::Arc;
 
