@@ -298,7 +298,7 @@ impl CanvasView {
                 self.fly_to_node(id, cx);
                 self.status = format!("{item}");
             }
-            None => self.status = format!("{item}: not in any desk widget (answered, not yours, or filtered out)"),
+            None => self.status = format!("{item}: not on the canvas (answered, not yours, or filtered out)"),
         }
     }
 

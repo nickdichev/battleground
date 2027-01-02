@@ -641,7 +641,7 @@ impl CanvasView {
             summary.push(("restore fence holds".into(), super::fleetviz::pal::timeout()));
         }
         // Said only over an empty body (a loose target's deployments may be there).
-        let empty = (count == 0 && items.is_empty()).then(|| if f.is_empty() { "No targets yet.".to_string() } else { "No target matches the filter.".to_string() });
+        let empty = (count == 0 && items.is_empty()).then(|| if !targets.is_empty() { "Every target is placed on its own.".to_string() } else if f.is_empty() { "No targets yet.".to_string() } else { "No target matches the filter.".to_string() });
         Laid { count, needs: flagged, items, content, summary, kpis: None, clusters: Vec::new(), empty }
     }
 
