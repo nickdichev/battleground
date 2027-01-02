@@ -620,10 +620,17 @@ source "portal" url="ws://127.0.0.1:4000/fleet/socket/websocket" token-env="BG_P
 ```
 
 - `url=` or `command=`, not both; `token-env=` only with `url=`.
+- `token-file="PATH"` (`~/` expanded) instead of `token-env=`, never both:
+  the token is read from the file at every connect. The file must be a
+  regular file (or a symlink to one) that group and others cannot read or
+  write, and hold one token; a missing, empty or open file keeps the source
+  down (`token file PATH: …`) and nothing is sent. `bgr source list` shows
+  `token file PATH` (`"token": {"file", "set"}` in `--json`).
 - `topic=`: the channel joined, `fleet` (default), `queue` (agent-desk,
   `desk.md`) or `deploys` (deploy-control, `deploys.md`).
 - `token-in=`: `"query"` (default, `?token=`) or `"header"` (`Authorization:
-  Bearer`, which deploy-control requires); only with `token-env=`.
+  Bearer`, which deploy-control requires); only with `token-env=` or
+  `token-file=`.
 - Unknown settings and reserved or repeated names are reported by
   `bgr config check` and in the app's status bar, and the entry is skipped.
 - `BG_SOURCES` is not read; sources come only from the file (they carry

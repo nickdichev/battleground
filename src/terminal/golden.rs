@@ -14,6 +14,9 @@
 //! `sel.bg`, `cursor`, ...), and the scheme is pinned to the built-in
 //! default for the test's thread, so the owner's config and the test that
 //! switches schemes don't change the output. Other colors print as `#rrggbb`.
+//! The scrollback limit a terminal reads from the owner's config does not
+//! affect them either while it is at least seven lines: `recording_shell`
+//! keeps seven in scrollback (`scrollback` keeps five), no golden more.
 //!
 //! The recordings in `recordings/` are raw output from a clean `bash`
 //! (`--norc --noprofile`, prompt `$ `, `env -i`, `HOME=/nonexistent`) in a
@@ -25,7 +28,7 @@ use std::fmt::Write as _;
 
 use gpui::{Hsla, Rgba};
 
-use super::{FrameLine, Segment, TermFrame, TerminalSession};
+use super::{Attrs, FrameLine, Run, Segment, TermFrame, TerminalSession, Underline};
 use crate::kitty::Placed;
 
 /// Cell size the goldens use (world units); programs are told 16x34 pixels.
@@ -53,10 +56,10 @@ macro_rules! golden {
 /// A segment prints as `seg FIRST..END:` and its runs, each the run's text,
 /// its color and its attributes. A run of only blanks prints as `[N blank]`.
 /// A row with nothing under it is one segment of blanks across the row in
-/// `fg` with no background: an empty row.
+/// `fg` with no attributes and no background: an empty row.
 ///
 /// Every struct is destructured without `..`: a field added to the frame
-/// (item 3.4's text attributes) does not compile here until `dump` prints it.
+/// does not compile here until `dump` prints it.
 pub(super) fn dump(frame: &TermFrame) -> String {
     let TermFrame { background, lines, bg_spans, cursor, cursor_style, cursor_color, exited, images, cell_px, stale_images } = frame;
     let width = lines.iter().flat_map(|l| l.segments.iter().map(|s| s.end_col)).max().unwrap_or(0);
@@ -121,8 +124,11 @@ fn row_text(line: &FrameLine, width: u16) -> String {
 
 fn is_empty_row(segments: &[Segment], width: u16) -> bool {
     let [seg] = segments else { return false };
-    let [(_, c, bold)] = seg.runs.as_slice() else { return false };
-    seg.col == 0 && seg.end_col == width && !*bold && color(*c) == "fg" && seg.text.chars().all(|ch| ch == ' ')
+    let Segment { col, end_col, text, runs } = seg;
+    let [Run { len: _, color: c, attrs }] = runs.as_slice() else { return false };
+    let Attrs { bold, italic, faint, underline, strikethrough, invisible } = *attrs;
+    let plain = !bold && !italic && !faint && underline == Underline::None && !strikethrough && !invisible;
+    *col == 0 && *end_col == width && plain && color(*c) == "fg" && text.chars().all(|ch| ch == ' ')
 }
 
 fn segment(seg: &Segment) -> String {
@@ -130,22 +136,33 @@ fn segment(seg: &Segment) -> String {
     let mut out = format!("seg {col}..{end_col}:");
     let mut at = 0;
     for (i, run) in runs.iter().enumerate() {
-        // Today a run is (byte length, color, bold). Item 3.4 adds italic,
-        // underline (with its style), strikethrough, faint and invisible:
-        // print each here, after `bold`.
-        let &(len, c, bold) = run;
+        let &Run { len, color: c, attrs } = run;
         let part = text.get(at..at + len).unwrap_or("<run past the text>");
         at += len;
         let shown = if !part.is_empty() && part.chars().all(|ch| ch == ' ') { format!("[{} blank]", part.len()) } else { format!("{part:?}") };
-        let _ = write!(out, "{} {shown} {}", if i == 0 { "" } else { "," }, color(c));
-        if bold {
-            out.push_str(" bold");
-        }
+        let _ = write!(out, "{} {shown} {}{}", if i == 0 { "" } else { "," }, color(c), attributes(attrs));
     }
     if at != text.len() {
         let _ = write!(out, " <{} bytes of text in no run>", text.len() - at);
     }
     out
+}
+
+/// A run's attributes, each a word after its color: ` bold italic faint
+/// underline strike invisible`, the underline named by its style when it
+/// is not single (`double-underline`, `curly-underline`, ...).
+fn attributes(attrs: Attrs) -> String {
+    let Attrs { bold, italic, faint, underline, strikethrough, invisible } = attrs;
+    let underline = match underline {
+        Underline::None => None,
+        Underline::Single => Some("underline"),
+        Underline::Double => Some("double-underline"),
+        Underline::Curly => Some("curly-underline"),
+        Underline::Dotted => Some("dotted-underline"),
+        Underline::Dashed => Some("dashed-underline"),
+    };
+    let words = [bold.then_some("bold"), italic.then_some("italic"), faint.then_some("faint"), underline, strikethrough.then_some("strike"), invisible.then_some("invisible")];
+    words.into_iter().flatten().map(|w| format!(" {w}")).collect()
 }
 
 fn image(p: &Placed) -> String {
@@ -198,10 +215,10 @@ fn cursor_line(s: &mut TerminalSession) -> String {
     dump(&s.frame()).lines().find(|l| l.starts_with("cursor")).unwrap_or("no cursor line").to_string()
 }
 
-/// One attribute per row. Only bold and inverse reach the frame today:
-/// faint, italic, every underline, blink, invisible, strikethrough and
-/// overline print as plain text. Item 3.4 carries italic, underline (with
-/// its style), strikethrough, faint and invisible, and changes this golden.
+/// One attribute per row. Bold, faint, italic, each underline style,
+/// inverse, invisible and strikethrough reach the frame (item 3.4). Blink,
+/// overline and the underline color (`red under`) do not: those rows print
+/// as plain text.
 #[test]
 fn sgr_attributes() {
     let mut s = session(10, 15);
@@ -210,6 +227,18 @@ fn sgr_attributes() {
     s.feed(b"\x1b[4;58;5;1mred under\x1b[0m\r\n\x1b[5mblink\x1b[0m\r\n\x1b[7minverse\x1b[0m\r\n\x1b[8minvisible\x1b[0m\r\n");
     s.feed(b"\x1b[9mstrike\x1b[0m\r\n\x1b[53moverline\x1b[0m\r\n\x1b[1;2;3;4;9mall\x1b[0m");
     golden!("sgr_attributes", dump(&s.frame()));
+}
+
+/// Blanks with an attribute are drawn (an underline or strikethrough shows
+/// under them), so a row of them is not an empty row: underlined, struck,
+/// dotted-underlined and invisible blanks across whole rows, then an
+/// underlined gap between two words.
+#[test]
+fn attributed_blanks() {
+    let mut s = session(6, 6);
+    s.feed(b"\x1b[4m      \x1b[0m\x1b[9m      \x1b[0m\x1b[4:4m      \x1b[0m\x1b[8m      \x1b[0m");
+    s.feed(b"ab\x1b[4m  \x1b[0mcd\r\n");
+    golden!("attributed_blanks", dump(&s.frame()));
 }
 
 /// The 16 colors (fg and bg, normal and bright), the 256-color palette

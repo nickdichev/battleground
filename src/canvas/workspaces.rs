@@ -158,7 +158,13 @@ impl CanvasView {
 
     /// Delete workspace `k` (its members stay where they are).
     pub(super) fn delete_workspace(&mut self, k: usize, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if let Some(r) = self.regions.get(k).filter(|r| r.editable()) {
+                self.unsent.push(super::writes::Unsent::DeleteRegion { key: r.key.clone(), kind: "workspace" });
+            }
+            return;
+        };
         if !self.regions.get(k).is_some_and(|r| r.editable()) {
             self.status = "That workspace is another machine's: it can't be deleted from here".into();
             return;
@@ -322,6 +328,10 @@ impl CanvasView {
     /// (`None`: the Inbox), where it is: its `meta.project` names the new one.
     pub(super) fn move_workspace_to_project(&mut self, key: st::RegionKey, project: Option<st::RegionKey>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if self.regions.iter().any(|r| r.key == key && r.editable()) && project != self.project {
+                self.unsent.push(super::writes::Unsent::MoveWorkspace { key: key.clone(), project: project.clone() });
+            }
             self.status = super::sync::STILL_READING.into();
             return;
         };

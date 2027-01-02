@@ -646,7 +646,7 @@ fn refused(c: &Client) -> String {
 // the variable, and never holds the token.
 #[test]
 fn a_refused_token_names_its_variable_and_not_the_token() {
-    let hint = Some(TokenHint { env: Some("BG_HINT_TEST_TOKEN".into()), sent: true });
+    let hint = Some(TokenHint { env: Some("BG_HINT_TEST_TOKEN".into()), file: None, sent: true });
     let f = fake(Some("s3cret-real"));
     let c = Client::start_hinted("portal", Endpoint::Url { url: f.url(), token: Some("wr0ng-token".into()), bearer: false }, "fleet", None, hint.clone());
     let down = refused(&c);
@@ -677,10 +677,87 @@ fn a_source_wanting_a_token_says_what_is_missing() {
     let down = refused(&battleground_source::start(&entry(None)));
     assert!(down.contains("HTTP 403") && down.contains("none is configured"), "{down}");
 
-    let hint = TokenHint { env: Some("V".into()), sent: true };
+    let hint = TokenHint { env: Some("V".into()), file: None, sent: true };
     assert_eq!(hint.annotate("refused: HTTP 500 (oops)"), "refused: HTTP 500 (oops)");
     assert_eq!(hint.annotate("connect 127.0.0.1:1: refused"), "connect 127.0.0.1:1: refused");
     let d = deploys(None);
     let down = refused(&Client::start_hinted("deploy", Endpoint::Url { url: d.url(), token: Some("x".into()), bearer: false }, "deploys", None, Some(hint)));
     assert!(down.contains("HTTP 400") && !down.contains("token was rejected"), "{down}");
+}
+
+// --- `token-file=`: the token read from a file at every connect ---
+
+/// A private temporary directory for token files, removed on drop.
+struct TokenDir(std::path::PathBuf);
+
+impl TokenDir {
+    fn new(tag: &str) -> TokenDir {
+        let d = std::env::temp_dir().join(format!("bg-token-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        TokenDir(d)
+    }
+
+    fn file(&self, name: &str, body: &str, mode: u32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let p = self.0.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p.display().to_string()
+    }
+}
+
+impl Drop for TokenDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// An agent's desk source, as on a tagged machine: the token comes from a
+// 0400 file, and the fake desk (which wants it in the query, as agent-desk
+// does) lets it join and read, with the agent's actions only. A file that
+// is missing, open to others or empty keeps the source down, and the
+// reason names the file and never the token.
+#[test]
+fn a_token_file_connects_as_the_agent_and_a_bad_one_never_connects() {
+    use battleground_source::fakedesk::{DeskActor, desk_items};
+    let f = FakeFleet::serve("127.0.0.1:0", FakeState::desk(desk_items(), DeskActor::Agent).with_token("s3cret-real")).unwrap();
+    let dir = TokenDir::new("desk");
+    let entry =
+        |file: &str| battleground_config::SourceEntry { name: "desk".into(), url: Some(f.url()), token_file: Some(file.into()), topic: Some("queue".into()), ..Default::default() };
+
+    let c = battleground_source::start(&entry(&dir.file("good", "s3cret-real\n", 0o400)));
+    c.wait_connected(Duration::from_secs(5)).unwrap();
+    let m = c.model();
+    assert_eq!(m.active_items().len(), 4);
+    assert!(m.items_to_answer().is_empty(), "an agent token never answers");
+    assert!(c.describe().ends_with("/desk/socket/websocket") && !c.describe().contains("s3cret"), "{}", c.describe());
+
+    for (name, body, mode, why) in [("loose", "s3cret-real", 0o644, "open to group or others (mode 644)"), ("empty", "\n", 0o600, "empty")] {
+        let path = dir.file(name, body, mode);
+        let down = refused(&battleground_source::start(&entry(&path)));
+        assert!(down.starts_with(&format!("token file {path}: ")) && down.contains(why), "{down}");
+        assert!(!down.contains("s3cret"), "{down}");
+    }
+    let missing = dir.0.join("missing").display().to_string();
+    let down = refused(&battleground_source::start(&entry(&missing)));
+    assert_eq!(down, format!("token file {missing}: not found"));
+
+    // A wrong token in a good file: the desk's 403, and the hint names the file.
+    let path = dir.file("wrong", "wr0ng-token", 0o600);
+    let down = refused(&battleground_source::start(&entry(&path)));
+    assert!(down.contains("HTTP 403") && down.contains(&format!("the token was rejected: check the token in {path}")), "{down}");
+    assert!(!down.contains("wr0ng-token") && !down.contains("s3cret-real"), "{down}");
+}
+
+// The file is read at every connect: a token that arrives (or is fixed)
+// after the source started is picked up on the next retry.
+#[test]
+fn a_token_file_is_read_again_on_reconnect() {
+    let f = fake(Some("s3cret-real"));
+    let dir = TokenDir::new("retry");
+    let path = dir.0.join("tok").display().to_string();
+    let c = battleground_source::start(&battleground_config::SourceEntry { name: "portal".into(), url: Some(f.url()), token_file: Some(path.clone()), ..Default::default() });
+    assert_eq!(refused(&c), format!("token file {path}: not found"));
+    dir.file("tok", "s3cret-real", 0o600);
+    c.wait_connected(Duration::from_secs(10)).unwrap();
 }

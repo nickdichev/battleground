@@ -487,3 +487,38 @@ fn send_wait_without_an_answer_ends_with_the_runs_exit_code() {
     assert!(text.contains("portal:run/9999999999999999 succeeded") && !text.contains("answer:"), "{text}");
     assert!(t0.elapsed() < Duration::from_secs(10), "the grace is bounded");
 }
+
+// `token-file=`: an agent's desk source on a tagged machine. bgr reads the
+// token from a 0400 file (a symlink to one, as clan provisions it) and the
+// fake desk lets it read; a file open to others is refused before anything
+// is sent, and neither the token nor the file's contents is printed.
+#[test]
+fn a_desk_source_with_a_token_file() {
+    use battleground_source::fakedesk::{DeskActor, desk_items};
+    use std::os::unix::fs::PermissionsExt;
+    let fake = FakeFleet::serve("127.0.0.1:0", FakeState::desk(desk_items(), DeskActor::Agent).with_token("s3cret-desk")).unwrap();
+    let root = Root::new("src-tokenfile");
+    let dir = root.0.clone();
+    let secret = dir.join("secret");
+    std::fs::write(&secret, "s3cret-desk").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let link = dir.join("herdr-orchestrator");
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    std::fs::write(dir.join("config.kdl"), format!("source \"desk\" url=\"{}\" topic=\"queue\" token-file=\"{}\"\n", fake.url(), link.display())).unwrap();
+    let e = Env { fake, dir, _root: root };
+
+    let v = json_of(&e.bgr(&["source", "list", "--json"]));
+    assert_eq!((v[0]["status"].as_str(), v[0]["items"].as_u64(), v[0]["to_answer"].as_u64()), (Some("connected"), Some(4), Some(0)), "{v}");
+    assert_eq!(v[0]["token"], json!({"file": link.display().to_string(), "set": true}));
+    let t = ok(&e.bgr(&["read", "desk:item/01JD8M3Q7Z"]));
+    assert!(t.contains("Drop the legacy invoices table?"), "{t}");
+    assert!(!t.contains("s3cret-desk"), "{t}");
+
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, msg) = err(&e.bgr(&["read", "desk:item/01JD8M3Q7Z"]));
+    assert_eq!(code, 1, "{msg}");
+    assert!(msg.contains(&format!("token file {}: open to group or others (mode 644)", link.display())), "{msg}");
+    let shown = ok(&e.bgr(&["source", "list"]));
+    assert!(shown.contains("unreachable") && shown.contains(" (refused)") && !shown.contains("s3cret-desk"), "{shown}");
+    assert!(!msg.contains("s3cret-desk"), "{msg}");
+}

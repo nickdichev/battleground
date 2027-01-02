@@ -585,7 +585,7 @@ mod tests {
 
     /// Our own watchdog children.
     fn watchdogs() -> Vec<String> {
-        let out = std::process::Command::new("/bin/ps").args(["-o", "pid=,ppid=,command="]).arg("-ax").output().unwrap();
+        let out = std::process::Command::new("ps").args(["-o", "pid=,ppid=,command="]).arg("-ax").output().unwrap();
         let me = std::process::id().to_string();
         String::from_utf8_lossy(&out.stdout)
             .lines()
