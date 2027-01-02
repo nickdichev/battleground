@@ -1,10 +1,9 @@
 # Panes: from two swapped splits to N panes
 
-> A proposal for plan item 6.4 ([plan.md](../plan.md), phase 6), written 2027-01-02 on `main` at
-> `476b78d`; line numbers checked again on `83b471e`. Docs only. The owner answered on agent-desk the same day: **more than two panes are
-> likely**, so this is designed for N. Line numbers in `src/canvas.rs` and `src/canvas/hosts.rs`
-> are today's; items 6.2 and 6.3 move that code into `model.rs`, `render.rs`, `input_mouse.rs`,
-> `input_keys.rs` and four hosts files before 6.4 starts.
+> A proposal for plan item 6.4 ([plan.md](../plan.md), phase 6), 2027-01-02, line numbers as on
+> `main` at `83b471e`. Docs only. The owner answered on agent-desk: **more than two panes are
+> likely**, so this is designed for N. Items 6.2 and 6.3 move the code of `src/canvas.rs` and
+> `src/canvas/hosts.rs` into `model.rs`, `render.rs`, `input_*.rs` and four hosts files first.
 
 ## 1. Today
 
@@ -39,57 +38,54 @@ in the wrong pane (scan R6: six such fixes in two days).
 | Keys ⌘D ⌘⇧D ⌘⇧W ⌘[ ⌘] | `hosts.rs:1712-1716`, `passes_board` `machines.rs:458` (they pass an open machine canvas), help `windows.rs:82` |
 | Opening, closing, moving the keyboard | `activate_other_split` `splits.rs:259`, `focus_split` `:278`, `open_split` `:288`, `close_split` `:312` |
 | Palette: "Go to the other split" | `palette.rs:100`, `palette.rs:559-564` (no side or node menu rows) |
-| Tests | `tests/panes.rs:28-56` (the `Split { first, second, keyboard_second }` helper); in `the_splits_scene` (`:84-186`) `keyboard_second` is asserted 8 times and `on_pane(true, …)` called at `:163` |
-| Scenes | `scenes/panes.rs:13-29` (the `splits race:` steps: `focus_split(false/true)`, `on_pane(false, …)`), `:54-59` |
+| Tests and scenes | `tests/panes.rs:28-56` (the `Split { first, second, keyboard_second }` helper); in `the_splits_scene` (`:84-186`) `keyboard_second` is asserted 8 times and `on_pane(true, …)` called at `:163`; `scenes/panes.rs:13-29` (the `splits race:` steps: `focus_split(false/true)`, `on_pane(false, …)`), `:54-59` |
 
 ## 2. Target model
 
-**Where panes live.** Two real choices:
+**Where panes live.** (A) **The pane in hand:** `CanvasView` gets `pane: PaneState` (the
+keyboard's pane, or the one being drawn or handling an event) and `others: Vec<PaneState>`;
+`on_pane(id, f)` swaps the whole struct in, runs `f`, swaps it back: one `std::mem::swap`, so no
+field can be forgotten. (B) **A list and an index:** `panes: Vec<PaneState>`, `cur: usize`.
+**Recommend (A).** (B) works (`self.panes[self.cur].camera` next to `self.nodes[i]` compiles:
+separate fields), but every use carries an index, and the tidy form, a method like
+`self.pane_mut()`, borrows the *whole* view in Rust and is refused next to `self.nodes[i]`. (A)
+reads `self.pane.camera` and keeps today's proven routing. **"Functions take a pane"** (the plan's
+words) then means: a function works on the pane in hand and its caller picks it with
+`on_pane(id, …)`, not a `&mut PaneState` argument (the same borrow problem). `others` is read
+with `get_mut`, never `[k]`.
 
-- **(A) The pane in hand.** `CanvasView` gets one field `pane: PaneState` (the keyboard's pane,
-  or the one being drawn or handling an event) and `others: Vec<PaneState>`. `on_pane(id, f)`
-  swaps the whole struct in, runs `f`, swaps it back: one `std::mem::swap`, so no field can be
-  forgotten.
-- **(B) A list and an index.** `panes: Vec<PaneState>` and `cur: usize`; code reads
-  `self.pane().camera` through an accessor.
+**Pane identity.** Each `PaneState` gets `id: PaneId`, a counter never reused (like node ids);
+`second_active` becomes `self.pane.id`, `keyboard_second` becomes `keyboard: PaneId`.
+`on_pane(id, …)` returns `None` when that pane has closed, as `on_pane(true, …)` does today with
+no split, so a timer or write that captured a pane (`hosts.rs:372`, `projects.rs:332`) still
+lands right.
 
-**Recommend (A).** In Rust, a method like `self.pane_mut()` borrows the *whole* view while its
-result is in use, so using it next to `self.nodes[i]` is refused and dozens of functions would
-need reshaping. A plain field, `self.pane.camera`, lets the compiler see that `pane` and `nodes`
-are separate. (A) also keeps today's proven routing; only what is swapped changes. **"Functions
-take a pane"** (the plan's words) then means: a function works on the pane in hand and its caller
-picks the pane with `on_pane(id, …)`; not a `&mut PaneState` argument, for the same reason.
+**Layout.** (T) **A split tree:** each split is `{ dir, ratio, a, b }`, `a`/`b` a pane or another
+split; ⌘D splits the keyboard's pane, as in iTerm or VS Code; any mix (2×2, one big plus two
+stacked). (F) **One row or one column** of N panes. **Recommend (T).** Today's two panes *are* a
+tree with one split, so the stored shape maps over unchanged (section 3), and ⌘D/⌘⇧D keep
+meaning "split this pane this way" for any N; (F) needs a new rule for ⌘⇧D on a row of three.
+The extra code, a recursive `layout` and "which divider is dragged", is pure and unit-tested.
 
-**Pane identity.** Each `PaneState` gets `id: PaneId`, a counter never reused (like node ids).
-`Split::second_active` becomes `self.pane.id`; `keyboard_second` becomes `keyboard: PaneId`.
-`on_pane(id, …)` returns `None` when that pane has closed, as `on_pane(true, …)` does today with no
-split, so a timer or write that captured a pane (`hosts.rs:372`, `projects.rs:332`) still lands
-right.
+**What replaces what.** `swap_pane` → one swap in `on_pane`; `on_pane(bool)` → `on_pane(PaneId)`;
+"first, then second" loops → a loop over `pane_ids()`; `over_other_split` → `pane_at(point)`;
+`split_rects` → a rectangle per pane; drawing → every other pane, then the keyboard's last.
 
-**Layout.** Two real choices:
+**Should 6.4 show a third pane?** (a) The model becomes N-capable and the UI still opens at most
+two; (b) ⌘D also splits again. **Recommend (a):** each step is checked by step 1's tests and the
+existing ones, and the keys for three panes are the owner's call (question 2).
 
-- **(T) A split tree:** each split is `{ dir, ratio, a, b }` and `a`/`b` are a pane or another
-  split. ⌘D splits the keyboard's pane, as in iTerm or VS Code. Any mix (2×2, one big plus two
-  stacked).
-- **(F) One row or one column** of N panes with N−1 dividers.
+**Decided here** (routine; none shows before step 6):
 
-**Recommend (T).** Today's two panes *are* a tree with one split (`dir`, `ratio`), so the stored
-shape maps over unchanged (section 3), and ⌘D/⌘⇧D keep meaning "split this pane this way" for
-any N; (F) needs a new rule for ⌘⇧D on a row of three. The extra code is a recursive `layout`
-(rectangles per pane, one grab area per split) and "which divider is dragged" (`Drag::Divider`
-names its split); both are pure and unit-tested.
-
-**What replaces what.** `swap_pane` → one swap inside `on_pane`; `on_pane(bool)` →
-`on_pane(PaneId)`; "first, then second" loops → a loop over `pane_ids()` in layout order;
-`over_other_split` → `pane_at(point) -> Option<PaneId>`; `split_rects` → a rectangle per pane;
-drawing → every other pane, then the one with the keyboard last (so, as today, what drawing leaves
-behind belongs to it). **A new per-pane field goes in `PaneState` and its `new`, one place.**
-
-**Should 6.4 show a third pane?** (a) 6.4 makes the model N-capable and the UI still opens at most
-two; (b) 6.4 also lets ⌘D split again. **Recommend (a):** each later step is then checked by
-step 1's tests and the existing ones, to the extent step 1 says they prove (not the real core's
-writes), and what the keys do with three panes is the owner's call
-(question 2). Turning N on is one small pull request afterwards.
+- After ⌘⇧W the keyboard goes to the closed pane's sibling, which grows into its space: today's
+  behavior with two.
+- ⌘D in a pane shorter than 2 × `MIN_SPLIT` (480 px, `splits.rs:28`) that way is refused with a
+  status line: a narrower pane is not usable. That is the only limit on N; the window sets it.
+- The palette's "Go to the other split" becomes "Go to the next pane", wrapping, since one entry
+  must reach every pane; the help line "First · second split" becomes "Previous · next pane".
+- No side-menu or node-menu row, as today: splitting acts on the window, which neither menu is for.
+- Element ids use the `PaneId` (`pane-7`), not the position (`split-1`/`split-2`), so a pane keeps
+  its sidebar scroll when an earlier pane closes.
 
 ## 3. Saved state and wire formats
 
@@ -112,83 +108,79 @@ else is the `split` key: `{dir, ratio, second, project, camera, sidebar, minimap
 ```
 
 Stored pane names are positions in layout order ("1" is the top level, "2" is `split`'s own
-fields; `second` now means "the keyboard is not in pane 1"); runtime `PaneId`s are not stored. Today already renumbers this way: closing the first pane
-writes the one left to the top level (`splits.rs:328-335`). `panes` is an object keyed by pane
-name, never an array, per the rule. **Old data keeps loading:** a `split` with no `tree` is read as
-a tree of panes 1 and 2 with its `dir` and `ratio`, exactly today's meaning; with one or two panes
-the app writes byte-for-byte today's `split`, so nothing is migrated.
+fields; `second` now means "the keyboard is not in pane 1"); runtime `PaneId`s are not stored.
+Today already renumbers this way: closing the first pane writes the one left to the top level
+(`splits.rs:328-335`). `panes` is an object keyed by pane name, never an array, per the rule.
+**Old data keeps loading:** a `split` with no `tree` is read as a tree of panes 1 and 2 with its
+`dir` and `ratio`, exactly today's meaning; with one or two panes the app writes byte-for-byte
+today's `split`, so nothing is migrated.
 
-**An older app erases panes 3 and up.** It reads a three-pane `split` and shows panes 1 and 2,
-but its `split_json` (`src/canvas/splits.rs:361-375`) builds `split` fresh from its seven keys
-and writes it on its first save: about a second after a camera move in pane 2, on ⌘\, ⌘[, ⌘], a
-divider drag, or quit (`hosts.rs:459`). That write deletes `tree`, `panes` and `keyboard`: the
-very thing the rule "never write a document by serializing a struct" warns of. Today nothing
-newer writes inside `split`, so this is new. It can happen because `bg-view` belongs to the
-computer, not to a build: going back to an older release, or an app from a Nix profile that lags,
-does it. Nothing else is lost; the window comes back with two panes. Question 4 asks whether to
-accept that. Either way, when `tree`'s root `dir` or `ratio` disagrees with `split`'s own,
-`split` wins and `tree` is dropped (an older app turned the split or moved the divider).
+**An older app erases panes 3 and up.** It shows panes 1 and 2, but its `split_json`
+(`src/canvas/splits.rs:361-375`) builds `split` fresh from its seven keys and writes it on its
+first save (a camera move in pane 2, ⌘\, ⌘[, ⌘], a divider drag, or quit, `hosts.rs:459`),
+deleting `tree`, `panes` and `keyboard`: what the rule "never write a document by serializing a
+struct" warns of, and new, since nothing newer writes inside `split` today. `bg-view` belongs to
+the computer, not to a build, so going back to an older release, or a lagging app from a Nix
+profile, does it. Only the extra panes are lost (question 4). Either way, when `tree`'s root
+`dir` or `ratio` disagrees with `split`'s own, `split` wins and `tree` is dropped.
 
 ## 4. Steps
 
-Each is one pull request (step 2 several) with no behavior change for two panes; each runs `just lint` and
-`cargo test -p battleground`, and `just shot splits` must print the same `splits race:` line.
+Each is one pull request (step 2 several) with no behavior change for two panes; each runs
+`just lint` and `cargo test -p battleground`, and `just shot splits` must print the same
+`splits race:` line.
 
-1. **Teach the harness the view writes, then pin today's routing.** Today the harness has no
-   `State` (`src/canvas/harness.rs:24-31`), so `save_camera_soon` and `write_camera` return at
-   once (`hosts.rs:366`, `:396`), `on_quit` writes nothing, `create_project` stops before the
-   callback that picks its pane (`projects.rs:317-323`, `:332-339`), and there is no scroll, pinch
-   or file-drop helper. So, first, in `harness.rs` and the write paths under `cfg(test)`: record
-   camera and quit writes as `Unsent::View`, as `save_split` and `save_prefs` already do; start
-   the one-second camera timer and let a test advance the clock to fire it; answer
-   `create_project` as the core would; add scroll, pinch and drop helpers (gpui's
-   `simulate_event`). Then the tests (`src/canvas/tests/panes.rs`): scroll and pinch over the
-   other pane move its camera and not the keyboard; a file drop there moves the keyboard; output
-   in a terminal seen only in the other pane asks for a frame; a camera timer started in one pane
-   saves that pane after the keyboard moves; a project made in one pane opens there after the
-   keyboard moves; a project deleted while shown in both panes; glides in the other pane survive
-   a sync; closing pane 1 writes the top-level keys; quit writes each moved pane's camera.
-   **What this proves:** which pane each route acts on, and which `bg-view` key it would write.
-   **Not:** that the core accepts the write, or quit's timing under gpui's quit timeout; those
-   stay with `just shot splits` and use.
+1. **Teach the harness the view writes, then pin today's routing.** The harness has no `State`
+   (`src/canvas/harness.rs:24-31`): `save_camera_soon` and `write_camera` return at once
+   (`hosts.rs:366`, `:396`), `on_quit` writes nothing, `create_project` stops before the callback
+   that picks its pane (`projects.rs:317-323`, `:332-339`), and there is no scroll, pinch or drop
+   helper. So first, under `cfg(test)`: record camera and quit writes as `Unsent::View` (as
+   `save_split` and `save_prefs` do); start the camera timer and let a test advance the clock;
+   answer `create_project` as the core would; add scroll, pinch and drop helpers (gpui's
+   `simulate_event`). Then tests in `tests/panes.rs`: scroll and pinch over the other pane move
+   its camera; a drop there moves the keyboard; output seen only there asks for a frame; a camera
+   timer or new project started in one pane lands there after the keyboard moves; a project
+   deleted while shown in both; its glides survive a sync; closing pane 1 writes the top-level
+   keys; quit writes each moved camera. **Proves:** which pane each route acts on and which
+   `bg-view` key it would write. **Not:** that the core accepts it, or quit's timing (left to
+   `just shot splits`).
 2. **Hold `PaneState` for real, one field group per pull request.** Moving a field into
-   `self.pane` breaks every use of it at once (about 680 uses in about 50 files for all 18), so it
-   cannot go file by file. Instead: add `CanvasView.pane: PaneState` with one group (say `camera`
-   and `flight`), move that group's uses to `self.pane.…`, drop its lines from `swap_pane`; then
-   the next group (project; panels; regions and selection; glides and save marks; `hud_rect`;
-   `board.open`). Each pull request compiles alone. In the last, `swap_pane` is one swap, rule 7
-   of [app.md](../architecture/app.md) and the per-pane rule in [AGENTS.md](../../AGENTS.md)
-   become "if it can differ per pane, it goes in `PaneState`", and item 6.1's test
-   ([#107](https://github.com/nickdichev/battleground/pull/107)) is deleted: it guards scan R6
-   until then, and one swap cannot miss a field. Proof: all of `src/canvas/tests/` (panes,
-   focus, layout, nav; dashboard for the HUD and the machine canvas).
+   `self.pane` breaks all its uses at once (about 680 in about 50 files for all 18), so it cannot
+   go file by file: add `pane: PaneState` with one group (say `camera`, `flight`), move its uses,
+   drop its lines from `swap_pane`, then the next group (project; panels; regions and selection;
+   glides and save marks; `hud_rect`; `board.open`). The last makes `swap_pane` one swap, changes
+   rule 7 of [app.md](../architecture/app.md) and the per-pane rule in [AGENTS.md](../../AGENTS.md)
+   to "if it can differ per pane, it goes in `PaneState`", and deletes item 6.1's test
+   ([#107](https://github.com/nickdichev/battleground/pull/107)), which guards scan R6 until then.
+   Proof: all of `src/canvas/tests/` (dashboard too, for the HUD and the machine canvas).
 3. **Pane ids and a list:** `others: Vec<PaneState>`, `keyboard: PaneId`, `on_pane(PaneId)`, the
    "first, then second" loops as loops; `second_active`/`keyboard_second` gone. Proof: tests as
-   above, plus `on_pane` on a closed pane is `None`; `tests/panes.rs`'s `split()` helper reads
-   panes by position.
+   above, plus `on_pane` on a closed pane is `None`; `tests/panes.rs` reads panes by position
+   (its `split()` helper and the eight `keyboard_second` checks), as does `scenes/panes.rs`.
 4. **The layout tree:** `Split { dir, ratio }` becomes the tree; `layout`, `pane_at`, drawing
-   and divider drags go through it. Proof: the two unit tests in `splits.rs` pass unchanged on a
-   one-split tree; new unit tests for a three-pane tree (rectangles tile the window, minimum size).
+   and divider drags go through it. Proof: the two unit tests in `splits.rs` pass unchanged,
+   because `layout(dir, ratio, size)` stays as the helper the tree calls for each split; new unit
+   tests for a three-pane tree (rectangles tile the window, minimum size).
 5. **Save and load N:** section 3's shape. Proof: a harness test starting from a three-pane
    `bg-view` (`Scene::view`) gets three panes and writes the same view back
-   (`Harness::written_view`); the `splits2` part of `the_splits_scene` still passes on today's shape.
-6. **Turn it on** (after the owner answers question 2): the keys, the palette entry, the help
-   overlay, a `panes` test for three. The only step that changes what the user sees.
+   (`Harness::written_view`); the `splits2` part of `the_splits_scene` passes on today's shape.
+6. **Turn it on** (after question 2): the keys, palette, help and the decisions above, a test for
+   three. The only step that changes what the user sees.
 
 ## 5. Questions for the owner
 
 1. **Which layouts?** (a) any mix, a split tree; (b) one row or one column of panes.
    **Recommend (a)**: no later migration, and ⌘D keeps one meaning.
-2. **What do ⌘D / ⌘⇧D do when already split?** (a) split the keyboard's pane again, that way;
-   turning a split (today's ⌘⇧D on a row) goes, since closing and splitting the other way does it;
-   (b) keep today's turn, and add a new key to split again. ⌘[ ⌘] become previous/next pane,
-   without wrapping (the same as today with two). **Recommend (a)**: one rule, no new chrome.
+2. **What do ⌘D / ⌘⇧D do when already split?** (a) Split the keyboard's pane again, that way.
+   This changes today's two panes: ⌘⇧D no longer turns a side-by-side split to stacked
+   (`tests/panes.rs:119-123` checks that it does, and changes); close and split the other way
+   instead. (b) Keep today's turn, and add a new key to split again. Either way ⌘[ ⌘] become
+   previous/next pane, without wrapping (as today). **Recommend (a)**: one rule, no new chrome.
 3. **Sidebar and minimap with three or four panes:** (a) each pane keeps its own, as today;
    (b) one sidebar for the window, acting on the keyboard's pane. **Recommend (a) for now**: it is
    today's behavior and each can already be hidden (⌘\); revisit once three panes are in use.
-4. **An older app on the same computer erases panes 3 and up** (section 3). (a) Accept it:
-   after a downgrade the window comes back with two panes, nothing else is lost, and every
-   computer is updated together from one Nix pin, so it should be rare; (b) keep panes 3+ in a
-   new top-level `bg-view` key that older apps never write, used only while its copy of the root
-   `dir`/`ratio` and of pane 2 still matches `split`. **Recommend (a)**: cheap and honest; (b)
-   adds a consistency check for a case that should not happen.
+4. **An older app on the same computer erases panes 3 and up** (section 3). (a) Accept it: the
+   window comes back with two panes, and every computer is updated together from one Nix pin;
+   (b) keep panes 3+ in a new top-level `bg-view` key that older apps never write, used only while
+   its copy of the root `dir`/`ratio` and of pane 2 still matches `split`. **Recommend (a)**: cheap
+   and honest; (b) adds a consistency check for a case that should be rare.
