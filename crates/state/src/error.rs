@@ -66,9 +66,14 @@ pub enum Error {
     /// Version conflicts for longer than the conflict budget.
     Busy,
     /// A request this client refuses: `home`'s name or rect, a body past
-    /// 64 KiB, an id that isn't one, a `bg-sync` past 1 MiB. Always
-    /// refused before anything is sent.
+    /// 64 KiB, an id that isn't one. Mostly refused before anything is
+    /// sent, but not always (`type_resume` returns it after its claim
+    /// write), so it is not `did_not_happen()`.
     Invalid(String),
+    /// A `bg-sync` edit refused before anything was sent: it would take the
+    /// document past 1 MiB, or the caller's closure panicked. Always
+    /// `did_not_happen()`.
+    Refused(String),
     Client(battleground_hcclient::Error),
     /// hc's listing left this connected machine's terminals out (it
     /// answered after hc's ~3 s wait): nothing can be said about who is
@@ -89,7 +94,7 @@ impl Error {
         matches!(
             self,
             Error::DidNotHappen { .. }
-                | Error::Invalid(_)
+                | Error::Refused(_)
                 | Error::ReadOnly { .. }
                 | Error::Unreadable { .. }
                 | Error::OtherLib { .. }
@@ -116,7 +121,7 @@ impl fmt::Display for Error {
             Error::ItemGone => f.write_str("that item isn't on the card any more"),
             Error::MailboxFull { to } => write!(f, "mailbox full: {to}"),
             Error::Busy => f.write_str("too many writers at once; try again"),
-            Error::Invalid(m) => f.write_str(m),
+            Error::Invalid(m) | Error::Refused(m) => f.write_str(m),
             Error::Client(e) => write!(f, "{e}"),
             Error::Unlisted { machine } => write!(f, "{machine} answered too slowly to be listed (hc waits about 3 s for each machine); nothing was done"),
             Error::Halted => f.write_str("halted (test)"),
