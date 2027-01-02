@@ -16,7 +16,7 @@ Workers
   worker then reports no status and gets no mail through hooks.
   bgr list -H                     who is working, waiting, blocked, done
   bgr list --every-machine [-H]   this machine and every hc machine in one list; each entry has
-                                  "machine"; one that can't be listed is {"machine","error"}, exit 0
+                                  "machine" (null for this one); one that can't be listed is {"machine","error"}, exit 0
   bgr wait t7                     until t7 is blocked or done, or a turn of it that runs
                                   while you wait ends (then it may show idle or waiting)
   bgr wait t7 --until idle,done   only these states: working, waiting, blocked, done, idle, unknown

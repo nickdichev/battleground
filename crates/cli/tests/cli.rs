@@ -1845,7 +1845,7 @@ fn list_every_machine_lists_all_and_says_why_one_is_down() {
     let v = a.json(&["list", "--every-machine"]);
     let rows = v.as_array().unwrap();
     let on = |m: &str| rows.iter().filter(|r| r["machine"] == m).collect::<Vec<_>>();
-    assert_eq!(on("local").iter().map(|r| r["name"].as_str()).collect::<Vec<_>>(), [Some("la")], "{v:#}");
+    assert_eq!(rows.iter().filter(|r| r["machine"].is_null()).map(|r| r["name"].as_str()).collect::<Vec<_>>(), [Some("la")], "{v:#}");
     assert_eq!(on("b").iter().map(|r| r["name"].as_str()).collect::<Vec<_>>(), [Some("rb")], "{v:#}");
     assert!(on("b")[0]["id"].as_str().unwrap().starts_with("b/"), "{v:#}");
     let c = on("c");

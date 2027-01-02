@@ -1376,7 +1376,7 @@ fn list_every_machine(c: &Ctx, role: Option<String>, all: bool, human: bool) -> 
     for t in &list {
         let unread = if t.is_live() { block(c.state.read_mail(&t.addr, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0) } else { 0 };
         let mut e = out::terminal_json(t, &c.state.attention(&t.addr, now), unread);
-        e["machine"] = json!(out::machine_name(&t.addr.machine).unwrap_or_else(|| "local".into()));
+        e["machine"] = json!(out::machine_name(&t.addr.machine));
         v.push(e);
     }
     for (m, why) in down {
