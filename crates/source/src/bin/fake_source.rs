@@ -184,11 +184,11 @@ fn record_file(file: &str, source: Option<&str>, secs: u64, from: &str, names: &
     let endpoint = battleground_source::endpoint(entry);
     let topic = entry.topic().to_string();
     eprintln!("bg-fake-source: recording {secs} s of source {name:?} (topic {topic}); it sends no action and no read");
-    let raw = recording::record(&endpoint, &topic, Duration::from_secs(secs), None).unwrap_or_else(|e| fail(format!("source {name:?}: {e}")));
+    let raw = recording::record(&endpoint, &topic, Duration::from_secs(secs), None).unwrap_or_else(|e| fail(format!("source {name:?}: {}", recording::clean(&e))));
     let from = if from.is_empty() { format!("source {name:?}") } else { from.to_string() };
     let made_by = format!("bg-fake-source --record --for {secs}");
     let (rec, n) = recording::finish(&raw, &topic, &from, &made_by, &Known::of_this_computer(names))
-        .unwrap_or_else(|e| fail(format!("the recording was not written: {e}. The scrubber stops on a field it does not know that looks like a secret; see docs/testing.md")));
+        .unwrap_or_else(|e| fail(format!("the recording was not written: {e}. The scrubber stops on a field or text that may hold a secret, and on the source's own token; the error says where and which rule, never the value (docs/testing.md)")));
     if let Err(e) = std::fs::write(file, rec.to_text()) {
         fail(format!("{file}: {e}"));
     }
