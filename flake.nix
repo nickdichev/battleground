@@ -225,7 +225,7 @@
             };
             doc = craneChecks.cargoDoc (cratesArgs // { cargoArtifacts = cratesDeps; env.RUSTDOCFLAGS = "-D warnings"; });
             # Unit tests only, less one or two (docs/testing.md, "The flake checks"):
-            # the herdr-core tests and the transport one run /bin/ps, which a Nix
+            # the herdr-core tests and the transport one run ps, which a Nix
             # build on macOS may not run and the Linux sandbox has not, and the
             # herdr-core tests also /bin/cat and /usr/bin/script, also missing
             # there. On Linux the platform-verifier test too: the sandbox has no

@@ -175,8 +175,9 @@ Found out on 2026-12-31 (item 2.4):
   `crates/cli/tests/cli.rs`, `crates/state/tests/common/mod.rs` and
   `crates/hcclient/tests/client.rs` run it, and so does one unit test in
   `crates/transport/src/process.rs`
-  (`a_failed_exec_is_an_error_and_retires_the_watchdog`), which the `test`
-  check skips for that reason. A sandbox only takes more away, so the darwin
+  (`a_failed_exec_is_an_error_and_retires_the_watchdog`, which now finds `ps`
+  on `PATH` instead of by absolute path), which the `test` check skips for
+  that reason. A sandbox only takes more away, so the darwin
   sandbox cannot run them either; it was not tried.
 - **Linux, reasoned, not tried.** By default the Linux sandbox has `/bin/sh`
   and nothing else in `/bin` or `/usr/bin`, and the tests run `/bin/cat` (23
@@ -224,7 +225,7 @@ Also known, not tried on Linux (no builder here): the two tests that make a
 stand-in `claude` a link to `sleep` or `cat` cannot work with Nix coreutils,
 which is one multi-call binary that does not run under another name
 (`testkit::system_tool` uses `/bin/sleep` where there is one); the transport
-unit test in `src/process.rs` that runs `/bin/ps` is outside the kit; and
+unit test in `src/process.rs` that runs `ps` (from `PATH`) is outside the kit; and
 the `the_platform_verifier_builds` skip stays. So the `test` check is left as
 it was (`--lib --bins`); what stops it is this list. Each of these is a test
 or two to make independent of the build (a terminal, a shared store path,
