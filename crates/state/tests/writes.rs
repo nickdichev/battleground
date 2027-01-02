@@ -60,6 +60,10 @@ fn the_remote_case_end_to_end() {
     drop(app);
     p.b.cut();
     until(T, "b down from a", || ca.machine("b").is_none_or(|m| !m.usable()));
+    // And a's core is stopped (a computer that is off), then restarted.
+    let sock = p.a.dir.join("hc.sock");
+    assert!(p.a.hc(&["server", "stop"]).status.success());
+    until(T, "a's core stopped", || std::os::unix::net::UnixStream::connect(&sock).is_err());
 
     // On b: where it is (the Inbox), what there is, a new workspace in
     // alpha by name, and a move into the workspace made on a.
@@ -81,6 +85,11 @@ fn the_remote_case_end_to_end() {
     assert_eq!(c.project_of_node(&nb), Some(alpha.clone()));
     assert_eq!(c.project_of(&run), Some(alpha.clone()));
 
+    // a's core starts again (by the first call) holding its own copy.
+    let ca = p.a.client();
+    let again = within(T, State::once(ca.clone(), Options::default())).unwrap();
+    within(T, again.load_all());
+    assert!(again.canvas().region(&build).is_some(), "a's copy survived the restart");
     // a is back: the app merges b's copy and shows it all.
     p.b.up();
     let (app, _e) = within(T, State::watch(ca.clone(), relay())).unwrap();
@@ -163,4 +172,38 @@ fn every_canvas_write_goes_to_bg_sync() {
     for d in ["bg-regions".to_string(), "bg-r-home".to_string(), format!("bg-r-{}", w.id)] {
         assert_eq!(raw(&c, &L, &d), (0, serde_json::Value::Null), "{d}: never written");
     }
+}
+
+/// A failed read of this core's `bg-sync` is an error, as a read of an
+/// unreadable core is: `regions` and `find_region` never fall back to the
+/// frozen old documents (S5 review, non-blocking 2).
+#[test]
+fn an_unreadable_bg_sync_is_an_error_not_a_stale_listing() {
+    let hc = need_hc!();
+    let root = Root::new("unreadable");
+    let a = Core::new(&root, &hc, "a");
+    let c = a.logged_client(&root, false);
+    let o = Options { call_timeout: Duration::from_millis(700), ..Options::default() };
+    let s = within(T, State::once(c.clone(), o)).unwrap();
+    let alpha = within(T, s.create_region(&L, project("alpha"))).unwrap();
+    assert_eq!(within(T, s.regions(&L)).unwrap().iter().filter(|r| !r.home).count(), 1);
+
+    // The connection stops answering.
+    let pids = std::fs::read_to_string(a.dir.join("local.pids")).unwrap();
+    let pids: Vec<&str> = pids.lines().map(str::trim).filter(|p| !p.is_empty()).collect();
+    let signal = |sig: &str| {
+        for p in &pids {
+            let _ = std::process::Command::new("kill").args([sig, p]).status();
+        }
+    };
+    signal("-STOP");
+    let got = within(T, s.regions(&L));
+    let found = within(T, s.find_region(&L, &alpha.id));
+    let placed = within(T, s.load_all_checked());
+    signal("-CONT");
+    assert!(got.is_err(), "regions served a stale view: {got:?}");
+    assert!(found.is_err(), "find_region served a stale view: {found:?}");
+    assert!(placed.is_err(), "{placed:?}");
+    // Back: it lists again.
+    until(T, "lists again", || within(T, s.regions(&L)).is_ok_and(|r| r.iter().any(|r| r.key == alpha)));
 }

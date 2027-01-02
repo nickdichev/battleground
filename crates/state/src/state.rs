@@ -686,7 +686,14 @@ impl State {
     /// and each usable machine's old region documents while they are still
     /// to be imported (their index, always, to know). Reads only.
     pub async fn load_all(&self) {
-        let _ = self.inner.read(&Machine::Local, syncstore::NAME).await;
+        let _ = self.load_all_checked().await;
+    }
+
+    /// [`Self::load_all`], failing as a read of this core fails (the same
+    /// error as any unreadable core): a canvas is never built from the
+    /// frozen old documents because `bg-sync` could not be read.
+    pub async fn load_all_checked(&self) -> Result<(), Error> {
+        self.inner.read(&Machine::Local, syncstore::NAME).await?;
         let machines = self.inner.usable_machines();
         for m in machines {
             let _ = self.inner.read(&m, keys::CARDS).await;
@@ -695,6 +702,7 @@ impl State {
                 let _ = self.inner.load_regions(&m).await;
             }
         }
+        Ok(())
     }
 
     /// The regions `bgr` lists for `on`: every project and workspace (each
@@ -702,7 +710,7 @@ impl State {
     /// one, as the canvas shows them.
     pub async fn regions(&self, on: &Machine) -> Result<Vec<RegionView>, Error> {
         if !self.inner.watch {
-            self.load_all().await;
+            self.load_all_checked().await?;
         }
         Ok(self.canvas().regions.into_iter().filter(|r| !r.home || &r.key.machine == on).collect())
     }
@@ -780,7 +788,7 @@ impl State {
     /// stamped past the one shown.
     pub async fn place(&self, n: &NodeRef, into: &RegionKey, at: Option<(f64, f64)>) -> Result<(), Error> {
         if !self.inner.watch {
-            self.load_all().await;
+            self.load_all_checked().await?;
         }
         let shown = self.canvas().node(n).map_or(0, |v| v.placed);
         let stamp = now_ms().max(shown.saturating_add(1)).min(doc::MAX_STAMP);
@@ -1387,6 +1395,21 @@ impl Inner {
         for (id, _) in doc::index_entries(&ix.value) {
             if id != keys::HOME {
                 let _ = self.read(m, &keys::region_doc(&id)).await;
+            }
+        }
+        // What an earlier import of this core brought in and the index no
+        // longer lists: read itself, because a delete is seen in the
+        // document (`null`), never in the listing's absence.
+        let listed: std::collections::BTreeSet<String> = doc::index_entries(&ix.value).into_iter().map(|(id, _)| id).collect();
+        let model = crate::import::sync_model(self);
+        let core = self.lock().cores.core_of(m).map(str::to_string);
+        let recorded: Vec<String> = match (model, core) {
+            (Some(model), Some(core)) => model.imported.get(&core).map(|p| p.docs.keys().cloned().collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for name in recorded {
+            if name.strip_prefix("bg-r-").is_some_and(|id| id != keys::HOME && !listed.contains(id)) {
+                let _ = self.read(m, &name).await;
             }
         }
         Ok(())

@@ -1152,7 +1152,7 @@ fn run(cli: Cli) -> Result<()> {
             let t = c.get(&me)?;
             let unread = block(c.state.read_mail(&me, false, false)).map(|r| r.mail.len() as u32).unwrap_or(0);
             let mut v = out::terminal_json(&t, &c.state.attention_of(&t, now_ms()), unread);
-            block(c.state.load_all());
+            block(c.state.load_all_checked())?;
             let canvas = c.state.canvas();
             let node = c.state.node_of(&me);
             let region = node.as_ref().and_then(|n| canvas.node(n)).and_then(|n| n.region.clone());
@@ -1491,7 +1491,7 @@ fn region_cmd(c: &Ctx, cmd: RegionCmd) -> Result<()> {
         }
         RegionCmd::List { all } => {
             let rs = if all {
-                block(c.state.load_all());
+                block(c.state.load_all_checked())?;
                 c.state.canvas().regions
             } else {
                 block(c.state.regions(&c.machine))?
@@ -1566,7 +1566,7 @@ fn project_for_new(c: &Ctx, asked: Option<&str>) -> Result<Option<(String, Value
     if asked.is_empty() || asked.eq_ignore_ascii_case("inbox") {
         return Ok(None);
     }
-    block(c.state.load_all());
+    block(c.state.load_all_checked())?;
     let canvas = c.state.canvas();
     if asked == "self" {
         let me = need_me()?;

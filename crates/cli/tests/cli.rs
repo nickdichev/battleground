@@ -1109,6 +1109,11 @@ fn a_remote_terminal_works_in_its_project_while_the_app_is_away() {
     drop(app);
     b.cut();
     wait_for("b down from a", || a.machine_state("b") != "connected");
+    // And a's core is stopped: a computer that is off, not just away. b works
+    // on its own copy meanwhile.
+    let sock = a.dir.join("hc.sock");
+    assert!(a.hc(&["server", "stop"]).status.success());
+    wait_for("a's core stopped", || std::os::unix::net::UnixStream::connect(&sock).is_err());
 
     let whoami = |id: &str| serde_json::from_str::<Value>(&b.bgr_as(id, &["whoami"])).unwrap();
     let w = whoami(&me);
@@ -1128,7 +1133,10 @@ fn a_remote_terminal_works_in_its_project_while_the_app_is_away() {
     let w = whoami(&me);
     assert_eq!((w["region"]["id"].as_str(), w["project"]["id"].as_str(), w["project"]["name"].as_str()), (Some(wid.as_str()), Some(pid.as_str()), Some("alpha")), "{w:#}");
 
-    // a is back: the app merges b's copy, and a lists it all.
+    // a is back: its core restarts with its own copy (the stored document),
+    // the app merges b's copy, and a lists it all.
+    let kept = a.json(&["region", "list"]);
+    assert!(kept.as_array().unwrap().iter().any(|r| r["id"] == wid.as_str()), "a's copy survived the restart: {kept:#}");
     b.up();
     wait_for("b back", || a.machine_state("b") == "connected");
     let _app = a.app();

@@ -16,8 +16,10 @@
 //! entry's `placed`); layout fields, labels and pins only where the copy
 //! has none. Nothing the copy holds is taken out, with one exception: a
 //! project or workspace that an earlier import of its core brought in, and
-//! that the core's index (read now) no longer lists or reads as deleted
-//! (`null`), is marked deleted.
+//! whose own document now reads as deleted (`null`, version above 0, read
+//! from its reachable core), is marked deleted. A listing never deletes: a
+//! stale or unreadable index leaves every region as it is (AGENTS.md: only
+//! a read of the document itself proves it gone).
 //!
 //! **What it records**, per core, in `imported` (S1's model): the version
 //! of each document it imported (`bg-regions`, `home`, each listed region),
@@ -105,6 +107,19 @@ pub(crate) fn old(st: &Shared) -> Old {
                 d.versions.insert(name, c.version);
                 out.srcs.push(RegionSrc { key: keys::RegionKey::new(m.clone(), id), version: c.version, value: c.value.clone(), ms });
             }
+        }
+        // A region an older client deleted reads `null` (written before it
+        // is unlisted): read even though the index no longer lists it, so the
+        // delete is seen. Never a listing's absence: a live document the
+        // index leaves out (a stale index) is not used.
+        let listed_names: BTreeSet<String> = d.versions.keys().cloned().collect();
+        for ((cm, name), c) in st.docs.iter() {
+            let Some(id) = name.strip_prefix("bg-r-") else { continue };
+            if cm != m || listed_names.contains(name) || id == keys::HOME || !c.value.is_null() || c.version == 0 {
+                continue;
+            }
+            d.versions.insert(name.clone(), c.version);
+            out.srcs.push(RegionSrc { key: keys::RegionKey::new(m.clone(), id.to_string()), version: c.version, value: Value::Null, ms: 0 });
         }
         if !d.versions.is_empty() {
             out.docs.insert(m.clone(), d);
@@ -227,16 +242,6 @@ pub(crate) fn apply(d: &LoroDoc, s: &Snapshot, docs: &BTreeMap<Machine, Docs>) -
             }
         }
         srcs.push(out);
-    }
-    // Brought in by an earlier import of its core, and no longer listed by
-    // that core's index: deleted there (or dropped from the index).
-    for (mach, dd) in docs {
-        let (Some(core), Some(listed)) = (s.cores.core_of(mach), &dd.listed) else { continue };
-        let Some(prev) = cur.imported.get(core) else { continue };
-        for name in prev.docs.keys() {
-            let Some(id) = name.strip_prefix("bg-r-").filter(|id| *id != keys::HOME && !listed.contains(*id)) else { continue };
-            mark_deleted(d, &cur, id, core, 1)?;
-        }
     }
     // A project's entries, made absolute.
     let spot = |x: &Src, p: (f64, f64)| x.frame.map_or(p, |r| crate::canvas::abs(r, p));

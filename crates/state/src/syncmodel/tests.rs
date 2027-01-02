@@ -126,7 +126,8 @@ fn create_is_idempotent_and_refuses_taken_ids_and_names() {
     assert_eq!(create_region(&d, "pppppppp", "other", &project("beta"), L, 2), Ok(Created::Taken));
     assert_eq!(create_region(&d, "qqqqqqqq", "op2", &workspace("alpha", None, (0.0, 0.0, 1.0, 1.0)), L, 2), Err(Error::NameTaken));
     assert_eq!(delete_region(&d, "pppppppp", 3), Ok(()));
-    assert_eq!(create_region(&d, "pppppppp", "op1", &p, L, 4), Ok(Created::Taken), "deleted since");
+    assert_eq!(create_region(&d, "pppppppp", "op1", &p, L, 4), Ok(Created::Ours), "our own, deleted since: a retry makes no second region");
+    assert_eq!(create_region(&d, "pppppppp", "other", &p, L, 4), Ok(Created::Taken), "deleted, and not ours");
     assert_eq!(create_region(&d, "qqqqqqqq", "op2", &project("alpha"), L, 5), Ok(Created::Ours), "a deleted one's name is free");
     for (id, new) in [("home", project("x")), ("BAD", project("x")), ("rrrrrrrr", project("")), ("rrrrrrrr", NewRegion { color: Some("red".into()), ..project("x") })] {
         assert!(matches!(create_region(&d, id, "op", &new, L, 6), Err(Error::Invalid(_))), "{id} {new:?}");

@@ -297,8 +297,8 @@ fn a_core_read_later_is_imported_then() {
 
 /// After a core's first import the copy leads: a node moved or taken out
 /// there stays so; a later import of the same core only adds the regions
-/// it lacks and deletes those the core deleted (its document `null`, or no
-/// longer listed). A first import of another core doesn't undo a newer move.
+/// it lacks and deletes those the core deleted (its document read `null`;
+/// never because a listing left it out). A first import of another core doesn't undo a newer move.
 #[test]
 fn after_the_first_import_the_copy_leads() {
     let mut srcs = scene();
@@ -322,7 +322,7 @@ fn after_the_first_import_the_copy_leads() {
     let m = sm::read(&d);
     assert_eq!(m.place[&t1.key()].as_ref().and_then(|p| p.r.as_deref()), Some("bbbbbbbb"), "the copy's move stays");
     assert!(!m.place.contains_key(&t3.key()), "taken out stays out");
-    assert!(m.regions["bbbbbbbb"].deleted, "no longer listed: deleted");
+    assert!(m.regions["bbbbbbbb"].live(), "no longer read (or listed): never deleted for that");
     assert!(m.regions["cccccccc"].deleted, "its document read null: deleted");
     assert!(m.regions["ffffffff"].live(), "a region the copy lacks is added");
     assert!(!m.place.contains_key(&lt("t5")), "not its nodes: moves are the copy's now");
@@ -518,4 +518,60 @@ fn relay_cost_of_an_imported_canvas() {
         m.updates.len().div_ceil(1024),
         canvas_ms,
     );
+}
+
+/// What an apply over `srcs` and `docs` (as `old` read them) does to a
+/// copy that already imported `scene()`, for the region ids it leaves live.
+fn live_after(srcs: &[RegionSrc], docs: &BTreeMap<Machine, Docs>) -> Vec<String> {
+    let d = copy(L);
+    import(&d, &cores(), &scene());
+    let snap = Snapshot { cores: cores(), regions: srcs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
+    apply(&d, &snap, docs).expect("imports");
+    let m = sm::read(&d);
+    m.projects.iter().chain(m.regions.iter()).filter(|(_, a)| a.live()).map(|(id, _)| id.clone()).collect()
+}
+
+/// B1 (the review of S5): a listing never deletes. A stale (older) index
+/// that doesn't list a region, its document read live, leaves it live.
+#[test]
+fn a_stale_listing_does_not_delete_a_live_region() {
+    let srcs = scene();
+    let all = live_after(&srcs, &docs_of(&srcs));
+    let mut docs = docs_of(&srcs);
+    for d in docs.values_mut() {
+        d.listed.as_mut().unwrap().remove("bbbbbbbb");
+    }
+    let kept: Vec<RegionSrc> = srcs.iter().filter(|s| s.key.id != "bbbbbbbb").cloned().collect();
+    assert_eq!(live_after(&kept, &docs), all, "the stale listing deleted a live region");
+}
+
+/// B1: an index that reads `null` (listed: `None`) deletes nothing.
+#[test]
+fn an_index_read_as_null_deletes_nothing() {
+    let srcs = scene();
+    let all = live_after(&srcs, &docs_of(&srcs));
+    let mut docs = docs_of(&srcs);
+    for d in docs.values_mut() {
+        d.listed = None;
+    }
+    let kept: Vec<RegionSrc> = srcs.iter().filter(|s| s.key.is_home()).cloned().collect();
+    assert_eq!(live_after(&kept, &docs), all, "a null index deleted regions");
+}
+
+/// B1, the positive case: the region's own document reads `null` (version
+/// above 0: deleted by an older client), though the index no longer lists
+/// it either: deleted.
+#[test]
+fn a_region_whose_own_document_reads_null_is_deleted_though_unlisted() {
+    let mut srcs = scene();
+    let mut docs = docs_of(&srcs);
+    for d in docs.values_mut() {
+        d.listed.as_mut().unwrap().remove("bbbbbbbb");
+    }
+    let s = srcs.iter_mut().find(|s| s.key.id == "bbbbbbbb").unwrap();
+    s.value = Value::Null;
+    s.version += 1;
+    let live = live_after(&srcs, &docs);
+    assert!(!live.contains(&"bbbbbbbb".to_string()), "{live:?}");
+    assert!(live.contains(&"aaaaaaaa".to_string()), "{live:?}");
 }

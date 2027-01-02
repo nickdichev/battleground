@@ -649,7 +649,7 @@ fn checked_rect(x: f64, y: f64, w: f64, h: f64) -> Result<Rect, Error> {
 /// Make a project (`new.meta` has `kind = project`) or a workspace (its
 /// project, if any, in `meta.project`: an id or a name) with this id, made
 /// on `core` at `ms` by operation `op`. Seen again, an id whose `op` is
-/// ours is ours; one made or deleted by anyone else is [`Created::Taken`].
+/// ours is ours (even if deleted since); one made or deleted by anyone else is [`Created::Taken`].
 /// Another live project or workspace with the name: [`Error::NameTaken`].
 /// `new.id` and `new.token` are not read: pass the resolved ones.
 pub fn create_region(d: &LoroDoc, id: &str, op: &str, new: &NewRegion, core: &str, ms: u64) -> Result<Created, Error> {
@@ -666,7 +666,9 @@ pub fn create_region(d: &LoroDoc, id: &str, op: &str, new: &NewRegion, core: &st
     }
     let m = read(d);
     if let Some(a) = m.projects.get(id).or_else(|| m.regions.get(id)).filter(|a| a.taken()) {
-        let ours = !a.deleted && a.op.as_deref() == Some(op);
+        // Ours even when deleted since: a retry after an unknown outcome
+        // must not make a second region (the id and `op` are chosen once).
+        let ours = a.op.as_deref() == Some(op);
         return Ok(if ours { Created::Ours } else { Created::Taken });
     }
     if name_taken(&m, &new.name, id) {

@@ -101,6 +101,12 @@ Canvas
   first): use an id. Refused, nothing changed (exit 1): `region set home`
   (the Inbox has no name, color, frame or meta), --rect on a project, and
   --meta kind=... (a region's kind doesn't change).
+  --host (or BG_HOST) no longer says where a project or workspace is read or
+  written: every copy holds every project and workspace (they have no
+  machine), so `region list --host b` and `region create` use this
+  machine's copy, plus b's Inbox; a change reaches b through the app's
+  relay. If this machine's copy can't be read, the command fails (exit 1,
+  as for any unreadable core), never a stale list.
   bgr card add "waiting on CI" -c red        a card pinned to you
   bgr sync status                            read-only: each machine's copy of the replicated canvas
                                              (`bg-sync`, what the canvas is read from and written to): JSON {"lib",

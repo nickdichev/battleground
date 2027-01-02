@@ -462,8 +462,10 @@ Items S4 and S5 of [the sync-engine plan](../plans/sync-engine.md), in
   region id another core has, a region whose kind changed, an unknown kind
   in two regions, a document of a newer schema or not ours). It takes
   nothing out, except a project or workspace an earlier import of its core
-  brought in that the core's index no longer lists, or whose document reads
-  `null`: marked deleted. A region document that is frozen (below) is
+  brought in whose own document now reads `null` (version above 0: deleted
+  by an older client, read even when the index no longer lists it): marked
+  deleted. A listing never deletes (a stale or `null` index leaves regions
+  as they are). A region document that is frozen (below) is
   imported like one of ours; one of any other newer schema is not.
 - **Reading never writes it.** `State::canvas` is this core's copy with the
   import of every machine still to be imported applied in memory
