@@ -107,7 +107,11 @@ purpose: it keeps Rust's ignoring, so a hook is never killed by a signal.
    the user's own `--settings` (a file path or inline JSON, `--settings X` or
    `--settings=X`) the hooks are merged into theirs: for an event both name,
    the user's hook groups come first and ours follow, so both run; every other
-   key is the user's (hooks are all Battleground sets); a `hooks` value that
+   key is the user's (hooks are all Battleground sets, plus
+   `promptSuggestionEnabled: false` unless theirs says otherwise: Claude's dim
+   suggestion text reads as typed input in `bgr read`; the setting rather than
+   `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION` because it merges with theirs and
+   resume re-applies it); a `hooks` value that
    is not the shape Claude expects stays theirs and ours is left out there.
    Inline JSON is passed merged, inline. A **file** is read only when the
    agent runs on this machine, a relative path from the launch's `--cwd`
@@ -382,6 +386,7 @@ one line on stderr starting `bgr: `. The terminal object, printed by `list`,
 | Command | Output |
 |---|---|
 | `spawn` | `{"id": "t7"}` |
+| `list --every-machine` | One array: the terminal objects of this machine (`"machine": null`, as in card and region JSON) and of every machine hc has added (`"machine": "box"`, ids as `box/t7`), then one `{"machine", "error"}` entry (no `id`) per machine that can't be listed: unreachable (with hc's reason), needs a login, too old, still connecting, not answering, or too slow for hc's ~3 s wait. Exit 0 as long as this machine answered. `-H` prints the same as lines, the failures as `box   <why>`. It ignores `--host`/`BG_HOST`. Plain `list` is unchanged (this machine or `--host`'s, no `machine` key) |
 | `mail send` | An array, one per recipient: `{"id", "to", "from", "from_name", "address", "delivery": "typed"\|"inbox", "nudged", "inbox_only"}` (`inbox_only`: nothing will tell it; see [Mail](#mail)) |
 | `mail read --json` | An array of `{"id", "to", "from", "from_name", "address", "body", "sent_ms", "delivery", "read"}` |
 | `region create` | `{"id", "name", "project"}` |

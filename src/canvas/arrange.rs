@@ -304,6 +304,16 @@ impl CanvasView {
         !self.glides.is_empty()
     }
 
+    /// The headless tests: every glide lands now, as if its time were up
+    /// (glides are timed by the wall clock), and is saved as it lands.
+    #[cfg(test)]
+    pub(super) fn finish_glides(&mut self) {
+        for g in &mut self.glides {
+            g.start = g.start.checked_sub(GLIDE).expect("a clock older than a glide");
+        }
+        self.step_glides();
+    }
+
     /// Glide nodes to new spots (by id); each is saved when it lands.
     pub(super) fn glide_nodes(&mut self, moves: &[(usize, Point<f32>)]) {
         let now = Instant::now();

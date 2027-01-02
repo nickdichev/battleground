@@ -11,7 +11,8 @@ attaches to them.
 |---|---|
 | `src/main.rs` | Starts gpui, opens one window holding one `CanvasView`, binds ⌘Q, hosts the screenshot runners |
 | `src/isolation.rs` | The screenshot build's guard: whether the environment names an isolated core and config (built for tests and the `screenshot` feature) |
-| `src/canvas.rs` | The view: data model (`Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`), the `CanvasView` struct, mouse/keyboard/IME input, rendering, and (about half the file) the screenshot scenes |
+| `src/canvas.rs` | The view: data model (`Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`), the `CanvasView` struct, mouse/keyboard/IME input, and rendering |
+| `src/canvas/scenes.rs`, `src/canvas/scenes/` | The screenshot scenes (`screenshot` feature only): `scene_step` picks the family file that runs the scene |
 | `src/canvas/*.rs` | 27 files, each an `impl CanvasView` block for one feature (table below) |
 | `src/terminal.rs` | One terminal: libghostty-vt state, key/mouse/paste encoding, selection, building a `TermFrame`, painting it |
 | `src/terminal/golden.rs` | Tests only: the frame goldens. `dump(frame)` prints a `TermFrame` as text; `insta` snapshots of offline terminals are in `src/terminal/snapshots/`, the raw byte streams they replay in `src/terminal/recordings/` |
@@ -108,11 +109,17 @@ flowchart LR
    its current state: its `dirty` flag stays set until `frame()` runs.
 5. On the next frame `render_node` calls `frame()`. If the session is dirty,
    `build_frame` walks libghostty's render state into a `TermFrame`: text
-   segments, color runs, background spans, cursor, images, and no libghostty
-   handles.
+   segments, runs (color and attributes: bold, italic, faint, underline
+   style, strikethrough, invisible), background spans, cursor, images, and
+   no libghostty handles.
 6. The frame moves into a gpui paint closure that calls
-   `terminal::paint_frame`. Below a 6 px on-screen font it paints one colored
-   block per word instead of glyphs.
+   `terminal::paint_frame`. Bold and italic pick the face, faint dims the
+   text color, invisible text is shaped but not drawn. `paint_frame` draws
+   every underline and strikethrough itself, as bars (gpui's wave for a
+   curly one), worked out in device pixels so each stays inside its row and
+   its run at any cell size (`run_style`, `drawn_lines`, `run_lines`).
+   Below a 6 px on-screen font it paints one colored block per word instead
+   of glyphs.
 
    Sessions live in `CanvasView::terminals` (`src/canvas/sessions.rs`), keyed
    by node id; `remove_node` drops a node's session with it, and attaching
@@ -363,13 +370,15 @@ so before anything connects) unless the environment names an isolated core
 and a config made for the run: `isolation::check` in `src/isolation.rs`, documented there and in
 [../development.md](../development.md).
 
-There are about 45 scenes in one `match (scene, step)`. They print reports to
-stderr; **nothing is asserted**. Scenes create and delete real projects,
-terminals and cards, so they must run against an isolated core: `just shot
-<scene>` makes one.
+There are about 43 scenes, one file per family in `src/canvas/scenes/`
+(`scene_step` in `scenes.rs` passes each scene to its family's `match (scene,
+step)`). They print reports to stderr; **nothing is asserted**. Scenes create
+and delete real projects, terminals and cards, so they must run against an
+isolated core: `just shot <scene>` makes one.
 
 The headless tests (`src/canvas/harness.rs`, `src/canvas/tests/`) are where
-scenes go to assert: `tests/nav.rs` is the `nav` scene ported. They need no
+scenes go to assert (`tests/nav.rs`, `tests/layout.rs`, `tests/sidebar.rs`, `tests/panes.rs`: scenes ported; every
+scene's fate: [../testing.md](../testing.md#the-scenes)). They need no
 core and run in `cargo test -p battleground`; see
 [../testing.md](../testing.md#writing-a-harness-test).
 
@@ -385,16 +394,15 @@ core and run in `cargo test -p battleground`; see
 
 ## Where the size is
 
-`src/canvas.rs` is 4,400 lines and `CanvasView` has about 95 fields. A split
+`src/canvas.rs` is 2,300 lines and `CanvasView` has about 95 fields. A split
 that needs no behavior change (child modules keep field access):
 
 | New file | Takes |
 |---|---|
-| `canvas/scenes/` (all `#[cfg(feature = "screenshot")]`) | `scene_step` and helpers, one file per scene family: about 2,240 lines, half the file |
 | `canvas/model.rs` | `Node`, `NodeKind`, `Key`, `Saved`, `Region`, `Drag`, constants |
 | `canvas/render.rs` | The `Render` impl, `render_pane`, `render_node`, `render_region`, painting helpers |
 | `canvas/input_mouse.rs`, `canvas/input_keys.rs` | Mouse handlers; `on_key_down`, `TerminalInput` |
 
-Scenes first: it halves the file and touches nothing in normal builds.
+The scenes are out already (`canvas/scenes/`, plan item 5.7).
 `hosts.rs` (1,750 lines) splits the same way into connection and events,
 attach and output, creation, and keys.

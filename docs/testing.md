@@ -15,9 +15,10 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 - **Thin where the product is biggest**: the gpui app. On 2026-12-31 no test
   built a `CanvasView`; since item 5.6 a headless harness does (below,
   [Writing a harness test](#writing-a-harness-test)), with tests for key
-  routing, focus and navigation. `sync.rs`, `fleet.rs`, `fleetviz.rs`,
-  `panels.rs`, `desk.rs`, `deploys.rs` and `workspaces.rs` have no tests of
-  their own yet; item 5.7 ports the screenshot scenes to the harness.
+  routing, focus, navigation and (item 5.7, in progress) picking and laying
+  out nodes. `fleet.rs`, `fleetviz.rs`, `panels.rs`, `desk.rs` and
+  `deploys.rs` have no tests of their own yet; item 5.7 ports the screenshot
+  scenes to the harness, family by family ([The scenes](#the-scenes)).
 - **Only the unit tests run automatically, and only where a Nix build runs
   them.** The flake `checks` (`just check`; Nixbot builds
   `checks.x86_64-linux`) run the unit tests but not the herdr-core tests,
@@ -45,14 +46,14 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
    clicks in, focus, layout and what a terminal was sent out. See
    [Writing a harness test](#writing-a-harness-test).
 4. **Screenshot scenes** (`--features screenshot`) drive the real app
-   through 49 scripted scenes and save PNGs. They are not tests: nothing
+   through 43 scripted scenes and save PNGs. They are not tests: nothing
    asserts and nothing compares the PNGs.
 
 | Test binary | Tests | Time | Needs |
 |---|---|---|---|
-| `crates/testkit` unit | 5 | 0.3 s | `sh` |
+| `crates/testkit` unit | 11 | 0.6 s | `sh` |
 | App unit tests (`src/**`) | 56 + 2 ignored | 0.7 s | nothing (terminals are `TerminalSession::offline`) |
-| App headless tests (`src/canvas/tests/`, item 5.6) | 20 | 0.4 s | nothing (gpui's test platform) |
+| App headless tests (`src/canvas/tests/`, items 5.6, 5.7) | 38 | 0.6 s | nothing (gpui's test platform) |
 | `crates/cli` unit | 9 | 0.0 s | |
 | `crates/cli/tests/cli.rs` | 21 | 93.9 s | hc; python3 for 4 |
 | `crates/cli/tests/source.rs` | 10 | 5.3 s | the fake source |
@@ -61,6 +62,7 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/harness/tests/osc7577_hc.rs` | 4 | 14.7 s | hc, python3 |
 | `crates/hcclient` unit | 16 | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
+| `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
 | `crates/source` unit | 25 | 0.0 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
 | `crates/state` unit | 55 | 0.0 s | |
@@ -98,6 +100,58 @@ isolates itself from the real core.
 The usual loop: unit tests, then the one integration file for the crate you
 changed, then everything before a pull request.
 
+## Property tests and fuzzing
+
+**Properties** (`proptest`, plan 5.3) sit beside the code in a `proptests.rs`
+module per crate (`crates/{config,hcclient,harness,source,state}/src/`), plus
+one in `crates/cli/src/out.rs` (`clean_text`) and one in `src/remote.rs`
+(`clean`). They are unit tests: they run in `cargo test --workspace --lib
+--bins` and in the flake's `test` check, in about 2 s in all (200-300 cases
+each). What they check:
+
+| Where | Rules |
+|---|---|
+| `hcclient` frames, `Addr`, `id_shaped` | Encode then read is the identity, however the bytes arrive; a cut frame is an error, a cut between frames a clean end; a huge length is refused; any bytes never panic; `parse` then `to_string` is the identity |
+| `source` frames and `NodeAddr` | Round trip; any text is a frame or a reason; a reserved prefix is never a source |
+| `harness` OSC 7577 | Encode then `decode` is the identity; a wrong token or a clock 61 s off is refused; **any single changed byte** is refused |
+| `state` labels, keys, ids | Every label round-trips; any text parses to an answer; any key writes back as it was read |
+| `state` documents | Any JSON parses, inside the numeric clamps; inputs just under, at and over `MAX_NODES`, `MAX_CARDS`, `MAX_MAIL` (the newest are kept), `MAX_REGIONS` (the oldest), `MAX_LABEL`, `MAX_FILTER` and `MAX_ITEMS` (widget pins) are cut there and nowhere else |
+| `state` cleaners (and `remote::clean`, `out::clean_text`) | Checked against a table of Unicode Cc, Cf, Zl and Zp written in the test, over the whole scalar range: cleaning removes only those, keeps everything else in order, and twice is once. *That no such character survives fails today (scan bug 20) and is `#[ignore]`d* |
+| `state` operations | Every operation (`node_items` too) applied to its own result changes nothing and returns what it returned the first time; a node operation touches only its node and keeps unknown fields; a move (put, drop, repeats, repair) never leaves a node in no region and ends with it in exactly one; a deleted region's nodes land in `home` |
+| `state` attention | Any world (parent loops included, and label times of 0, `u64::MAX` and far past and future) gets a consistent answer; a declared need is counted; a terminal that is not live asks for nothing |
+| `config` | Any text parses; what Settings saves reads back equal; a number out of range does not get in |
+
+When a property fails, proptest prints the smallest input that fails and
+writes its seed to `proptest-regressions/<file>.txt` beside the crate's
+`src/`. Commit that file when the failure is real: it replays first on every
+run. Then follow the bug rule: add the minimal input to
+`docs/scan-2026-12-31.md`, and `#[ignore = "reason"]` the property only if it
+cannot pass without a fix. Four are ignored now: scan bug 19 (`card.edit_item` is not safe to apply twice) and scan bug 20 (`clean` lets Cf characters through; one property in each of `state`, `out.rs` and `remote.rs`). `cargo test --workspace --lib --bins -- --ignored` shows each failing with its input. The seed of a failing case is saved only when no earlier seed in the file fails first, so when recording a new one, move the file aside, run the property, and merge the new `cc` line back. To run more cases once:
+`PROPTEST_CASES=20000 cargo test -p battleground-state --lib proptests`.
+
+**Fuzz targets** (`fuzz/`, plan 5.3) are `cargo fuzz` targets for the byte
+readers: `hc_frame` (the framed stream from `hc connect`; it includes
+`crates/hcclient/src/frame.rs` by path, as that module is private),
+`source_frame` (a source's line) and `osc7577`. `fuzz/` is its own workspace
+(`[workspace]` in its `Cargo.toml`), so `cargo build`, `cargo test
+--workspace`, clippy and the Nix build never compile it, and no flake check
+runs it. It has its own `Cargo.lock`. To fuzz, with a nightly toolchain and
+`cargo install cargo-fuzz`:
+
+```sh
+cd fuzz
+cargo +nightly fuzz build                       # all targets
+cargo +nightly fuzz run hc_frame -- -max_total_time=60
+cargo +nightly fuzz run osc7577 -- -max_total_time=60
+```
+
+A crash is saved in `fuzz/artifacts/`; replay it with `cargo +nightly fuzz
+run <target> fuzz/artifacts/<target>/<file>`, shrink it with `cargo fuzz
+tmin`, and put the input in the scan document. Without nightly, `cd fuzz &&
+cargo build` checks that the targets compile (each is a plain binary that
+takes libFuzzer's flags, e.g. `target/debug/hc_frame -runs=20000`, with no
+coverage guidance).
+
 ## The flake checks
 
 `flake.nix` has a `checks` output: each check is a Nix build of its own,
@@ -122,8 +176,9 @@ Found out on 2026-12-31 (item 2.4):
   `crates/cli/tests/cli.rs`, `crates/state/tests/common/mod.rs` and
   `crates/hcclient/tests/client.rs` run it, and so does one unit test in
   `crates/transport/src/process.rs`
-  (`a_failed_exec_is_an_error_and_retires_the_watchdog`), which the `test`
-  check skips for that reason. A sandbox only takes more away, so the darwin
+  (`a_failed_exec_is_an_error_and_retires_the_watchdog`, which now finds `ps`
+  on `PATH` instead of by absolute path), which the `test` check skips for
+  that reason. A sandbox only takes more away, so the darwin
   sandbox cannot run them either; it was not tried.
 - **Linux, reasoned, not tried.** By default the Linux sandbox has `/bin/sh`
   and nothing else in `/bin` or `/usr/bin`, and the tests run `/bin/cat` (23
@@ -171,7 +226,7 @@ Also known, not tried on Linux (no builder here): the two tests that make a
 stand-in `claude` a link to `sleep` or `cat` cannot work with Nix coreutils,
 which is one multi-call binary that does not run under another name
 (`testkit::system_tool` uses `/bin/sleep` where there is one); the transport
-unit test in `src/process.rs` that runs `/bin/ps` is outside the kit; and
+unit test in `src/process.rs` that runs `ps` (from `PATH`) is outside the kit; and
 the `the_platform_verifier_builds` skip stays. So the `test` check is left as
 it was (`--lib --bins`); what stops it is this list. Each of these is a test
 or two to make independent of the build (a terminal, a shared store path,
@@ -206,7 +261,8 @@ flowchart LR
   `hc machine add --via SCRIPT`. The script records its pid, so a test can
   freeze the line (`SIGSTOP`) or cut it (`SIGKILL`). A slow machine is the
   same script behind a Python relay that delays every chunk.
-- `Drop` thaws the line, stops the core and removes the directory.
+- `Drop` thaws the line, stops the core and its systemd units, and removes
+  the directory (see "Teardown" below).
 
 The recipe lives once, in `crates/testkit` (`Root`, `Core`, `Pair`, `via`,
 `slow_via`, `isolate`, `within`, `until`, `output` and `wait_output` with a
@@ -227,6 +283,31 @@ on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. Absolute paths
 cli's test `PATH`, and in the no-`hc` tests; the search list in
 `transport/tests/connect.rs`; and `testkit::system_tool`, which prefers
 `/bin/sleep` and `/bin/cat` (see above).
+
+### Teardown
+
+On Linux with a systemd user manager, herdr-core runs each core as user
+units made with `systemd-run`: `hc-serve-…` (the server), `hc-hold-…` (the
+holder of its terminals, which starts the server again while it has
+terminals to hold) and `hc-shutdown-<16 hex>`, an empty oneshot that orders
+the other two at logout and that herdr-core itself never stops (its name is
+the 64-bit FNV-1a hash of the core's session directory,
+`$XDG_STATE_HOME/herdr-core/$HC_SESSION`). `hc server stop` stops the first
+two when all goes well; nothing stops the third.
+
+So `testkit::Core`'s drop, after `hc server stop`, and `testkit::Root`'s
+drop, before it removes the directory, call `testkit::stop_units`: it stops
+every serve and hold unit whose process has an `HC_SOCKET` inside that
+directory (looking again, up to three times, for a server a holder started
+again), and the `hc-shutdown-…` unit of each core session directory in it.
+`Root` catches what a `Core` could not: a server that a still-open client
+started again after the core's drop (`drop(p.cores.a)` in the hcclient
+tests), and a core started without a `Core` (`transport/tests/connect.rs`).
+It never touches a unit it cannot tie to the test's own directory, so the
+user's own core and other runs' cores are safe. Like the rest of a drop, it
+runs under `best_effort`: a panic there would abort the test binary and
+leave every core in it running. A test binary killed from outside (Ctrl-C,
+a signal) still leaves its cores behind.
 
 ## Writing a harness test
 
@@ -258,16 +339,26 @@ fn alt_l_moves_the_focus_to_the_right(cx: &mut TestAppContext) {
 **The canvas.** `Scene` builds the documents and the terminal records:
 `.project(name)`, `.workspace(name, (x, y, w, h), project)`,
 `.terminal(term(name)…)` with `.at(x, y)`, `.grid(cols, rows)`,
-`.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`;
+`.inside(region)`, `.role(r)`, `.child_of(name)`, `.minimized()`, `.at_prompt()` (its foreground is its
+shell, so closing it asks nothing) and `.running("less")` (a program in the
+foreground, so closing it asks); `.card(card(text).at(x, y))` (also
+`todo(text)` and `blocked(text).pinned_to(terminal, dx, dy)`), a card in the
+scene's `bg-cards` document;
 `.source(Arc<StaticSource>)` (keep your own `Arc` to push updates with
-`StaticSource::apply`); `.show(project)` to open on that canvas. Terminals
+`StaticSource::apply`); `.show(project)` to open on that canvas;
+`.view(json)` to start with `bg-view` fields set, as a restart reads them
+(`h.written_view()` is what a run wrote: the way to test "the next start"). Terminals
 are found by name (`bg.name`) in every helper.
 
 **Input.** `h.keys("cmd-k down enter")` (gpui's keystroke names,
 space-separated), `h.type_text("ls")` (key, then text input, as the
 platform sends it), `h.click(name)`, `h.click_header(name, modifiers)`,
-`h.click_world(x, y, modifiers)`. A click must land on the canvas part of
-the window: call `h.fit_all()` first when it may not. `h.update(|v, cx| …)`
+`h.click_world(x, y, modifiers)`, and `h.drag_world(&[(x, y), …],
+modifiers)`, a left-button drag through world points (from the empty
+canvas the wand, with `Modifiers::alt()` a lasso; from a header a move). A
+click or drag must land on the canvas part of the window: call
+`h.fit_all()` first when it may not. An open palette's rows and ask line:
+`titles()` and `ask_line()` on `v.palette`. `h.update(|v, cx| …)`
 calls the view directly, for a step no input reaches; prefer real input, it
 tests the routing too. `h.documents(|canvas| …)` changes the documents as
 another computer's write would, and the view reads them again.
@@ -277,8 +368,17 @@ another computer's write would, and the view reads them again.
 `h.source_nodes()`, `h.has_focus()`; `h.sent(name)` is what a terminal
 would have sent its program since the last call (keys, pastes, query
 replies); `h.feed(name, bytes)` is output from its program;
-`h.unsaved(name)` is what `save_layout` would write for it. Anything else:
-`h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
+`h.unsaved(name)` is what `save_layout` would write for it (`pos`, `min`,
+`min-workers`, `lock-workers`, `font`, `grid`; a card's `size`, `pin`),
+asked of the same `layout_write` the real write uses, and
+`h.move_target(name)` the workspace a move would go into (or `home`);
+`h.new_workspaces()` is the workspaces the view would have made, each with
+the terminals it would be made around; `h.unsent()` and `h.take_unsent()`
+are the other writes (below), `h.written_view()` the `bg-view` fields. The
+core's answer to a write is a change to the documents: `h.add_project`,
+`h.add_workspace`, `h.rename_region`, `h.remove_region`, `h.move_terminal`
+(or `h.documents`). Window points, not world ones: `h.click_window(x, y)`,
+`h.drag_window(from, to)` (the sidebar's rows, the divider). Cards are found by the start of their text wherever a name is taken (`h.rect`, `h.unsaved`, `h.click_header`). `h.confirm_cards()` applies the card changes among the unsent writes to the cards document with the core's own `card_set` and has the view read it again, returning what it applied; call it after each user step whose write the next step would differ from (a save writes what differs from the documents). `h.made_card(card)` is a card the core made for a `NewCard` write. Anything else: `h.read(|v| …)`. The tests are inside the `canvas` module, so the view's
 private fields can be read.
 
 **What stands in for the core, and what that leaves out.**
@@ -287,25 +387,115 @@ private fields can be read.
   `sync_from_state` in place of a `State`'s), so the canvas is built by the
   same `sync_canvas` a real read goes through. There is no `State`: **a
   write the user makes is not sent** (the status says the canvas is still
-  being read). Assert on `h.unsaved` or on the view instead.
+  being read). Assert on `h.unsaved`, `h.move_target`, `h.new_workspaces`
+  or the view instead. Other writes are recorded where they find no
+  `State` (`unsent`, a list only the tests keep, `writes::Unsent`): a
+  workspace, a project made, renamed or deleted, a node moved to a project
+  or a workspace, a workspace to a project, and the `bg-view` fields (the
+  sidebar's folds and order, the project on screen and the cameras, the
+  split, the panels). A test that needs another adds its kind there. What
+  the view does to itself *after* the write starts (it leaves a deleted
+  project, drops a moved node) is behind the `State` and not run: that is
+  what the three cut-down sidebar scenes are still for.
 - Terminals are `TerminalSession::offline`, attached by `attach_offline`
   through the real attach's `show_session`. They are not in `links` (no
   herdr-core terminal behind them), so what looks for an attached terminal
   there does not see them: a new terminal taking the focus
   (`try_focus_new`), offered files, `bgr`-side typing holds.
-- Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing.
-- Camera flights are timed by the wall clock: `h.land()` ends one at once
-  (`fit_all` does). gpui's timers run on the test executor's clock, which
-  only moves when a test moves it (`h.cx.executor().advance_clock(d)`).
-- Settings are the defaults in every app test (`first_read` in
-  `src/settings.rs`), never the user's `config.kdl`.
+- Keys that need herdr-core (⌘T, ⌘J, ⌘B, ⌘W on a terminal) do nothing: ⌘W
+  on a terminal is reached as `close_key` from `h.update` (an open menu takes
+  ⌘W as a key), and ⌘B as the palette's "Create blocked card".
+- Camera flights and glides (an arrangement, a fit) are timed by the wall
+  clock: `h.land()` ends a flight at once (`fit_all` does), `h.settle()`
+  ends both, each gliding node left to save where it landed. gpui's
+  timers run on the test executor's clock, which only moves when a test
+  moves it (`h.cx.executor().advance_clock(d)`).
+- Settings are the defaults in every app test, never the user's
+  `config.kdl`: under `cfg(test)` `src/settings.rs` neither reads it at
+  start nor sees it change (`file_stamp`, `read_file`).
 
 **Porting a screenshot scene** (plan item 5.7): follow
-`src/canvas/tests/nav.rs`, the `nav` scene ported. What the scene made
-through the core becomes the `Scene`; each step's action becomes input
-(`keys`, `click`) where one reaches it; each `eprintln!` report becomes an
-assertion; the waits go. A new test file runs three times in a row before
-it is merged, to show it is not flaky.
+`src/canvas/tests/layout.rs` (seven scenes ported), `tests/sidebar.rs`
+(writes kept in `unsent`, answered by changes to the documents, and a
+restart from `written_view`) or `tests/nav.rs` (one, the first). What the scene made through the core becomes the `Scene`; each
+step's action becomes input (`keys`, `click`, `drag_world`) where one
+reaches it; each `eprintln!` report becomes an assertion; the waits go.
+The scene's arms are deleted in the same pull request, and its row below
+says so. A new test file runs three times in a row before it is merged,
+to show it is not flaky.
+
+## The scenes
+
+The screenshot scenes (`just shot <scene>`) are in `src/canvas/scenes/`,
+one file per family. Plan item 5.7 turns them into harness tests, family
+by family; a few stay, for the pictures the docs show or because they
+check the real thing end to end. This is every scene and its fate.
+
+| Scene | Family (file) | Fate |
+|---|---|---|
+| `sizes`, `arrange`, `windows`, `tools`, `wand`, `keys`, `agents` | layout | Ported in the first 5.7 PR: `tests/layout.rs`, one test each, arms deleted (the whole family). Not ported: `wand`'s ⌘T in the focused terminal's folder (a spawn: goes with PR 4). `tools`' last step (a card minimized) is ported in PR #93 (https://github.com/nickdichev/battleground/pull/93), `the_tools_card_step` in `tests/nodes.rs` |
+| `nav` | focus | Ported in 5.6 (`tests/nav.rs`); its arms deleted in the first 5.7 PR |
+| `sidemenu`, `sidefold`, `sidefold2`, `sideorder`, `sideorder2`, `projects`, `projects2`, `rings`, `machine` | sidebar | Ported in PR #91 (https://github.com/nickdichev/battleground/pull/91) (`tests/sidebar.rs`, one test per scene, the `…2` scenes folded into their first: a `Scene` started from the `bg-view` fields the first wrote). `sideorder`, `sideorder2`, `rings`, `sidefold2` and `projects2` are gone. **Three scenes stay, cut down to what the tests can't reach**, because what the view does right after a write is sent sits behind the `State`: `sidemenu` (deleting the project on screen: the view goes to the Inbox and the row goes), `sidefold` (a terminal and a workspace dropped on other projects: focus, selection and maximize go off the canvas), `projects` (the Inbox's shell moved to the project: it leaves the canvas at once). `machine` keeps its sampling steps (0–4); its board opening, closing and the unreachable machine's reason are tested (`unsampled_reason_when`). `rings`' alignment was a picture: the test asserts the data behind it (which machines have rings) |
+| `splits`, `splits2` | panes | Ported in PR #91 (`tests/panes.rs`, one test for both). `splits` keeps only its ⌘T race (it needs a spawn: until phase 6), now three steps of its own; `splits2` is gone |
+| `cards`, `cards2`, `cardtext`, `cardtext2`, `flat`, `nodemenu` | nodes | Ported in PR #93 (https://github.com/nickdichev/battleground/pull/93) (PR 3): `tests/nodes.rs`, `the_cards_scene`, `the_cards2_scene`, `the_cardtext_scene` (which also holds `cardtext2`: the documents read again), `the_flat_scene`, `the_nodemenu_scene`, and `the_tools_card_step`; the scenes file is deleted. Not ported: `flat`'s "needs you" step (a `bgr need-user` declared through the core, and the attention computed by a `State`: it goes with PR 4's attention scenes) and `nodemenu`'s Inbox document read back from the core (the move is asserted as the write it makes). Also dropped: the `create_session` spawns (`flat` 0, `nodemenu` 1, `cards2` 0, `cardtext` 0: a spawn needs a core, so they are `Scene` fixtures until phase 6), and where a new card lands (a free card mid-view, a pin fanned above the terminal's corner: `add_card_then`'s `State` branch, unreachable here; the test hardcodes the pin) |
+| `newfocus`, `attention`, `attn`, `mail` | focus | To port (PR 4), with `wand`'s ⌘T step |
+| `ask`, `desk` | sources | To port (PR 5) |
+| `fleet`, `fleetviz`, `fleetlive`, `deploys` | sources | Stay PNG generators for the docs (`docs/fleet/`, `docs/fleet/viz/`, `docs/fleet/live/`, `docs/deploys/`) |
+| `fleetvizlive` | sources | Stays a scene: it shows a real console, which a test cannot have |
+| `widgets`, `widgets2`, `prefs` | dashboard | To port (PR 6). `widgets` steps 16 and 23 to 27 drive a corner resize and a drag by the strip with real mouse events (`scene_drag`) and print three claims: the selection is kept, arranged widgets do not overlap, a workspace holds a dropped widget's whole frame; a port keeps them as assertions. `prefs` rewrites `config.kdl`, which no test reads: it needs the file's text given to `settings.rs` under `cfg(test)` |
+| `themes`, `textsize` | looks | To port (PR 7): the scheme's tokens and the text sizes and grids are data; the no-op text system gives a fixed cell, so assert sizes relative to it |
+| `glyphs` | looks | Stays a scene: it is a look at real fonts (Nerd Font, emoji, CJK widths), which the no-op text system doesn't have; cell widths are the frame goldens' (5.4) |
+| `links` | io | To port (PR 8): an OSC 8 link fed to an offline terminal, ⌘ over it |
+| `clipboard`, `offer` | io | Stay scenes: end-to-end checks of this Mac's clipboard and of `bgr offer` and its fetch through herdr-core (they print PASS or what failed) |
+| `browser` | io | Stays a scene: it needs `terminal-browser` running in a terminal |
+| `failed` | lifecycle | To port (PR 9): `Change::Failed` handed to `on_changes`, as the state tells it |
+| `state`, `restored`, `ops`, `quitmove`, `quitcheck`, `dockquit`, `dockcheck`, `pickgone`, `nudge`, `fixcheck`, `quitslow`, `placeb`, `restart`, `watch`, `link` | lifecycle | Wait for phase 6 (or 5.10's fault tests): they check the write engine, quitting with writes in flight, slow and lost machines and a restart, against a real core, several driven by a script from outside (`BG_SCENE_GO`, `hc machine rm`). The harness has no core by design |
+
+**The follow-up pull requests**, one family each, so they touch disjoint
+files (one scenes file, one test file, and a line in `tests.rs`) and can be
+done in parallel; each may add to `harness.rs` and `writes::Unsent`, at the
+end of the file, which merges cleanly:
+
+| PR | Scenes file | Test file | Scenes to port |
+|---|---|---|---|
+| 1 | `scenes/sidebar.rs` | `tests/sidebar.rs` | 9 (done, with 3 cut down, see above) |
+| 2 | `scenes/panes.rs` | `tests/panes.rs` | 2 (done) |
+| 3 | `scenes/nodes.rs` | `tests/nodes.rs` | 6 (and `tools`' card step) |
+| 4 | `scenes/focus.rs` | `tests/focus.rs` | 4 (and `wand`'s ⌘T step) |
+| 5 | `scenes/sources.rs` | `tests/sources.rs` | 2 (4 stay for the docs, 1 stays) |
+| 6 | `scenes/dashboard.rs` | `tests/dashboard.rs` | 3 |
+| 7 | `scenes/looks.rs` | `tests/looks.rs` | 2 (1 stays) |
+| 8 | `scenes/io.rs` | `tests/io.rs` | 1 (3 stay) |
+| 9 | `scenes/lifecycle.rs` | `tests/lifecycle.rs` | 1 (15 wait for phase 6) |
+
+**What the harness lacks, and what each gap holds up:**
+
+- **No `State`** (projects, cards, mail, prefs, quit, restart): a write is
+  not sent. `save_layout`'s writes are read through `layout_write`
+  (`h.unsaved`, `h.move_target`); a new workspace is kept in `unsent`
+  (`h.new_workspaces`). PR 1 added projects (made, renamed, deleted), moves
+  to a project or workspace and the `bg-view` fields; PR 3 added cards
+  (`Cards`, `NewCard`, from `change_cards`, `add_card_then` and the card
+  part of `save_layout`) and a terminal renamed (`RenameTerminal`) and
+  closed; PRs 4 and 6 add their writes' kinds (mail sent; a `bg-view` key). What the
+  view does to itself at once after a write it sends can't run without a
+  `State`: the part of a scene that checks it stays a scene (PR 1's three).
+  Quitting and restarting are timing against a real core: phase 6.
+- **Offline terminals are not in `links`** (no herdr-core terminal behind
+  them): a new terminal taking the focus (`try_focus_new`, PR 4) needs it to
+  count an offline attached terminal; offered files and the `nudge` scene's
+  typing holds stay scenes or wait. `links` doesn't need it.
+- **The wall clock**: flights and glides end with `h.land()` and
+  `h.settle()`. Holds (`desk::HOLD`, a node's `hold_until`) and the fleet's
+  start time and time zone (`init_fleet`, which the harness doesn't run:
+  they start at zero) are set by the test that needs them (PR 5).
+- **No `init_hosts`** (no machines, no sampling): `rings` fakes its rows
+  and samples as the scene does; `machine`'s unreachable step needs only a
+  configured row. Reconnecting (`restart`, `watch`, `link`) waits for
+  phase 6.
+- **The no-op text system** (no fonts): sizes are in the fixed cell it
+  gives, so a test asserts relations (smaller, the same, fits), not pixel
+  counts; glyph widths stay `glyphs`' picture and 5.4's goldens.
 
 ## Rules for tests
 
@@ -332,6 +522,11 @@ it is merged, to show it is not flaky.
   order.
   A test that needs fixed colors calls `theme::pin_default_for_test()`: its
   own thread then sees the built-in default scheme (the frame goldens do).
+  The scrollback limit a terminal reads from the owner's config
+  (`terminal scrollback=`, 10,000 lines by default) does not affect the
+  frame goldens while it is at least seven lines: `recording_shell` keeps
+  seven lines in scrollback (`scrollback` keeps five), and no golden keeps
+  more.
 - **Never update a golden to get past a failure.** A changed `.snap` is
   accepted only when the change is meant; say in the pull request why it
   changed.
@@ -364,13 +559,13 @@ computer.
 | Scenes are not compiled by any routine check | They sit behind a feature |
 | A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
-| The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
-| Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes, colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided) |
-| Wire formats | Round-trip tests only; nothing feeds them truncated, oversized or random input |
+| The app | Key routing, focus, navigation, layout (sizes, arrangements, the lasso and the wand), the sidebar (projects, folds, order, machine rings) and splits have harness tests (5.6, 5.7). Drop onto the minimap, quit-after-writes, reconnect, what the view does right after a write it sends (it has no `State`), and most other features: not yet (5.7 ports the scenes: [The scenes](#the-scenes)) |
+| Rendering | The frame goldens (item 5.4) cover what `build_frame` hands the painter: attributes (bold, italic, faint, each underline style, strikethrough, inverse, invisible), colors, wide characters, wrap and resize, the alternate screen, scrollback, selection, the cursor, Kitty images. Nothing checks `paint_frame` itself (no pixel goldens, decided); unit tests check the pure steps from a run's attributes to the text run and the lines it paints (`run_style`, `drawn_lines`, `run_lines`), including that every line stays inside its row and run over a range of cell sizes and screen scales |
+| Wire formats | Properties and fuzz targets now feed the frame readers, labels, documents and OSC 7577 random input ([Property tests and fuzzing](#property-tests-and-fuzzing)); the source frame decoder has a fuzz target, but the code that reads lines off a source's stdout (`wire.rs`) and `config::parse` have properties only, no fuzz target yet |
 | `bgr`'s JSON | Checked field by field, never as a whole; a renamed field no assertion names would pass |
 | Config | `parse` is tested on strings; `path()` and `load()` are not tested |
 | Timing limits | A few "must finish under 1 s" assertions will flake on a loaded machine |
-| The hc version | Tests depend on 0.1.23's timings; none prints or checks the version |
+| The hc version | Tests depend on 0.1.23's timings. `hc_facts.rs` (item 5.5) prints the version and asserts each row of the Facts table in `docs/design/state.md`; its failure says which fact and which version, and `the_hc_version_is_the_one_the_table_names` fails when the version is not the one the table names. They run only in a local `just test`, not in Nixbot |
 
 ## The plan
 
@@ -501,7 +696,8 @@ get past a failure; say in the pull request why it changed.
 (Done, item 5.6: `CanvasView::for_test` builds the view with no core from a
 `Scene`, with offline terminals and `StaticSource`s; twenty tests in
 `src/canvas/tests/`; `tests/nav.rs` is the `nav` scene ported. How to write
-one: [Writing a harness test](#writing-a-harness-test). The scenes: item 5.7.)
+one: [Writing a harness test](#writing-a-harness-test). The scenes: item 5.7,
+[The scenes](#the-scenes).)
 
 gpui 0.3.0 ships what is needed behind the `test-support` feature the
 screenshot build already turns on: `TestAppContext`, `VisualTestContext`,
@@ -555,15 +751,18 @@ optional step for three or four scenes; Ghostty removing its
 whole-screenshot tests is a warning about their upkeep.
 
 (Done, item 5.4, in `src/terminal/golden.rs`: `dump` prints the rows with
-their segments, runs (text, color, bold) and background spans, then the
+their segments, runs (text, color, attributes) and background spans, then the
 cursor, the images and the header fields; colors print as the scheme token
 they are, with the scheme pinned to the built-in default for the test's
 thread. Eleven snapshots in `src/terminal/snapshots/`, two of them replaying
 recorded byte streams (`src/terminal/recordings/`: a bash session, `less`).
-The owner decided against pixel goldens. `sgr_attributes` records that only
-bold and inverse reach the frame; item 3.4 changes it.)
+The owner decided against pixel goldens. `sgr_attributes` recorded that only
+bold and inverse reached the frame; item 3.4 changed it, and blink,
+overline and underline color still print as plain.)
 
 ### 6. Property tests and fuzzing for parsers and wire formats (one to two days)
+
+**Done (plan 5.3)**: see [Property tests and fuzzing](#property-tests-and-fuzzing) for what was built; the table below is the original sketch. Not built: a random *sequence* of different operations (the move protocol is modeled instead), and "a blocked terminal always holds typing" (that rule is in `State`, not in `attention.rs`).
 
 A property test generates many random inputs and checks a rule that must
 always hold. `proptest` is already in the dependency tree.
@@ -588,10 +787,15 @@ and `config::parse`) can come later, built in CI and run by hand.
 ### 7. Fakes beside the real services (two days, optional)
 
 - Keep the real-core tests: they found behavior a fake would have hidden.
-- A contract test, `crates/hcclient/tests/hc_facts.rs`, that asserts the
-  facts table in `docs/design/state.md` and prints the hc version. When hc
-  is upgraded it says what changed before sixty other tests fail in
-  confusing ways.
+- A contract test, `crates/hcclient/tests/hc_facts.rs` (**done**, 5.5), that
+  asserts the facts table in `docs/design/state.md` and prints the hc
+  version. When hc is upgraded it says what changed before sixty other
+  tests fail in confusing ways. To add a fact: add a row to the table and a
+  test that starts with `fact(&hc, "<the row's first cell>", |f| ...)`;
+  `the_table_and_the_tests_agree` fails until both exist. These tests run only
+  in `just test` on the Mac: Nixbot's `test` check runs `--lib --bins` and only
+  compiles them, so a herdr-core bump needs a local `just test` (or
+  `BG_REQUIRE_HC=1 cargo test -p battleground-hcclient --test hc_facts`).
 - A scripted fake core for `hcclient` only, for error paths the real hc
   cannot produce on demand: a malformed reply, an unknown event, a late
   reply.

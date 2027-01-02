@@ -27,7 +27,7 @@ on topic `queue`, with `Item` records and `item` pushes.
    drops its card.
 4. **Who you are is the connection's.** No token: through Tailscale Serve
    the app is the person whose login Serve sets, the queue's owner, and may
-   `answer` (agent-desk KTD13). With `token-env=` it is that agent: it may
+   `answer` (agent-desk KTD13). With `token-env=` or `token-file=` it is that agent: it may
    `reply` (= `enqueue_job`) to an item sent back to it and `withdraw` its
    own. Each item's `actions` say what this connection may do now;
    Battleground adds no rule of its own.
@@ -46,10 +46,13 @@ on topic `queue`, with `Item` records and `item` pushes.
 source "desk" url="wss://agent-desk.<tailnet>.ts.net/desk/socket/websocket" topic="queue"
 // An agent's own view (its items, reply and withdraw), for bgr in its terminal:
 // source "desk" url="wss://…/desk/socket/websocket" topic="queue" token-env="AGENT_DESK_TOKEN"
+// The same, the token read from the file clan provisions (a tagged machine,
+// where Tailscale Serve names no person, so only an agent token works):
+// source "desk" url="wss://…/desk/socket/websocket" topic="queue" token-file="~/.config/agent-desk/tokens/herdr-orchestrator"
 ```
 
 A wrong, revoked or empty token is refused even when a login is present
-(HTTP 403), so the app's entry must have no `token-env`.
+(HTTP 403), so the app's entry must have no `token-env` or `token-file`.
 
 ## Verbs
 

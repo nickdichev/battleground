@@ -101,6 +101,43 @@ impl Drop for Busy {
     }
 }
 
+/// A write the headless tests' view made and could not send (it has no
+/// `State`), kept in `unsent` for them to assert on (`Harness::take_unsent`).
+/// Only the writes a ported scene needs are kept so far; another kind
+/// goes here when a test needs it (docs/testing.md, "The scenes").
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Unsent {
+    /// A new workspace (`new_workspace`): its name and rect (x, y, w, h),
+    /// and the nodes it would be made around.
+    Workspace { name: String, rect: (f64, f64, f64, f64), members: Vec<battleground_state::NodeRef> },
+    /// A project made (`create_project`): its name.
+    Project { name: String },
+    /// A project or workspace renamed (`rename_region`): `kind` says which.
+    Rename { key: battleground_state::RegionKey, kind: &'static str, name: String },
+    /// A project or workspace deleted (`delete_side_item`).
+    DeleteRegion { key: battleground_state::RegionKey, kind: &'static str },
+    /// A node moved onto a project's canvas (`move_node_to_project`; `None`: the Inbox).
+    MoveToProject { node: battleground_state::NodeRef, project: Option<battleground_state::RegionKey> },
+    /// A node moved into a workspace (`move_node_to_region`).
+    MoveToWorkspace { node: battleground_state::NodeRef, target: battleground_state::RegionKey },
+    /// A workspace moved to a project (`move_workspace_to_project`).
+    MoveWorkspace { key: battleground_state::RegionKey, project: Option<battleground_state::RegionKey> },
+    /// A `bg-view` field written (`State::set_view`): the folds, the order,
+    /// the project on screen, the split.
+    View { key: &'static str, value: serde_json::Value },
+    /// Card changes (`change_cards`): each card with its change, `None` for
+    /// deleting it.
+    Cards(Vec<(battleground_state::CardRef, Option<battleground_state::CardChange>)>),
+    /// A new card (`add_card_then`): its colour and text, and the terminal
+    /// it is pinned to.
+    NewCard { color: String, text: String, pinned_to: Option<battleground_hcclient::Addr>, then: Option<super::cardedit::Editing> },
+    /// A terminal's new `bg.name` (`rename_terminal`); empty clears it.
+    RenameTerminal { addr: battleground_hcclient::Addr, name: String },
+    /// A terminal closed (`close_terminal`).
+    Close(battleground_hcclient::Addr),
+}
+
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {
     format!("n:{}", r.key())
 }

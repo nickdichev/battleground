@@ -81,6 +81,12 @@ impl CameraFlight {
         (Camera::lerp(self.from, self.to, eased), t >= 1.0)
     }
 
+    /// Where it starts (what a switch restored, before the flight to the focus).
+    #[cfg(test)]
+    pub fn from(&self) -> Camera {
+        self.from
+    }
+
     /// Where it ends (the headless tests land flights at once).
     #[cfg(test)]
     pub fn to(&self) -> Camera {

@@ -103,12 +103,14 @@ fn now_secs() -> f64 {
 }
 
 /// How a source's token was set up, to explain an HTTP 401 or 403: the
-/// `token-env` variable's name (never its value) and whether a token was
-/// sent.
+/// `token-env` variable's name (never its value) or the `token-file` path
+/// (never what is in it), and whether a token was sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenHint {
     /// The `token-env` variable configured for the source.
     pub env: Option<String>,
+    /// The `token-file` configured for the source (`~` expanded).
+    pub file: Option<String>,
     /// A token was read from it and sent.
     pub sent: bool,
 }
@@ -121,11 +123,14 @@ impl TokenHint {
         if !(reason.starts_with("refused: HTTP 401") || reason.starts_with("refused: HTTP 403")) {
             return reason.to_string();
         }
-        let env = self.env.as_deref().map(|v| v.chars().filter(|c| !c.is_control()).collect::<String>());
-        let hint = match (&env, self.sent) {
-            (Some(v), true) => format!("the token was rejected: check ${v}"),
-            (Some(v), false) => format!("the source wants a token but ${v} is not set or is empty"),
-            (None, _) => "the source wants a token and none is configured (add token-env= to the source)".to_string(),
+        let printable = |v: &str| v.chars().filter(|c| !c.is_control()).collect::<String>();
+        let env = self.env.as_deref().map(printable);
+        let file = self.file.as_deref().map(printable);
+        let hint = match (&env, &file, self.sent) {
+            (_, Some(f), _) => format!("the token was rejected: check the token in {f}"),
+            (Some(v), None, true) => format!("the token was rejected: check ${v}"),
+            (Some(v), None, false) => format!("the source wants a token but ${v} is not set or is empty"),
+            (None, None, _) => "the source wants a token and none is configured (add token-env= or token-file= to the source)".to_string(),
         };
         format!("{reason}; {hint}")
     }

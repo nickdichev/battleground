@@ -231,20 +231,3 @@ mod tests {
         assert_eq!(fit_grid(3, size(3000., 600.), 30., 1.5).0, 3);
     }
 }
-
-#[cfg(feature = "screenshot")]
-impl CanvasView {
-    /// Each terminal's grid, size and spot, for scene logs.
-    pub(super) fn sizes_report(&self) -> String {
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                let s = self.session_of(i)?;
-                let (c, r) = self.terminals[s].grid_size();
-                Some(format!("[{c}x{r} {:.0}x{:.0} at ({:.0},{:.0})]", n.size.width, n.size.height, n.pos.x, n.pos.y))
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-}

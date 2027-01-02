@@ -14,7 +14,11 @@ Workers
   (the file is read on this machine only, at most 1 MiB). If it can't be,
   stderr says "bgr: warning: <id>: ... without Battleground's hooks": the
   worker then reports no status and gets no mail through hooks.
+  A claude launched by bgr has prompt suggestions off (`promptSuggestionEnabled: false`
+  in the same --settings), so ghost text never reads as typed input; a --settings that sets it wins.
   bgr list -H                     who is working, waiting, blocked, done
+  bgr list --every-machine [-H]   this machine and every hc machine in one list; each entry has
+                                  "machine" (null for this one); one that can't be listed is {"machine","error"}, exit 0
   bgr wait t7                     until t7 is blocked or done, or a turn of it that runs
                                   while you wait ends (then it may show idle or waiting)
   bgr wait t7 --until idle,done   only these states: working, waiting, blocked, done, idle, unknown
@@ -91,7 +95,9 @@ Declared agents and other sources
   Nodes a source owns are <source>:<kind>/<id>; the same verbs work on them.
   bgr source list                            which sources, connected or why not, and how many
                                              records did not parse (--json: parse_failures, last_parse_error)
-                                             (a refused token, HTTP 401 or 403, says so and names its token-env variable)
+                                             (a refused token, HTTP 401 or 403, says so and names its token-env variable
+                                             or token-file; a token-file that is missing, empty or readable by group or
+                                             others is refused before connecting: "token file PATH: ...")
   bgr read portal:agent/o11y-triage          its settings and last runs (--json: the record)
   bgr read portal:run/<id>                   a run's fields and timeline
   bgr open portal:run/<id>                   show it to the user: the app opens its run node

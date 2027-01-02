@@ -2,5 +2,9 @@
 
 mod documents;
 mod keys;
+mod layout;
 mod nav;
+mod nodes;
+mod panes;
+mod sidebar;
 mod sources;

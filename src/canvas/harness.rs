@@ -21,17 +21,24 @@
 //! - **Sources** are `battleground_source::StaticSource`s, started as a
 //!   configured source is.
 //!
-//! What it doesn't do yet: document writes. With no `State`, a write the
+//! What it doesn't do: send document writes. With no `State`, a write the
 //! user makes (a move, a resize, a project) is refused with "still
-//! reading"; [`Harness::unsaved`] tells what `save_layout` would write.
+//! reading". [`Harness::unsaved`] and [`Harness::move_target`] tell what
+//! `save_layout` would write (through the same `layout_write`), and
+//! [`Harness::new_workspaces`] the workspaces it would make (`unsent`, a
+//! list only the tests keep, [`Harness::take_unsent`]); card writes are kept
+//! there too, and [`Harness::confirm_cards`] applies them to the scene's cards
+//! document as the core would. Other writes are not recorded yet.
 
 use std::sync::Arc;
 
 use battleground_hcclient::{Addr, Machine, TerminalInfo};
 use battleground_source::{Source, StaticSource};
+use battleground_state::canvas::CardView;
 use battleground_state::canvas::{Layout, NodeView, NodeWhat, RegionView};
-use battleground_state::{Access, Canvas, NodeRef, RegionKey, doc::Rect};
-use gpui::{Context, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use battleground_state::ops::{Cur, Edit, card_set};
+use battleground_state::{Access, Canvas, CardChange, CardRef, LayoutChange, NodeRef, RegionKey, doc::Rect};
+use gpui::{Context, Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 
 use super::{CanvasView, HEADER_H, NodeKind};
 use crate::terminal::TerminalSession;
@@ -49,6 +56,8 @@ pub struct Scene {
     terminals: Vec<Term>,
     sources: Vec<Arc<StaticSource>>,
     show: Option<String>,
+    view: Option<serde_json::Value>,
+    cards: Vec<Card>,
 }
 
 /// A project (no rect) or a workspace (a rect, and the project it is in).
@@ -88,9 +97,23 @@ impl Scene {
         self
     }
 
+    /// A card (a note, a todo or a blocked card): free on the canvas, or
+    /// pinned to a terminal. Its number is its place in the scene, from 1.
+    pub fn card(mut self, c: Card) -> Self {
+        self.cards.push(c);
+        self
+    }
+
     /// Open on this project's canvas (else the Inbox).
     pub fn show(mut self, project: &str) -> Self {
         self.show = Some(project.into());
+        self
+    }
+
+    /// What `bg-view` holds at the start (the folds, the order, the project,
+    /// the split: as an earlier start wrote them, `Harness::written_view`).
+    pub fn view(mut self, view: serde_json::Value) -> Self {
+        self.view = Some(view);
         self
     }
 
@@ -122,13 +145,34 @@ impl Scene {
                 what: NodeWhat::Terminal(t.addr()),
             });
         }
-        Canvas { regions, unplaced: Vec::new(), pinned: Vec::new() }
+        let mut pinned = Vec::new();
+        for (n, c) in self.cards.iter().enumerate().filter(|(_, c)| c.pin.is_none()) {
+            let Some(r) = regions.iter_mut().find(|r| r.key == home) else { panic!("no home") };
+            r.nodes.push(c.node(n as u64 + 1, home.clone()));
+        }
+        for cv in card_views(&self.cards_doc()).into_iter().filter(|c| c.pinned_to.is_some()) {
+            pinned.push(cv);
+        }
+        Canvas { regions, unplaced: Vec::new(), pinned }
+    }
+
+    /// The `bg-cards` document: card `k` of the scene is number `k + 1`.
+    fn cards_doc(&self) -> serde_json::Value {
+        let cards: serde_json::Map<String, serde_json::Value> = self.cards.iter().enumerate().map(|(k, c)| ((k + 1).to_string(), c.json(&self.terminals))).collect();
+        serde_json::json!({ "bg": "cards", "v": 1, "next": self.cards.len() + 1, "cards": cards })
     }
 
     /// The terminals' records, as herdr-core would list them.
     fn records(&self) -> Vec<TerminalInfo> {
         self.terminals.iter().enumerate().map(|(k, t)| t.record(k, &self.terminals)).collect()
     }
+}
+
+/// The cards a `bg-cards` document holds, as `State::cards` reads them.
+fn card_views(doc: &serde_json::Value) -> Vec<CardView> {
+    let mut cards = battleground_state::doc::cards(doc);
+    cards.sort_by_key(|c| c.n);
+    cards.into_iter().map(|data| CardView { card: CardRef { machine: Machine::Local, n: data.n }, pinned_to: data.pin.as_ref().map(|p| Addr::local(p.t.clone())), data }).collect()
 }
 
 fn region(key: RegionKey, name: &str, rect: Rect, home: bool, meta: std::collections::BTreeMap<String, String>) -> RegionView {
@@ -144,13 +188,21 @@ pub struct Term {
     region: Option<String>,
     role: Option<String>,
     parent: Option<String>,
+    fg: Option<Fg>,
     min: bool,
+}
+
+/// What a terminal's foreground is.
+#[derive(Clone, Debug)]
+enum Fg {
+    Prompt,
+    Running(String),
 }
 
 /// A terminal named `name`: placed automatically in the Inbox, at the
 /// default grid, until told otherwise.
 pub fn term(name: &str) -> Term {
-    Term { name: name.into(), pos: None, grid: None, region: None, role: None, parent: None, min: false }
+    Term { name: name.into(), pos: None, grid: None, region: None, role: None, parent: None, fg: None, min: false }
 }
 
 impl Term {
@@ -188,6 +240,20 @@ impl Term {
         self
     }
 
+    /// Its foreground program is its shell, at the prompt (closing it asks
+    /// nothing). Without this or [`Self::running`] the record has no
+    /// foreground, and closing it asks.
+    pub fn at_prompt(mut self) -> Self {
+        self.fg = Some(Fg::Prompt);
+        self
+    }
+
+    /// A program (not its shell) running in the foreground.
+    pub fn running(mut self, program: &str) -> Self {
+        self.fg = Some(Fg::Running(program.into()));
+        self
+    }
+
     /// Its herdr-core id: from its name, so a test's failure names it.
     fn id(&self) -> String {
         format!("t-{}", self.name)
@@ -204,20 +270,26 @@ impl Term {
         }
         let parent = self.parent.as_ref().map(|p| all.iter().find(|t| &t.name == p).unwrap_or_else(|| panic!("no terminal {p:?} in the scene")).id());
         let (cols, rows) = self.grid.unwrap_or(super::hosts::DEFAULT_GRID);
+        let argv = vec!["/bin/zsh".to_string()];
+        let pid = self.fg.as_ref().map(|_| 1000 + k as u64);
+        let foreground = self.fg.as_ref().map(|f| match f {
+            Fg::Prompt => battleground_hcclient::Foreground { pid: 1000 + k as u64, name: "zsh".into(), argv: argv.clone(), cwd: "/".into() },
+            Fg::Running(p) => battleground_hcclient::Foreground { pid: 2000 + k as u64, name: p.clone(), argv: vec![p.clone()], cwd: "/".into() },
+        });
         TerminalInfo {
             addr: self.addr(),
             name: None,
             labels,
-            argv: vec!["/bin/zsh".into()],
+            argv,
             cwd: "/".into(),
             state: "live".into(),
             cols,
             rows,
-            pid: None,
+            pid,
             title: String::new(),
             status: None,
             status_ms: None,
-            foreground: None,
+            foreground,
             exit_code: None,
             signal: None,
             reason: None,
@@ -230,6 +302,68 @@ impl Term {
             reported: false,
             raw: serde_json::Value::Null,
         }
+    }
+}
+
+/// A card in a [`Scene`]: a note (yellow), a todo (blue) or a blocked card
+/// (red), free or pinned to a terminal.
+#[derive(Clone, Debug)]
+pub struct Card {
+    text: String,
+    color: String,
+    pos: Option<(f64, f64)>,
+    pin: Option<(String, f64, f64)>,
+}
+
+/// A note card with this text.
+pub fn card(text: &str) -> Card {
+    Card { text: text.into(), color: "yellow".into(), pos: None, pin: None }
+}
+
+/// A todo card: `[ ] item` and `[x] item` lines.
+pub fn todo(text: &str) -> Card {
+    Card { color: "blue".into(), ..card(text) }
+}
+
+/// A blocked card, pinned to a terminal with `pinned_to`.
+pub fn blocked(text: &str) -> Card {
+    Card { color: "red".into(), ..card(text) }
+}
+
+impl Card {
+    /// Its place on the canvas, in world units.
+    pub fn at(mut self, x: f64, y: f64) -> Self {
+        self.pos = Some((x, y));
+        self
+    }
+
+    /// Pinned to the named terminal, at this offset from its corner.
+    pub fn pinned_to(mut self, terminal: &str, dx: f64, dy: f64) -> Self {
+        self.pin = Some((terminal.into(), dx, dy));
+        self
+    }
+
+    /// Card number `n` as a node of the canvas, free in `region`.
+    fn node(&self, n: u64, region: RegionKey) -> NodeView {
+        NodeView {
+            r: NodeRef::card(CORE, n),
+            region: Some(region),
+            pos: self.pos,
+            layout: Layout::default(),
+            label: None,
+            placed: 1,
+            what: NodeWhat::Card(CardRef { machine: Machine::Local, n }),
+        }
+    }
+
+    /// Its entry in the `bg-cards` document.
+    fn json(&self, terminals: &[Term]) -> serde_json::Value {
+        let mut c = serde_json::json!({ "text": self.text, "color": self.color });
+        if let Some((t, dx, dy)) = &self.pin {
+            let t = terminals.iter().find(|x| &x.name == t).unwrap_or_else(|| panic!("no terminal {t:?} in the scene")).id();
+            c["pin"] = serde_json::json!({ "t": t, "dx": dx, "dy": dy });
+        }
+        c
     }
 }
 
@@ -249,6 +383,7 @@ impl CanvasView {
         for t in scene.records() {
             v.records.insert(t.addr.clone(), t);
         }
+        v.card_data.insert(Machine::Local, card_views(&scene.cards_doc()));
         v.fixed_canvas = Some(scene.canvas());
         v.sync_from_state(cx);
         v.attach_offline();
@@ -261,6 +396,10 @@ impl CanvasView {
         if let Some(p) = &scene.show {
             let k = v.projects.iter().position(|(_, n)| n == p).unwrap_or_else(|| panic!("no project {p:?} in the scene"));
             v.switch_to_row(k + 1, cx);
+        }
+        if let Some(view) = &scene.view {
+            v.apply_view(view);
+            v.sync_from_state(cx);
         }
         v
     }
@@ -289,6 +428,9 @@ impl CanvasView {
 pub struct Harness<'a> {
     pub view: Entity<CanvasView>,
     pub cx: &'a mut VisualTestContext,
+    /// The `bg-cards` document, as the scene made it and the writes
+    /// [`Self::confirm_cards`] applied since.
+    cards: serde_json::Value,
 }
 
 impl<'a> Harness<'a> {
@@ -302,7 +444,7 @@ impl<'a> Harness<'a> {
         });
         let view = window.root(cx).expect("the window's view");
         let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
-        let mut h = Harness { view, cx };
+        let mut h = Harness { view, cx, cards: scene.cards_doc() };
         h.draw();
         h
     }
@@ -341,6 +483,30 @@ impl<'a> Harness<'a> {
     /// on the canvas part of the window (not under the sidebar or the
     /// status bar): [`Self::fit_all`] first if it may not be.
     pub fn click_world(&mut self, x: f32, y: f32, modifiers: Modifiers) {
+        let p = self.on_screen(x, y);
+        self.cx.simulate_click(p, modifiers);
+        self.draw();
+    }
+
+    /// A left-button drag through world points of the canvas on screen:
+    /// down at the first, a move to each of the others, up at the last, as
+    /// the platform sends them. Each must be on the canvas part of the
+    /// window, as for [`Self::click_world`]. From the empty canvas it is
+    /// the wand (with `Modifiers::alt()`, a lasso); from a header, a move.
+    pub fn drag_world(&mut self, path: &[(f32, f32)], modifiers: Modifiers) {
+        let points: Vec<_> = path.iter().map(|&(x, y)| self.on_screen(x, y)).collect();
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return };
+        self.cx.simulate_mouse_down(first, MouseButton::Left, modifiers);
+        for &p in &points[1..] {
+            self.cx.simulate_mouse_move(p, MouseButton::Left, modifiers);
+        }
+        self.cx.simulate_mouse_up(last, MouseButton::Left, modifiers);
+        self.draw();
+    }
+
+    /// Where a world point of the canvas on screen is in the window. It
+    /// must be on the canvas part (not under the sidebar or the status bar).
+    fn on_screen(&mut self, x: f32, y: f32) -> gpui::Point<gpui::Pixels> {
         let (p, free) = self.read(|v| {
             let s = v.camera.world_to_screen(point(x, y));
             let (w, h) = v.last_viewport;
@@ -348,8 +514,7 @@ impl<'a> Harness<'a> {
             (point(px(s.x + v.pane_origin.x), px(s.y + v.pane_origin.y)), free)
         });
         assert!(free, "the world point ({x}, {y}) is not on the canvas on screen (at {p:?}): fit_all() first?");
-        self.cx.simulate_click(p, modifiers);
-        self.draw();
+        p
     }
 
     /// A left click in the middle of the named terminal's body.
@@ -403,9 +568,21 @@ impl<'a> Harness<'a> {
         });
     }
 
+    /// Finish the camera's flight and every glide now (an arrangement, a
+    /// fit: each node is saved as it lands), as if their time were up.
+    pub fn settle(&mut self) {
+        self.land();
+        self.update(|v, _| v.finish_glides());
+    }
+
     /// The node index of the terminal named `name`.
     fn index(v: &CanvasView, name: &str) -> usize {
-        v.nodes.iter().position(|n| v.term_name(n).as_deref() == Some(name)).unwrap_or_else(|| panic!("no terminal named {name:?} on the canvas"))
+        let card = |n: &super::Node| matches!(&n.kind, NodeKind::Card { body, .. } if body.starts_with(name));
+        v.nodes
+            .iter()
+            .position(|n| v.term_name(n).as_deref() == Some(name))
+            .or_else(|| v.nodes.iter().position(card))
+            .unwrap_or_else(|| panic!("no terminal or card named {name:?} on the canvas"))
     }
 
     /// The node id of the terminal named `name`.
@@ -493,31 +670,142 @@ impl<'a> Harness<'a> {
         })
     }
 
-    /// What `save_layout` would write for the named terminal: each field
-    /// where the canvas differs from the documents.
+    /// What `save_layout` would write for the named terminal (the same
+    /// `layout_write` it asks): each field where the canvas differs from
+    /// the documents, in the order it writes them. `pos` is a move (see
+    /// [`Self::move_target`]); then `min`, `min-workers`, `lock-workers`,
+    /// `font`, `grid` for a terminal; `size`, `pin` (a pinned card's
+    /// offset) and the others for a card.
     pub fn unsaved(&mut self, name: &str) -> Vec<&'static str> {
         self.read(|v| {
             let i = Self::index(v, name);
-            let n = &v.nodes[i];
+            let Some(key) = v.nodes[i].key.clone() else { return Vec::new() };
+            let w = v.layout_write(i, &key);
             let mut out = Vec::new();
-            let moved = if n.auto { n.pos != n.auto_at } else { n.saved.pos != Some(n.pos) };
-            if moved {
+            if w.moved {
                 out.push("pos");
             }
-            if let NodeKind::Terminal { session } = n.kind
-                && v.maximized.as_ref().is_none_or(|m| m.node != n.id)
-                && v.terminals.get(session).is_some_and(|t| n.saved.grid != Some(t.grid_size()))
-            {
-                out.push("grid");
-            }
-            if n.minimized != n.saved.minimized {
-                out.push("min");
-            }
-            if n.font != n.saved.font {
-                out.push("font");
-            }
+            out.extend(w.layout.iter().map(|c| match c {
+                LayoutChange::Min(_) => "min",
+                LayoutChange::MinWorkers(_) => "min-workers",
+                LayoutChange::LockWorkers(_) => "lock-workers",
+                LayoutChange::Font(_) => "font",
+                LayoutChange::Size { .. } => "grid",
+                _ => "other",
+            }));
+            out.extend(w.card.iter().flat_map(|(_, ch)| ch.iter()).map(|c| match c {
+                CardChange::Min(_) => "min",
+                CardChange::Size { .. } => "size",
+                CardChange::Font(_) => "font",
+                CardChange::PinOffset { .. } => "pin",
+                _ => "other",
+            }));
             out
         })
+    }
+
+    /// Where `save_layout` would move the named terminal, if it moved: the
+    /// workspace under its middle (its name), else `home` (its machine's
+    /// canvas), read from the documents as the real write reads them.
+    pub fn move_target(&mut self, name: &str) -> Option<String> {
+        self.read(|v| {
+            let i = Self::index(v, name);
+            let key = v.nodes[i].key.clone()?;
+            if !v.layout_write(i, &key).moved {
+                return None;
+            }
+            let (target, _, label) = v.drop_target_of(i, v.fixed_canvas.as_ref()?);
+            Some(if target.is_home() { "home".into() } else { label.unwrap_or_else(|| target.id.clone()) })
+        })
+    }
+
+    /// The workspaces the view would have made (and could not: no
+    /// `State`), in order: each one's name and the terminals it would be
+    /// made around, by name.
+    pub fn new_workspaces(&mut self) -> Vec<(String, Vec<String>)> {
+        self.read(|v| {
+            v.unsent
+                .iter()
+                .filter_map(|u| match u {
+                    super::writes::Unsent::Workspace { name, members, .. } => {
+                        let names = members
+                            .iter()
+                            .filter_map(|r| v.node_by_key(&super::Key::Node(r.clone())))
+                            .filter_map(|id| v.node_index(id))
+                            .filter_map(|i| v.term_name(&v.nodes[i]))
+                            .collect();
+                        Some((name.clone(), names))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// A card the core made (a `NewCard` write, as the documents would take
+    /// it): the next number, free in its region or pinned, on the canvas.
+    pub fn made_card(&mut self, c: Card) -> CardRef {
+        let terminals = self.read(|v| v.records.values().filter_map(|t| t.labels.get("bg.name").map(|n| Term { name: n.clone(), ..term(n) })).collect::<Vec<_>>());
+        let n = self.cards["next"].as_u64().unwrap_or(1);
+        self.cards["next"] = (n + 1).into();
+        self.cards["cards"][n.to_string()] = c.json(&terminals);
+        let views = card_views(&self.cards);
+        let key = RegionKey::home(Machine::Local);
+        self.update(|v, cx| {
+            if let Some(canvas) = v.fixed_canvas.as_mut() {
+                match views.iter().find(|x| x.card.n == n).filter(|x| x.pinned_to.is_some()) {
+                    Some(pinned) => canvas.pinned.push(pinned.clone()),
+                    None => {
+                        if let Some(r) = canvas.regions.iter_mut().find(|r| r.key == key) {
+                            r.nodes.push(c.node(n, key.clone()));
+                        }
+                    }
+                }
+            }
+            v.card_data.insert(Machine::Local, views);
+            v.sync_from_state(cx);
+        });
+        CardRef { machine: Machine::Local, n }
+    }
+
+    /// The card writes the view made (`change_cards`), as the documents
+    /// would take them: applied by the same `card_set` the core runs to the
+    /// cards document, which the view then reads again. Returns what it
+    /// applied, in order (a `None` change deletes the card). Other unsent
+    /// writes stay.
+    pub fn confirm_cards(&mut self) -> Vec<(CardRef, Option<CardChange>)> {
+        let writes: Vec<(CardRef, Option<CardChange>)> = self.update(|v, _| {
+            let (cards, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut v.unsent).into_iter().partition(|u| matches!(u, super::writes::Unsent::Cards(_)));
+            v.unsent = rest;
+            cards.into_iter().flat_map(|u| if let super::writes::Unsent::Cards(c) = u { c } else { Vec::new() }).collect()
+        });
+        for (c, ch) in &writes {
+            match ch {
+                Some(ch) => match card_set(Cur::new(1, &self.cards), c.n, ch, 1) {
+                    Ok(Edit::Write(doc, ())) => self.cards = doc,
+                    Ok(_) => {}
+                    Err(e) => panic!("the core would refuse card {}: {e:?}", c.n),
+                },
+                None => {
+                    if let Some(m) = self.cards["cards"].as_object_mut() {
+                        m.remove(&c.n.to_string());
+                    }
+                }
+            }
+        }
+        let views = card_views(&self.cards);
+        self.update(|v, cx| {
+            if let Some(canvas) = v.fixed_canvas.as_mut() {
+                let shown = |n: u64| views.iter().any(|x| x.card.n == n && !x.data.archived);
+                for r in &mut canvas.regions {
+                    r.nodes.retain(|n| !matches!(&n.what, NodeWhat::Card(c) if !shown(c.n)));
+                }
+                canvas.pinned = views.iter().filter(|x| x.pinned_to.is_some() && !x.data.archived).cloned().collect();
+            }
+            v.card_data.insert(Machine::Local, views);
+            v.sync_from_state(cx);
+        });
+        writes
     }
 
     /// Whether the canvas view has the window's keyboard focus.
@@ -525,4 +813,118 @@ impl<'a> Harness<'a> {
         let view = self.view.clone();
         self.cx.update(|window, cx| view.read(cx).focus_handle(cx).is_focused(window))
     }
+
+    /// Every write the view made and could not send, in order (see `writes::Unsent`).
+    pub fn unsent(&mut self) -> Vec<super::writes::Unsent> {
+        self.read(|v| v.unsent.clone())
+    }
+
+    /// The same but the `bg-view` fields (they are kept for [`Self::written_view`]),
+    /// and forgotten: what is sent after this call is what the next step wrote.
+    pub fn take_unsent(&mut self) -> Vec<super::writes::Unsent> {
+        self.update(|v, _| {
+            let (views, rest) = std::mem::take(&mut v.unsent).into_iter().partition(|u| matches!(u, super::writes::Unsent::View { .. }));
+            v.unsent = views;
+            rest
+        })
+    }
+
+    /// The `bg-view` fields written so far (the last write of each), as a
+    /// document a next start reads: `Scene::view`.
+    pub fn written_view(&mut self) -> serde_json::Value {
+        self.read(|v| {
+            let mut doc = serde_json::Map::new();
+            for u in &v.unsent {
+                if let super::writes::Unsent::View { key, value } = u {
+                    doc.insert((*key).to_string(), value.clone());
+                }
+            }
+            serde_json::Value::Object(doc)
+        })
+    }
+
+    /// The documents after a project is made (as the core's answer to
+    /// `create_project`, or another computer's write): it is in the list,
+    /// on no canvas yet.
+    pub fn add_project(&mut self, name: &str) {
+        self.documents(|c| c.regions.push(region(RegionKey::new(Machine::Local, format!("r-{name}")), name, Rect::HOME, false, battleground_state::canvas::project_meta())));
+    }
+
+    /// A left click at a point of the window (pixels), where the sidebar
+    /// and the panes are, not a world point.
+    pub fn click_window(&mut self, x: f32, y: f32) {
+        self.cx.simulate_click(point(px(x), px(y)), Modifiers::default());
+        self.draw();
+    }
+
+    /// A left-button drag between two window points, as the platform sends
+    /// it: down, eight moves, up.
+    pub fn drag_window(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let at = |t: f32| point(px(from.0 + (to.0 - from.0) * t), px(from.1 + (to.1 - from.1) * t));
+        self.cx.simulate_mouse_down(at(0.), MouseButton::Left, Modifiers::default());
+        for i in 1..=8 {
+            self.cx.simulate_mouse_move(at(i as f32 / 8.), MouseButton::Left, Modifiers::default());
+        }
+        self.cx.simulate_mouse_up(at(1.), MouseButton::Left, Modifiers::default());
+        self.draw();
+    }
+
+    /// The documents after a workspace is made (the core's answer to a
+    /// write in `unsent`): a box at `rect` (x, y, w, h), in `project`
+    /// (`None`: the Inbox).
+    pub fn add_workspace(&mut self, name: &str, (x, y, w, h): (f64, f64, f64, f64), project: Option<&str>) {
+        self.documents(|c| {
+            let meta = project.iter().map(|p| (battleground_state::canvas::META_PROJECT.to_string(), format!("r-{p}"))).collect();
+            c.regions.push(region(region_key(name), name, Rect { x, y, w, h }, false, meta));
+        });
+    }
+
+    /// The documents after a project or workspace is renamed.
+    pub fn rename_region(&mut self, name: &str, to: &str) {
+        self.documents(|c| {
+            if let Some(r) = c.regions.iter_mut().find(|r| r.key == region_key(name)) {
+                r.name = to.into();
+            }
+        });
+    }
+
+    /// The documents after a project or workspace is deleted: what was in
+    /// it is on the Inbox's canvas.
+    pub fn remove_region(&mut self, name: &str) {
+        self.documents(|c| {
+            let Some(at) = c.regions.iter().position(|r| r.key == region_key(name)) else { return };
+            let gone = c.regions.remove(at);
+            if let Some(home) = c.regions.iter_mut().find(|r| r.home) {
+                home.nodes.extend(gone.nodes.into_iter().map(|n| NodeView { region: Some(home.key.clone()), ..n }));
+            }
+        });
+    }
+
+    /// The documents after a terminal is moved into a project or workspace
+    /// (by name; `None`: out to the Inbox), where it is.
+    pub fn move_terminal(&mut self, terminal: &str, into: Option<&str>) {
+        let r = NodeRef::terminal(CORE, format!("t-{terminal}"));
+        self.documents(|c| {
+            let mut moved = None;
+            for g in c.regions.iter_mut() {
+                if let Some(at) = g.nodes.iter().position(|n| n.r == r) {
+                    moved = Some(g.nodes.remove(at));
+                }
+            }
+            let to = into.map(region_key).unwrap_or_else(|| RegionKey::home(Machine::Local));
+            if let (Some(n), Some(g)) = (moved, c.regions.iter_mut().find(|g| g.key == to)) {
+                g.nodes.push(NodeView { region: Some(to), ..n });
+            }
+        });
+    }
+}
+
+/// The node reference of the terminal a [`Scene`] makes with this name (what a write names it by).
+pub fn node_ref(terminal: &str) -> NodeRef {
+    NodeRef::terminal(CORE, format!("t-{terminal}"))
+}
+
+/// The key of the project or workspace a [`Scene`] makes with this name.
+pub fn region_key(name: &str) -> RegionKey {
+    RegionKey::new(Machine::Local, format!("r-{name}"))
 }

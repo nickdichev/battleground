@@ -919,6 +919,12 @@ and kinds; a time machine would need its own history (hc keeps one version).
 On isolated cores (own state, config, session and socket; two joined with
 `machine.add --via`), 2026-12-23:
 
+**Asserted, one test per row, by `crates/hcclient/tests/hc_facts.rs`** (it prints the
+hc version and fails naming the row and the version; a row and a test without the other fail
+`the_table_and_the_tests_agree`; `the_hc_version_is_the_one_the_table_names` fails when
+`hc --version` is not the version of this heading, so an upgrade where every fact still
+holds asks for the heading to be changed). Re-checked against 0.1.23 on 2027-01-01: all hold.
+
 | Fact | Result |
 |---|---|
 | Document names | 1–32 of `a-z 0-9 - _ .`, starting with a letter or digit, not id-shaped: `t7`, `BG`, `-x`, `a/b` and 33 characters are refused; `bg.regions`, `1abc` and 32 characters are accepted |
@@ -927,7 +933,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | `null` | bumps the version (1 → 2) and reads back `null` at it; `doc.set` at 0 or at the old version is a `conflict`; at the current version it writes |
 | Events | one `doc` event per write, in order, with `name`, `version`, and `machine` for other machines. Own writes are heard on the same client; nothing is replayed after a line drop |
 | Core ids | `hello.core.id` is 32 hex characters, equals `machine.list[].id` on other cores, and survives `server stop`/`start` |
-| Addresses | never reused: not after `rm`, `server stop`/`start`, or a failed spawn |
+| Addresses | never reused: not after `rm`, `server stop`/`start`, or a failed spawn (hc refuses that with `spawn_failed` and gives no address, so the next one is new) |
 | `Terminal.pid` | a kept terminal recovered after a restart has a new pid; a finished one keeps its old pid |
 | Labels | any key; a 1 MiB value and 300 labels in one call accepted; merged per key, `key=` removes one; same-key races: last writer wins; a `labels` event carries the whole set |
 | `parent` | from `HC_TERMINAL_ID` or `--parent`; `null` with `--no-parent`; a label `parent=…` doesn't change it. Killing the parent kills its children (`reason: killed`) except `--outlive-parent` ones, whose `parent` still names the finished, or removed (`not_found`), terminal |
@@ -939,7 +945,7 @@ On isolated cores (own state, config, session and socket; two joined with
 | Listing documents | no method for it, so the index is needed |
 | `machine.rm` | the local core sends `removed` for each of that machine's terminals (hence the `terminal.get` check before cleaning up) |
 | `terminal.list` and a machine that doesn't answer | lists a machine that doesn't answer within ~3 s as connected, without its terminals (a `--via` line stopped with SIGSTOP: `0 terminals, b: connected` after 3.0 s). Hence nothing is cleaned up for missing from a listing |
-| OSC 7577 recovery | hc first runs its own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s, the foreground is `zsh` with `foreground.pid == pid`; the pid doesn't change across the `exec`. A recovered plain shell shows the terminal's own argv |
+| OSC 7577 recovery | A terminal with a resume record (its program sent an OSC 7577 frame) is recovered by hc's own launcher as the root: `/bin/zsh -lic 'exec "$1" __resume …'`. Until that `exec`s the terminal has no `foreground` (or `zsh` with `foreground.pid == pid`); the pid doesn't change across the `exec`, and `foreground.pid == pid` whenever there is a foreground. A recovered plain shell has no launcher: its root is the terminal's own argv. herdr-core gives a terminal an `OSC7577_TOKEN` (so a frame can be signed) on a core that made its own identity, started by `connect` with no `XDG_RUNTIME_DIR` (as the app and `bgr` start it), and gives none on a core started from a hand-seeded `core.json` (`id` and `name` only, as the tests' `Core::new` writes). `XDG_RUNTIME_DIR` makes no difference (also with `hc run`, seen by hand) |
 
 ## Notes for the builder
 

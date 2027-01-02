@@ -106,7 +106,7 @@ impl CanvasView {
     }
 
     /// The node's menu, open on the projects (palette, scenes).
-    #[cfg_attr(not(feature = "screenshot"), allow(dead_code, reason = "only the screenshot scenes call it"))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the tests call it"))]
     pub(super) fn open_project_menu(&mut self, node_id: usize) {
         let mut m = NodeMenu::new(node_id, View::Project);
         m.cursor = self.menu_rows(&m).iter().position(|r| r.right == "✓").unwrap_or(0);
@@ -311,11 +311,13 @@ impl CanvasView {
             self.status = "Only terminals have names".into();
             return;
         };
+        let name: String = name.trim().chars().take(64).collect();
         let Some(c) = self.hc.clone() else {
+            #[cfg(test)]
+            self.unsent.push(super::writes::Unsent::RenameTerminal { addr: a, name });
             self.status = "Not connected to herdr-core yet".into();
             return;
         };
-        let name: String = name.trim().chars().take(64).collect();
         let labels = std::collections::BTreeMap::from([("bg.name".to_string(), name.clone())]);
         let a2 = a.clone();
         let lanes = [super::writes::terminal_lane(&a)];
@@ -339,6 +341,10 @@ impl CanvasView {
     /// into it: the target's entry first, then the source's is dropped.
     pub(super) fn move_node_to_region(&mut self, node_id: usize, target: RegionKey, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if let Some(Key::Node(r)) = self.node_index(node_id).and_then(|i| self.nodes[i].key.clone()) {
+                self.unsent.push(super::writes::Unsent::MoveToWorkspace { node: r, target });
+            }
             self.status = super::sync::STILL_READING.into();
             return;
         };
@@ -412,6 +418,23 @@ impl CanvasView {
                 }
             }
         }
+    }
+
+    /// The name being typed, while the open menu is asking for one (the headless tests).
+    #[cfg(test)]
+    pub(super) fn rename_text(&self) -> Option<String> {
+        match &self.node_menu.as_ref()?.view {
+            View::Rename(t) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// The open menu's rows, as (label, right-hand text), and the row under
+    /// the cursor (the headless tests).
+    #[cfg(test)]
+    pub(super) fn menu_titles(&self) -> Option<(Vec<(String, String)>, usize)> {
+        let m = self.node_menu.as_ref()?;
+        Some((self.menu_rows(m).into_iter().map(|r| (r.label, r.right)).collect(), m.cursor))
     }
 
     fn menu_rows(&self, m: &NodeMenu) -> Vec<Row> {

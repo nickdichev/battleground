@@ -6,33 +6,33 @@ cursor at 3,14: block, cursor
 row  0 |bold      |
   seg 0..10: "bold" fg bold, [6 blank] fg
 row  1 |faint     |
-  seg 0..10: "faint     " fg
+  seg 0..10: "faint" fg faint, [5 blank] fg
 row  2 |italic    |
-  seg 0..10: "italic    " fg
+  seg 0..10: "italic" fg italic, [4 blank] fg
 row  3 |underline |
-  seg 0..10: "underline " fg
+  seg 0..10: "underline" fg underline, [1 blank] fg
 row  4 |double    |
-  seg 0..10: "double    " fg
+  seg 0..10: "double" fg double-underline, [4 blank] fg
 row  5 |curly     |
-  seg 0..10: "curly     " fg
+  seg 0..10: "curly" fg curly-underline, [5 blank] fg
 row  6 |dotted    |
-  seg 0..10: "dotted    " fg
+  seg 0..10: "dotted" fg dotted-underline, [4 blank] fg
 row  7 |dashed    |
-  seg 0..10: "dashed    " fg
+  seg 0..10: "dashed" fg dashed-underline, [4 blank] fg
 row  8 |red under |
-  seg 0..10: "red under " fg
+  seg 0..10: "red under" fg underline, [1 blank] fg
 row  9 |blink     |
   seg 0..10: "blink     " fg
 row 10 |inverse   |
   seg 0..10: "inverse" bg, [3 blank] fg
   bg 0..7: fg
 row 11 |invisible |
-  seg 0..10: "invisible " fg
+  seg 0..10: "invisible" fg invisible, [1 blank] fg
 row 12 |strike    |
-  seg 0..10: "strike    " fg
+  seg 0..10: "strike" fg strike, [4 blank] fg
 row 13 |overline  |
   seg 0..10: "overline  " fg
 row 14 |all       |
-  seg 0..10: "all" fg bold, [7 blank] fg
+  seg 0..10: "all" fg bold italic faint underline strike, [7 blank] fg
 images: none
 images to free: 0

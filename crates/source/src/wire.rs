@@ -33,6 +33,10 @@ pub enum Endpoint {
     /// `Authorization: Bearer` header instead (deploy-control refuses a
     /// credential in a URL).
     Url { url: String, token: Option<String>, bearer: bool },
+    /// [`Endpoint::Url`] with its token read from `file` at every connect
+    /// ([`read_token_file`](crate::read_token_file)). A file that can't be
+    /// used fails the connect: nothing is sent without the token.
+    UrlTokenFile { url: String, file: std::path::PathBuf, bearer: bool },
     /// A program speaking the frames on stdin/stdout.
     Command { argv: Vec<String> },
 }
@@ -41,7 +45,7 @@ impl Endpoint {
     /// For status lines: `ws://…` or the program name. Never the token.
     pub fn describe(&self) -> String {
         match self {
-            Endpoint::Url { url, .. } => url.clone(),
+            Endpoint::Url { url, .. } | Endpoint::UrlTokenFile { url, .. } => url.clone(),
             Endpoint::Command { argv } => format!("command {}", argv.join(" ")),
         }
     }
@@ -55,6 +59,10 @@ impl Endpoint {
     pub fn open_with(&self, tls: Option<&Tls>) -> Result<Box<dyn Wire>, String> {
         match self {
             Endpoint::Url { url, token, bearer } => Ok(Box::new(Ws::connect(url, token.as_deref(), *bearer, tls)?)),
+            Endpoint::UrlTokenFile { url, file, bearer } => {
+                let token = crate::read_token_file(file)?;
+                Ok(Box::new(Ws::connect(url, Some(&token), *bearer, tls)?))
+            }
             Endpoint::Command { argv } => Ok(Box::new(Stdio_::spawn(argv)?)),
         }
     }

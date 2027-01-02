@@ -502,7 +502,12 @@ impl CanvasView {
 
     /// Why a machine isn't sampled at all (it would say "sampling…" forever).
     pub(super) fn unsampled_reason(&self, m: &Machine) -> Option<String> {
-        if self.hc.is_none() {
+        self.unsampled_reason_when(m, self.hc.is_some())
+    }
+
+    /// [`Self::unsampled_reason`] for a given state of the connection.
+    pub(super) fn unsampled_reason_when(&self, m: &Machine, connected: bool) -> Option<String> {
+        if !connected {
             return Some("not connected to herdr-core".into());
         }
         if self.sampled_machines().contains(m) {

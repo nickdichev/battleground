@@ -78,10 +78,6 @@ impl CanvasView {
     /// Make a workspace on this computer at `origin` (world units), in the
     /// project on screen, and put the nodes `members` in it where they are.
     fn new_workspace(&mut self, label: String, origin: Point<f32>, sz: (f32, f32), members: &[usize], cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else {
-            self.status = "Not connected to herdr-core yet".into();
-            return;
-        };
         // The scheme's workspace colors in turn (saved as hex; shown as the
         // same slot of whichever scheme is on screen, `theme::workspace_color`).
         let colors = &crate::theme::t().workspaces;
@@ -104,6 +100,12 @@ impl CanvasView {
                 _ => None,
             })
             .collect();
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(super::writes::Unsent::Workspace { name: new.name.clone(), rect: new.rect, members: inside.iter().map(|(r, _)| r.clone()).collect() });
+            self.status = "Not connected to herdr-core yet".into();
+            return;
+        };
         self.hold_nodes(members);
         let mut lanes: Vec<String> = inside.iter().map(|(r, _)| super::writes::node_lane(r)).collect();
         if !lanes.is_empty() {
@@ -156,7 +158,13 @@ impl CanvasView {
 
     /// Delete workspace `k` (its members stay where they are).
     pub(super) fn delete_workspace(&mut self, k: usize, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if let Some(r) = self.regions.get(k).filter(|r| r.editable()) {
+                self.unsent.push(super::writes::Unsent::DeleteRegion { key: r.key.clone(), kind: "workspace" });
+            }
+            return;
+        };
         if !self.regions.get(k).is_some_and(|r| r.editable()) {
             self.status = "That workspace is another machine's: it can't be deleted from here".into();
             return;
@@ -323,6 +331,10 @@ impl CanvasView {
     /// (`None`: the Inbox), where it is: its `meta.project` names the new one.
     pub(super) fn move_workspace_to_project(&mut self, key: st::RegionKey, project: Option<st::RegionKey>, cx: &mut Context<Self>) {
         let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            if self.regions.iter().any(|r| r.key == key && r.editable()) && project != self.project {
+                self.unsent.push(super::writes::Unsent::MoveWorkspace { key: key.clone(), project: project.clone() });
+            }
             self.status = super::sync::STILL_READING.into();
             return;
         };

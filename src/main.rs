@@ -24,7 +24,7 @@ fn main() {
     // anything starts rather than open a window that does nothing.
     #[cfg(feature = "screenshot")]
     if std::env::var_os("BG_SHOT_DIR").is_some() && std::env::var_os("BG_SHOT_SCENE").is_none() && std::env::var_os("BG_STRESS").is_none() {
-        eprintln!("BG_SHOT_DIR is set but BG_SHOT_SCENE is not: name a scene (the arms of `scene_step` in src/canvas.rs), or set BG_STRESS=N");
+        eprintln!("BG_SHOT_DIR is set but BG_SHOT_SCENE is not: name a scene (in src/canvas/scenes/), or set BG_STRESS=N");
         std::process::exit(2);
     }
     // A scene (or the stress run) works on the core it reaches: refuse one

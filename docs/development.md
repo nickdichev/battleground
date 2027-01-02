@@ -109,7 +109,8 @@ just shot <scene>                    # shots in target/shots
 just shot <scene> <dir>
 ```
 
-Scenes are the arms of `scene_step` in `src/canvas.rs`. Each run saves
+Scenes are in `src/canvas/scenes/`, one file per family (`scene_step`
+in `src/canvas/scenes.rs` picks the family). Each run saves
 `<dir>/<scene>-<step>-<name>.png` and quits. Scenes create and delete real
 projects, terminals and cards, so `just shot` makes a temp core the way the
 block above does (also unsetting `BG_HC`), checks its socket is under the
@@ -210,7 +211,7 @@ they need neither gpui nor Zig.
   do not all run in a Nix build yet (testing.md says what stops them), and about 48 that need no herdr-core
   (`source/tests/client.rs` and `tls.rs`, `cli/tests/source.rs`,
   `transport/tests/connect.rs`). It leaves out the doctests too. Of the unit
-  tests it skips one transport test that runs `/bin/ps`, and on Linux
+  tests it skips one transport test that runs `ps`, and on Linux
   `wire::tests::the_platform_verifier_builds` in `battleground-source` (the
   sandbox has no CA certificates for it to load).
   [testing.md](testing.md#the-flake-checks) says why. All of these run in

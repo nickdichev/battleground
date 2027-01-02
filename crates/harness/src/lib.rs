@@ -277,6 +277,9 @@ pub(crate) fn parse_json_strings(s: &str) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
+mod proptests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
