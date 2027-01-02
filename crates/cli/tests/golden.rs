@@ -363,7 +363,7 @@ fn number_after(s: &str, key: &str, as_: &str) -> String {
 /// `serde_json/preserve_order`, so a `bgr` built together with the app
 /// (`cargo test --workspace`) prints its keys in the order the code made them,
 /// and one built alone (`-p battleground-cli`, `nix build .#bgr`) prints them
-/// sorted (scan, bug 24). An agent parses JSON, so the goldens keep the sorted
+/// sorted (scan, bug 25). An agent parses JSON, so the goldens keep the sorted
 /// order in both.
 ///
 /// This re-serializes, so it also hides what only the text shows: the

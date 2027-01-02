@@ -756,7 +756,7 @@ and nothing else:
   out, so **the whitespace inside it is not recorded**. Where `bgr` sorts its
   own keys (no `preserve_order`: `cargo test -p battleground-cli`) the test
   asserts the rewrite equals `bgr`'s text; in the workspace build (gpui turns
-  `preserve_order` on, bug 24) a change of indent width or spacing is not
+  `preserve_order` on, bug 25) a change of indent width or spacing is not
   seen. Arrays keep their order.
 
 Terminal ids are not redacted: a fresh core hands out `t1`, `t2`, ....
@@ -779,9 +779,9 @@ Not reached, and why:
   deliberately not tested").
 
 `bgr` prints the bugs it showed as they are: see `docs/scan-2026-12-31.md`,
-bugs 21 to 24. The key order depends on the build (`gpui` turns on
+bugs 22 to 25. The key order depends on the build (`gpui` turns on
 `serde_json/preserve_order`, so `cargo test --workspace` builds a `bgr` that
-prints keys in code order; bug 24), and the goldens pass in both.
+prints keys in code order; bug 25), and the goldens pass in both.
 
 **The proposal, as written before it was built:**
 
