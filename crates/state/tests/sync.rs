@@ -214,3 +214,34 @@ fn corrupt_and_hostile_documents_are_typed_errors() {
         assert!(st[0].read.as_ref().unwrap().problem.as_ref().is_some_and(want), "{what}: status says why");
     }
 }
+
+/// After an unknown outcome the first write may have landed, so a copy that
+/// turns out unreadable on the read-again is "may not have been saved"
+/// (exit 75), not "nothing was sent".
+#[test]
+fn a_bad_copy_after_an_unknown_outcome_may_not_have_been_saved() {
+    let hc = need_hc!();
+    let root = Root::new("syncunsure");
+    let a = Core::new(&root, &hc, "a");
+    let setup = once(&a, Options::default());
+    within(T, setup.sync_update(&L, |d| set(d, "base", 0))).unwrap();
+    let (_, good) = raw(setup.client(), &L, NAME);
+
+    let dropping = once(&a, Options { drop_writes: 1, ..Options::default() });
+    let runs = AtomicUsize::new(0);
+    let r = within(
+        T,
+        dropping.sync_update(&L, |d| {
+            if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                // While the first attempt is out, the document becomes another library's.
+                let mut v = good.clone();
+                v["lib"] = json!("yrs 0.28.2");
+                put_raw(setup.client(), &L, NAME, v);
+            }
+            set(d, "a", 1)
+        }),
+    );
+    assert!(matches!(r, Err(Error::MayNotHaveBeenSaved { .. })), "{r:?}");
+    assert!(!r.unwrap_err().did_not_happen());
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the closure didn't run on the other library's bytes");
+}

@@ -335,6 +335,7 @@ fn sync_state(read: &Result<syncstore::Info, state::Error>) -> &'static str {
     use state::Error as E;
     match read {
         Err(E::DidNotHappen { .. }) => "unreachable",
+        Err(E::Unreadable { .. }) => "unreadable",
         Err(_) => "error",
         Ok(i) => match &i.problem {
             None if i.absent => "absent",

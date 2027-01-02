@@ -66,7 +66,8 @@ pub enum Error {
     /// Version conflicts for longer than the conflict budget.
     Busy,
     /// A request this client refuses: `home`'s name or rect, a body past
-    /// 64 KiB, an id that isn't one.
+    /// 64 KiB, an id that isn't one, a `bg-sync` past 1 MiB. Always
+    /// refused before anything is sent.
     Invalid(String),
     Client(battleground_hcclient::Error),
     /// hc's listing left this connected machine's terminals out (it
@@ -88,6 +89,7 @@ impl Error {
         matches!(
             self,
             Error::DidNotHappen { .. }
+                | Error::Invalid(_)
                 | Error::ReadOnly { .. }
                 | Error::Unreadable { .. }
                 | Error::OtherLib { .. }

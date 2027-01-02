@@ -296,8 +296,15 @@ impl Inner {
                 }
                 Err(e) => return Err(e),
             };
-            Self::check_envelope(kind, name, &cur.value)?;
-            let (new, r) = match f(Cur::new(cur.version, &cur.value))? {
+            // After an unknown outcome the first write may have landed, so
+            // a refusal now (another library, bad bytes, a newer `v`) is
+            // not "nothing was sent". Only `bg-sync` is held to this; the
+            // older documents' case is in docs/scan-2026-12-31.md.
+            let unsure = |e: Error| {
+                if kind == Kind::Sync && unknown_since.is_some() && e.did_not_happen() { Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") } } else { e }
+            };
+            Self::check_envelope(kind, name, &cur.value).map_err(unsure)?;
+            let (new, r) = match f(Cur::new(cur.version, &cur.value)).map_err(unsure)? {
                 Edit::Keep(r) => return Ok(r),
                 Edit::Write(v, r) => (v, r),
             };

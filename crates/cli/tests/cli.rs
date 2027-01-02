@@ -1920,6 +1920,12 @@ fn sync_status_reads_every_copy() {
         assert_eq!(x["core"].as_str().map(str::len), Some(32));
     }
     assert_eq!((c[0]["version"].as_u64(), c[1]["version"].as_u64()), (Some(1), Some(2)));
+    // One core, one peer id: a's view of b (over the join) and b's own view
+    // of itself name the same core, so the same peer id (the edits b's copy
+    // holds were made as it, by either client).
+    let mine = block_on(_b.state().sync_status());
+    assert_eq!(mine[0].core.as_deref(), c[1]["core"].as_str(), "{st:#}");
+    assert_eq!(mine[0].peer.map(battleground_state::syncstore::peer_hex).as_deref(), Some(pb.as_str()));
 
     let h = a.bgr(&["sync", "status", "--human"]);
     let lines: Vec<&str> = h.lines().collect();
