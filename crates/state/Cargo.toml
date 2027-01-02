@@ -15,6 +15,13 @@ futures-lite.workspace = true
 fastrand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The canvas document (docs/plans/sync-engine.md). Its encoding is a wire
+# format shared by every machine: pinned exactly, all four crates together,
+# or a release mismatch breaks the build (docs/design/sync.md, point 4).
+loro = "=1.21.4"
+loro-internal = "=1.21.4"
+loro-common = "=1.21.2"
+loro-kv-store = "=1.21.2"
 
 [dev-dependencies]
 battleground-testkit.workspace = true

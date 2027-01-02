@@ -126,6 +126,7 @@ pub mod resume;
 #[cfg(test)]
 mod proptests;
 mod state;
+pub mod syncmodel;
 mod watch;
 
 pub use attention::{Attention, Shown, TurnEnd, Until, WaitingOn};
