@@ -116,6 +116,7 @@ pub mod canvas;
 pub mod doc;
 mod engine;
 mod error;
+mod import;
 pub mod keys;
 pub mod labels;
 pub mod launch;

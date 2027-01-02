@@ -100,7 +100,7 @@ fn a_project_and_its_workspace_as_todays_canvas() {
     assert_eq!(create_region(&d, "bbbbbbbb", "op3", &workspace("loose", None, (0.0, 0.0, 10.0, 10.0)), "9".repeat(32).as_str(), 5), Ok(Created::Ours));
     let c = view(&d);
     // Home first, then by creation.
-    assert_eq!(c.regions.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(), ["home", "bbbbbbbb", "pppppppp", "aaaaaaaa"]);
+    assert_eq!(c.regions.iter().map(|r| r.key.id.as_str()).collect::<Vec<_>>(), ["home", "pppppppp", "aaaaaaaa"]);
     let alpha = c.region(&key("pppppppp")).expect("the project");
     assert!(alpha.is_project());
     assert_eq!((alpha.name.as_str(), alpha.color.as_deref(), alpha.rect, alpha.ms), ("alpha", Some("#aabbcc"), Rect::HOME, 10));
@@ -111,9 +111,9 @@ fn a_project_and_its_workspace_as_todays_canvas() {
     let w = c.region(&ws).expect("the workspace");
     assert_eq!((w.rect, w.access.clone()), (Rect { x: 100.0, y: 50.0, w: 400.0, h: 300.0 }, Access::Write));
     assert_eq!(c.project_of(&ws), Some(key("pppppppp")));
-    // Made on a core that is no machine here: read-only, as today's would be unreadable.
-    assert_eq!(c.region(&key("bbbbbbbb")).expect("loose").access, Access::ReadOnly(Why::MachineNotAdded));
-    assert_eq!(c.project_of(&key("bbbbbbbb")), None);
+    // Made on a core that is no machine here: not shown, as today (its
+    // documents can't be read here), under no machine's key.
+    assert!(c.regions.iter().all(|r| r.key.id != "bbbbbbbb"));
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn a_move_is_one_write_and_a_node_is_in_one_region() {
     assert_eq!(at(&c, &n), Some(("aaaaaaaa".into(), Some((150.0, 160.0)))));
     let v = c.node(&n).unwrap();
     assert_eq!((v.placed, v.label.as_deref()), (10, Some("claude · mac")));
-    assert_eq!(read(&d).place[&n.key()], Some(Place { r: Some("aaaaaaaa".into()), pos: Some((50.0, 60.0)), at: 10 }), "relative to its region");
+    assert_eq!(read(&d).place[&n.key()], Some(Place { r: Some("aaaaaaaa".into()), pos: Some((50.0, 60.0)), at: 10, home: None }), "relative to its region");
     // Again: nothing.
     let vv = d.oplog_vv();
     place(&d, &n, Some("aaaaaaaa"), Some((150.0, 160.0)), Some("claude · mac"), 10).unwrap();
@@ -434,13 +434,13 @@ fn the_same_canvas_as_todays_documents() {
         },
         RegionSrc { key: key("bbbbbbbb"), version: 1, ms: 3, value: region("by name", json!({"project": "alpha"}), r(0.0, 0.0), json!({})) },
         RegionSrc { key: key("cccccccc"), version: 1, ms: 4, value: region("dangling", json!({"project": "gone1234"}), r(0.0, 0.0), json!({})) },
-        // Deleted: its entry for t4 went with it.
+        // Deleted: t4 went to `home` at its spot, as `bgr region delete` does.
         RegionSrc { key: key("dddddddd"), version: 2, ms: 5, value: Value::Null },
         RegionSrc {
             key: RegionKey::home(Machine::Local),
             version: 1,
             ms: 0,
-            value: json!({"bg": "region", "v": 1, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "nodes": {n2.key(): {"x": 1, "y": 2, "placed": 3}}}),
+            value: json!({"bg": "region", "v": 1, "rect": {"x": 0, "y": 0, "w": 1, "h": 1}, "nodes": {n2.key(): {"x": 1, "y": 2, "placed": 3}, n4.key(): {"x": 1, "y": 1, "placed": 8}}}),
         },
     ];
     let old = build(&Snapshot { cores: cores.clone(), regions: srcs.iter().collect(), terminals: ts.iter().collect(), cards: BTreeMap::new() });
@@ -468,7 +468,7 @@ fn the_same_canvas_as_todays_documents() {
     assert_eq!(new, old);
     assert_eq!(new.project_of(&key("bbbbbbbb")), Some(key("pppppppp")), "by name");
     assert_eq!(new.project_of(&key("cccccccc")), None, "a project that isn't there: the Inbox");
-    assert_eq!(at(&new, &n4), Some(("unplaced".into(), None)), "placed in a deleted workspace: as if no entry");
+    assert_eq!(at(&new, &n4), Some(("home".into(), Some((1.0, 1.0)))), "placed in a deleted workspace: in the Inbox at its spot");
 }
 
 // ----- property tests -----

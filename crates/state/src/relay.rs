@@ -414,6 +414,8 @@ fn sooner(a: Option<Duration>, b: Duration) -> Option<Duration> {
 /// the last round that found nothing to do, so the same copies aren't
 /// merged again. `Some`: run again after that long.
 async fn round(inner: &Inner, last: &mut Option<Vec<(Machine, u64)>>) -> Option<Duration> {
+    // The old documents first, into this core's copy (S4, `import.rs`).
+    crate::import::round(inner).await;
     let mut problems: BTreeMap<Machine, Error> = BTreeMap::new();
     let mut again: Option<Duration> = None;
     let mut copies: Vec<(Machine, u64, Cached)> = Vec::new();

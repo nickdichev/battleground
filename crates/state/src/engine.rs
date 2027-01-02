@@ -65,6 +65,11 @@ pub(crate) struct Shared {
     /// Why the relay left each copy of `bg-sync` out of its last round, or
     /// couldn't write it ([`crate::relay`]). Empty when it doesn't run.
     pub relay: BTreeMap<Machine, Error>,
+    /// This core's `bg-sync` as last parsed for the canvas, by version
+    /// (`None`: it doesn't load): [`crate::import::sync_model`].
+    pub sync_model: Option<(u64, Option<std::sync::Arc<crate::syncmodel::Model>>)>,
+    /// The app's import's last failure, if its last try failed ([`crate::import`]).
+    pub import: Option<Error>,
 }
 
 pub(crate) struct Inner {

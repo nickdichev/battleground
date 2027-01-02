@@ -7,16 +7,17 @@
 //!
 //! # The document
 //!
-//! Five root maps. Keys are flat and values are plain values, never nested
+//! Six root maps. Keys are flat and values are plain values, never nested
 //! containers, so a value is always replaced whole and two copies merge key
 //! by key (the library's rule decides between two writes of one key).
 //!
 //! ```text
 //! projects  <id>/name | color | created | by | core | op | deleted | meta/<k>
 //! regions   <id>/name | color | rect | project | created | by | core | op | deleted | meta/<k>
-//! place     <node>           -> {r?, x?, y?, at}
+//! place     <node>           -> {r?, x?, y?, at, h?}
 //! layout    <field>/<node>   -> value    cols rows min min_workers lock_workers font w h filter label
 //! pins      ["<node>","<path>"] -> {x, y, at}
+//! imported  <core>           -> {docs: {<name>: <version>}, by, partial?, home?: {color?, meta}}
 //! ```
 //!
 //! - `<id>` is a region id (8 of `[a-z0-9]`), `<node>` a [`NodeRef`] key,
@@ -29,6 +30,11 @@
 //!   never in two regions.
 //! - Each layout field is a key of its own, field first (a node key may
 //!   hold `/`). A source widget's pins are keyed by `[node, path]` as JSON.
+//! - `imported` and `h` are the import's (S4, [`crate::import`]): what it
+//!   read of each core's old documents (their versions, the core that
+//!   imported them, whether any of it couldn't be, and that core's `home`),
+//!   and, on a placement it wrote into the Inbox, the core whose `home` held
+//!   the node (`h`). A move drops `h`.
 //! - Deleting a project or a workspace sets its `deleted`; its keys stay,
 //!   so a rename racing the delete doesn't bring it back.
 //! - Every operation writes only the keys, and inside a value only the
@@ -47,7 +53,11 @@
 //! nothing. [`canvas()`] builds today's [`Canvas`] from a [`Model`]: a
 //! reference to a deleted or unknown project or region resolves as it does
 //! today (a workspace in a deleted project is on the Inbox; a node placed
-//! in a deleted workspace is as if it had no entry, so unplaced).
+//! in an unknown region is as if it had no entry, so unplaced). A node
+//! placed in a deleted project or workspace is in the Inbox at its spot,
+//! as `bgr region delete` says. A region made on a core that is no
+//! machine here isn't shown (today's canvas can't read it), nor are the
+//! nodes placed in it.
 //!
 //! # Failure
 //!
@@ -74,12 +84,13 @@ pub const REGIONS: &str = "regions";
 pub const PLACE: &str = "place";
 pub const LAYOUT: &str = "layout";
 pub const PINS: &str = "pins";
+pub const IMPORTED: &str = "imported";
 
 /// The layout fields, each `layout[<field>/<node>]`.
 pub const LAYOUT_FIELDS: [&str; 10] = ["cols", "rows", "min", "min_workers", "lock_workers", "font", "w", "h", "filter", "label"];
 
 /// A workspace with no usable `rect`, as today.
-const DEFAULT_RECT: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 640.0 };
+pub(crate) const DEFAULT_RECT: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 640.0 };
 
 // ----- reading -----
 
@@ -127,6 +138,33 @@ pub struct Place {
     pub pos: Option<(f64, f64)>,
     /// When the move was made (ms); `0`: an automatic placement.
     pub at: u64,
+    /// In the Inbox: the core whose `home` held it in the old documents
+    /// (`h`, written by the import); `None`: its own machine's.
+    pub home: Option<String>,
+}
+
+/// What the import read of one core's old documents.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Imported {
+    /// The versions of the documents it imported, by name (`bg-regions`,
+    /// `bg-r-<id>`): the regions it shows are those named here.
+    pub docs: BTreeMap<String, u64>,
+    /// The core whose client imported them (the rank it used is that
+    /// core's: [`crate::rank`]).
+    pub by: Option<String>,
+    /// Something of them couldn't be imported (a region id another core
+    /// has, a region whose kind changed): read the old documents.
+    pub partial: bool,
+    /// That core's `home`, if its document was there.
+    pub home: Option<Home>,
+}
+
+/// A core's `home` as its old document had it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Home {
+    pub color: Option<String>,
+    /// Untrusted text.
+    pub meta: BTreeMap<String, String>,
 }
 
 /// A node's layout fields and label, as read.
@@ -146,6 +184,8 @@ pub struct Model {
     pub place: BTreeMap<String, Option<Place>>,
     /// By node key.
     pub fields: BTreeMap<String, Fields>,
+    /// By core id (S4's import).
+    pub imported: BTreeMap<String, Imported>,
 }
 
 impl Model {
@@ -165,7 +205,7 @@ impl Model {
 
 /// A value, unless the key holds a container (never written by this
 /// model; a hostile or newer copy could).
-fn get(m: &LoroMap, key: &str) -> Option<LoroValue> {
+pub(crate) fn get(m: &LoroMap, key: &str) -> Option<LoroValue> {
     match m.get(key)? {
         ValueOrContainer::Value(v) => Some(v),
         ValueOrContainer::Container(_) => None,
@@ -203,7 +243,7 @@ fn boolean(v: &LoroValue) -> Option<bool> {
     }
 }
 
-fn as_map(v: &LoroValue) -> Option<&LoroMapValue> {
+pub(crate) fn as_map(v: &LoroValue) -> Option<&LoroMapValue> {
     match v {
         LoroValue::Map(m) => Some(m),
         _ => None,
@@ -216,7 +256,7 @@ fn parse_rect(v: &LoroValue) -> Option<Rect> {
     Some(Rect { x: doc::clamp_pos(g("x")?), y: doc::clamp_pos(g("y")?), w: g("w")?.clamp(1.0, doc::MAX_SIZE), h: g("h")?.clamp(1.0, doc::MAX_SIZE) })
 }
 
-fn rect_value(r: Rect) -> LoroValue {
+pub(crate) fn rect_value(r: Rect) -> LoroValue {
     LoroValue::Map(LoroMapValue::from(vec![("x".to_string(), r.x.into()), ("y".to_string(), r.y.into()), ("w".to_string(), r.w.into()), ("h".to_string(), r.h.into())]))
 }
 
@@ -276,7 +316,32 @@ pub fn parse_place(v: &LoroValue) -> Option<Place> {
         None | Some(LoroValue::Null) => 0,
         Some(a) => stamp(a)?,
     };
-    Some(Place { r, pos, at })
+    // Not usable as a core id: ignored, not the placement.
+    let core = |k: &str| m.get(k).and_then(text).filter(|c| core_id(c)).map(String::from);
+    Some(Place { r, pos, at, home: core("h") })
+}
+
+/// A core id this client accepts in the document (they are 32 hex digits;
+/// anything short and without `/` is kept as it is).
+fn core_id(c: &str) -> bool {
+    !c.is_empty() && c.len() <= 64 && !c.contains('/')
+}
+
+fn read_imported(m: &LoroMap) -> BTreeMap<String, Imported> {
+    let mut out = BTreeMap::new();
+    m.for_each(|core, v| {
+        let ValueOrContainer::Value(v) = v else { return };
+        let Some(o) = as_map(&v).filter(|_| core_id(core)) else { return };
+        let docs = o.get("docs").and_then(as_map).map(|d| d.iter().filter_map(|(k, v)| Some((k.clone(), stamp(v)?))).collect()).unwrap_or_default();
+        let home = o.get("home").and_then(as_map).map(|h| Home {
+            color: h.get("color").and_then(text).filter(|c| doc::valid_color(c)).map(String::from),
+            meta: h.get("meta").and_then(as_map).map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), text(v)?.to_string()))).collect()).unwrap_or_default(),
+        });
+        let by = o.get("by").and_then(text).filter(|c| core_id(c)).map(String::from);
+        let partial = o.get("partial").and_then(boolean).unwrap_or(false);
+        out.insert(core.to_string(), Imported { docs, by, partial, home });
+    });
+    out
 }
 
 fn parse_pin(v: &LoroValue) -> Option<ItemPin> {
@@ -284,7 +349,7 @@ fn parse_pin(v: &LoroValue) -> Option<ItemPin> {
     Some(ItemPin { x: doc::clamp_pos(num(m.get("x")?)?), y: doc::clamp_pos(num(m.get("y")?)?), at: stamp(m.get("at")?)? })
 }
 
-fn pin_key(node: &str, path: &str) -> String {
+pub(crate) fn pin_key(node: &str, path: &str) -> String {
     serde_json::to_string(&(node, path)).unwrap_or_default()
 }
 
@@ -295,7 +360,7 @@ fn parse_pin_key(key: &str) -> Option<(String, String)> {
 
 /// Parse the whole document. Never fails: what can't be used is skipped.
 pub fn read(d: &LoroDoc) -> Model {
-    let mut m = Model { projects: read_areas(&d.get_map(PROJECTS)), regions: read_areas(&d.get_map(REGIONS)), ..Model::default() };
+    let mut m = Model { projects: read_areas(&d.get_map(PROJECTS)), regions: read_areas(&d.get_map(REGIONS)), imported: read_imported(&d.get_map(IMPORTED)), ..Model::default() };
     d.get_map(PLACE).for_each(|key, v| {
         let p = match v {
             ValueOrContainer::Value(v) => parse_place(&v),
@@ -342,18 +407,16 @@ pub fn read(d: &LoroDoc) -> Model {
 
 // ----- the canvas -----
 
-/// What this client may do with a region made on `core`. Until the writes
-/// move to this document (S5) a region is written where it was made, so
-/// its access is its machine's, as today; a region made on a machine not
-/// added here (or whose id isn't unique) is read-only.
-fn access_of(s: &Snapshot, core: Option<&str>) -> (Machine, Access) {
-    let Some(core) = core else { return (Machine::Local, Access::Write) };
-    let Some(m) = s.cores.machine_of(core) else {
-        let dup = s.cores.machines().any(|m| m.id == core);
-        return (Machine::Local, Access::ReadOnly(if dup { Why::DuplicateCoreId } else { Why::MachineNotAdded }));
-    };
+/// The machine a region made on `core` is drawn on, and what this client
+/// may do with it. Until the writes move to this document (S5) a region is
+/// written where it was made, so its access is its machine's, as today.
+/// `None`: its core is no machine here (not added, or its id isn't
+/// unique): today's canvas can't read its documents, so it isn't shown.
+fn access_of(s: &Snapshot, core: Option<&str>) -> Option<(Machine, Access)> {
+    let Some(core) = core else { return Some((Machine::Local, Access::Write)) };
+    let m = s.cores.machine_of(core)?;
     let a = reach_access(s, &m);
-    (m, a)
+    Some((m, a))
 }
 
 fn reach_access(s: &Snapshot, m: &Machine) -> Access {
@@ -366,19 +429,26 @@ fn reach_access(s: &Snapshot, m: &Machine) -> Access {
     }
 }
 
-/// The machine whose Inbox (`home`) shows a node placed there: its own,
-/// else this computer's (a source's node, an unknown kind, a node whose
-/// core is no machine here).
-fn home_of(s: &Snapshot, n: &NodeRef) -> Machine {
-    n.core().and_then(|c| s.cores.machine_of(c)).unwrap_or(Machine::Local)
-}
-
 /// Today's [`Canvas`] from the document: the live projects and workspaces
 /// and an Inbox (`home`) for this computer and for each machine with a node
 /// there, in drawing order (`home` first, then by creation); each node
 /// once, where its `place` says; then what [`canvas::build`] adds
 /// (unplaced terminals and cards, pinned cards). `s.regions` is not used.
 pub fn canvas(m: &Model, s: &Snapshot) -> Canvas {
+    view(m, s, None)
+}
+
+/// [`canvas()`], showing only what came from the cores in `only` when it
+/// is `Some` (S4's read switch, [`crate::import`]: the cores whose old
+/// documents this client read, at the versions imported): a region made on
+/// core C only if C is in `only` and C's `imported` record names its
+/// document, and C's Inbox only if C is in `only`. Without `only`, every
+/// region made on a machine here. An Inbox is shown for this computer
+/// (unless the import found none in its old documents), for each core whose
+/// old documents had one, and for each machine with a node placed there.
+pub(crate) fn view(m: &Model, s: &Snapshot, only: Option<&BTreeSet<String>>) -> Canvas {
+    let local = s.cores.local.as_str();
+    let shown = |core: &str| only.is_none_or(|o| o.contains(core));
     let mut views: BTreeMap<RegionKey, RegionView> = BTreeMap::new();
     // Ids to keys; at most `MAX_REGIONS`, the oldest.
     let mut live: Vec<(u64, &String, &Area, bool)> = m
@@ -387,20 +457,27 @@ pub fn canvas(m: &Model, s: &Snapshot) -> Canvas {
         .map(|(id, a)| (id, a, true))
         .chain(m.regions.iter().map(|(id, a)| (id, a, false)))
         .filter(|(_, a, _)| a.live())
+        .filter(|(id, a, _)| {
+            let core = a.core.as_deref().unwrap_or(local);
+            only.is_none() || (shown(core) && m.imported.get(core).is_some_and(|i| i.docs.contains_key(&keys::region_doc(id))))
+        })
         .map(|(id, a, p)| (a.created.unwrap_or(0), id, a, p))
         .collect();
     live.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     live.truncate(doc::MAX_REGIONS);
     let mut key_of: BTreeMap<&str, (RegionKey, Rect)> = BTreeMap::new();
     for (ms, id, a, project) in live {
-        let (machine, access) = access_of(s, a.core.as_deref());
+        let Some((machine, access)) = access_of(s, a.core.as_deref()) else { continue };
         let key = RegionKey::new(machine, id.clone());
         let mut meta = a.meta.clone();
-        meta.remove(META_KIND);
         let rect = if project {
             meta.insert(META_KIND.into(), KIND_PROJECT.into());
             Rect::HOME
         } else {
+            // A workspace may have another kind; never a project's.
+            if meta.get(META_KIND).is_some_and(|k| k == KIND_PROJECT) {
+                meta.remove(META_KIND);
+            }
             meta.remove(META_PROJECT);
             if let Some(p) = &a.project {
                 meta.insert(META_PROJECT.into(), p.clone());
@@ -413,22 +490,51 @@ pub fn canvas(m: &Model, s: &Snapshot) -> Canvas {
             RegionView { key, home: false, name: a.name.clone(), color: a.color.clone(), rect, meta, access, ms, created_by: a.by.clone(), nodes: Vec::new() },
         );
     }
-    let home = |views: &mut BTreeMap<RegionKey, RegionView>, m: &Machine| {
-        let key = RegionKey::home(m.clone());
+    // Deleted projects and workspaces: their nodes are in the Inbox, at their spot.
+    let gone: BTreeMap<&str, Rect> = m
+        .projects
+        .iter()
+        .map(|(id, a)| (id, a, true))
+        .chain(m.regions.iter().map(|(id, a)| (id, a, false)))
+        .filter(|(_, a, _)| a.deleted && a.created.is_some())
+        .map(|(id, a, p)| (id.as_str(), if p { Rect::HOME } else { a.rect.unwrap_or(DEFAULT_RECT) }))
+        .collect();
+    let home = |views: &mut BTreeMap<RegionKey, RegionView>, mach: &Machine| {
+        let key = RegionKey::home(mach.clone());
+        let h = s.cores.core_of(mach).and_then(|c| m.imported.get(c)).and_then(|i| i.home.clone()).unwrap_or_default();
         views.entry(key.clone()).or_insert_with(|| RegionView {
             key,
             home: true,
             name: String::new(),
-            color: None,
+            color: h.color,
             rect: Rect::HOME,
-            meta: BTreeMap::new(),
-            access: reach_access(s, m),
+            meta: h.meta,
+            access: reach_access(s, mach),
             ms: 0,
             created_by: None,
             nodes: Vec::new(),
         });
     };
-    home(&mut views, &Machine::Local);
+    if shown(local) && m.imported.get(local).is_none_or(|i| i.home.is_some()) {
+        home(&mut views, &Machine::Local);
+    }
+    for (core, _) in m.imported.iter().filter(|(c, i)| i.home.is_some() && shown(c)) {
+        if let Some(mach) = s.cores.machine_of(core) {
+            home(&mut views, &mach);
+        }
+    }
+    // The Inbox a node placed there shows in: the core the import found it
+    // in, else its own machine's (this computer's for a source's node, an
+    // unknown kind, or a node whose core is no machine here).
+    let inbox = |n: &NodeRef, h: Option<&str>| -> Option<Machine> {
+        match h {
+            Some(c) => s.cores.machine_of(c).filter(|_| shown(c)),
+            None => {
+                let mach = n.core().and_then(|c| s.cores.machine_of(c)).unwrap_or(Machine::Local);
+                s.cores.core_of(&mach).is_some_and(shown).then_some(mach)
+            }
+        }
+    };
 
     let terminals: BTreeMap<&Addr, &TerminalInfo> = s.terminals.iter().map(|t| (&t.addr, *t)).collect();
     let mut placed_nodes: BTreeSet<NodeRef> = BTreeSet::new();
@@ -437,16 +543,21 @@ pub fn canvas(m: &Model, s: &Snapshot) -> Canvas {
     let by_node: BTreeMap<NodeRef, (&String, &Place)> = m.place.iter().filter_map(|(k, p)| Some((NodeRef::parse(k), (k, p.as_ref()?)))).collect();
     let none = Fields::default();
     for (r, (key, p)) in by_node {
-        // A deleted or unknown region: as if it had no entry.
         let (rkey, rect) = match &p.r {
-            Some(id) => match key_of.get(id.as_str()) {
-                Some(x) => x.clone(),
-                None => continue,
+            Some(id) => match (key_of.get(id.as_str()), gone.get(id.as_str())) {
+                (Some(x), _) => x.clone(),
+                (None, Some(rect)) => {
+                    let Some(mach) = inbox(&r, None) else { continue };
+                    home(&mut views, &mach);
+                    (RegionKey::home(mach), *rect)
+                }
+                // Unknown, or not shown here: as if it had no entry.
+                (None, None) => continue,
             },
             None => {
-                let m = home_of(s, &r);
-                home(&mut views, &m);
-                (RegionKey::home(m), Rect::HOME)
+                let Some(mach) = inbox(&r, p.home.as_deref()) else { continue };
+                home(&mut views, &mach);
+                (RegionKey::home(mach), Rect::HOME)
             }
         };
         let n = counts.entry(rkey.clone()).or_default();
@@ -485,13 +596,13 @@ fn lib(_: loro::LoroError) -> Error {
     Error::Unreadable { doc: DOC.into() }
 }
 
-fn set(m: &LoroMap, key: &str, v: impl Into<LoroValue>) -> Result<(), Error> {
+pub(crate) fn set(m: &LoroMap, key: &str, v: impl Into<LoroValue>) -> Result<(), Error> {
     // Loro records nothing when the key already holds this value.
     m.insert(key, v).map_err(lib)
 }
 
 /// Remove a key, recording nothing when it is absent (Loro would).
-fn del(m: &LoroMap, key: &str) -> Result<(), Error> {
+pub(crate) fn del(m: &LoroMap, key: &str) -> Result<(), Error> {
     if m.get(key).is_some() { m.delete(key).map_err(lib) } else { Ok(()) }
 }
 
@@ -574,7 +685,7 @@ pub fn create_region(d: &LoroDoc, id: &str, op: &str, new: &NewRegion, core: &st
     commit(d, Created::Ours)
 }
 
-fn ms_value(ms: u64) -> LoroValue {
+pub(crate) fn ms_value(ms: u64) -> LoroValue {
     LoroValue::I64(ms.min(doc::MAX_STAMP) as i64)
 }
 
@@ -635,7 +746,7 @@ pub fn update_region(d: &LoroDoc, id: &str, c: &RegionChange) -> Result<(), Erro
 
 /// Rewrite one `place` value, keeping the fields `f` doesn't touch (a
 /// newer client's included).
-fn write_place(place: &LoroMap, node: &str, f: impl FnOnce(&mut BTreeMap<String, LoroValue>)) -> Result<(), Error> {
+pub(crate) fn write_place(place: &LoroMap, node: &str, f: impl FnOnce(&mut BTreeMap<String, LoroValue>)) -> Result<(), Error> {
     let mut v: BTreeMap<String, LoroValue> = get(place, node).as_ref().and_then(as_map).map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     f(&mut v);
     set(place, node, LoroValue::Map(LoroMapValue::from(v.into_iter().collect::<Vec<_>>())))
@@ -705,6 +816,8 @@ pub fn place(d: &LoroDoc, node: &NodeRef, into: Option<&str>, spot: Option<(f64,
 }
 
 fn put_spot(v: &mut BTreeMap<String, LoroValue>, into: Option<&str>, pos: Option<(f64, f64)>) {
+    // A move, not the import's: its own machine's Inbox.
+    v.remove("h");
     match into {
         Some(r) => v.insert("r".into(), r.into()),
         None => v.remove("r"),
@@ -838,7 +951,7 @@ pub fn set_layout(d: &LoroDoc, node: &NodeRef, changes: &[LayoutChange], label: 
 
 /// A node's pins as stored: path -> (key, value). Keys that don't parse
 /// are another node's business (or nobody's) and are left alone.
-fn pins_of(pins: &LoroMap, node: &str) -> BTreeMap<String, (String, LoroValue)> {
+pub(crate) fn pins_of(pins: &LoroMap, node: &str) -> BTreeMap<String, (String, LoroValue)> {
     let mut out = BTreeMap::new();
     pins.for_each(|key, v| {
         let ValueOrContainer::Value(v) = v else { return };
