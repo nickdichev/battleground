@@ -170,8 +170,27 @@ flowchart LR
   the corner, or a drag dropped midway, writes nothing), `Region` and `RegionResize` (a workspace's label and corner),
   `Lasso`, `Wand`, `Pan`, `Terminal` (a button held in a terminal's
   grid), `Minimap` and `Divider`. Dropped nodes are saved by
-  `save_layout` (source nodes by `fleet_save`), and `fit_after_drop`
-  grows the workspace each lands in.
+  `save_layout` (several at once, a group's drop or an arrangement's
+  landing, by `save_layouts`), and `fit_after_drop` grows the workspace
+  each lands in. `Group` and an arrangement leave out an item whose
+  widget moves with it (`riding_items`): it rides on its widget.
+- **Where a source node's drop is decided:** `save_layout` hands a source
+  node to `fleet_save` (`src/canvas/fleet.rs`), which asks one pure
+  function, `widgets::drop_rule(what, in_widget, landed, loose,
+  widget_moving) -> Drop`, and makes the one write it names: a widget's
+  place; an item dropped inside its widget's frame pinned there
+  (`ItemAt` on the widget's entry, by `write_pins`, one write per widget
+  for all the pins `save_layouts` gathered); an agent dragged out placed
+  on its own (and its pin taken out), or one placed on its own dropped
+  back on a widget of its source unplaced (inside `save_layouts`, the
+  source nodes are rebuilt once after the last node, so the ones not
+  saved yet are not put back in their slots first); nothing for a run, an item
+  its widget carries, or a decision or deploy card dragged out (back to
+  its slot, said on the status line). The table is
+  [design/sources.md, "What `fleet_save` does"](../design/sources.md#what-fleet_save-does).
+  `layout_widgets` gives a pinned item its pin instead of a slot
+  (`pin_drawn`), and keeps a held item's offset while its pin is on its
+  way.
 - The clipboard belongs to this Mac. ⌘C copies the selection and ⌘V pastes
   text. ⌘V of an image, or of files copied in Finder, sends them beside the
   terminal on its machine (`Client::put`, at most 8 MB each) and pastes
@@ -208,7 +227,10 @@ flowchart LR
   before it.
 - While a write is out, the node is held for 3 s so the documents do not
   snap it back. If the write is refused, the hold is released and the
-  documents win.
+  documents win. A widget's frame, filter and pins are also drawn from
+  what was written (`fleet.cfg_pending`) until the read says it or the
+  entry expires (6 s after a pin); a refused layout write of a widget (`Change::WriteFailed`)
+  drops that entry and lays the widgets out again.
 - The state layer's own debounce is switched off; the app flushes queued
   layout itself after 300 ms of quiet, so every write is counted and quit can
   wait for it.

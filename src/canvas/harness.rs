@@ -1157,11 +1157,13 @@ pub struct Entry {
     at: (f64, f64),
     size: Option<(f64, f64)>,
     filter: Option<String>,
+    /// A widget's pins: item path → offset from its corner.
+    pins: Vec<(String, (f64, f64))>,
 }
 
 /// The entry of `source`'s `path`, at (0, 0) on the Inbox until told otherwise.
 pub fn entry(source: &str, path: &str) -> Entry {
-    Entry { source: source.into(), path: path.into(), project: None, at: (0., 0.), size: None, filter: None }
+    Entry { source: source.into(), path: path.into(), project: None, at: (0., 0.), size: None, filter: None, pins: Vec::new() }
 }
 
 impl Entry {
@@ -1189,6 +1191,13 @@ impl Entry {
         self
     }
 
+    /// A widget's pin: its item at `path` kept at (`x`, `y`) from the
+    /// widget's corner (an agent: its middle), as `ItemAt` writes it.
+    pub fn pin(mut self, path: &str, x: f64, y: f64) -> Self {
+        self.pins.push((path.into(), (x, y)));
+        self
+    }
+
     /// Its path (`fleet`, `widget/<id>`, `agent/<name>`).
     pub fn path(&self) -> &str {
         &self.path
@@ -1203,7 +1212,13 @@ impl Entry {
             r: NodeRef::source(self.source.as_str(), self.path.as_str()),
             region: Some(self.region()),
             pos: Some(self.at),
-            layout: Layout { w: self.size.map(|s| s.0), h: self.size.map(|s| s.1), filter: self.filter.clone(), ..Default::default() },
+            layout: Layout {
+                w: self.size.map(|s| s.0),
+                h: self.size.map(|s| s.1),
+                filter: self.filter.clone(),
+                items: self.pins.iter().enumerate().map(|(k, (p, (x, y)))| (p.clone(), battleground_state::doc::ItemPin { x: *x, y: *y, at: k as u64 + 1 })).collect(),
+                ..Default::default()
+            },
             label: None,
             placed: 1,
             what: NodeWhat::Source { source: self.source.clone(), path: self.path.clone() },
@@ -1214,7 +1229,7 @@ impl Entry {
 impl Harness<'_> {
     /// The documents after a source's entry is written (the core's answer
     /// to a `Place`, `Layout`, `AddWidget` or a move to a project): it is
-    /// where `e` says, with its frame and filter, and nowhere else.
+    /// where `e` says, with its frame, filter and pins, and nowhere else.
     pub fn put_entry(&mut self, e: Entry) {
         let node = e.node();
         let k = e.region();
