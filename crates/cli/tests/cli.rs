@@ -728,6 +728,39 @@ fn mail_nudges_a_claude_in_a_shell_only_while_hc_says_it_is_idle() {
     assert_eq!(c.info(&sh)["unread"], 4);
 }
 
+/// Interim (scan 31, PR #100): a Claude in a shell whose hc status is `done`
+/// gets the same fixed nudge (sent with no `if`, as the pinned hc's `--if`
+/// cannot say `done`); one that is `working` or `blocked` gets nothing. The
+/// stand-in is `cat` with the status printed before it, as in the idle test.
+#[test]
+fn mail_nudges_a_done_claude_in_a_shell_but_not_a_working_or_blocked_one() {
+    let hc = need_hc!();
+    let (c, sh, from, stand_in) = shell_with_a_claude_stand_in("fgdone", hc, &battleground_testkit::system_tool("cat").display().to_string());
+    let on_screen = |s: &str| c.bgr(&["read", &sh]).contains(s);
+    let send = |body: &str| -> (Option<bool>, Option<bool>) {
+        let out = c.run_as(&from, &["mail", "send", "sh", body, "--via", "auto"]);
+        assert!(out.status.success(), "{}", err(&out));
+        let s = serde_json::from_slice::<Value>(&out.stdout).unwrap()[0].clone();
+        (s["nudged"].as_bool(), s["inbox_only"].as_bool())
+    };
+    let status_state = || serde_json::from_slice::<Value>(&c.hc(&["get", &sh, "--json"]).stdout).ok().and_then(|t| t["status"]["state"].as_str().map(String::from));
+    let nudge = ": '[Battleground] New mail from someone. Run bgr mail read and act on it.'";
+    for state in ["working", "blocked"] {
+        c.bgr(&["type", "-e", &sh, &format!("printf '\\033]7501;state={state}:app=claude-code\\007'; {}", stand_in.display())]);
+        wait_for(state, || fg_argv0(&c, &sh).as_deref() == stand_in.to_str() && status_state().as_deref() == Some(state));
+        assert_eq!(send(state), (Some(false), Some(true)), "a {state} Claude was nudged");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!on_screen(nudge), "typed into a {state} Claude");
+        assert!(c.hc(&["keys", &sh, "ctrl+d"]).status.success());
+        wait_for("the shell in the foreground", || fg_argv0(&c, &sh).is_some_and(|a| Some(a.as_str()) != stand_in.to_str()));
+    }
+    c.bgr(&["type", "-e", &sh, &format!("printf '\\033]7501;state=done:app=claude-code\\007'; {}", stand_in.display())]);
+    wait_for("a done claude-code", || fg_argv0(&c, &sh).as_deref() == stand_in.to_str() && status_state().as_deref() == Some("done"));
+    assert_eq!(send("done"), (Some(true), Some(false)));
+    wait_for("nudged", || on_screen(nudge));
+    assert!(!c.dir.join("PWNED_BY_NAME").exists());
+}
+
 /// Plan 3.2, the re-review of #60: the fixed line typed into a Claude in a
 /// shell can land at the shell's prompt (the user quit Claude while hc
 /// waited, or a status printed before a `claude -p` made hc type into it).
