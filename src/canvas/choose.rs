@@ -61,6 +61,16 @@ pub fn filters_in_use<'a>(widgets: impl IntoIterator<Item = (&'a str, &'a str)>,
 }
 
 impl CanvasView {
+    /// The open chooser's list (the last one opened): its title and the
+    /// rows it shows (the headless tests).
+    #[cfg(test)]
+    pub(super) fn chooser_rows(&self) -> Option<(String, Vec<String>)> {
+        let list = self.chooser.as_ref()?.levels.last()?;
+        Some((list.title.clone(), list.shown().iter().map(|r| r.label.clone()).collect()))
+    }
+}
+
+impl CanvasView {
     /// Add widget…: the sources, then a filter. With one source its
     /// filters open straight away. `at`: where (a menu's spot), else
     /// where ⌘K opens.

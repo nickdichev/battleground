@@ -136,6 +136,33 @@ pub enum Unsent {
     RenameTerminal { addr: battleground_hcclient::Addr, name: String },
     /// A terminal closed (`close_terminal`).
     Close(battleground_hcclient::Addr),
+    /// A terminal started (`create_on`): what it runs and where (the
+    /// folder as asked for: `None` is home), the point it was asked for
+    /// (`None`: placed like a spawn), the canvas on screen then, and the
+    /// focused node then. `Harness::answer_create` is herdr-core's answer.
+    Create {
+        machine: battleground_hcclient::Machine,
+        argv: Vec<String>,
+        cwd: Option<String>,
+        pos: Option<gpui::Point<f32>>,
+        project: Option<battleground_state::RegionKey>,
+        from: Option<usize>,
+    },
+    /// A resume clicked (`resume`): typed (`go`) or dismissed.
+    Resume { addr: battleground_hcclient::Addr, go: bool },
+    /// A counted `done` the user has now seen (`mark_seen`).
+    Seen(battleground_hcclient::Addr),
+    /// A source's widget or agent placed on its own (`fleet_save`): its
+    /// entry, in `target`, at `at`.
+    Place { node: battleground_state::NodeRef, target: battleground_state::RegionKey, at: (f64, f64) },
+    /// An agent dropped back into its fleet widget (`fleet_save`): its entry
+    /// in `from` goes.
+    Unplace { node: battleground_state::NodeRef, from: battleground_state::RegionKey },
+    /// A widget's frame and filter (`write_widget`); `saved`: it has an
+    /// entry (a stand-in is placed first, which is not kept here).
+    Layout { node: battleground_state::NodeRef, saved: bool, changes: Vec<battleground_state::LayoutChange> },
+    /// A widget added (`add_widget`): its source, the canvas, where, and its filter.
+    AddWidget { source: String, project: Option<battleground_state::RegionKey>, at: gpui::Point<f32>, filter: String },
 }
 
 pub fn node_lane(r: &battleground_state::NodeRef) -> String {

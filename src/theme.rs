@@ -105,6 +105,12 @@ fn show(name: &str) {
 /// file's `colors { }` may have changed); one that is gone gives way to the
 /// file's `theme`, else the default.
 pub fn refresh() {
+    // A test thread with the default pinned leaves the process-wide scheme
+    // alone (another test may be looking at it).
+    #[cfg(test)]
+    if PINNED.get().is_some() {
+        return;
+    }
     let names = names();
     let mut name = current();
     if !names.contains(&name) {

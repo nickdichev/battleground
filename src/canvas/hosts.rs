@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use battleground_config::ShellCwd;
 use battleground_hcclient::{self as hc, Addr, Client, Machine, MachineInfo, Output, Spec, TerminalInfo};
-use battleground_state::{self as st, Address, Attention, Change, Delivery, NewCard, Shown, State};
+use battleground_state::{self as st, Attention, Change, NewCard, Shown, State};
 use battleground_transport::Transports;
 use gpui::{ClipboardItem, Context, Hsla, Keystroke, Point, point, rgb};
 use serde_json::{Value, json};
@@ -1160,11 +1160,17 @@ impl CanvasView {
                 // In the folder the focused terminal is in now, when it is on
                 // that machine. Asked fresh: a `cd` in its shell sends no event.
                 let focused = self.focused_node.and_then(|id| self.node_index(id)).and_then(|i| self.record_of(&self.nodes[i])).filter(|t| t.addr.machine == m);
-                let (Some(t), Some(c)) = (focused, self.hc.clone()) else {
+                let Some(t) = focused else {
                     self.create(pos, Spec { machine: m, argv, ..Default::default() }, cx);
                     return;
                 };
                 let (addr, known) = (t.addr.clone(), cwd_of(t));
+                let Some(c) = self.hc.clone() else {
+                    // Not connected: `create` says so and starts nothing (the
+                    // headless tests keep what it would have started).
+                    self.create(pos, Spec { machine: m, argv, cwd: known, ..Default::default() }, cx);
+                    return;
+                };
                 // Onto the canvas on screen now (the keyboard may move to the other split meanwhile).
                 let project = self.project.clone();
                 self.run(cx, async move { c.get(&addr).await }, move |v, r, cx| {
@@ -1202,6 +1208,8 @@ impl CanvasView {
     /// one on screen when it was asked for).
     fn create_on(&mut self, project: Option<st::RegionKey>, pos: Option<Point<f32>>, mut spec: Spec, failed: Option<CreateFailed>, cx: &mut Context<Self>) {
         let Some(c) = self.hc.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Create { machine: spec.machine.clone(), argv: spec.argv.clone(), cwd: spec.cwd.clone(), pos, project, from: self.focused_node });
             self.status = "Not connected to herdr-core yet".into();
             return;
         };
@@ -1233,23 +1241,7 @@ impl CanvasView {
         // The focus it was asked for from: if that changes first, it stays.
         let from = self.focused_node;
         self.run(cx, async move { c.create(&spec).await }, move |v, r, cx| match r {
-            Ok(t) => {
-                let a = t.addr.clone();
-                v.records.insert(a.clone(), t);
-                // It takes the focus once it is attached and placed (the
-                // attach may have won the race; the placing comes later),
-                // unless `terminal focus-new=#false`.
-                if crate::settings::get().focus_new {
-                    v.focus_new = Some((a.clone(), from));
-                }
-                if let Some(p) = pos {
-                    v.pending_project.insert(a.clone(), project);
-                    v.pending_pos.insert(a.clone(), p);
-                    v.place_new(a, p, cx);
-                }
-                v.try_focus_new();
-                v.canvas_dirty = true;
-            }
+            Ok(t) => v.created(t, pos, project, from, cx),
             Err(e) => {
                 let why = remote::clean(&e.to_string());
                 v.status = format!("start: {why}");
@@ -1258,6 +1250,35 @@ impl CanvasView {
                 }
             }
         });
+    }
+
+    /// herdr-core started a terminal `create_on` asked for: `pos` and
+    /// `project` are where it was asked for, `from` the focus then.
+    pub(super) fn created(&mut self, t: TerminalInfo, pos: Option<Point<f32>>, project: Option<st::RegionKey>, from: Option<usize>, cx: &mut Context<Self>) {
+        let a = t.addr.clone();
+        self.records.insert(a.clone(), t);
+        // It takes the focus once it is attached and placed (the
+        // attach may have won the race; the placing comes later),
+        // unless `terminal focus-new=#false`.
+        if crate::settings::get().focus_new {
+            self.focus_new = Some((a.clone(), from));
+        }
+        if let Some(p) = pos {
+            self.pending_project.insert(a.clone(), project);
+            self.pending_pos.insert(a.clone(), p);
+            self.place_new(a, p, cx);
+        }
+        self.try_focus_new();
+        self.canvas_dirty = true;
+    }
+
+    /// Attached: in `links`, or (the headless tests) attached offline.
+    pub(super) fn is_attached(&self, a: &Addr) -> bool {
+        #[cfg(test)]
+        if self.offline.contains(a) {
+            return true;
+        }
+        self.links.contains_key(a)
     }
 
     /// The terminal made here last takes the focus (and comes on screen)
@@ -1277,7 +1298,7 @@ impl CanvasView {
         let seen = NewFocusSeen {
             focus_moved: self.focused_node != from,
             node: node.is_some(),
-            attached: self.links.contains_key(&a),
+            attached: self.is_attached(&a),
             placed: !self.pending_pos.contains_key(&a) && !self.pending_project.contains_key(&a),
             shown: node.is_some_and(|i| self.shown(&self.nodes[i])),
             minimized: node.is_some_and(|i| self.nodes[i].minimized),
@@ -1478,18 +1499,6 @@ impl CanvasView {
         });
     }
 
-    /// The orchestrator (or the user) mails someone; the envelope flies when
-    /// the mailbox changes.
-    #[cfg_attr(not(feature = "screenshot"), allow(dead_code, reason = "only the screenshot scenes call it"))]
-    pub(super) fn send_mail(&mut self, from: Addr, to: Address, body: String, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
-        self.run_write(cx, "a message", &[], async move { s.send_mail(&from.machine, Some(&from), &to, &body, Delivery::Inbox).await }, |v, r, _| {
-            if let Err(e) = r {
-                v.status = format!("mail: {}", remote::clean(&e.to_string()));
-            }
-        });
-    }
-
     pub(super) fn remove_node(&mut self, node_id: usize) {
         if let Some(ni) = self.node_index(node_id) {
             if self.focused_node == Some(node_id) {
@@ -1507,6 +1516,8 @@ impl CanvasView {
             }
             if let Some(a) = &n.addr {
                 self.links.remove(a);
+                #[cfg(test)]
+                self.offline.remove(a);
             }
         }
     }
@@ -1541,11 +1552,15 @@ impl CanvasView {
         };
         self.locked_machine = m.clone();
         self.target_machine = None;
-        let Some(s) = self.state.clone() else { return };
         let v = match &m {
             None => Value::Null,
             Some(Machine::Local) => Value::from("local"),
             Some(Machine::Named(n)) => Value::from(n.as_str()),
+        };
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::View { key: "new_terminals", value: v });
+            return;
         };
         self.run_write(cx, "the view", &[writes::VIEW_LANE.to_string()], async move { s.set_view("new_terminals", v).await }, |v, r, _| {
             if let Err(e) = r {
@@ -1573,7 +1588,14 @@ impl CanvasView {
         self.source_seen(node_id);
         let Some(a) = self.node_index(node_id).and_then(|i| self.nodes[i].addr.clone()) else { return };
         let counted = self.attn.get(&a).is_some_and(|x| x.needs_user && x.state == Shown::Done);
-        let Some(s) = self.state.clone().filter(|_| counted) else { return };
+        if !counted {
+            return;
+        }
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Seen(a));
+            return;
+        };
         let lanes = [writes::terminal_lane(&a)];
         self.run_write(cx, "what you have seen", &lanes, async move { s.mark_seen(&a).await }, |_, _, _| {});
     }
@@ -1593,7 +1615,11 @@ impl CanvasView {
 
     /// A click on a resume button: type the saved command (`go`), or dismiss it.
     pub(super) fn resume(&mut self, a: &Addr, go: bool, cx: &mut Context<Self>) {
-        let Some(s) = self.state.clone() else { return };
+        let Some(s) = self.state.clone() else {
+            #[cfg(test)]
+            self.unsent.push(writes::Unsent::Resume { addr: a.clone(), go });
+            return;
+        };
         let a = a.clone();
         self.status = if go { format!("Resuming in {a}…") } else { "Resume dismissed".into() };
         let lanes = [writes::terminal_lane(&a)];
