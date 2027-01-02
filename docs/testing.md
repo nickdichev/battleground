@@ -64,9 +64,9 @@ and a ranked plan to make it stronger. Measured on 2026-12-31 at commit
 | `crates/hcclient` unit | 33 (3 in `fail.rs`, built when the workspace is, with the `failpoints` feature) | 0.0 s | |
 | `crates/hcclient/tests/client.rs` | 15 + 1 ignored | 17.1 s | hc |
 | `crates/hcclient/tests/hc_facts.rs` | 21 | 8 s | hc |
-| `crates/source` unit | 55 | 0.0 s | |
+| `crates/source` unit | 72 | 0.1 s | |
 | `crates/source/tests/client.rs`, `tls.rs` | 23, 5 | 10.6 s, 2.0 s | the fake source; its own CA |
-| `crates/source/tests/replay.rs` (item 5.8) | 5 + 2 ignored | 1.7 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
+| `crates/source/tests/replay.rs` (item 5.8) | 7 + 2 ignored | 1.8 s | `bg-fake-source` (built with the tests); the ignored two wait for recordings of the real desk and deploys |
 | `crates/state` unit | 55 | 0.0 s | |
 | `crates/state/tests/local.rs` | 17 | 15.7 s | hc |
 | `crates/state/tests/remote.rs` | 4 | 3.6 s | hc, two cores |
@@ -334,9 +334,10 @@ out.
 # bg-source-recording 1
 # topic: queue
 # from: the fake: bg-fake-source --desk --play
-# made-by: bg-fake-source --record --for 22
+# made-by: bg-fake-source --record --for 22 --keep-text
 # recorded: 2027-01-02
-# scrubbed: 2027-01-02, scrub rules 1
+# scrubbed: 2027-01-02, scrub rules 3
+# text: kept (a recording of the fake, --keep-text)
 # time-base: 1800000000
 # tried-against-real: not yet
 > ["1","1","queue","phx_join",{}]
@@ -347,7 +348,10 @@ out.
 - The first line is the magic line. Then the header, `# key: value`:
   `topic` (the channel joined), `from` (what was recorded, in words),
   `made-by` (the command), `recorded` and `scrubbed` (UTC dates, and the
-  version of the scrub rules), `time-base`, and `tried-against-real`.
+  version of the scrub rules: `recording::SCRUB_RULES`, 3 today), `text`
+  (how the text was written: `replaced (only the keep-list's fields are as
+  sent)`, or `kept (a recording of the fake, --keep-text)`), `time-base`,
+  and `tried-against-real`.
 - `>` is a frame the client sent, `<` one the source sent: the Phoenix v2
   frame (`[join_ref, ref, topic, event, payload]`) exactly as the command
   transport carries it, one JSON array per line, in the order it went, with
@@ -374,105 +378,190 @@ as `bgr` and the app do, and then check the model: no record failed to parse
 what each recording must show.
 
 **Recording**: `bg-fake-source --record FILE --source NAME [--for SECS]
-[--from TEXT] [--name WORD]…` connects to the configured source NAME from the
-config `bgr` reads (`BG_CONFIG`, else `~/.config/battleground/config.kdl`),
-with its `url`, `topic`, `token-env`/`token-file` and `token-in`, exactly as
-`bgr` would. It joins the topic (for `fleet` it also asks for `history`, as
-the client does), records for `--for` seconds (20), and sends nothing else:
-never an `action`, never a `read`. On a websocket it sends a heartbeat every
-30 s. The frames stay in memory until they are scrubbed; a recording the
-scrubber stops on is not written. `crates/source/tests/recordings/record-fakes.sh`
-re-makes the fake's three recordings this way.
+[--from TEXT] [--name WORD]… [--keep-text]` connects to the configured
+source NAME from the config `bgr` reads (`BG_CONFIG`, else
+`~/.config/battleground/config.kdl`), with its `url`, `topic`,
+`token-env`/`token-file` and `token-in`, exactly as `bgr` would. It joins
+the topic (for `fleet` it also asks for `history`, as the client does),
+records for `--for` seconds (20), and sends nothing else: never an
+`action`, never a `read`. On a websocket it sends a heartbeat every 30 s.
+The frames stay in memory until they are scrubbed; a recording the
+scrubber stops on is not written. It refuses to start, with a message and
+before connecting, when the source's token is shorter than 12 characters
+(`recording::MIN_TOKEN`: the scrubber looks for the token in what it
+writes, and a shorter one would match ordinary text and stop every
+recording), and when `--keep-text` is given for a source that is not the
+fake (below). `crates/source/tests/recordings/record-fakes.sh` re-makes the
+fake's three recordings: each fake runs as a command source
+(`bg-fake-source … --play --stdio`) and is recorded with `--keep-text`.
 
-**Scrubbing** (`recording::scrub`, rules version 2). It fails closed: when
-in doubt it stops, and nothing is written. An error names the line, the
-path of keys and the rule, never the value (and never a key that is itself
-the problem); what it prints from the source is cleaned of control
-characters first. Keys are compared in lower case with `-`, `.` and
-camelCase turned into `_` (`X-Api-Key`, `xApiKey` and `x_api_key` are one
-key). For every object key at any depth of a payload:
+### Scrubbing
 
-| Rule | Keys | What happens |
+`recording::scrub`, rules version 3. **The model is default-deny.** A
+recording exists to replay the protocol's structure to the client; it does
+not need the real words. So every string value the source sent is replaced
+by a placeholder, unless its field is on a short keep-list of enum-like
+words the client branches on. What is written as it is must then pass the
+checks. An error names the line, the path of keys and the rule, never the
+value (never a key that is itself the problem, and a replaced key by its
+placeholder); what it prints from the source is cleaned of control
+characters first.
+
+**What is replaced** (the default, `TextMode::Replaced`; the only mode for
+a real source):
+
+- Every string value becomes a placeholder: `person-N` under a person's key
+  (`author`, `by`, `filer`, `owner`, `queue_owner`, `acting_for`,
+  `askers`, `requested_by`, `requested_by_id`, `user`, `username`,
+  `login`, `email`, `person`, `actor`, any `*_by`; a role such as `agent`,
+  `operator` or `deploy_control` is kept), `host-N` under a machine's
+  (`host`, `hostname`, `machine`, `origin`), else `text-N`. The same text
+  gets the same placeholder everywhere in the recording (a person's name in
+  any case), so equal values stay equal: an item's `recommended` still
+  names one of its options, a deployment's `target` still names its
+  target's `name`.
+- Record ids keep their kind: `agent/o11y-triage` becomes `agent/text-3`,
+  and a run's `agent: "o11y-triage"` becomes `text-3`, so references
+  between records still match (the kinds: `agent`, `run`, `item`, `target`,
+  `deployment`, `promotion`, `request`; `request/candidate/<uuid>` keeps
+  both words and replaces the uuid as the request's `record_id` is). So
+  **every id is pseudonymized**, random ones (run ids, ULIDs, uuids, commit
+  shas) as well as those that could identify something (agent names,
+  target names, hosts, people).
+- A key the protocol does not have becomes `key-N`, and everything under it
+  is replaced (its keys too): a person's or machine's name used as a map
+  key, a field a newer service added. The protocol's keys are the fields of
+  the client's models, listed per source kind in `recording.rs`
+  (`COMMON_KEYS`, `FLEET_KEYS`, `DESK_KEYS`, `DEPLOYS_KEYS`).
+- An event the protocol does not have becomes `event-N`, and its payload is
+  replaced whole. A topic other than the one joined and `phoenix` becomes
+  `topic-N` (`run:<id>` keeps `run:`). A ref that is not digits is
+  replaced.
+- Numbers, booleans, null and empty strings are kept. Times are moved to
+  `time-base`, `pid` and `ppid` become 0, and a value under a secret's key
+  (`token`, `access_token`, `refresh_token`, `id_token`, `api_key`,
+  `apikey`, `x_api_key`, `key`, `password`, `passwd`, `pwd`, `passphrase`,
+  `secret`, `client_secret`, `authorization`, `cookie`, `set_cookie`,
+  `private_key`, `sig`, `signature`, `jwt`; keys compared in lower case
+  with `-`, `.` and camelCase turned into `_`) becomes `<scrubbed>`.
+
+**What is kept** (`recording::KEEP`, the one place that says it, each
+entry with its reason):
+
+| Source kind (topic) | Fields kept as sent | Why the client needs them |
 |---|---|---|
-| The key itself | every key | checked by the text rules below, and scrubbed as text is (a host name or a person used as a map key is replaced) |
-| Secrets it knows | `token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `apikey`, `x_api_key`, `key`, `password`, `passwd`, `pwd`, `passphrase`, `secret`, `client_secret`, `authorization`, `cookie`, `set_cookie`, `private_key`, `sig`, `signature`, `jwt` | the value becomes `"<scrubbed>"` (except agent-desk's `links[].key`, a link's label, whose text is checked) |
-| People | `author`, `by`, `filer`, `owner`, `queue_owner`, `acting_for`, `askers`, `requested_by`, `requested_by_id`, `user`, `username`, `login`, `email`, `person`, `actor`, any `*_by` | each different text becomes `person-N` (the same text in any case, the same N), except a role (`agent`, `person`, `owner`, `operator`, `service`, `system`, `human`, `user`, `you`, `me`, `deploy_control`, `policy`) |
-| Machines | `host`, `hostname`, `machine`, `origin` | each different text becomes `host-N` |
-| Per-run values | the time keys above; `pid`, `ppid` | times moved to `time-base`; pids become 0 |
-| **Fail closed** | any other key containing `token`, `secret`, `passw`, `passphrase`, `pwd`, `credential`, `auth`, `cookie`, `bearer`, `apikey`, `privatekey`, `signature`, `signing` or `jwt` (with the `_` taken out), or with `key`, `sig` or `pass` as a whole part (`sort_key`, `url_sig`) | when its value is anything but numbers, booleans and null (token *counts* pass): **the recording stops**. This holds under a person's key too |
+| every kind | `status` | a reply's `ok` or `error` |
+| every kind | `state` | a record's state: whether it is active, what it waits on, its colour |
+| every kind | `kind` | an event's (`tool`, `turn`, `result`), a trigger's, a message's (`question`, `reply`) |
+| every kind | `actions` | which buttons and commands the client offers |
+| every kind | `reason` under `attention` | the canvas picks its words and its alert by it |
+| fleet (`fleet`) | `outcome`, `trigger_kind` | a run's outcome; `operator` marks a run someone asked for |
+| desk (`queue`) | `urgency` | the queue's order and its chip |
+| deploys (`deploys`) | `deployment_kind`, `request_kind`, `promotion_action`, `environment`, `category` | what a target shows, `production` drawn apart, `bookkeeping` steps left out of the progress |
 
-And for every text value and key (and topics and events), split into
-fragments of the characters a token can hold (`A-Za-z0-9+/=_-`), so that a
-token inside a URL, after a `:` or in quotes is a fragment of its own:
+A kept value is written only when it is a word (letters, digits,
+`_ - . :`, at most 64 characters) holding none of the recording computer's
+words (below); anything else in a kept field is replaced too. A test
+(`a_recording_with_its_text_replaced_replays_to_the_same_shape`) replays
+each of the fake's recordings with its text replaced and checks that the
+model has as many records of each kind, in the same states, outcomes and
+kinds: the keep-list is enough for that. What replaced text does change:
+anything the client shows (titles, questions, names), and
+`viz::class`'s reading of a `failure_reason` (a timeout told by its words).
 
-- **Fail closed**, the recording stops on:
-  - a well-known token prefix (`ghp_`, `gho_`, `github_pat_`, `glpat-`,
-    `sk-`, `xoxb-`, `AKIA`, `tskey-`, `dca_`, `eyJ` for a JWT, …) at the
-    start of a fragment or after a `=`, `/`, `+`, `-` or `_` inside it
-    (`?x=ghp_…`);
-  - `Bearer ` or `Basic ` before a credential, anywhere in a text; a PEM
-    block (`-----BEGIN`); a URL with a user or password in it;
-  - a `name=value` or `name: value` (a URL's query parameter too, and
-    `"name": "value"` written in a text) whose name is named like a secret
-    by the rule in the table, whatever its value unless it is a number
-    (`?token=abc`, `&access_token=…`, `password: …`; `max_tokens=5` passes);
-  - outside the id fields (listed one by one: `id`, `sha`, `commit`,
-    `commit_sha`, `source_sha`, `release`, `digest`, `ref`, `version`,
-    `record_id`, `item_id`, `run_id`, `job_id`, `agent_id`, `target_id`,
-    `deployment_id`, `promotion_id`, `request_id`, `candidate_id`,
-    `session_id`): a fragment of 20 or more with a digit, an upper- and a
-    lower-case letter; a run of 32 or more hex digits (a commit sha in a
-    deploy message stops too); a run of 24 or more letters and digits with
-    both in it;
-  - **the endpoint's own token**, anywhere in what would be written: as it
-    is, percent-encoded (as the client puts it in a URL, in either case of
-    hex), or in base64 (standard and URL-safe, also inside a longer base64
-    text such as `Basic` credentials). The recorder connects with that
-    token and hands it to the scrubber; it stays in memory, and the error
-    says only "the endpoint's own token appears in message N".
-- The people and machines found by the keyed rules, wherever they appear as
-  whole words in any case; so do the words of the recording computer:
-  `$USER`, `$LOGNAME`, `$HOME` (and its last part), the host name (from
-  `hostname`, whole and short), and each `--name` (words under 3 characters
-  are left alone). `Nick`, `nick` and `NICK` are one word; `nickel` is
-  another.
-- Paths: `/Users/<name>` and `/home/<name>` become `/home/user`; `/tmp/…`,
-  `/private/…` and `/var/folders/…` become `/tmp/scrubbed`.
-- `127.0.0.1:<port>` and `localhost:<port>` become `:0`; `<name>.<tailnet>.ts.net`
-  becomes `host.example.ts.net`; an e-mail address becomes
-  `person@example.com`.
-- Two keys of one object that would become the same key stop the
-  recording (rather than lose a value).
+**Keeping the text**: `--keep-text` (`TextMode::Kept`) writes the text as
+it came, for **the fake's own recordings only**, so the committed three stay
+readable and their tests can assert the fake's titles. The recorder knows
+what it connected to: `--keep-text` works only for a command source whose
+program is `bg-fake-source` (playing, not replaying or recording;
+`recording::is_the_fake`). For anything else, a URL included (even on
+`127.0.0.1`: a real service can be reached through a local port), it
+refuses before connecting, and `finish` refuses again what `record` did not
+mark as the fake (tests: `keep_text_is_refused_for_anything_but_the_fake`,
+and the live one in `replay.rs`). In this mode the person, machine and
+secret rules run as they did before (rules 1 to 5 in `scrub`'s doc): people
+and machines become `person-N` and `host-N` and are replaced in free text
+too, paths become `/home/user` or `/tmp/scrubbed`, local ports `:0`,
+`<name>.<tailnet>.ts.net` `host.example.ts.net`, e-mail addresses
+`person@example.com`, and a key named like a secret (containing `token`,
+`secret`, `passw`, `passphrase`, `pwd`, `credential`, `auth`, `cookie`,
+`bearer`, `apikey`, `privatekey`, `signature`, `signing` or `jwt`, or with
+`key`, `sig` or `pass` as a whole part) that holds text stops the
+recording; so do two keys that would become one.
 
-Scrubbing a scrubbed recording changes nothing; a test checks that of every
-committed file (with this computer's user, home and host names as words to
-remove too), and that each one's header is complete and its `>` frames are
-only `phx_join` and `history`.
+**The checks on what is kept.** Every text written as it is (in the default
+mode: the kept values, the protocol's keys, the topic and event; with
+`--keep-text`: every value and key) is checked on its **canonical forms**
+first: round after round (at most 8, until nothing changes) it is
+percent-decoded (`%2F`, and `%252F` over two rounds), its JSON escapes are
+undone (`\"token\":\"…\"` in a text that quotes a request body), its
+invisible and control characters are taken out (zero-width spaces,
+direction marks), and its lines are joined (a run of white space holding a
+line break removed). The rules run on every intermediate form, each split
+into fragments of the characters a token can hold (`A-Za-z0-9+/=_-`):
 
-**What the rules cannot catch.** They look at shapes and names, not
-meaning. These pass:
+- a well-known token prefix (`ghp_`, `gho_`, `github_pat_`, `glpat-`,
+  `sk-`, `xoxb-`, `AKIA`, `tskey-`, `dca_`, `eyJ` for a JWT, …) at the
+  start of a fragment or after a `=`, `/`, `+`, `-` or `_` inside it;
+- `Bearer ` or `Basic ` before a credential; a PEM block (`-----BEGIN`); a
+  URL with a user or password in it;
+- a `name=value` or `name: value` (a URL's query parameter, `"name":
+  "value"` written in a text) whose name is named like a secret, whatever
+  its value unless it is a number (`max_tokens=5` passes);
+- outside the id fields (with `--keep-text`; listed one by one: `id`,
+  `sha`, `commit`, `commit_sha`, `source_sha`, `release`, `digest`, `ref`,
+  `version`, `record_id`, `item_id`, `run_id`, `job_id`, `agent_id`,
+  `target_id`, `deployment_id`, `promotion_id`, `request_id`,
+  `candidate_id`, `session_id`): a fragment of 20 or more with a digit, an
+  upper- and a lower-case letter; a run of 32 or more hex digits; a run of
+  24 or more letters and digits with both in it.
 
-- a short secret (a password, a PIN, a code of a few characters) under a
-  key that is not named like a secret, or in a text without a `name=` or
-  `name:` before it;
-- a secret written as prose ("the password is hunter2"), or a long one
-  with no digit in it;
-- anything personal in the free text of desk items (questions, replies,
-  context) and deploy messages and notes: names the recorder was not
-  given, customers, internal hosts, ticket numbers;
-- a secret under one of the id fields above that has no token prefix.
+Each stops the recording. **The endpoint's own token** stops it too,
+wherever it is: the recorder connects with that token and hands it to the
+scrubber (it stays in memory; the error says only "the endpoint's own token
+appears in message N"). It is looked for as it is, percent-encoded and in
+hex, each in any case, and in base64 (standard and URL-safe, also inside a
+longer base64 text such as `Basic` credentials), in each field and then in
+every canonical form of **the whole line** as it would be written (and of
+the header), once more with its white space taken out: no key exempts from
+it, an id field included. A token shorter than 12 characters is refused at
+the start (above), so this check never runs on one that would match
+ordinary text.
 
-So **the owner must read a real recording, all of it, before committing
-it**, add a `--name` for what it missed and record again, or change the
-rules in `recording.rs` (with a unit test) when a shape should have
-stopped it.
+Scrubbing a scrubbed recording, in the mode its header names, changes
+nothing (placeholders already there are kept, and a new one is never one
+of them); a test checks that of every committed file, with a fixed set of
+made-up words of a computer to remove too (so it gives the same answer on
+every computer, whatever the user and host are called), and that each
+one's header is complete and names the current rules, that only a
+recording of the fake keeps its text, and that its `>` frames are only
+`phx_join` and `history`.
+
+**What can still go wrong.**
+
+- A kept field that turns out to carry something private: a real service
+  could put a customer's name in an `environment`, or a sentence in a
+  `state` (a sentence is replaced; a single word is not). The keep-list is
+  short so this is easy to check.
+- A number: numbers are all kept (a count, a cost, an amount, a number
+  under a secret-named key: `{"db_pass": 12345678}`).
+- The shape of the session: how many records, of which kinds and states,
+  at what times, is the point of a recording and stays.
+- With `--keep-text` (the fake only), everything the checks cannot see: a
+  short secret, one written as prose, one under an id field without a
+  token prefix, a prefixed token split by a space, and any free text. That is why
+  the mode is refused for a real source.
+
+So **the owner still reads a real recording before committing it**. With
+the text replaced that is short work: the kept words, the numbers, and
+that no real name or word is left.
 
 ### Per source
 
 | Source | Recording of the fake | Tried against real |
 |---|---|---|
-| Fleet (`topic` `fleet`) | `fleet-fake.rec`: the demo roster, a week of history, the live run ending and a whole run played (8 events) | the client was used against the real console (`docs/fleet-demo.md`); no recording. Not in part 2 |
-| Desk (`queue`) | `desk-fake.rec`: the four demo items and one filed during the session | **not yet** (5.8 part 2) |
+| Fleet (`topic` `fleet`) | `fleet-fake.rec`: the demo roster, a week of history, the live run ending, a whole run played (8 events) and the next begun | the client was used against the real console (`docs/fleet-demo.md`); no recording. Not in part 2 |
+| Desk (`queue`) | `desk-fake.rec`: the four demo items, one sent back and replied to, and one filed during the session | **not yet** (5.8 part 2) |
 | Deploys (`deploys`) | `deploys-fake.rec`: four targets, deployments, a promotion, requests; the staging deployment moving a step | **not yet** (5.8 part 2) |
 
 ### Part 2: recording the real desk and deploys (not done)
@@ -485,17 +574,20 @@ names the source (the names below are the config's; use yours):
    (or `nix build .#bg-fake-source`).
 2. `target/debug/bg-fake-source --record crates/source/tests/recordings/desk-real.rec --source desk --for 60 --from "the real agent-desk"`
    (and `deploys-real.rec`, `--source deploy`, `--from "the real deploy-control"`).
-   It reads the source's token the way `bgr` does and never prints it. If the
-   scrubber stops, it says where (the line and the keys) and which rule,
-   never the value: decide whether it is a secret, and change the rules in
+   No `--keep-text`: it is refused for a real source. It reads the
+   source's token the way `bgr` does and never prints it. If the scrubber
+   stops, it says where (the line and the keys) and which rule, never the
+   value: decide whether it is a secret, and change the rules in
    `recording.rs` (with a unit test) rather than the file.
-3. Read the file; add a `--name` and record again for anything personal left.
-   Set its header's `tried-against-real` to the date.
+3. Read the file: the kept fields, the numbers, and that nothing real is
+   left; if a kept field carries something private, take it off the
+   keep-list and record again. Set its header's `tried-against-real` to the
+   date.
 4. In `crates/source/tests/replay.rs`, remove the `#[ignore]` on
    `the_real_desks_recording_replays` (or `the_real_deploys_recording_replays`)
-   and add what the recording must show; run it three times. Update the
-   table above and the "Tried against the real service" row in
-   `docs/architecture/sources.md`.
+   and add what the recording must show, by its placeholders; run it three
+   times. Update the table above and the "Tried against the real service"
+   row in `docs/architecture/sources.md`.
 
 ## The flake checks
 

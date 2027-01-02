@@ -241,9 +241,11 @@ There is no single registration point. All of these change:
 9. `crates/cli/src/guide.md` and a design note.
 
 And a recording of the fake for it (`crates/source/tests/recordings/`, made
-by `record-fakes.sh`, with a test in `tests/replay.rs`), plus the new
-record's fields in `recording.rs`'s scrub rules if it names people, machines
-or times under keys the rules do not know (`docs/testing.md`, "Source
+by `record-fakes.sh`, with a test in `tests/replay.rs`), plus, in
+`recording.rs`, the kind's field names (`SourceKind`'s key and event lists:
+a field not listed is replaced in a recording), its enum-like fields the
+client branches on in `KEEP` (and only those), and its people, machines and
+times under keys the rules do not know (`docs/testing.md`, "Source
 recordings").
 
 ## The fakes
