@@ -151,7 +151,7 @@ added to `nativeCheckInputs` (`coreutils`, `perl`, `zsh`, `bashInteractive`;
 and `BG_REQUIRE_HC=1`. On aarch64-darwin (unsandboxed, as the build user) the
 herdr-core tests **start and mostly pass**: 30 of the 32 in `cli/tests/cli.rs`
 passed, so `ps` now works for the build user. Two failed, and cargo stopped
-there, so the other crates' integration tests were not seen in a Nix build:
+there, so the other crates' integration tests were not seen in a Nix build (the next try should run with `cargo test --no-fail-fast`, so that one failure does not hide the rest):
 
 - `a_hook_in_a_nested_terminal_keeps_the_resume_as_a_label`: the hook said
   "resume through OSC 7577 isn't possible here (process N has no terminal)". A
@@ -193,7 +193,7 @@ flowchart LR
 - `Core::new` (cli's, on the kit's `Core`) makes a `Root` (`mkdtemp` under a short
   directory: see the rules) and writes a config whose default agent is a
   stand-in script, with links to the test tools in its `bin`.
-- `testkit::isolate` (the kit's `Core::isolate` adds `PATH` and `SHELL`)
+- `testkit::isolate` (cli's own `Core::isolate`, on top of it, adds `PATH` and `SHELL`)
   sets `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `HC_SESSION` and `HC_SOCKET`, and
   removes `XDG_RUNTIME_DIR`, `HC_TERMINAL_SOCKET`, `HC_TERMINAL_ID`,
   `HC_SCOPE`, `OSC7577_TOKEN` and the `BG_HOST`, `BG_HOSTS`, `BG_CONFIG`,
@@ -218,8 +218,11 @@ short (a Nix build's), else `/tmp`; a core whose `hc.sock` path is too long for
 a unix socket fails at once with that said.
 
 The tests run `ps`, `cat`, `script`, `zsh`, `perl` and the like by name, found
-on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. The one
-absolute path left is `/bin/sh`, which every system has (a Nix sandbox too).
+on `PATH` (`testkit::tool`, `testkit::TOOLS`), not at `/bin/…`. Absolute paths that remain: `/bin/sh`
+(every system has it, a Nix sandbox too); `/bin` and `/usr/bin` at the end of
+cli's test `PATH`, and in the no-`hc` tests; the search list in
+`transport/tests/connect.rs`; and `testkit::system_tool`, which prefers
+`/bin/sleep` and `/bin/cat` (see above).
 
 ## Writing a harness test
 
@@ -350,6 +353,7 @@ computer.
 | Skips pass | About 66 herdr-core tests, the ones that matter most, report "ok" without `hc` unless `BG_REQUIRE_HC` is on (`1` in the dev shell; not in a stale cached one) |
 | No automation for the herdr-core tests | No CI, and the flake checks cannot run them (below); they run only in `cargo test` by hand |
 | Scenes are not compiled by any routine check | They sit behind a feature |
+| A hung child outside the kit's deadline | Every child `bgr` in the cli tests waits through `testkit::wait_output`; a few other children (`sh -c` and `kill` via `.status()` in `harness/tests/osc7577_hc.rs`) still have no deadline |
 | Two copies of the isolation recipe | The test kit has the one for tests (plan item 5.1, done); `just shot` has its own |
 | The app | Key routing, focus and navigation have harness tests (5.6). Drag and drop, the minimap, quit-after-writes, reconnect, document writes (the harness has no `State`), and most features: not yet (5.7 ports the scenes) |
 | Rendering | Tests assert text and one color. Not cursor, bold/italic/underline, 256 and true color, alternate screen, scrollback, wrap on resize, selection |
