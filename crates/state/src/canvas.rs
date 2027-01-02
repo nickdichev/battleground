@@ -160,7 +160,7 @@ impl Canvas {
 
     /// The project a region belongs to: a project itself; a workspace whose
     /// `meta.project` names one (by id, on its own core first, then this
-    /// computer's, then anywhere; else by name if only one has it). `None`:
+    /// computer's, then anywhere; else by name, the oldest of that name). `None`:
     /// the Inbox (every `home`, and every workspace in no project).
     pub fn project_of(&self, k: &RegionKey) -> Option<RegionKey> {
         let g = self.region(k)?;
@@ -175,11 +175,9 @@ impl Canvas {
         if let Some(p) = by_id(Some(&k.machine)).or_else(|| by_id(Some(&Machine::Local))).or_else(|| by_id(None)) {
             return Some(p.key.clone());
         }
-        let mut named = self.projects().filter(|p| &p.name == want);
-        match (named.next(), named.next()) {
-            (Some(p), None) => Some(p.key.clone()),
-            _ => None,
-        }
+        // Names can't be kept unique across copies made apart: of several
+        // by that name, the oldest (drawing order), the same on every machine.
+        self.projects().find(|p| &p.name == want).map(|p| p.key.clone())
     }
 
     /// The project a shown node is in (`None`: the Inbox, unplaced included).

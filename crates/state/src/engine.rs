@@ -32,6 +32,10 @@ pub(crate) struct Queued {
     pub since: Option<Instant>,
 }
 
+/// What [`crate::import::sync_model`] keeps a parse by: the copy's version,
+/// and the versions of each machine's old documents read.
+pub(crate) type SyncKey = (u64, BTreeMap<Machine, BTreeMap<String, u64>>);
+
 #[derive(Default)]
 pub(crate) struct Shared {
     pub cores: Cores,
@@ -65,9 +69,10 @@ pub(crate) struct Shared {
     /// Why the relay left each copy of `bg-sync` out of its last round, or
     /// couldn't write it ([`crate::relay`]). Empty when it doesn't run.
     pub relay: BTreeMap<Machine, Error>,
-    /// This core's `bg-sync` as last parsed for the canvas, by version
+    /// This core's `bg-sync` as last parsed for the canvas, by its version
+    /// and the old documents read, whose import is applied in memory
     /// (`None`: it doesn't load): [`crate::import::sync_model`].
-    pub sync_model: Option<(u64, Option<std::sync::Arc<crate::syncmodel::Model>>)>,
+    pub sync_model: Option<(SyncKey, Option<std::sync::Arc<crate::syncmodel::Model>>)>,
     /// The app's import's last failure, if its last try failed ([`crate::import`]).
     pub import: Option<Error>,
 }
@@ -230,13 +235,6 @@ impl Inner {
         }
     }
 
-    /// Check a document an operation will write, before its first write:
-    /// connected, not read-only, not unreadable.
-    pub async fn precheck(&self, m: &Machine, name: &str) -> Result<(), Error> {
-        let c = self.get(m, name).await?;
-        Self::check_envelope(Kind::of_name(name).unwrap_or(Kind::Region), name, &c.value)
-    }
-
     /// The test hook: stop as if the process died here.
     fn halt(&self) -> Result<(), Error> {
         match self.o.halt_after_writes {
@@ -327,11 +325,22 @@ impl Inner {
                 Err(e) => return Err(e),
             };
             // After an unknown outcome the first write may have landed, so
-            // a refusal now (another library, bad bytes, a newer `v`) is
-            // not "nothing was sent". Only `bg-sync` is held to this; the
-            // older documents' case is in docs/scan-2026-12-31.md.
+            // a refusal now is not "nothing was sent": on `bg-sync`, any
+            // refusal, whether of the copy (another library, bad bytes, a
+            // newer `v`) or of the operation (the caller's closure: a region
+            // deleted since, a name taken since). The closure sees the copy
+            // as it is after our write may have gone in, so it can't tell
+            // whether that write did: every operation on `bg-sync` is
+            // idempotent, so one that went in comes back `Keep`, and an
+            // error means the copy changed under it. Errors that depend only
+            // on the input come on the first attempt, before anything is
+            // sent. The older documents' case is in docs/scan-2026-12-31.md.
             let unsure = |e: Error| {
-                if kind == Kind::Sync && unknown_since.is_some() && e.did_not_happen() { Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") } } else { e }
+                if kind == Kind::Sync && unknown_since.is_some() && !matches!(e, Error::MayNotHaveBeenSaved { .. }) {
+                    Error::MayNotHaveBeenSaved { what: format!("{name} on {m}") }
+                } else {
+                    e
+                }
             };
             Self::check_envelope(kind, name, &cur.value).map_err(unsure)?;
             let (new, r) = match f(Cur::new(cur.version, &cur.value)).map_err(unsure)? {

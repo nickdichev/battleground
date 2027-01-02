@@ -111,7 +111,7 @@ These are worth knowing before reading any one page.
 | herdr-core, hc, core | The terminal server. One per (machine, session). `hc` is its CLI |
 | terminal | A PTY and its program inside a core. Id `t7`, or `box/t7` on another machine |
 | node | One thing on the canvas: a terminal, a card, a source widget, or a placeholder |
-| region, workspace | A colored box on the canvas; one document `bg-r-<id>` |
+| region, workspace | A colored box on the canvas; a key in `bg-sync`, the canvas every machine keeps a copy of (the old `bg-r-<id>` documents are only imported) |
 | project | A region with `meta.kind = "project"`: its own canvas. Nodes in no project are in the Inbox |
 | card | A sticky note, free or pinned to a terminal |
 | document | A named JSON value in a core with a version, written compare-and-swap |

@@ -1024,32 +1024,48 @@ fn regions_create_list_set_move() {
     assert!(r["nodes"].as_array().unwrap().is_empty(), "{r:#}");
     let home = list.as_array().unwrap().iter().find(|r| r["home"] == true).unwrap();
     assert!(home["nodes"].as_array().unwrap().iter().any(|n| n["what"] == a.as_str() && n["x"] == 5.0), "{home:#}");
+    // Refused before anything is sent (exit 1): the Inbox has no fields, a
+    // project no frame to change, and a region's kind doesn't change.
+    let p = c.json(&["region", "create", "proj", "--meta", "kind=project"])["id"].as_str().unwrap().to_string();
+    for args in [
+        &["region", "set", "home", "--color", "#000000"][..],
+        &["region", "set", "home", "--meta", "a=b"],
+        &["region", "set", &p, "--rect", "0,0,5,5"],
+        &["region", "set", "run 43", "--meta", "kind=notes"],
+    ] {
+        let out = c.run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", err(&out));
+    }
     c.bgr(&["region", "delete", "run 43"]);
     assert!(!c.json(&["region", "list"]).as_array().unwrap().iter().any(|r| r["id"] == rid.as_str()));
     assert!(!c.run(&["region", "move", "b", "nowhere"]).status.success());
 }
 
-/// The app keeps projects on one machine's core while a terminal in one
-/// may run on another: `bgr` finds the project wherever it is, and a
-/// region made from inside a project terminal is in that project.
+/// Projects and workspaces are in one canvas every machine keeps a copy of
+/// (`bg-sync`, relayed by the app): a project made on b is found from a
+/// wherever it was made, and a region made from inside a project terminal
+/// is in that project.
 #[test]
-fn a_terminal_finds_its_project_on_another_machine() {
+fn a_terminal_finds_its_project_made_on_another_machine() {
     let hc = need_hc!();
     let (a, b) = joined("proj", hc);
+    let _app = a.app();
     let pid = serde_json::from_str::<Value>(&b.bgr(&["region", "create", "alpha", "--meta", "kind=project"])).unwrap()["id"].as_str().unwrap().to_string();
+    wait_for("a has b's project", || a.json(&["region", "list"]).as_array().unwrap().iter().any(|r| r["id"] == pid.as_str()));
     let me = a.spawn(&["--name", "orch", "--", &tool_str("cat")]);
     let whoami = |id: &str| serde_json::from_str::<Value>(&a.bgr_as(id, &["whoami"])).unwrap();
     assert_eq!((whoami(&me)["region"].clone(), whoami(&me)["project"].clone()), (Value::Null, Value::Null), "unplaced: the Inbox");
 
-    // Moved into the project on b, by its name, from a.
+    // Moved into the project made on b, by its name, from a.
     a.bgr(&["region", "move", &me, "alpha"]);
     let w = whoami(&me);
-    assert_eq!((w["project"]["id"].as_str(), w["project"]["machine"].as_str(), w["project"]["name"].as_str()), (Some(pid.as_str()), Some("b"), Some("alpha")), "{w:#}");
+    // Every machine has it: its `machine` is null (this machine's copy).
+    assert_eq!((w["project"]["id"].as_str(), w["project"]["machine"].clone(), w["project"]["name"].as_str()), (Some(pid.as_str()), Value::Null, Some("alpha")), "{w:#}");
     assert_eq!(w["region"]["id"], pid.as_str());
 
     // A region made from inside it is in it; outside a terminal, in the Inbox.
     let run = serde_json::from_str::<Value>(&a.bgr_as(&me, &["region", "create", "run"])).unwrap();
-    assert_eq!((run["project"]["id"].as_str(), run["project"]["machine"].as_str()), (Some(pid.as_str()), Some("b")), "{run:#}");
+    assert_eq!((run["project"]["id"].as_str(), run["project"]["machine"].clone()), (Some(pid.as_str()), Value::Null), "{run:#}");
     let loose = a.json(&["region", "create", "loose"]);
     assert_eq!(loose["project"], Value::Null);
     let out = serde_json::from_str::<Value>(&a.bgr_as(&me, &["region", "create", "out", "--project", "inbox"])).unwrap();
@@ -1066,13 +1082,63 @@ fn a_terminal_finds_its_project_on_another_machine() {
     let list = a.json(&["region", "list"]);
     let of = |name: &str| list.as_array().unwrap().iter().find(|r| r["name"] == name).unwrap()["project"].clone();
     assert_eq!((of("run")["id"].as_str(), of("loose")), (Some(pid.as_str()), Value::Null));
-    assert!(!list.as_array().unwrap().iter().any(|r| r["id"] == pid.as_str()), "b's regions only with --all");
-    let all = a.json(&["region", "list", "--all"]);
-    assert!(all.as_array().unwrap().iter().any(|r| r["id"] == pid.as_str() && r["machine"] == "b" && r["project"]["id"] == pid.as_str()), "{all:#}");
+    let alpha = list.as_array().unwrap().iter().find(|r| r["id"] == pid.as_str()).unwrap();
+    assert_eq!((alpha["machine"].clone(), alpha["project"]["id"].as_str()), (Value::Null, Some(pid.as_str())), "{alpha:#}");
 
     // And back into the project by its id.
     a.bgr(&["region", "move", "orch", &pid]);
     assert_eq!(whoami(&me)["region"]["id"], pid.as_str());
+}
+
+/// The test that matters for S5 (docs/plans/sync-engine.md): a project and
+/// a workspace made on `a` (the app's machine, which added `b`), a terminal
+/// on `b`; `a` goes away. On `b`, `bgr whoami`, `region list`, `region
+/// create --project alpha` and `region move` into the workspace made on `a`
+/// all work, from b's own copy; when `a` is back, it shows all of it.
+#[test]
+fn a_remote_terminal_works_in_its_project_while_the_app_is_away() {
+    let hc = need_hc!();
+    let (a, b) = joined("away", hc);
+    let app = a.app();
+    let pid = a.json(&["region", "create", "alpha", "--meta", "kind=project"])["id"].as_str().unwrap().to_string();
+    let wid = a.json(&["region", "create", "build", "--project", "alpha", "--rect", "100,100,800,500"])["id"].as_str().unwrap().to_string();
+    let me = b.spawn(&["--name", "orch", "--", &tool_str("cat")]);
+    wait_for("the relay carries a's copy to b", || b.json(&["region", "list"]).as_array().unwrap().iter().any(|r| r["id"] == wid.as_str()));
+
+    // a goes away: no app, and its line to b is cut.
+    drop(app);
+    b.cut();
+    wait_for("b down from a", || a.machine_state("b") != "connected");
+
+    let whoami = |id: &str| serde_json::from_str::<Value>(&b.bgr_as(id, &["whoami"])).unwrap();
+    let w = whoami(&me);
+    assert_eq!((w["region"].clone(), w["project"].clone()), (Value::Null, Value::Null), "unplaced: the Inbox; {w:#}");
+    let list = b.json(&["region", "list"]);
+    let find = |id: &str| list.as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap_or_else(|| panic!("{id} listed: {list:#}"));
+    let (alpha, build) = (find(&pid), find(&wid));
+    assert_eq!(
+        (alpha["name"].as_str(), alpha["machine"].clone(), alpha["meta"]["kind"].as_str(), alpha["access"].as_str()),
+        (Some("alpha"), Value::Null, Some("project"), Some("write"))
+    );
+    assert_eq!((build["name"].as_str(), build["machine"].clone(), build["project"]["id"].as_str()), (Some("build"), Value::Null, Some(pid.as_str())));
+    let run = serde_json::from_str::<Value>(&b.bgr_as(&me, &["region", "create", "run 42", "--project", "alpha"])).unwrap();
+    assert_eq!((run["project"]["id"].as_str(), run["project"]["machine"].clone()), (Some(pid.as_str()), Value::Null), "{run:#}");
+    let rid = run["id"].as_str().unwrap().to_string();
+    b.bgr(&["region", "move", &me, "build", "--at", "150,120"]);
+    let w = whoami(&me);
+    assert_eq!((w["region"]["id"].as_str(), w["project"]["id"].as_str(), w["project"]["name"].as_str()), (Some(wid.as_str()), Some(pid.as_str()), Some("alpha")), "{w:#}");
+
+    // a is back: the app merges b's copy, and a lists it all.
+    b.up();
+    wait_for("b back", || a.machine_state("b") == "connected");
+    let _app = a.app();
+    battleground_testkit::until(Duration::from_secs(40), "a shows b's work", || {
+        let list = a.json(&["region", "list"]);
+        let get = |id: &str| list.as_array().unwrap().iter().find(|r| r["id"] == id).cloned();
+        let run_ok = get(&rid).is_some_and(|r| r["name"] == "run 42" && r["project"]["id"] == pid.as_str());
+        let moved = get(&wid).is_some_and(|r| r["nodes"].as_array().unwrap().iter().any(|n| n["what"] == format!("b/{me}").as_str() && n["x"] == 150.0));
+        run_ok && moved
+    });
 }
 
 /// `bgr hook claude` with Claude-shaped payloads, from inside a terminal.
@@ -1823,6 +1889,19 @@ fn spawn_merges_its_hooks_into_the_users_own_settings_and_prompt() {
 impl Core {
     /// The state layer on this core, in the test process: a client whose
     /// `hc connect` has this core's isolation.
+    /// The app on this core, as far as `bg-sync` goes: a watch client
+    /// that relays every machine's copy (and imports old documents), for
+    /// as long as the handles live.
+    fn app(&self) -> (battleground_state::State, battleground_state::Events) {
+        use battleground_transport::{Target, Transports};
+        let t = Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() };
+        let o = battleground_hcclient::Options::new(t, Target::new("local", &format!("{} connect", self.hc_dir.join("hc").display())));
+        futures_lite::future::block_on(async {
+            let client = std::sync::Arc::new(battleground_hcclient::Client::connect(o).await.expect("connect"));
+            battleground_state::State::watch(client, battleground_state::Options { relay: true, ..battleground_state::Options::default() }).await.expect("app")
+        })
+    }
+
     fn state(&self) -> battleground_state::State {
         use battleground_transport::{Target, Transports};
         let t = Transports { env: self.env(), forward_stderr: false, grace: Duration::from_millis(300), ..Transports::new() };

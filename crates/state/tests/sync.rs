@@ -245,3 +245,34 @@ fn a_bad_copy_after_an_unknown_outcome_may_not_have_been_saved() {
     assert!(!r.unwrap_err().did_not_happen());
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the closure didn't run on the other library's bytes");
 }
+
+/// (S5, review item f) After an unknown outcome, the operation's own
+/// refusal on the copy read again (here: a move into a workspace deleted
+/// meanwhile) is "may not have been saved" too (exit 75): the move may
+/// have gone in before the delete. On a first attempt the same refusal is
+/// what it says, and nothing was sent (exit 1).
+#[test]
+fn an_operations_refusal_after_an_unknown_outcome_may_not_have_been_saved() {
+    let hc = need_hc!();
+    let root = Root::new("syncrefuse");
+    let a = Core::new(&root, &hc, "a");
+    let setup = once(&a, Options::default());
+    let w = within(T, setup.create_region(&L, NewRegion { name: "w".into(), rect: (0.0, 0.0, 100.0, 100.0), ..NewRegion::default() })).unwrap();
+    let n = NodeRef::source("portal", "fleet");
+    let dropping = once(&a, Options { drop_writes: 1, ..Options::default() });
+    let deleter = once(&a, Options::default());
+    let runs = AtomicUsize::new(0);
+    let r = within(
+        T,
+        dropping.sync_update(&L, |d| {
+            if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                // While this move is out (its write dropped: the outcome looks unknown), the workspace goes.
+                std::thread::scope(|sc| sc.spawn(|| within(T, deleter.delete_region(&w))).join().unwrap()).unwrap();
+            }
+            syncmodel::place(d, &n, Some(&w.id), None, None, 5)
+        }),
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert!(matches!(r, Err(Error::MayNotHaveBeenSaved { .. })), "{r:?}");
+    assert_eq!(within(T, setup.place(&n, &w, None)), Err(Error::RegionDeleted), "a first attempt's refusal is as it is");
+}

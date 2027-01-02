@@ -10,15 +10,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{self as hc, Addr, Event, Filter, Machine, Subscription, TerminalInfo};
-use serde_json::{Map, Value};
 
 use crate::attention::{self, Facts};
-use crate::doc::{self, Entry, Kind, RegionData};
+use crate::doc::{self, Kind};
 use crate::engine::{Inner, now_ms, within};
 use crate::keys::{self, NodeRef, Reach, RegionKey};
 use crate::labels;
 use crate::ops;
-use crate::rank::{self, Cand};
 use crate::syncstore;
 use crate::{Change, Error, resume};
 
@@ -398,8 +396,9 @@ async fn on_terminal(inner: &Inner, addr: &Addr, change: &hc::Change) {
 }
 
 /// A child whose `Created` this client hears goes into its parent's
-/// region, else its machine's `home`, as an automatic entry (any real move
-/// beats it). A child found later stays unplaced.
+/// project or workspace, else its own Inbox, as an automatic placement in
+/// this core's `bg-sync` (any real move beats it). A child found later
+/// stays unplaced.
 async fn place_child(inner: &Inner, t: &TerminalInfo) {
     if t.labels.get(labels::BG).is_none_or(|v| v != "1") {
         return;
@@ -411,37 +410,18 @@ async fn place_child(inner: &Inner, t: &TerminalInfo) {
     };
     let (Some(pn), Some(cn)) = (pn, cn) else { return };
     let canvas = inner.canvas();
-    let r = match canvas.node(&pn).and_then(|v| v.region.clone()).filter(|r| !r.is_home()) {
-        Some(r) => r,
-        None => RegionKey::home(t.addr.machine.clone()),
-    };
-    let mut e = Map::new();
-    if let Some(l) = inner.label_for(&cn) {
-        e.insert("label".into(), l.into());
+    let into = canvas.node(&pn).and_then(|v| v.region.clone()).filter(|r| !r.is_home()).map(|r| r.id);
+    let label = inner.label_for(&cn);
+    if let Err(e) = inner.write_canvas(|d| crate::syncmodel::place_if_absent(d, &cn, into.as_deref(), label.as_deref())).await {
+        inner.emit(Change::WriteFailed { what: format!("placing {cn} by its parent"), error: e });
     }
-    let key = cn.key();
-    let home = r.is_home();
-    let _ = inner.update(&r.machine, &r.doc(), |c| ops::node_put_if_absent(c, home, &key, &e)).await;
 }
 
-/// Every cached region document holding a usable entry for `n` on a
-/// machine this client can write, with that entry's stamp.
-fn entries_of(inner: &Inner, n: &NodeRef) -> Vec<(Machine, String, u64)> {
-    let key = n.key();
-    let st = inner.lock();
-    st.docs
-        .iter()
-        .filter(|((m, name), _)| name.starts_with("bg-r-") && st.cores.reach(m) == Reach::Usable)
-        .filter_map(|((m, name), c)| Some((m.clone(), name.clone(), Entry::parse(c.value.get("nodes")?.get(&key)?)?.placed)))
-        .collect()
-}
-
+/// A node proved gone: its placement, layout and pins go from this core's
+/// `bg-sync`.
 async fn remove_entries(inner: &Inner, n: &NodeRef) {
-    let key = n.key();
-    for (m, name, _) in entries_of(inner, n) {
-        if let Err(e) = inner.update(&m, &name, |c| Ok(ops::node_remove(c, &key))).await {
-            inner.emit(Change::WriteFailed { what: format!("cleanup of {n} in {name} on {m}"), error: e });
-        }
+    if let Err(e) = inner.write_canvas(|d| crate::syncmodel::forget(d, n)).await {
+        inner.emit(Change::WriteFailed { what: format!("cleanup of {n}"), error: e });
     }
 }
 
@@ -486,7 +466,7 @@ async fn gone(inner: &Inner, a: &Addr) -> Option<bool> {
     }
 }
 
-/// Repair, and (`gone`) cleanup of terminals and free cards that are gone.
+/// Cleanup (`gone`) of terminals and free cards that are gone.
 /// Nothing is cleaned up because it is missing from a listing: hc lists a
 /// machine that doesn't answer within ~3 s as connected, without its
 /// terminals. A listing only picks whom to ask; `terminal.get` decides.
@@ -556,69 +536,11 @@ async fn look(inner: &Inner, gone_too: bool) {
             }
         }
     }
-    repair(inner).await;
 }
 
+/// Every known-kind node the canvas places.
 fn all_nodes(inner: &Inner) -> BTreeSet<NodeRef> {
-    let st = inner.lock();
-    st.docs
-        .iter()
-        .filter(|((_, name), _)| name.starts_with("bg-r-"))
-        .flat_map(|(_, c)| c.value.get("nodes").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| NodeRef::parse(k)))
-        .filter(NodeRef::is_known)
-        .collect()
-}
-
-/// Drop hidden entries that are older than the shown one, in documents
-/// this client can write, unless far and on another core than the shown
-/// entry. Nothing else repairs.
-async fn repair(inner: &Inner) {
-    struct E {
-        m: Machine,
-        name: String,
-        core: String,
-        home: bool,
-        placed: u64,
-        writable: bool,
-    }
-    let (local, by_node) = {
-        let st = inner.lock();
-        let mut by_node: BTreeMap<NodeRef, Vec<E>> = BTreeMap::new();
-        for ((m, name), c) in &st.docs {
-            if !name.starts_with("bg-r-") || c.value.is_null() {
-                continue;
-            }
-            let Some(core) = st.cores.core_of(m) else { continue };
-            let env = doc::envelope(Kind::Region, &c.value);
-            if env == doc::Envelope::Unreadable {
-                continue;
-            }
-            let listed = name == "bg-r-home"
-                || st.docs.get(&(m.clone(), keys::INDEX.to_string())).is_some_and(|ix| doc::index_entries(&ix.value).iter().any(|(id, _)| keys::region_doc(id) == *name));
-            if !listed {
-                continue;
-            }
-            let writable = env == doc::Envelope::Ok && st.cores.reach(m) == Reach::Usable;
-            for (key, e) in RegionData::parse(&c.value).nodes {
-                let n = NodeRef::parse(&key);
-                let Some(e) = e.filter(|_| n.is_known()) else { continue };
-                by_node.entry(n).or_default().push(E { m: m.clone(), name: name.clone(), core: core.to_string(), home: name == "bg-r-home", placed: e.placed, writable });
-            }
-        }
-        (st.cores.local.clone(), by_node)
-    };
-    for (n, es) in by_node {
-        if es.len() < 2 {
-            continue;
-        }
-        let cands: Vec<Cand> = es.iter().map(|e| Cand { core: &e.core, doc: &e.name, home: e.home, placed: e.placed }).collect();
-        let drops = rank::repairs(&local, n.core().unwrap_or(""), &cands, |i| es[i].writable);
-        let key = n.key();
-        for i in drops {
-            let e = &es[i];
-            let _ = inner.update(&e.m, &e.name, |c| Ok(ops::node_drop(c, &key, e.placed))).await;
-        }
-    }
+    inner.canvas().regions.iter().flat_map(|r| &r.nodes).map(|n| n.r.clone()).filter(NodeRef::is_known).collect()
 }
 
 /// Recompute attention and resume offers; tell what changed. Returns when

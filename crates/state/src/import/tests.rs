@@ -1,10 +1,12 @@
 //! The import's tests: a real-sized scene of today's documents reads the
-//! same from the canvas document as from them (parity), importing twice
-//! changes nothing, a core read later is imported then, what the
-//! documents no longer hold goes, and when the read switch falls back.
+//! same from the canvas document as from them (parity, with what S5
+//! changes), importing twice changes nothing, a core read later is
+//! imported then, after a core's first import the copy leads, what can't
+//! be imported is recorded, which machines are still to be imported, and
+//! what freezes a document.
 
 use super::*;
-use crate::canvas::{Access, Canvas, Why, build};
+use crate::canvas::{Access, Canvas, build};
 use crate::keys::{Cores, RegionKey, test_machine};
 use battleground_hcclient::{Addr, Compat, Link, TerminalInfo};
 use serde_json::json;
@@ -140,13 +142,18 @@ fn cards() -> BTreeMap<Machine, Vec<CardData>> {
     BTreeMap::from([(Machine::Local, doc::cards(&json!({"cards": {"1": {"text": "a"}, "2": {"text": "b", "pin": {"t": "t7", "dx": 1, "dy": 1}}}})))])
 }
 
-/// What `old` says was read: each machine's index (version 1) and regions.
+/// What `old` says was read: each machine's index (version 1, listing
+/// what was read) and regions.
 fn docs_of(srcs: &[RegionSrc]) -> BTreeMap<Machine, Docs> {
     let mut out: BTreeMap<Machine, Docs> = BTreeMap::new();
     for s in srcs {
-        let d = out.entry(s.key.machine.clone()).or_insert_with(|| Docs { versions: BTreeMap::from([(keys::INDEX.to_string(), 1)]), usable: true });
+        let d = out.entry(s.key.machine.clone()).or_insert_with(|| Docs { versions: BTreeMap::from([(keys::INDEX.to_string(), 1)]), listed: Some(BTreeSet::new()) });
         d.versions.insert(s.key.doc(), s.version);
-        d.usable &= matches!(doc::envelope(Kind::Region, &s.value), Envelope::Ok | Envelope::Absent);
+        if !s.key.is_home()
+            && let Some(l) = d.listed.as_mut()
+        {
+            l.insert(s.key.id.clone());
+        }
     }
     out
 }
@@ -162,25 +169,57 @@ fn import(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) {
     apply(d, &snap, &docs_of(srcs)).expect("imports");
 }
 
-/// The canvas from the documents, and from the canvas document `d` when
-/// the read switch would use it.
-fn both(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) -> (Canvas, Option<Canvas>) {
+/// Today's canvas as S5 reads it: every project and workspace is in every
+/// copy, so this computer's and writable; another machine's Inbox is shown
+/// only with a node in it.
+fn as_s5(mut c: Canvas) -> Canvas {
+    for r in &mut c.regions {
+        if !r.home {
+            r.key.machine = Machine::Local;
+            r.access = Access::Write;
+        }
+        let k = r.key.clone();
+        for n in &mut r.nodes {
+            n.region = Some(k.clone());
+        }
+    }
+    c.regions.retain(|r| !r.home || r.key.machine.is_local() || !r.nodes.is_empty());
+    // This computer's Inbox is always shown.
+    if !c.regions.iter().any(|r| r.home && r.key.machine.is_local()) {
+        let key = RegionKey::home(Machine::Local);
+        c.regions.push(crate::canvas::RegionView {
+            key,
+            home: true,
+            name: String::new(),
+            color: None,
+            rect: Rect::HOME,
+            meta: BTreeMap::new(),
+            access: Access::Write,
+            ms: 0,
+            created_by: None,
+            nodes: vec![],
+        });
+    }
+    c.regions.sort_by(|x, y| (!x.home, x.ms, &x.key).cmp(&(!y.home, y.ms, &y.key)));
+    c
+}
+
+/// The canvas from the documents (as S5 reads it) and from the canvas
+/// document `d`.
+fn both(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) -> (Canvas, Canvas) {
     let (ts, cs) = (terms(), cards());
     let snap = Snapshot { cores: c.clone(), regions: srcs.iter().collect(), terminals: ts.iter().collect(), cards: cs };
-    let m = sm::read(d);
-    let new = fresh(&m, &snap, &docs_of(srcs)).map(|only| sm::view(&m, &snap, Some(&only)));
-    (build(&snap), new)
+    (as_s5(build(&snap)), sm::canvas(&sm::read(d), &snap))
 }
 
 fn same(d: &LoroDoc, c: &Cores, srcs: &[RegionSrc]) -> Canvas {
     let (old, new) = both(d, c, srcs);
-    let new = new.expect("the read switch uses the canvas document");
     assert_eq!(new, old);
     new
 }
 
-fn key(m: Machine, id: &str) -> RegionKey {
-    RegionKey::new(m, id)
+fn key(id: &str) -> RegionKey {
+    RegionKey::new(Machine::Local, id)
 }
 
 #[test]
@@ -190,25 +229,25 @@ fn a_real_scene_reads_the_same_from_the_canvas_document() {
     import(&d, &cores(), &srcs);
     let c = same(&d, &cores(), &srcs);
     // What the scene is there for, so a mistake in both isn't missed.
-    assert_eq!(c.regions.len(), 8);
+    assert_eq!(c.regions.len(), 7);
     let node = |k: &str| c.node(&NodeRef::parse(k)).unwrap_or_else(|| panic!("{k} shown"));
     assert_eq!(node(&lt("t4")).region, Some(RegionKey::home(Machine::Local)), "near beats a newer far entry");
-    assert_eq!(node(&bt("t3")).region, Some(key(boxm(), "cccccccc")), "among near ones the newer");
+    assert_eq!(node(&bt("t3")).region, Some(key("cccccccc")), "among near ones the newer");
     assert_eq!(node(&bt("t9")).region, Some(RegionKey::home(Machine::Local)), "in this computer's home");
     assert_eq!(node("s/portal/widget/w1").layout.items.len(), 2);
     assert_eq!(c.region(&RegionKey::home(Machine::Local)).unwrap().color.as_deref(), Some("#112233"));
-    assert!(c.region(&RegionKey::home(boxm())).unwrap().nodes.is_empty(), "box's empty home is shown");
-    assert_eq!(c.region(&key(Machine::Local, "bbbbbbbb")).unwrap().meta.get("kind").map(String::as_str), Some("notes"));
-    // (c) Two projects named alpha: a workspace naming it is on the Inbox, as today.
-    assert_eq!(c.project_of(&key(boxm(), "cccccccc")), None);
-    assert_eq!(c.project_of(&key(Machine::Local, "aaaaaaaa")), Some(key(Machine::Local, "pppppppp")));
+    assert!(c.region(&RegionKey::home(boxm())).is_none(), "(e) box's empty home isn't shown");
+    assert_eq!(c.region(&key("bbbbbbbb")).unwrap().meta.get("kind").map(String::as_str), Some("notes"));
+    // (c) Two projects named alpha: a workspace naming it is in the oldest, on every machine.
+    assert_eq!(c.project_of(&key("cccccccc")), Some(key("pppppppp")));
+    assert_eq!(c.project_of(&key("aaaaaaaa")), Some(key("pppppppp")));
 
-    // Box unreachable, or too old: dimmed the same way.
+    // Box unreachable, or too old: its projects and workspaces stay writable.
     for link in [Link::Unreachable { since_ms: None, why: None }, Link::Silent { for_ms: 6000 }] {
         let mut b = test_machine("box", B);
         b.link = link;
         let c = same(&d, &Cores::new(L, [b]), &srcs);
-        assert!(matches!(c.region(&key(boxm(), "cccccccc")).unwrap().access, Access::Dimmed(Why::Unreachable { .. })));
+        assert_eq!(c.region(&key("cccccccc")).unwrap().access, Access::Write);
     }
     let mut b = test_machine("box", B);
     b.compat = Compat::Unknown;
@@ -232,8 +271,8 @@ fn importing_twice_changes_nothing() {
 }
 
 /// Box offline when the app started (not read): this computer's documents
-/// are imported, and the canvas reads the same without box; box is
-/// imported once read, and then box's regions and moves show.
+/// are imported; box is imported once read, and then box's regions show,
+/// and its newer entry moves a node it shares with this computer.
 #[test]
 fn a_core_read_later_is_imported_then() {
     let all = scene();
@@ -244,97 +283,94 @@ fn a_core_read_later_is_imported_then() {
     let d = copy(L);
     import(&d, &offline, &mine);
     let c = same(&d, &offline, &mine);
-    assert!(c.regions.iter().all(|r| r.key.machine.is_local()));
+    assert!(c.region(&key("cccccccc")).is_none());
     assert!(!sm::read(&d).imported.contains_key(B));
+    assert_eq!(c.node(&NodeRef::parse(&bt("t3"))).unwrap().region, Some(key("aaaaaaaa")));
 
-    let snap = Snapshot { cores: cores(), regions: all.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
-    assert!(!current(&sm::read(&d), &snap, &docs_of(&all)), "box read: something to import");
-    assert_eq!(both(&d, &cores(), &all).1, None, "until then, the old documents are read");
+    let frozen = |_: &Machine| Some(json!({"bg": "regions", "v": 2}));
+    assert_eq!(pending(Some(&sm::read(&d)), &cores(), &docs_of(&all), frozen).into_keys().collect::<Vec<_>>(), vec![boxm()], "box read: to import");
     import(&d, &cores(), &all);
-    assert!(current(&sm::read(&d), &snap, &docs_of(&all)));
+    assert!(pending(Some(&sm::read(&d)), &cores(), &docs_of(&all), frozen).is_empty());
     let c = same(&d, &cores(), &all);
-    assert_eq!(c.node(&NodeRef::parse(&bt("t3"))).unwrap().region, Some(key(boxm(), "cccccccc")), "box's newer entry now wins");
+    assert_eq!(c.node(&NodeRef::parse(&bt("t3"))).unwrap().region, Some(key("cccccccc")), "box's newer entry now wins");
 }
 
-/// A node taken out of a region, a region deleted (its document `null`
-/// while still listed), one no longer listed: the canvas document says so
-/// after the next import. What a core not read placed stays.
+/// After a core's first import the copy leads: a node moved or taken out
+/// there stays so; a later import of the same core only adds the regions
+/// it lacks and deletes those the core deleted (its document `null`, or no
+/// longer listed). A first import of another core doesn't undo a newer move.
 #[test]
-fn what_the_documents_no_longer_hold_goes() {
+fn after_the_first_import_the_copy_leads() {
     let mut srcs = scene();
     let d = copy(L);
     import(&d, &cores(), &srcs);
-    // t3 out of "in alpha"; "notes" unlisted; box's "by name" deleted.
-    srcs[2].value["nodes"].as_object_mut().unwrap().remove(&lt("t3"));
-    srcs[2].version += 1;
+    let t1 = NodeRef::parse(&lt("t1"));
+    let t3 = NodeRef::parse(&lt("t3"));
+    // In the copy (S5's writes): t1 into "notes", t3 taken out.
+    sm::place(&d, &t1, Some("bbbbbbbb"), Some((10.0, 10.0)), None, 1_000).unwrap();
+    sm::unplace(&d, &t3).unwrap();
+    // On the old documents (an older client): t1 elsewhere, "notes"
+    // unlisted, box's "by name" deleted, a new workspace.
+    srcs[1].value["nodes"][lt("t1")]["placed"] = json!(5_000);
+    srcs[1].version += 1;
     srcs.remove(3);
     let by_name = srcs.iter_mut().find(|s| s.key.id == "cccccccc").unwrap();
     by_name.value = Value::Null;
     by_name.version += 1;
+    srcs.push(src(Machine::Local, "ffffffff", 1, 7, region("later", json!({}), Some((0.0, 0.0, 50.0, 50.0)), json!({lt("t5"): {"x": 1, "y": 1, "placed": 9}}))));
     import(&d, &cores(), &srcs);
-    let c = same(&d, &cores(), &srcs);
-    assert_eq!(c.node(&NodeRef::parse(&lt("t3"))).unwrap().region, None, "unplaced");
-    assert_eq!(c.node(&NodeRef::parse(&bt("t3"))).unwrap().region, Some(key(Machine::Local, "aaaaaaaa")), "its other entry shows it");
     let m = sm::read(&d);
-    assert!(m.regions["cccccccc"].deleted, "a document read null is a deletion");
-    assert!(m.regions["bbbbbbbb"].live(), "one no longer listed stays, unshown");
+    assert_eq!(m.place[&t1.key()].as_ref().and_then(|p| p.r.as_deref()), Some("bbbbbbbb"), "the copy's move stays");
+    assert!(!m.place.contains_key(&t3.key()), "taken out stays out");
+    assert!(m.regions["bbbbbbbb"].deleted, "no longer listed: deleted");
+    assert!(m.regions["cccccccc"].deleted, "its document read null: deleted");
+    assert!(m.regions["ffffffff"].live(), "a region the copy lacks is added");
+    assert!(!m.place.contains_key(&lt("t5")), "not its nodes: moves are the copy's now");
 
-    // Box not read this time: what its documents placed stays.
-    let mine: Vec<RegionSrc> = srcs.iter().filter(|s| s.key.machine.is_local()).cloned().collect();
-    import(&d, &cores(), &mine);
-    let m = sm::read(&d);
-    assert_eq!(m.place[&bt("t3")].as_ref().and_then(|p| p.r.as_deref()), Some("aaaaaaaa"));
-    assert!(m.place.contains_key("s/beads/issue/7"), "placed in box's region");
-    same(&d, &cores(), &mine);
+    // Box's first import, with an older entry for a node the copy moved since.
+    let t9 = NodeRef::parse(&bt("t9"));
+    let fresh = copy(L);
+    let mine: Vec<RegionSrc> = scene().into_iter().filter(|s| s.key.machine.is_local()).collect();
+    import(&fresh, &cores(), &mine);
+    sm::place(&fresh, &t9, Some("aaaaaaaa"), None, None, 7).unwrap();
+    let theirs: Vec<RegionSrc> = scene()
+        .into_iter()
+        .map(|mut s| {
+            if s.key.machine == boxm() && s.key.is_home() {
+                s.value["nodes"] = json!({bt("t9"): {"x": 1, "y": 1, "placed": 6}});
+            }
+            s
+        })
+        .collect();
+    import(&fresh, &cores(), &theirs);
+    assert_eq!(sm::read(&fresh).place[&t9.key()].as_ref().and_then(|p| p.r.as_deref()), Some("aaaaaaaa"), "the newer move stays");
 }
 
+/// Which machines are still to be imported: those with no record in the
+/// copy, or whose index isn't frozen yet; one whose index isn't ours is
+/// never waited for, nor one whose core id isn't unique.
 #[test]
-fn the_switch_falls_back_to_the_old_documents() {
+fn what_is_still_to_be_imported() {
     let srcs = scene();
     let d = copy(L);
+    let docs = docs_of(&srcs);
+    let ix = |v: Value| move |_: &Machine| Some(v.clone());
+    let frozen = json!({"bg": "regions", "v": 2});
+    assert_eq!(pending(Some(&sm::read(&d)), &cores(), &docs, ix(frozen.clone())).len(), 2, "no record");
     import(&d, &cores(), &srcs);
-    let (ts, cs) = (terms(), cards());
-    let snap = Snapshot { cores: cores(), regions: srcs.iter().collect(), terminals: ts.iter().collect(), cards: cs };
     let m = sm::read(&d);
-    assert!(fresh(&m, &snap, &docs_of(&srcs)).is_some());
-    // A document changed since the import.
-    let mut newer = docs_of(&srcs);
-    newer.get_mut(&boxm()).unwrap().versions.insert(keys::INDEX.into(), 2);
-    assert!(fresh(&m, &snap, &newer).is_none());
-    // One of a newer schema.
-    let mut v7 = srcs.clone();
-    v7[1].value["v"] = json!(7);
-    assert!(fresh(&m, &snap, &docs_of(&v7)).is_none());
-    // Box's core id isn't unique any more.
+    assert!(pending(Some(&m), &cores(), &docs, ix(frozen)).is_empty(), "recorded and frozen");
+    assert_eq!(pending(Some(&m), &cores(), &docs, ix(json!({"bg": "regions", "v": 1}))).len(), 2, "not frozen yet");
+    assert_eq!(pending(Some(&m), &cores(), &docs, |_| None).len(), 2, "its index not read");
+    assert!(pending(Some(&m), &cores(), &docs, ix(json!({"bg": "cards", "v": 1}))).is_empty(), "not ours: nothing to wait for");
     let dup = Cores::new(L, [test_machine("box", B), test_machine("box2", B)]);
-    assert!(fresh(&m, &Snapshot { cores: dup, ..snap.clone() }, &docs_of(&srcs)).is_none());
-    // Imported by another core: its rank may differ when a node has
-    // entries on two cores (t3, t4 here)...
-    let there = Cores::new(B, [test_machine("mac", L)]);
-    let theirs: Vec<RegionSrc> = srcs
-        .iter()
-        .map(|s| RegionSrc { key: RegionKey::new(if s.key.machine.is_local() { Machine::named("mac") } else { Machine::Local }, s.key.id.clone()), ..s.clone() })
-        .collect();
-    let on_box = Snapshot { cores: there.clone(), regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
-    assert!(fresh(&m, &on_box, &docs_of(&theirs)).is_none());
-    // ...and is used when none has.
-    let single: Vec<RegionSrc> = scene().into_iter().filter(|s| s.key.id != "cccccccc").collect();
-    let d2 = copy(L);
-    import(&d2, &cores(), &single);
-    let theirs: Vec<RegionSrc> = single
-        .iter()
-        .map(|s| RegionSrc { key: RegionKey::new(if s.key.machine.is_local() { Machine::named("mac") } else { Machine::Local }, s.key.id.clone()), ..s.clone() })
-        .collect();
-    let on_box = Snapshot { cores: there, regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
-    let m2 = sm::read(&d2);
-    let only = fresh(&m2, &on_box, &docs_of(&theirs)).expect("no node on two cores");
-    assert_eq!(sm::view(&m2, &on_box, Some(&only)), build(&on_box));
+    assert_eq!(pending(None, &dup, &docs, |_| None).into_keys().collect::<Vec<_>>(), vec![Machine::Local]);
 }
 
 /// A region id two cores both have, or a region whose kind changed, can't
-/// be imported: the record says so and the old documents are read.
+/// be imported: the record says so, and the first core's stays.
 #[test]
-fn what_cant_be_imported_is_left_to_the_old_documents() {
+fn what_cant_be_imported_is_recorded() {
     let mut srcs = scene();
     srcs.push(src(boxm(), "aaaaaaaa", 1, 9, region("clash", json!({}), Some((0.0, 0.0, 10.0, 10.0)), json!({}))));
     let d = copy(L);
@@ -342,7 +378,6 @@ fn what_cant_be_imported_is_left_to_the_old_documents() {
     let m = sm::read(&d);
     assert!(m.imported[B].partial && !m.imported[L].partial);
     assert_eq!(m.regions["aaaaaaaa"].name, "in alpha", "the first core's stays");
-    assert_eq!(both(&d, &cores(), &srcs).1, None);
 
     let mut srcs = scene();
     let d = copy(L);
@@ -351,7 +386,6 @@ fn what_cant_be_imported_is_left_to_the_old_documents() {
     srcs[3].version += 1;
     import(&d, &cores(), &srcs);
     assert!(sm::read(&d).imported[L].partial);
-    assert_eq!(both(&d, &cores(), &srcs).1, None);
 }
 
 /// (d) A project whose frame isn't at the origin: its nodes are made
@@ -364,10 +398,26 @@ fn a_projects_frame_is_made_absolute() {
     let d = copy(L);
     import(&d, &cores(), &srcs);
     assert_eq!(sm::read(&d).place[&lt("t1")].as_ref().and_then(|p| p.pos), Some((105.0, 56.0)));
-    let (old, new) = both(&d, &cores(), &srcs);
-    let new = new.unwrap();
+    let new = same(&d, &cores(), &srcs);
     assert_eq!(new.node(&NodeRef::parse(&lt("t1"))).unwrap().pos, Some((105.0, 56.0)));
-    assert_eq!(new, old);
+}
+
+/// What freezes an old document: ours gets `"v": 2` and keeps the rest;
+/// an absent index or `home` gets an empty frozen one; a deleted region,
+/// one frozen or newer, one not ours, and any other document are left.
+#[test]
+fn what_freezes_a_document() {
+    let r = json!({"bg": "region", "v": 1, "name": "x", "nodes": {"a": 1}});
+    assert_eq!(frozen_value("bg-r-aaaaaaaa", &r), Some(json!({"bg": "region", "v": 2, "name": "x", "nodes": {"a": 1}})));
+    assert_eq!(frozen_value("bg-regions", &json!({"bg": "regions", "v": 0, "regions": {}})), Some(json!({"bg": "regions", "v": 2, "regions": {}})));
+    assert_eq!(frozen_value("bg-regions", &Value::Null), Some(json!({"bg": "regions", "v": 2})));
+    assert_eq!(frozen_value("bg-r-home", &Value::Null), Some(json!({"bg": "region", "v": 2})));
+    assert_eq!(frozen_value("bg-r-aaaaaaaa", &Value::Null), None, "deleted");
+    assert_eq!(frozen_value("bg-r-aaaaaaaa", &json!({"bg": "region", "v": 2})), None, "frozen");
+    assert_eq!(frozen_value("bg-r-aaaaaaaa", &json!({"bg": "region", "v": 7})), None, "newer");
+    assert_eq!(frozen_value("bg-r-aaaaaaaa", &json!({"bg": "cards", "v": 1})), None, "not ours");
+    assert_eq!(frozen_value("bg-cards", &json!({"bg": "cards", "v": 1})), None, "not a region document");
+    assert!(settled(&json!({"bg": "regions", "v": 2})) && settled(&json!([1])) && !settled(&json!({"bg": "regions", "v": 1})) && !settled(&Value::Null));
 }
 
 /// (f) What a relay round costs with a real-sized imported canvas: 20
@@ -468,47 +518,4 @@ fn relay_cost_of_an_imported_canvas() {
         m.updates.len().div_ceil(1024),
         canvas_ms,
     );
-}
-
-fn home_with(nodes: Value) -> Value {
-    json!({"bg": "region", "v": 1, "nodes": nodes})
-}
-
-/// The review's repro: a node whose winner (by this computer's rank) is in
-/// a workspace box doesn't see, with a lower-ranked entry in box's `home`.
-/// Box reading the copy this computer imported must not read it unplaced:
-/// it reads the documents it has.
-#[test]
-fn a_copy_imported_elsewhere_is_not_read_when_its_winner_is_out_of_sight() {
-    let t5 = lt("t5");
-    let ws = region("w", json!({}), Some((0.0, 0.0, 500.0, 500.0)), json!({t5.clone(): {"x": 1, "y": 1, "placed": 30}}));
-    let box_home = home_with(json!({t5.clone(): {"x": 2, "y": 2, "placed": 20}}));
-    let on_mac = vec![src(Machine::Local, "wwwwwwww", 1, 1, ws), src(boxm(), "home", 1, 0, box_home.clone())];
-    let d = copy(L);
-    import(&d, &cores(), &on_mac);
-    let m = sm::read(&d);
-    // Box reads its own documents only, and the copy the Mac imported.
-    let theirs = vec![src(Machine::Local, "home", 1, 0, box_home)];
-    let box_cores = Cores::new(B, []);
-    let snap = Snapshot { cores: box_cores, regions: theirs.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
-    assert!(fresh(&m, &snap, &docs_of(&theirs)).is_none());
-    // The Mac itself, with every document, still reads the copy.
-    assert!(both(&d, &cores(), &on_mac).1.is_some());
-}
-
-/// A machine that leaves `cores` after the import: the node it won is in
-/// another entry's spot now, and the copy isn't read.
-#[test]
-fn a_machine_removed_after_the_import_falls_back() {
-    let t5 = bt("t5");
-    let mac_home = home_with(json!({t5.clone(): {"x": 1, "y": 1, "placed": 20}}));
-    let box_home = home_with(json!({t5.clone(): {"x": 2, "y": 2, "placed": 30}}));
-    let both_read = vec![src(Machine::Local, "home", 1, 0, mac_home.clone()), src(boxm(), "home", 1, 0, box_home)];
-    let d = copy(L);
-    import(&d, &cores(), &both_read);
-    assert!(both(&d, &cores(), &both_read).1.is_some());
-    let alone = vec![src(Machine::Local, "home", 1, 0, mac_home)];
-    let m = sm::read(&d);
-    let snap = Snapshot { cores: Cores::new(L, []), regions: alone.iter().collect(), terminals: vec![], cards: BTreeMap::new() };
-    assert!(fresh(&m, &snap, &docs_of(&alone)).is_none());
 }

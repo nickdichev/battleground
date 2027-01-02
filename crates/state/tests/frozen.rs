@@ -27,8 +27,9 @@ fn opts() -> Options {
     Options { call_timeout: Duration::from_secs(3), ..Options::default() }
 }
 
-fn has_entry(client: &Client, r: &RegionKey, n: &NodeRef) -> bool {
-    raw(client, &r.machine, &r.doc()).1["nodes"].get(n.key()).is_some()
+/// `n` is placed in `r` in the app core's `bg-sync`, where every placement is.
+fn has_entry(client: &std::sync::Arc<Client>, r: &RegionKey, n: &NodeRef) -> bool {
+    placed_in(client, r, n)
 }
 
 struct Three {
@@ -65,7 +66,7 @@ fn furnish(s: &State, ca: &Client, m: Machine, r: &RegionKey, x: f64) -> (Addr, 
 }
 
 /// Everything of `t` is still there: its entry in `r`, its mail, its card.
-fn intact(ca: &Client, r: &RegionKey, t: &Addr, n: &NodeRef, card: &CardRef) {
+fn intact(ca: &std::sync::Arc<Client>, r: &RegionKey, t: &Addr, n: &NodeRef, card: &CardRef) {
     assert!(has_entry(ca, r, n), "{t}'s entry in the local region");
     let (_, mail) = raw(ca, &t.machine, &format!("bg-mail-{}", t.id));
     assert_eq!(mail["mail"].as_object().map(|m| m.len()), Some(1), "{t}'s mailbox: {mail}");
@@ -74,7 +75,7 @@ fn intact(ca: &Client, r: &RegionKey, t: &Addr, n: &NodeRef, card: &CardRef) {
 }
 
 /// Watch for `d` that `n`'s entry in `r` stays.
-fn stays(ca: &Client, r: &RegionKey, n: &NodeRef, d: Duration) {
+fn stays(ca: &std::sync::Arc<Client>, r: &RegionKey, n: &NodeRef, d: Duration) {
     let end = Instant::now() + d;
     while Instant::now() < end {
         assert!(has_entry(ca, r, n), "{n}'s entry in the local region was removed");

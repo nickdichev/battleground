@@ -98,3 +98,15 @@ pub fn put_raw(client: &Client, m: &Machine, name: &str, v: Value) -> u64 {
     let (version, _) = raw(client, m, name);
     within(T, client.doc_set(m, name, &v, version)).unwrap()
 }
+
+/// This core's `bg-sync`, parsed (empty when there is none).
+pub fn sync_model(client: &Arc<Client>) -> battleground_state::syncmodel::Model {
+    let s = within(T, battleground_state::State::bare(client.clone(), battleground_state::Options::default())).unwrap();
+    within(T, s.sync_doc(&Machine::Local)).map(|d| battleground_state::syncmodel::read(&d)).unwrap_or_default()
+}
+
+/// Whether `n` is placed in `r` in this core's `bg-sync` (`home`: in the Inbox).
+pub fn placed_in(client: &Arc<Client>, r: &battleground_state::RegionKey, n: &battleground_state::NodeRef) -> bool {
+    let want = (!r.is_home()).then(|| r.id.clone());
+    sync_model(client).place.get(&n.key()).cloned().flatten().is_some_and(|p| p.r == want)
+}
