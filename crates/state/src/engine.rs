@@ -8,12 +8,14 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use battleground_hcclient::{self as hc, Addr, Client, Machine, TerminalInfo};
+use loro::LoroDoc;
 use serde_json::Value;
 
 use crate::attention::Attention;
 use crate::doc::{self, Envelope, Kind};
 use crate::keys::{Cores, NodeRef, Reach};
 use crate::ops::{Cur, Edit};
+use crate::syncstore;
 use crate::{Change, Error, LayoutChange, Options};
 
 /// A document as last read or written.
@@ -71,6 +73,8 @@ pub(crate) struct Inner {
     pub writes: AtomicUsize,
     /// Test hook (`Options::lose_replies`).
     pub lose: AtomicUsize,
+    /// Test hook (`Options::drop_writes`).
+    pub drop: AtomicUsize,
     pub conflicts: AtomicU64,
     pub closed: AtomicBool,
 }
@@ -226,6 +230,9 @@ impl Inner {
         if let Err(e) = self.halt() {
             return Outcome::Refused(e);
         }
+        if self.drop.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Outcome::Unknown;
+        }
         let d = self.timeout_for(doc::size_of(v));
         match within(d, self.client.doc_set(m, name, v, version)).await {
             Some(Ok(_)) if self.lose.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() => {
@@ -331,6 +338,30 @@ impl Inner {
                 Outcome::Refused(e) => return Err(e),
             }
         }
+    }
+
+    /// The Loro peer id for edits on `m`'s `bg-sync`: from that core's id
+    /// (not this client's core: a write forwarded to `box` edits as
+    /// `box`).
+    pub fn sync_peer(&self, m: &Machine) -> Result<u64, Error> {
+        let core = self.lock().cores.core_of(m).map(String::from);
+        core.as_deref().and_then(syncstore::peer_of).ok_or_else(|| Error::Unreadable { doc: format!("{} (its core id isn't known)", syncstore::what(m)) })
+    }
+
+    /// Load-apply-save on `m`'s `bg-sync`, inside [`Self::update`]: read,
+    /// load the snapshot as the core's peer, run `f`, save a snapshot,
+    /// write at the version read. A lost race starts again from a fresh
+    /// read, and so does an unknown outcome: there `f` runs on what is
+    /// stored now and, being idempotent, changes nothing when its edit
+    /// went in (decided by content, not by the version vector, which one
+    /// peer id per core makes ambiguous: docs/design/sync.md §5). Each
+    /// attempt loads a fresh `LoroDoc` and drops it, so nothing from a lost
+    /// attempt survives.
+    pub async fn update_sync<R>(&self, m: &Machine, mut f: impl FnMut(&LoroDoc) -> Result<R, Error>) -> Result<R, Error> {
+        self.gate(m, syncstore::NAME)?;
+        let peer = self.sync_peer(m)?;
+        let what = syncstore::what(m);
+        self.update(m, syncstore::NAME, |cur| syncstore::apply(&what, cur.value, peer, &mut f)).await
     }
 
     /// Write `value` at exactly `version` (a delete's `null`), with the same
