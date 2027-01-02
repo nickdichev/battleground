@@ -2324,7 +2324,9 @@ impl CanvasView {
         self.camera = self.framing(point(x - 60., y - 60.), (w + 120., h + 120.));
     }
 
-    /// The widgets here: each frame, and whether any two overlap.
+    /// The widgets here: each frame, and whether any two overlap. A
+    /// fleet widget grows with its live runs, so frames can change after
+    /// they were arranged: the report before arranging says what arrange saw.
     fn scene_widget_report(&self) -> String {
         let rects: Vec<(Point<f32>, gpui::Size<f32>)> =
             self.scene_widgets_here().iter().filter_map(|&id| self.node_index(id)).map(|i| (self.nodes[i].pos, self.nodes[i].size)).collect();
@@ -3521,6 +3523,7 @@ impl CanvasView {
                 let ids = self.scene_widgets_here();
                 self.clear_selection();
                 self.selected = ids;
+                eprintln!("widgets: arranging in a row, frames as they are now: {}", self.scene_widget_report());
                 self.apply_arrangement(arrange::Arrangement::Row);
                 self.scene_frame_arranged(true);
                 Some(("arranged-row", 1500))
@@ -3528,6 +3531,7 @@ impl CanvasView {
             ("widgets", 24) => {
                 eprintln!("widgets: arranged in a row: {}", self.scene_widget_report());
                 // A column: one under the other, by their frames' heights.
+                eprintln!("widgets: arranging in a column, frames as they are now: {}", self.scene_widget_report());
                 self.apply_arrangement(arrange::Arrangement::Column);
                 self.scene_frame_arranged(false);
                 Some(("arranged-column", 1500))
