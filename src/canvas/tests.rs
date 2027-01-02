@@ -4,4 +4,6 @@ mod documents;
 mod keys;
 mod layout;
 mod nav;
+mod panes;
+mod sidebar;
 mod sources;

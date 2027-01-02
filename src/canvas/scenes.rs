@@ -34,8 +34,8 @@ impl CanvasView {
         match scene {
             "fleet" | "ask" | "fleetviz" | "fleetvizlive" | "fleetlive" | "desk" | "deploys" => self.scenes_sources(scene, step, viewport, cx),
             "widgets" | "widgets2" | "prefs" => self.scenes_dashboard(scene, step, viewport, cx),
-            "sidemenu" | "sidefold" | "sidefold2" | "sideorder" | "sideorder2" | "projects" | "projects2" | "rings" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
-            "splits" | "splits2" => self.scenes_panes(scene, step, viewport, cx),
+            "sidemenu" | "sidefold" | "projects" | "machine" => self.scenes_sidebar(scene, step, viewport, cx),
+            "splits" => self.scenes_panes(scene, step, viewport, cx),
             "newfocus" | "attention" | "attn" | "mail" => self.scenes_focus(scene, step, viewport, cx),
             "cards" | "cards2" | "cardtext" | "cardtext2" | "flat" | "nodemenu" => self.scenes_nodes(scene, step, viewport, cx),
             "themes" | "glyphs" | "textsize" => self.scenes_looks(scene, step, viewport, cx),
