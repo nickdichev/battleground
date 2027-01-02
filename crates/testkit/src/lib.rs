@@ -20,6 +20,9 @@
 //!   `/bin/…`, so the tests can run in a Nix build (plan item 2.4).
 //! - [`need_hc!`], [`need_hc_dir!`], [`skip`]: a missing herdr-core is a skip
 //!   unless `BG_REQUIRE_HC` is set, when it is a failure.
+//! - [`stop_units`]: on Linux, the systemd user units herdr-core started for
+//!   the cores in a dir, stopped. [`Core`] and [`Root`] call it on drop, so a
+//!   test's cores do not outlive it, a failing test's too.
 
 use std::ffi::OsStr;
 use std::future::Future;
@@ -218,6 +221,9 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
+        // The cores in it have stopped (each `Core` drops first); this
+        // catches what they left, and a core started without a `Core`.
+        best_effort("stopping the units of a temp dir's cores", || stop_units(&self.0));
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -595,6 +601,7 @@ impl Drop for Core {
         best_effort("stopping a core", || {
             self.hc(&["server", "stop"]);
         });
+        best_effort("stopping a core's units", || stop_units(&self.dir));
     }
 }
 
@@ -612,6 +619,151 @@ impl Drop for Frozen {
             }
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Systemd units
+//
+// On Linux with a systemd user manager, herdr-core runs each core as user
+// units made with `systemd-run`:
+//
+// - `hc-serve-XXXXXXXX`: the server (`herdr-core serve`);
+// - `hc-hold-XXXXXXXX`: the holder of its terminals (`herdr-core hold`),
+//   which starts the server again while it has terminals to hold;
+// - `hc-shutdown-<16 hex>`: an empty oneshot (`/bin/sh -c :`,
+//   `RemainAfterExit=yes`) that orders the other two at logout. herdr-core
+//   never stops it, so it stays "active (exited)" for good: one per core
+//   session directory, named by the 64-bit FNV-1a hash of that directory
+//   (`$XDG_STATE_HOME/herdr-core/$HC_SESSION`).
+//
+// `hc server stop` stops the first two when all goes well. [`stop_units`]
+// stops what is left of them and the third, finding them only by what the
+// test set itself: a process whose `HC_SOCKET` is inside the test's dir, and
+// the session directories under it. It never touches a unit it cannot tie to
+// that dir, so the user's own core and other test runs' cores are safe.
+
+/// How long one `systemctl` may take.
+const SYSTEMCTL_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Stop the systemd user units of the cores whose files are in `dir` (a
+/// core's dir, or a [`Root`] with cores in it): serve and hold units whose
+/// process has an `HC_SOCKET` inside `dir`, and the `hc-shutdown-…` unit of
+/// each core session under it. Linux only; elsewhere, or with no
+/// `systemctl` on `PATH`, it does nothing. Call it before removing `dir`.
+pub fn stop_units(dir: &Path) {
+    if !cfg!(target_os = "linux") || !specific(dir) {
+        return;
+    }
+    let Some(systemctl) = find_on_path("systemctl") else { return };
+    let mut anchors: Vec<String> = session_dirs(dir).iter().map(|s| anchor_unit(s)).collect();
+    // A holder starts its server again under a new unit name: look again
+    // until nothing of `dir`'s is running (at most 3 times).
+    for _ in 0..3 {
+        let show = output_within(
+            Command::new(&systemctl).args(["--user", "show", "-p", "Id", "-p", "MainPID", "-p", "After", "-p", "Before", "hc-serve-*", "hc-hold-*"]),
+            SYSTEMCTL_DEADLINE,
+        );
+        let found: Vec<Unit> = parse_show(&String::from_utf8_lossy(&show.stdout)).into_iter().filter(|u| socket_of(u.pid).is_some_and(|s| s.starts_with(dir))).collect();
+        if found.is_empty() {
+            break;
+        }
+        let mut ids = Vec::new();
+        for u in found {
+            anchors.extend(u.anchors);
+            ids.push(u.id);
+        }
+        systemctl_stop(&systemctl, &ids);
+    }
+    anchors.sort();
+    anchors.dedup();
+    systemctl_stop(&systemctl, &anchors);
+}
+
+/// `systemctl --user stop` of `ids`. One that is not loaded fails alone:
+/// systemctl still stops the rest, and its exit code is ignored.
+fn systemctl_stop(systemctl: &Path, ids: &[String]) {
+    if !ids.is_empty() {
+        output_within(Command::new(systemctl).args(["--user", "stop"]).args(ids), SYSTEMCTL_DEADLINE);
+    }
+}
+
+/// A dir specific enough to tie units to: absolute, and at least two levels
+/// below `/` (`/tmp/bgt-x-XXXXXX`), so a wrong argument can never match
+/// every core on the machine.
+fn specific(dir: &Path) -> bool {
+    dir.is_absolute() && dir.components().count() >= 3
+}
+
+/// The core session dirs in `dir` (`dir/state/herdr-core/<session>`) and
+/// one level down (a [`Root`] holding cores `a` and `b`).
+fn session_dirs(dir: &Path) -> Vec<PathBuf> {
+    let subdirs = |d: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(d).map(|rd| rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()).unwrap_or_default()
+    };
+    let mut v = subdirs(&dir.join("state/herdr-core"));
+    for sub in subdirs(dir) {
+        v.extend(subdirs(&sub.join("state/herdr-core")));
+    }
+    v.sort();
+    v
+}
+
+/// herdr-core's `hc-shutdown-…` unit for the core session dir `session`.
+fn anchor_unit(session: &Path) -> String {
+    format!("hc-shutdown-{:016x}.service", fnv1a64(session.as_os_str().as_encoded_bytes()))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One running `hc-serve-*` / `hc-hold-*` unit.
+#[derive(Debug, PartialEq)]
+struct Unit {
+    id: String,
+    pid: i32,
+    /// The `hc-shutdown-*` units it is ordered against.
+    anchors: Vec<String>,
+}
+
+/// `systemctl show -p Id -p MainPID -p After -p Before …`: one block of
+/// `Key=value` lines per unit, blocks split by a blank line. Units with no
+/// running process (MainPID 0) are left out.
+fn parse_show(s: &str) -> Vec<Unit> {
+    let mut v = Vec::new();
+    for block in s.split("\n\n") {
+        let (mut id, mut pid, mut anchors) = (None, 0, Vec::new());
+        for line in block.lines() {
+            let Some((k, val)) = line.split_once('=') else { continue };
+            match k {
+                "Id" => id = Some(val.to_string()),
+                "MainPID" => pid = val.trim().parse().unwrap_or(0),
+                "After" | "Before" => anchors.extend(val.split_whitespace().filter(|u| u.starts_with("hc-shutdown-")).map(String::from)),
+                _ => {}
+            }
+        }
+        if let Some(id) = id.filter(|i| i.starts_with("hc-serve-") || i.starts_with("hc-hold-"))
+            && pid > 0
+        {
+            v.push(Unit { id, pid, anchors });
+        }
+    }
+    v
+}
+
+/// `HC_SOCKET` in `pid`'s environment (`/proc`, so Linux only).
+fn socket_of(pid: i32) -> Option<PathBuf> {
+    socket_in_environ(&std::fs::read(format!("/proc/{pid}/environ")).ok()?)
+}
+
+fn socket_in_environ(env: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    env.split(|&b| b == 0).find_map(|kv| kv.strip_prefix(b"HC_SOCKET=")).filter(|v| !v.is_empty()).map(|v| PathBuf::from(OsStr::from_bytes(v)))
 }
 
 /// `a` with `b` added as machine `b` (by the caller, with a client). Fields
@@ -731,5 +883,45 @@ mod tests {
         assert_eq!(envs["HC_SOCKET"].as_deref(), Some("/tmp/x/hc.sock"));
         assert_eq!(envs["HC_TERMINAL_SOCKET"], None);
         assert_eq!(envs["BG_CONFIG"], None);
+    }
+
+    #[test]
+    fn the_shutdown_unit_is_the_fnv1a_hash_of_the_session_dir() {
+        // Seen on a real core (herdr-core 0.1.23): this session dir's unit
+        // was hc-shutdown-2f0f8082a07ec868.
+        assert_eq!(anchor_unit(Path::new("/tmp/bgexp-EKWQLY/state/herdr-core/bg-426728")), "hc-shutdown-2f0f8082a07ec868.service");
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn show_output_parses_into_running_units_with_their_shutdown_units() {
+        let s = "Id=hc-serve-f6d190ba.service\nBefore=shutdown.target\nAfter=basic.target hc-shutdown-2f0f8082a07ec868.service app.slice\nMainPID=426772\n\n\
+                 Id=hc-hold-3fd58e09.service\nMainPID=0\nBefore=hc-shutdown-2f0f8082a07ec868.service\nAfter=\n\n\
+                 Id=other.service\nMainPID=12\nAfter=\nBefore=\n";
+        assert_eq!(parse_show(s), vec![Unit { id: "hc-serve-f6d190ba.service".into(), pid: 426772, anchors: vec!["hc-shutdown-2f0f8082a07ec868.service".into()] }]);
+    }
+
+    #[test]
+    fn the_socket_is_read_from_a_nul_separated_environment() {
+        assert_eq!(socket_in_environ(b"A=1\0HC_SOCKET=/tmp/bgt-x/hc.sock\0B=2\0"), Some(PathBuf::from("/tmp/bgt-x/hc.sock")));
+        assert_eq!(socket_in_environ(b"XHC_SOCKET=/a\0HC_SOCKET=\0"), None);
+    }
+
+    #[test]
+    fn only_a_specific_dir_ties_units_to_a_test() {
+        assert!(!specific(Path::new("/")));
+        assert!(!specific(Path::new("/tmp")));
+        assert!(!specific(Path::new("tmp/x")));
+        assert!(specific(Path::new("/tmp/bgt-x-abc")));
+    }
+
+    #[test]
+    fn session_dirs_are_found_in_a_core_dir_and_in_a_root_of_cores() {
+        let root = Root::new("sessions");
+        for d in ["state/herdr-core/s0", "a/state/herdr-core/sa", "b/state/herdr-core/sb", "b/config"] {
+            std::fs::create_dir_all(root.0.join(d)).unwrap();
+        }
+        let got: Vec<_> = session_dirs(&root.0).into_iter().map(|p| p.strip_prefix(&root.0).unwrap().to_path_buf()).collect();
+        assert_eq!(got, ["a/state/herdr-core/sa", "b/state/herdr-core/sb", "state/herdr-core/s0"].map(PathBuf::from));
     }
 }
