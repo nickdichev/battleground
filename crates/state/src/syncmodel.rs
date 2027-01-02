@@ -30,7 +30,7 @@
 //!   never in two regions.
 //! - Each layout field is a key of its own, field first (a node key may
 //!   hold `/`). A source widget's pins are keyed by `[node, path]` as JSON.
-//! - `imported` and `h` are the import's (S4, [`crate::import`]): what it
+//! - `imported` and `h` are the import's (S4, `import.rs`): what it
 //!   read of each core's old documents (their versions, the core that
 //!   imported them, whether any of it couldn't be, and that core's `home`),
 //!   and, on a placement it wrote into the Inbox, the core whose `home` held
@@ -439,7 +439,7 @@ pub fn canvas(m: &Model, s: &Snapshot) -> Canvas {
 }
 
 /// [`canvas()`], showing only what came from the cores in `only` when it
-/// is `Some` (S4's read switch, [`crate::import`]: the cores whose old
+/// is `Some` (S4's read switch, `import.rs`: the cores whose old
 /// documents this client read, at the versions imported): a region made on
 /// core C only if C is in `only` and C's `imported` record names its
 /// document, and C's Inbox only if C is in `only`. Without `only`, every
