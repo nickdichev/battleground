@@ -223,8 +223,9 @@ impl Drop for Root {
     fn drop(&mut self) {
         // The cores in it have stopped (each `Core` drops first); this
         // catches what they left, and a core started without a `Core`.
-        best_effort("stopping the units of a temp dir's cores", || stop_units(&self.0));
+        let units = step("stopping the units of a temp dir's cores", || stop_units(&self.0));
         let _ = std::fs::remove_dir_all(&self.0);
+        finish([units]);
     }
 }
 
@@ -585,24 +586,39 @@ impl Core {
     }
 }
 
-/// Run `f` for a `Drop`: a panic in it (a missing tool, a deadline) is printed
-/// and swallowed, because one inside a drop during a failing test is a double
-/// panic, which aborts the whole test binary and leaves cores running.
-fn best_effort(what: &str, f: impl FnOnce()) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
-        eprintln!("testkit: {what} failed (see above); going on");
+/// One teardown step of a `Drop`, with a panic in it (a missing tool, a
+/// deadline) caught, so the steps after it still run. Returns the panic, for
+/// [`finish`].
+fn step(what: &str, f: impl FnOnce()) -> Option<Box<dyn std::any::Any + Send>> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err();
+    if r.is_some() {
+        eprintln!("testkit: {what} failed (see above)");
+    }
+    r
+}
+
+/// After a `Drop`'s steps: a step that failed fails the test (a hung or
+/// unspawnable `hc server stop` must not pass unseen). While the test is
+/// already panicking it is only printed: a second panic inside a drop aborts
+/// the whole test binary and leaves cores running.
+fn finish(steps: impl IntoIterator<Item = Option<Box<dyn std::any::Any + Send>>>) {
+    if let Some(p) = steps.into_iter().flatten().next()
+        && !std::thread::panicking()
+    {
+        std::panic::resume_unwind(p);
     }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
-        best_effort("thawing a core's links", || self.thaw());
+        let thawed = step("thawing a core's links", || self.thaw());
         let _ = std::fs::write(self.dir.join("down"), "");
         let _ = std::fs::write(self.dir.join("nohc"), "");
-        best_effort("stopping a core", || {
+        let stopped = step("stopping a core", || {
             self.hc(&["server", "stop"]);
         });
-        best_effort("stopping a core's units", || stop_units(&self.dir));
+        let units = step("stopping a core's units", || stop_units(&self.dir));
+        finish([thawed, stopped, units]);
     }
 }
 
@@ -611,14 +627,14 @@ pub struct Frozen(Vec<i32>);
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        best_effort("thawing frozen links", || {
+        finish([step("thawing frozen links", || {
             for &pid in &self.0 {
                 if is_link(pid) {
                     // SAFETY: continues a link process this test stopped.
                     unsafe { libc::kill(pid, libc::SIGCONT) };
                 }
             }
-        });
+        })]);
     }
 }
 
@@ -836,12 +852,38 @@ p.wait()
 mod tests {
     use super::*;
 
+    /// A teardown whose one step fails.
+    struct Failing;
+
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            finish([step("a step", || panic!("the tool is missing"))]);
+        }
+    }
+
     #[test]
-    fn a_panic_in_a_drop_step_is_swallowed() {
+    fn every_teardown_step_runs_though_one_panics() {
         let mut after = false;
-        best_effort("a step", || panic!("the tool is missing"));
-        best_effort("another", || after = true);
-        assert!(after);
+        let first = step("a step", || panic!("the tool is missing"));
+        let second = step("another", || after = true);
+        assert!(after && first.is_some() && second.is_none());
+    }
+
+    #[test]
+    fn a_failed_teardown_fails_a_test_that_passed() {
+        let r = std::panic::catch_unwind(|| drop(Failing));
+        let msg = *r.unwrap_err().downcast::<&str>().unwrap();
+        assert_eq!(msg, "the tool is missing");
+    }
+
+    #[test]
+    fn a_failed_teardown_in_a_failing_test_is_only_printed() {
+        // A second panic here would abort the test binary, not fail the test.
+        let r = std::panic::catch_unwind(|| {
+            let _core = Failing;
+            panic!("the test failed");
+        });
+        assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "the test failed");
     }
 
     #[test]
