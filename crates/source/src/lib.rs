@@ -41,6 +41,7 @@ pub mod fakedesk;
 pub mod frame;
 pub mod model;
 pub mod text;
+pub mod token;
 pub mod viz;
 pub mod wire;
 
@@ -53,14 +54,20 @@ pub use addr::{NodeAddr, Parsed};
 pub use client::Client;
 pub use deploys::{Deployment, Promotion, Request, Step, Target};
 pub use model::{ActionReply, Agent, Event, HistoryRun, HistoryState, Item, ItemAnswer, ItemLink, ItemMessage, ItemOption, Model, Run, Spawn, Trace};
+pub use token::read_token_file;
 pub use wire::{Endpoint, Tls};
 
-/// Where a configured source is. The token is read from `token-env` now;
-/// a missing variable means no token (the source refuses, and says so).
+/// Where a configured source is. A `token-env` token is read now (a missing
+/// variable means no token: the source refuses, and says so); a
+/// `token-file` token at every connect, and a file that can't be used
+/// keeps the source down rather than connecting without it.
 pub fn endpoint(e: &battleground_config::SourceEntry) -> Endpoint {
-    match &e.url {
-        Some(url) => Endpoint::Url { url: url.clone(), token: e.token_env.as_deref().and_then(|v| std::env::var(v).ok()).filter(|t| !t.is_empty()), bearer: e.token_header },
-        None => Endpoint::Command { argv: e.command.clone() },
+    match (&e.url, &e.token_file) {
+        (Some(url), Some(f)) => Endpoint::UrlTokenFile { url: url.clone(), file: battleground_config::expand_home(f).into(), bearer: e.token_header },
+        (Some(url), None) => {
+            Endpoint::Url { url: url.clone(), token: e.token_env.as_deref().and_then(|v| std::env::var(v).ok()).filter(|t| !t.is_empty()), bearer: e.token_header }
+        }
+        (None, _) => Endpoint::Command { argv: e.command.clone() },
     }
 }
 
@@ -69,7 +76,9 @@ pub fn start(e: &battleground_config::SourceEntry) -> Client {
     let endpoint = endpoint(e);
     // Every topic (fleet, queue, deploys) connects here: one wording for a refused token.
     let hint = match &endpoint {
-        Endpoint::Url { token, .. } => Some(client::TokenHint { env: e.token_env.clone(), sent: token.is_some() }),
+        Endpoint::Url { token, .. } => Some(client::TokenHint { env: e.token_env.clone(), file: None, sent: token.is_some() }),
+        // Only a token that was read is ever sent (else the connect fails first).
+        Endpoint::UrlTokenFile { file, .. } => Some(client::TokenHint { env: None, file: Some(file.display().to_string()), sent: true }),
         Endpoint::Command { .. } => None,
     };
     Client::start_hinted(e.name.clone(), endpoint, e.topic(), None, hint)
