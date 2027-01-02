@@ -75,11 +75,13 @@ proptest! {
         let _ = decode(&framed, TOKEN, 1_700_000_000);
     }
 
-    /// Any argv and cwd at all: `encode` says yes and the core's rules
+    /// Any argv and cwd at all (control characters in them too): `encode` says yes and the core's rules
     /// read it back, or says no. It never writes a frame the core would drop.
     #[test]
-    fn encode_accepts_only_what_it_can_write(argv in proptest::collection::vec("\\PC{0,30}", 0..70), cwd in proptest::option::of("\\PC{0,20}")) {
+    fn encode_accepts_only_what_it_can_write(argv in proptest::collection::vec(prop_oneof!["\\PC{0,30}", "[\\x00-\\x1f\\x7f a-z]{0,30}"], 0..70), cwd in proptest::option::of(prop_oneof!["\\PC{0,20}", "[\\x00-\\x1f\\x7f a-z/]{0,20}"])) {
         let r = Resume::Set { argv, cwd };
+        let controls = matches!(&r, Resume::Set { argv, .. } if argv.iter().any(|a| a.chars().any(char::is_control)));
+        prop_assert!(!(controls && encode(&r, 7, TOKEN, 1_700_000_000).is_ok()), "an argument with a control character was written");
         if let Ok(frame) = encode(&r, 7, TOKEN, 1_700_000_000) {
             prop_assert!(frame.len() <= MAX_FRAME);
             prop_assert_eq!(decode(&frame, TOKEN, 1_700_000_000).unwrap(), (7, r));

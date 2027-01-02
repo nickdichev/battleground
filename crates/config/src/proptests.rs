@@ -91,9 +91,11 @@ proptest! {
     /// A number setting written out of range is refused or clamped, never
     /// stored as it is.
     #[test]
-    fn numbers_out_of_range_do_not_get_in(n in -1e12f64..1e12) {
+    fn numbers_out_of_range_do_not_get_in(far in -1e12f64..1e12, t in -0.5f64..1.5, near in any::<bool>()) {
         for s in SETTINGS {
             if let Kind::Number { min, max, .. } = s.kind {
+                // Around the bounds of this setting (on both sides of each), or far away.
+                let n = if near { min + t * (max - min) } else { far };
                 let mut c = Config::default();
                 if s.apply(&mut c, Value::Num(n)).is_ok() {
                     let Value::Num(got) = (s.get)(&c) else { panic!("{} isn't a number", s.key) };
@@ -129,7 +131,7 @@ proptest! {
     /// A source name accepted is the shape `bgr` addresses need: one line
     /// of `a-z 0-9 - _`, starting with a letter, and never `:` or `/`.
     #[test]
-    fn source_names_that_pass_are_address_safe(name in "\\PC{0,40}") {
+    fn source_names_that_pass_are_address_safe(name in prop_oneof!["\\PC{0,40}", "[a-z][a-z0-9_-]{0,40}", "[a-z][a-z0-9_:/ -]{0,12}"]) {
         if check_source_name(&name).is_ok() {
             prop_assert!((1..=32).contains(&name.len()));
             prop_assert!(name.starts_with(|c: char| c.is_ascii_lowercase()));
