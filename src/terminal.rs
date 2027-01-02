@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::Result;
-use gpui::{App, Bounds, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
+use gpui::{App, Bounds, ContentMask, Font, Hsla, Keystroke, Modifiers, MouseButton, Pixels, TextAlign, TextRun, UnderlineStyle, Window, fill, font, point, px, size};
 use libghostty_vt::{
     Terminal,
     color::Rgb as RgbColor,
@@ -1011,7 +1011,20 @@ pub fn paint_frame(frame: &TermFrame, bounds: Bounds<Pixels>, zoom: f32, focused
                 let runs: Vec<TextRun> = seg.runs.iter().map(|r| run_style(r, &base)).collect();
                 let at = cell_origin(seg.col, i);
                 let shaped = window.text_system().shape_line(seg.text.clone().into(), font_size, &runs, Some(cell_w));
-                let _ = shaped.paint(at, line_h, TextAlign::Left, None, window, cx);
+                if seg.runs.iter().all(|r| !r.attrs.invisible) {
+                    let _ = shaped.paint(at, line_h, TextAlign::Left, None, window, cx);
+                } else {
+                    // An invisible run's glyphs are transparent, but gpui
+                    // paints color glyphs (emoji) in their own colors: paint
+                    // the line once per stretch of visible runs, clipped to it.
+                    let x = |byte: usize, edge: Pixels| if byte == 0 || byte >= seg.text.len() { edge } else { at.x + shaped.x_for_index(byte) };
+                    for stretch in visible_stretches(&seg.runs) {
+                        let clip = Bounds::from_corners(point(x(stretch.start, bounds.left()), bounds.top()), point(x(stretch.end, bounds.right()), bounds.bottom()));
+                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                            let _ = shaped.paint(at, line_h, TextAlign::Left, None, window, cx);
+                        });
+                    }
+                }
                 // The underlines and strikethroughs, under the cells of their
                 // run and inside its row.
                 let row = RowMetrics { top: at.y, bottom: cell_origin(seg.col, i + 1).y, ascent: shaped.ascent, descent: shaped.descent, scale };
@@ -1086,7 +1099,9 @@ fn draws_nothing(seg: &Segment) -> bool {
     seg.text.trim_end().is_empty() && seg.runs.iter().all(|r| r.attrs.invisible || (r.attrs.underline == Underline::None && !r.attrs.strikethrough))
 }
 
-/// A run's text color: dimmed when faint, transparent when invisible.
+/// A run's text color: dimmed when faint, transparent when invisible. Faint
+/// color glyphs (emoji) are not dimmed: gpui paints them in their own
+/// colors, and leaving them bright is accepted.
 fn ink(run: &Run) -> Hsla {
     if run.attrs.invisible {
         gpui::transparent_black()
@@ -1109,6 +1124,24 @@ fn run_style(run: &Run, base: &Font) -> TextRun {
         font = font.italic();
     }
     TextRun { len: run.len, font, color: ink(run), background_color: None, underline: None, strikethrough: None }
+}
+
+/// The byte ranges of a segment's text that are not invisible, each as
+/// long as it can be.
+fn visible_stretches(runs: &[Run]) -> Vec<std::ops::Range<usize>> {
+    let mut stretches: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    for run in runs {
+        let end = start.saturating_add(run.len);
+        if !run.attrs.invisible {
+            match stretches.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => stretches.push(start..end),
+            }
+        }
+        start = end;
+    }
+    stretches
 }
 
 /// The underline and strikethrough a run shows: invisible text has none.
@@ -1644,6 +1677,21 @@ mod tests {
             }
         }
         assert!(checked > 100_000, "{checked}");
+    }
+
+    /// The review of item 3.4: gpui paints emoji in their own colors, so an
+    /// invisible emoji was still drawn. Only the stretches of visible runs
+    /// are painted (clipped); invisible ones are not, emoji included.
+    #[test]
+    fn only_visible_stretches_are_painted() {
+        let r = |len, invisible| Run { len, color: gpui::red(), attrs: Attrs { invisible, ..Default::default() } };
+        assert_eq!(visible_stretches(&[r(3, false)]), vec![0..3]);
+        assert!(visible_stretches(&[r(4, true)]).is_empty());
+        // "ab", an invisible 4-byte emoji, "cd": two stretches around it.
+        assert_eq!(visible_stretches(&[r(2, false), r(4, true), r(2, false)]), vec![0..2, 6..8]);
+        // Visible runs side by side (faint, then plain) are one stretch.
+        let faint = Run { len: 2, color: gpui::red(), attrs: Attrs { faint: true, ..Default::default() } };
+        assert_eq!(visible_stretches(&[r(1, true), faint, r(3, false), r(1, true)]), vec![1..6]);
     }
 
     #[test]
