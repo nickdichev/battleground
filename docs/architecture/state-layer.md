@@ -142,6 +142,7 @@ How it runs:
 | `keys.rs` | `NodeRef`, `RegionKey`, `CardRef`, document names, `Cores` (core id ↔ machine) |
 | `rank.rs` | Which of a node's entries shows it; which hidden entries repair may drop |
 | `canvas.rs` | `Canvas`: regions in drawing order, one `NodeView` per node, projects |
+| `syncmodel.rs` | The canvas document of the sync engine (not used yet; [the plan](../plans/sync-engine.md), S1): projects, workspaces, one `place` value per node and layout keys in a Loro document; its operations, and `canvas()`, today's `Canvas` built from it |
 | `attention.rs` | `attention()`: the pure "needs the user?" function |
 | `labels.rs` | The `bg.*` labels |
 | `resume.rs`, `watch.rs` | The resume fallback; the watch loop |
